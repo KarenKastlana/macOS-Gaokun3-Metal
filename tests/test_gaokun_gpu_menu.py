@@ -72,6 +72,15 @@ class TestGpuMenu(unittest.TestCase):
             with self.subTest(conflict=extra), self.assertRaises(ValueError):
                 package.options(base + " " + extra)
 
+    def test_daily_wifi_without_osk(self):
+        flags = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        values = self.arguments(flags)
+        for k, v in {"gaokun-wifi": "5", "gaokun-cover": "1", "gk-live-cover": "1",
+                     "gkh": "7", "gkl": "1", "gk-ubwc-scan": "1", "gpu-ttbr": "2"}.items():
+            self.assertEqual(values[k], v)
+        self.assertFalse(any(k.startswith(("gaokun-osk", "gaokun-bt-", "gaokun-video"))
+                             for k in values))
+
     def test_live_cover_paths(self):
         for level in ("7", "8"):
             flags = UBWC.replace("gkh=8", "gkh=" + level) + " gaokun-cover=1 gk-live-cover=1"

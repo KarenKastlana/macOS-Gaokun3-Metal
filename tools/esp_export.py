@@ -74,7 +74,7 @@ def main() -> None:
     ap.add_argument("--slbounce", type=Path, help="matching Gaokun3SlBounce.efi")
     ap.add_argument("--wifi-fw", type=Path, help="WCN6855 binary directory (default: firmware/wcn6855)")
     ap.add_argument("--tcblaunch", required=True, type=Path, help="legacy signed tcblaunch.exe (user supplied)")
-    ap.add_argument("--boot-args", default="", help="optional full EXPANDED board flag set (e.g. gaokun-bl=1 ... gkh=8 gkl=1, or gk8=0 for 7-core); regenerates unixnu.toml with device_package.menu()")
+    ap.add_argument("--boot-args", default="", help="board flags for unixnu.toml, e.g. --boot-args \"$(cat board/gaokun3/configs/rework-daily.args)\" for the 8-core Wi-Fi + cover desktop without the login keyboard")
     ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for the optional GK3LOG.BIN header)")
     args = ap.parse_args()
 

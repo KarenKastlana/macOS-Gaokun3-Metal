@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9793,6 +9793,86 @@
+@@ -9793,6 +9793,94 @@
  	return 0;
  }
  
@@ -29,7 +29,15 @@
 +	user_addr_t name = scratch + 0xc00;
 +	vfs_context_t ctx = vfs_context_current();
 +	for (unsigned i = 0; i < 3; i++) {
-+		if ((error = gaokun_osk_check(dirs[i], data, NULL, 0, 0))) return error;
++		error = gaokun_osk_check(dirs[i], data, NULL, 0, 0);
++		if (error == ENOENT && i == 1) {
++			int32_t mkres = 0;
++			struct mkdir_args mk = { .path = name, .mode = 0755 };
++			if ((error = copyout(dirs[i], name, strlen(dirs[i]) + 1))) return error;
++			if ((error = mkdir(p, &mk, &mkres)) && error != EEXIST) return error;
++			error = gaokun_osk_check(dirs[i], data, NULL, 0, 0);
++		}
++		if (error) return error;
 +	}
 +	for (unsigned i = 0; i < 4; i++) {
 +		if (i == 1) { src[i] = exe; size[i] = len; }
@@ -87,12 +95,12 @@
  static void
  native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
  {
-@@ -9991,6 +10071,12 @@
+@@ -9991,6 +10079,12 @@
  		gaokun_osk_result = gaokun_osk_prepare(p, scratch, data_mount, osk_mode);
  		printf("GK3OSK mode=%u rc=%d changed=%u\n", osk_mode, gaokun_osk_result, gaokun_osk_changed);
  	}
 +	unsigned gk_radio = 0;
-+	if (!error && osk_mode == 1 && !gaokun_osk_result &&
++	if (!error &&
 +	    PE_parse_boot_argn("gaokun-wifi", &gk_radio, sizeof(gk_radio)) && gk_radio == 5) {
 +		gaokun_wifi_service_result = gaokun_wifi_prepare(p, scratch, data_mount);
 +		printf("GK3WIFI services=%d\n", gaokun_wifi_service_result);
