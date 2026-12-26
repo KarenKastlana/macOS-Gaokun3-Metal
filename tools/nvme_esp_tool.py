@@ -75,6 +75,15 @@ WIFI_PATHS = (
 VALID_SHORT_CHARS = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789$%'-_@~`!(){}^#&")
 
 
+def wifi_paths(flags: list[str]) -> tuple[str, ...]:
+    """Match the runtime firmware lookup for one fully expanded menu entry."""
+    if "gaokun-wifi=5" in flags or "gaokun-wifi=6" in flags:
+        return WIFI_PATHS
+    if "gaokun-wifi=4" in flags:
+        return WIFI_PATHS[:1]
+    return ()
+
+
 def _menu_paths(menu: bytes) -> list[str]:
     """Check every advertised slot, including rollback entries. Read only the FAT image."""
     cfg = tomllib.loads(menu.decode("utf-8"))
@@ -96,10 +105,7 @@ def _menu_paths(menu: bytes) -> list[str]:
         needed = ["EFI/UniXNU/" + kernel + ext for ext in ("", ".adt", ".vroot", ".trustcache")]
         if "gpu-addon=1" in flags:
             needed.append("EFI/UniXNU/" + kernel + ".gpuaddon")
-        if {"gaokun-wifi=5", "gaokun-wifi=6"}.intersection(flags):
-            needed.extend(WIFI_PATHS)
-        elif "gaokun-wifi=4" in flags:
-            needed.append(WIFI_PATHS[0])
+        needed.extend(wifi_paths(flags))
         for rel in needed:
             paths.setdefault(rel.lower(), rel)
     if not isinstance(boot.get("default"), str) or boot["default"] not in ids:
@@ -336,7 +342,10 @@ def _write_image(esp_dir: pathlib.Path, out_path: pathlib.Path) -> tuple[int, in
                         raise ValueError(f"GK3LOG.BIN size is {size}, expected {GK3LOG_BYTES}")
                     with child.open("rb") as source:
                         if source.read(32) != GK3LOG_MARKER:
-                            raise ValueError("GK3LOG.BIN 32-byte GK3LOG01/PARTUUID marker mismatch")
+                            raise ValueError(
+                                "GK3LOG.BIN 32-byte GK3LOG01/PARTUUID marker mismatch. "
+                                "This image profile requires the MAC27EFI partition in GaokunBootLog.h"
+                            )
                 start = alloc_chain(math.ceil(size / CLUSTER_BYTES))
                 if size:
                     files.append((start, child, size))

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import struct
@@ -145,6 +146,8 @@ class TestEspExportTrustcache(unittest.TestCase):
             ).encode()
             (root / "unixnu.toml").write_bytes(menu)
             (root / "kernel-d31.macho").write_bytes(b"K")
+            (root / "WIFI_FW").mkdir()
+            (root / "WIFI_FW/GK3JOIN.BIN").write_bytes(b"private")
             (base / "Wifi.trustcache").write_bytes(b"stale")
             pkg = mock.Mock(OUT=base, MENU="unixnu.toml", D31="kernel-d31.macho")
             pkg.package.return_value = root, {}
@@ -166,8 +169,41 @@ class TestEspExportTrustcache(unittest.TestCase):
                 pkg.service_trust.side_effect = None
                 pkg.service_trust.return_value = cache
                 cache.write_bytes(b"match")
-                esp_export.main()
+                with mock.patch.object(esp_export, "wifi_firmware", return_value={"WIFI_FW/amss.bin": b"fw"}) as fw:
+                    esp_export.main()
+                    fw.assert_called_once_with(["-v", "keepsyms=1", "gaokun-wifi=5"], None)
+                self.assertEqual((dest / "WIFI_FW/amss.bin").read_bytes(), b"fw")
+                self.assertIn("WIFI_FW/amss.bin", (dest / "SHA256SUMS").read_text())
+                self.assertFalse((dest / "WIFI_FW/GK3JOIN.BIN").exists())
                 self.assertEqual((dest / "kernel-d31.macho.trustcache").read_bytes(), b"match")
+
+    def test_menu_drives_firmware_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source = base / "wcn6855"
+            source.mkdir()
+            pins = base / "sources.lock.toml"
+            lines = ["[wifi_firmware]"]
+            images = {}
+            for rel in nvme_esp_tool.WIFI_PATHS:
+                path = source / pathlib.Path(rel).name
+                images[rel] = rel.encode()
+                path.write_bytes(images[rel])
+                lines.append(f'"{path.name}" = "{hashlib.sha256(images[rel]).hexdigest()}"')
+            pins.write_text("\n".join(lines))
+            (source / "GK3JOIN.BIN").write_bytes(b"private")
+            with mock.patch.object(esp_export, "SOURCES_LOCK", pins):
+                for mode in (5, 6):
+                    self.assertEqual(esp_export.wifi_firmware([f"gaokun-wifi={mode}"], source), images)
+                amss = "WIFI_FW/amss.bin"
+                self.assertEqual(esp_export.wifi_firmware(["gaokun-wifi=4"], source), {amss: images[amss]})
+                self.assertEqual(esp_export.wifi_firmware([], base / "missing"), {})
+                (source / "regdb.bin").write_bytes(b"stale")
+                with self.assertRaisesRegex(SystemExit, "unexpected WCN6855"):
+                    esp_export.wifi_firmware(["gaokun-wifi=5"], source)
+                (source / "regdb.bin").unlink()
+                with self.assertRaisesRegex(SystemExit, "missing Wi-Fi"):
+                    esp_export.wifi_firmware(["gaokun-wifi=5"], source)
 
 
 class TestNvmeEspTool(unittest.TestCase):

@@ -21,7 +21,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
 
-from paths import ROOT  # noqa: E402
+from paths import ROOT, SOURCES_LOCK, firmware_file  # noqa: E402
+from nvme_esp_tool import MAC27EFI_PART_GUID, wifi_paths  # noqa: E402
 import efi_pair  # noqa: E402
 
 BLS_ENTRY = "loader/entries/gaokun3-unixnu.conf"
@@ -45,6 +46,24 @@ def copy_file(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
 
 
+def wifi_firmware(flags: list[str], source: Path | None) -> dict[str, bytes]:
+    """Load only the pinned files named by the final menu, never a join profile."""
+    paths = wifi_paths(flags)
+    if not paths:
+        return {}
+    folder = source or firmware_file("wcn6855")
+    pins = tomllib.loads(SOURCES_LOCK.read_text())["wifi_firmware"]
+    images = {}
+    for rel in paths:
+        name = Path(rel).name
+        src = folder / name
+        require(src.is_file(), f"missing Wi-Fi firmware: {src}")
+        data = src.read_bytes()
+        require(hashlib.sha256(data).hexdigest() == pins[name], f"unexpected WCN6855 firmware: {src}")
+        images[rel] = data
+    return images
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--output", required=True, type=Path, help="new/empty directory to receive the ESP tree")
@@ -53,6 +72,7 @@ def main() -> None:
     ap.add_argument("--loader", type=Path, help="explicit UniXNU.efi for an existing loader set")
     ap.add_argument("--darwinboot", type=Path, help="matching DarwinBoot.efi")
     ap.add_argument("--slbounce", type=Path, help="matching Gaokun3SlBounce.efi")
+    ap.add_argument("--wifi-fw", type=Path, help="WCN6855 binary directory (default: firmware/wcn6855)")
     ap.add_argument("--tcblaunch", required=True, type=Path, help="legacy signed tcblaunch.exe (user supplied)")
     ap.add_argument("--boot-args", default="", help="optional full EXPANDED board flag set (e.g. gaokun-bl=1 ... gkh=8 gkl=1, or gk8=0 for 7-core); regenerates unixnu.toml with device_package.menu()")
     ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for the optional GK3LOG.BIN header)")
@@ -98,10 +118,23 @@ def main() -> None:
             ["Drivers/Gaokun3SlBounce.efi", "Drivers/DarwinBoot.efi"], "unexpected driver order")
 
     trust = device_package.service_trust(device_package.OUT / name, opts) if args.boot_args else None
+    flags = entry["args"].split()
+    firmware = wifi_firmware(flags, args.wifi_fw)
+    part = None
+    if args.esp_partuuid:
+        try:
+            part = uuid.UUID(args.esp_partuuid)
+        except ValueError:
+            raise SystemExit("[esp_export] --esp-partuuid is not a UUID")
+        if part != MAC27EFI_PART_GUID:
+            print("[esp_export] note: the dedicated MAC27EFI image and kernel logger require the board PARTUUID", file=sys.stderr)
+
     out.mkdir(parents=True, exist_ok=True)
     # 1. Validated kernel payloads and menu from make kernel / make package.
     for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "sha256.json"):
         rel = path.relative_to(root)
+        if rel.parts[0].casefold() == "wifi_fw":
+            continue  # Never propagate a saved join profile or a stale firmware directory.
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dst)
@@ -109,10 +142,14 @@ def main() -> None:
         (out / device_package.MENU).write_bytes(body)
     if trust is not None:
         copy_file(trust, out / (device_package.D31 + ".trustcache"))
-    if "gk8=2" in entry["args"].split():
+    if "gk8=2" in flags:
         adt_out = out / (device_package.D31 + ".adt")
         import device_install
         adt_out.write_bytes(device_install._expand_cpu8_adt(adt_out.read_bytes()))
+    for rel, data in firmware.items():
+        dst = out / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
     # 2. Write only the bytes validated above, even if a new build has started.
     drivers = out / "EFI/UniXNU/Drivers"
     drivers.mkdir(parents=True, exist_ok=True)
@@ -126,11 +163,7 @@ def main() -> None:
     bls.parent.mkdir(parents=True, exist_ok=True)
     bls.write_bytes(BLS_DATA)
     # 4. Optional persistent plugin log, bound to the target ESP PARTUUID.
-    if args.esp_partuuid:
-        try:
-            part = uuid.UUID(args.esp_partuuid)
-        except ValueError:
-            raise SystemExit("[esp_export] --esp-partuuid is not a UUID")
+    if part is not None:
         header = b"GK3LOG01" + struct.pack("<II", 4096, 1024) + part.bytes_le
         with (out / "GK3LOG.BIN").open("wb") as log:
             log.write(header)

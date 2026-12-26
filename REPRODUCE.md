@@ -198,6 +198,8 @@ python3 tools/esp_export.py \
 
 上例的 `ESP_PARTUUID` 是目标 EFI 分区的 GPT 标识。若不生成持久日志，可省去该参数。专用 MAC27EFI 镜像工具与内核日志写入器仍要求项目指定的分区标识和几何。使用原有启动服务驱动时，可用 `--loader`、`--darwinboot`、`--slbounce` 显式指定同一套已验证文件，不能与 `--efi-dir` 混用。
 
+导出工具按最终菜单选择 `WIFI_FW/` 中的固件。`gaokun-wifi=5` 或 `6` 使用四个 WCN6855 文件，`4` 只使用 `amss.bin`，关闭 Wi-Fi 时无需固件。默认读取仓库 `firmware/wcn6855/`，可用 `--wifi-fw <目录>` 指定相同版本的文件。写出前检查 SHA-256，排除个人联网配置 `GK3JOIN.BIN`。
+
 导出目录包含 `EFI/BOOT/BOOTAA64.EFI`、`EFI/UniXNU/Drivers/{Gaokun3SlBounce,DarwinBoot}.efi`、`EFI/UniXNU/Payloads/kernel-d31.macho*`（由 `tools/build_kernel.py` 的候选打包产出复制）、单条目 `unixnu.toml`、Visor 菜单项 `loader/entries/gaokun3-unixnu.conf`、`tcblaunch.exe`、可选的 4 MiB `GK3LOG.BIN`（`--esp-partuuid` 写入你的分区 UUID）与 `SHA256SUMS`。它**不**写入设备、不识别分区号、不修改 EFI 变量。之后用你自己的工具把目录内容复制到目标 ESP 根目录（例如在 Ubuntu 中挂载自己的 p5 后 `rsync -a --delete .build/esp-export/ /mnt/esptarget/`），并在 Visor 菜单中选择 `macOS 27.3 - UniXNU`。若目标机器尚未有共享 APFS 容器/系统卷，仅部署 EFI 还不能启动（见第 2 节）。
 
 生成/重新生成 `unixnu.toml` 时可用 `--boot-args` 传入板级选项；必须像下面这样给出**完整展开**的板级集合（设备端习惯的简写 `gk3=1 gkp=1 gkh=8 gkl=1` 会被 `device_package.menu()` 拒绝为不完整，不能直接传给 `--boot-args`）。干净首装 8 核 M8 桌面（`gkh=7`）示例：

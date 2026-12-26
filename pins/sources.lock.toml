@@ -138,3 +138,10 @@ commit = "ff0b3391002824eb2b334d9f3613ee1bd848ab25"
 [efi."microsoft/mu_basecore"]
 url = "https://github.com/microsoft/mu_basecore.git"
 commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+
+# WCN6855 hw2.1 payloads used by the read-only MAC27EFI firmware loader.
+[wifi_firmware]
+"amss.bin" = "e12b23ddc4b8d2d2a10a651a5d6fdcd00f60fcae884d2cf5dad17627211fcdfd"
+"board-2.bin" = "7a82a297f446dde75c73df47443aa49970ec61b52b31cdc212cb7c39d196b1ff"
+"m3.bin" = "0c590881870d0e6e98fc7d393ce05690e09287933b1b535e935bf5d98b77713f"
+"regdb.bin" = "e1b774b1feda4cab01f5a26089124059539fc31544ac34129dce45c8ff26d645"
