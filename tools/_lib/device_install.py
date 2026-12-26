@@ -19,6 +19,7 @@ from wifi import services
 from d30 import HASH, KERNEL, MENU, R, digest, require
 from device import OUT
 from device_package import (
+    validate_gpu_options,
     BACKUP,
     CA_PACE, APP_METAL, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, WIFI_EARLY,
     D31,
@@ -1157,6 +1158,7 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
     if not installed:
         validate_mp_update(effective(flags))
     root, m = package(installed=installed, reference=reference)
+    validate_gpu_options(effective(flags), root / D31)
     keyboard = effective(flags).get(OSK)
     for key, marker in ((GPU_PREFLIGHT,b"PF take="), (SE6_PROBE,b"SPI6 end="),
                         (NM_PROBE,b"NM14 end="),
@@ -1417,18 +1419,19 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
             markers.extend((b"gke\0", b"GK3EPSS: probe="))
         if LIVE_WAKE in args:
             markers.extend((b"gkl\0", b"sampled=%u wb16=%u wc16=%u misc16=%u split16=%u"))
-        if args.get(HANDOFF_RETRY) in ("2", "3", "4", "5", "6", "7"):
+        retry = int(args.get(HANDOFF_RETRY, "0"))
+        if retry >= 2:
             markers.append(b"views=%u kept=%u lost=%u")
-        if args.get(HANDOFF_RETRY) in ("3","4","5","6","7"):
+        if retry >= 3:
             markers.append(b"sync=%u drift=%u paid=%u old=%u seen=%u")
-        if args.get(HANDOFF_RETRY) == "7":
-            markers.append(b" tile=%u")
-        if args.get(HANDOFF_RETRY) in ("6","7"):
-            markers.append(b"firstmap=%u")
-        if args.get(HANDOFF_RETRY) in ("5","6","7"):
-            markers.append(b"blit=%u test=%u rot=%u quant=%u bad=%u")
-        if args.get(HANDOFF_RETRY) in ("4", "5", "6", "7"):
+        if retry >= 4:
             markers.append(b"guard=%u retry=%u saved=%u")
+        if retry >= 5:
+            markers.append(b"blit=%u test=%u rot=%u quant=%u bad=%u")
+        if retry >= 6:
+            markers.append(b"firstmap=%u")
+        if retry >= 7:
+            markers.append(b" tile=%u")
         require(all(m in image for m in markers) and args.pop("gaokun-present-fence", None) == "1",
                 "missing compact source gate, handoff policy or EPSS retry")
         args["gkpf"] = "1"

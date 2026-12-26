@@ -226,6 +226,7 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 ```
 
 - **M9（`gkh=8`）**：使用同一行但把 `gkh=7` 替换为 `gkh=8`（`gkl=1` 必须保留）；且打包内核时必须通过 `GK3_NM_BUNDLE_DIR` 指向按上节构建的 M9 插件。
+- **M9 全分辨率 UBWC 扫描输出**：在上面的 M9 参数末尾追加 `gk-ubwc-scan=1 gpu-ttbr=2`。前者让 A690 将 2560×1600 的半浮点合成结果旋转到 1600×2560 的 UBWC4 双缓冲，后者启用进程独立页表和硬件页表切换。启动后用 `sysctl kern.gaokun_pace kern.gaokun_cadence kern.gaokun_hz hw.unixnu_panel_hz` 检查。动画期间 `ubwc=1`、`uflips` 持续增加、`uerr=0` 表示双路显示控制器正在确认翻页。实际帧率取两次 `uflips` 之差除以采样秒数。
 - **7 核回退**：`--boot-args gk8=0`（`menu()` 保留模板的 `cpus=7` 并生成不含 `gk8`/`gkfq` 的参数；手工编辑 `unixnu.toml` 时等价的设备端写法是 `gk8=0 cpus=7`）。
 
 ### 作者环境专用的在线更新命令（仅历史发行版 / 维护者）
