@@ -13,6 +13,26 @@ constexpr uint32_t granted=0x474b5941U;
 constexpr uint32_t rgbaHalf=0x52476841U;
 constexpr uint64_t bytes=2560ULL*1600*8;
 constexpr uint64_t lifetimeUs=250000;
+
+// Slot 0 shares CB0 with legacy clients. With separate application page
+// tables it can also use the next 512 MiB, up to the live rotation guard.
+constexpr uint64_t frameBase=0x20000000ULL;
+constexpr uint64_t sharedEnd=0x60000000ULL;
+constexpr uint64_t isolatedEnd=0x80000000ULL;
+constexpr uint64_t windowEnd(bool isolated) {
+    return isolated ? isolatedEnd : sharedEnd;
+}
+#if defined(GK3_MAIN) && GK3_MAIN
+extern uint64_t activeEnd;
+inline uint64_t frameEnd() {return __atomic_load_n(&activeEnd,__ATOMIC_ACQUIRE);}
+#else
+// User space can nominate a target. The kernel rechecks the live scope,
+// mapping, page identity, ownership and completed producer before use.
+constexpr uint64_t frameEnd() {return isolatedEnd;}
+#endif
+inline bool frameAddress(uint64_t va,uint64_t size,uint64_t end=frameEnd()) {
+    return size && va>=frameBase && va<end && size<=end-va && !(va&4095);
+}
 struct Request { uint64_t fence,va; };
 static_assert(sizeof(Request)==16 && offsetof(Request,va)==8);
 
@@ -30,7 +50,7 @@ struct Writes {
 inline bool exact(uint32_t fourcc,uint64_t width,uint64_t height,uint64_t stride,
                   uint64_t va,uint64_t size) {
     return fourcc==rgbaHalf && width==2560 && height==1600 && stride==20480 &&
-        va>=0x20000000ULL && va<=0x60000000ULL-bytes && !(va&4095) && size==bytes;
+        size==bytes && frameAddress(va,size);
 }
 inline bool recent(uint64_t now,uint64_t proof) {
     return proof && now>=proof && now-proof<=lifetimeUs;
@@ -65,6 +85,46 @@ struct Handoff {
         handle=va=since=0;
         __atomic_store_n(&ticket,0u,__ATOMIC_RELEASE);
         return result;
+    }
+};
+
+// A swap may reach the display worker after a second client advanced the
+// single CP ring. Wait for one fixed tail, never chase a moving queue. The
+// display worker owns the ticket under the submit lock. Other submitters
+// may read it while asleep but must observe the same absolute time limit.
+struct ScanFence {
+    static constexpr unsigned budgetUs=32000;
+    uint32_t ticket=0;
+    uint64_t since=0;
+    uint32_t active() const {return __atomic_load_n(&ticket,__ATOMIC_ACQUIRE);}
+    unsigned remaining(uint64_t now) const {
+        if(!active() || now<since || now-since>=budgetUs)return 0;
+        return budgetUs-unsigned(now-since);
+    }
+    // poll checks the ring and reads its DMA timestamp under the lock.
+    // pause drops the lock, waits for a hint, then reacquires it. Neither
+    // the interrupt nor the passage of time is a completion.
+    template<class Clock,class Poll,class Pause>
+    bool follow(uint32_t &producer,uint32_t tail,Clock now,Poll poll,Pause pause) {
+        if(!producer || tail<=producer || tail==UINT32_MAX || active())return false;
+        uint32_t previous=producer;
+        for(;;) {
+            uint32_t seen=0;
+            if(!poll(seen) || seen<previous || seen>tail)break;
+            if(seen==tail) {
+                producer=tail;
+                break;
+            }
+            previous=seen;
+            if(!active()) {
+                since=now();
+                __atomic_store_n(&ticket,tail,__ATOMIC_RELEASE);
+            }
+            const unsigned left=remaining(now());
+            if(!left || !pause(left))break;
+        }
+        __atomic_store_n(&ticket,0u,__ATOMIC_RELEASE);
+        return producer==tail;
     }
 };
 

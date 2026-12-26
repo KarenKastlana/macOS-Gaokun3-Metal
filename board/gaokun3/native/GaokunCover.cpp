@@ -1060,6 +1060,11 @@ void worker(void *,wait_result_t) {
     thread_terminate(current_thread());
 }
 }
+bool gkusb::coverHostReady() {
+    // Stage 5 follows both the one-shot DRV2 rail vote and hc->start().
+    return __atomic_load_n(&phase,__ATOMIC_ACQUIRE)==5;
+}
+
 extern "C" void gaokun_cover_start(void) {
     static unsigned once;
     if (!gaokun_cover_mode() ||

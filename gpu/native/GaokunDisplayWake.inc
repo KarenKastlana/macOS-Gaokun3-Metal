@@ -13,6 +13,7 @@ bool gaokun_display_arm_gate(void);
 #if GK3_MAIN
 bool gaokun_display_gate_available(void);
 void gaokun_display_gate_released(void);
+void gaokun_display_rate_changed(void);
 extern uint32_t gaokun_scan_waiter;
 void gaokun_rotation_wake(uint32_t *);
 #endif
@@ -99,6 +100,15 @@ extern "C" bool gaokun_display_arm_gate(void) {
 #endif
 }
 #if GK3_MAIN
+// The panel can finish switching on a completely idle desktop. Schedule
+// the same serialized work loop without consuming an armed fence watch.
+extern "C" void gaokun_display_rate_changed(void) {
+    auto *lock=__atomic_load_n(&watch.lock,__ATOMIC_ACQUIRE);
+    if(!lock)return;
+    auto irq=IOSimpleLockLockDisableInterrupt(lock);
+    if(watch.wake)watch.wake(watch.context);
+    IOSimpleLockUnlockEnableInterrupt(lock,irq);
+}
 extern "C" void gaokun_display_gate_released(void) {
     if(__atomic_load_n(&gaokun_scan_waiter,__ATOMIC_ACQUIRE) &&
        __atomic_exchange_n(&gaokun_scan_waiter,0u,__ATOMIC_ACQ_REL))

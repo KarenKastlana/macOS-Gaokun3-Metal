@@ -463,13 +463,12 @@ class Scanout {
             if (!portraitNoRot) {
                 compare(14, dpu.read(b + kSsppPixExtC0ReqOff), kSrcHalfSz);
                 const uint32_t op = dpu.read(q + kQseedOpModeOff);
-                {
-                    // SC8280XP QSEED4 0x3000 clears bit 31 (0x80000000) on readback.
-                    if(i==0 && (activeHbb==15 || activeHbb==16) && !S.alphaEnable &&
-                       ((op ^ wantQseed) == 0x80000000U || (owned && blend[0]==0)))
-                        wantQseed &= ~0x80000000U;
-                    t.blend|=(op>>31)<<i;
-                }
+                // Only the first VIG0 sample may select the 0x3000 readback
+                // variant. Both pipes must then agree across subsequent scans.
+                if(i==0 && trialQseedRev && (activeHbb==15 || activeHbb==16) &&
+                   !S.alphaEnable && (owned ? blend[0]==0 : op==kTrialQseedReadback))
+                    wantQseed=kTrialQseedReadback;
+                t.blend|=(op>>31)<<i;
                 compare(15, op, wantQseed);
                 compare(16, dpu.read(q + kQseedPreloadOff), preload(i));
                 compare(17, dpu.read(q + kQseedSrcSizeYOff), kScalerSrc);
@@ -801,7 +800,7 @@ public:
         }
         const uint32_t q0 = dpu.read(kVigBase + kQseedBaseOff + kQseedHwVerOff);
         const uint32_t q1 = dpu.read(kVigBase + kSsppStride + kQseedBaseOff + kQseedHwVerOff);
-        if constexpr(Compact) trialQseedRev=(q0==0x3000U && q1==0x3000U);
+        trialQseedRev=(q0==0x3000U && q1==0x3000U);
         if (q0 == UINT32_MAX || q1 == UINT32_MAX || q0 < kQseed4MinHwVer || q1 < kQseed4MinHwVer) {
             setError(Error::QseedVersion);
             return false;

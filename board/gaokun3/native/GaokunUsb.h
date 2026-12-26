@@ -80,6 +80,7 @@ struct Controller {
 #if GK3_USB_HOST
 namespace gkusb {
 int prepareCoverHost();
+bool coverHostReady();
 bool checkRequested();
 bool contextCheckRequested();
 bool nestedCheckRequested();

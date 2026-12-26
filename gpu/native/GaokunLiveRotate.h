@@ -153,8 +153,8 @@ template<class Memory> struct Presenter {
     unsigned issueWith(Vm &vm,Ring &ring,uint32_t fence,uint64_t va,uint64_t handle,Encode encode) {
         if(pack565 && (!paired || coherent || slot>1))return 1;
         if(!pack565 && scanTarget)return 1;
-        if (!armed || !fence || fence==UINT32_MAX || !handle || va<0x20000000 ||
-            va>0x60000000-(input8?bgraBytes:inputBytes) || va%4096 || ring.lastSubmitted()!=fence) return 1;
+        if (!armed || !fence || fence==UINT32_MAX || !handle ||
+            !gkproof::frameAddress(va,input8?bgraBytes:inputBytes) || ring.lastSubmitted()!=fence) return 1;
         uint32_t seen=0;
         if (ring.wait(fence,nullptr,0,&seen)!=NativeAdrenoRingFenceComplete ||
             seen!=fence || ring.outstanding()) return 1;

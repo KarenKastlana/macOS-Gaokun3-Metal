@@ -32,6 +32,7 @@
 #include "GaokunCoherence.h"
 #include "../../board/gaokun3/display/GaokunScale.h"
 namespace gkpreflight { Gate gate{}; }
+namespace gkproof { uint64_t activeEnd=sharedEnd; }
 namespace gkcache {
 Counters stats{};
 Counters wcAudit{};
@@ -105,6 +106,9 @@ Desktop *published;
 // Inside the existing CB0 aperture but outside the client's VA range, with
 // seven unmapped guard pages before the CP. No extra MMIO or context bank.
 constexpr uint64_t nmBase = ringVa - 0x10000;
+static_assert(info.va_start==gkproof::frameBase &&
+              info.va_start+info.va_size==gkproof::isolatedEnd &&
+              gkproof::isolatedEnd+nm::live::page==nm::blit::ib);
 static_assert(info.va_start+info.va_size <= nmBase &&
               nmBase+nm::roBytes+nm::rwBytes < ringVa);
 struct NmPort {
@@ -715,6 +719,23 @@ void queuedRotation(uint32_t producer,uint64_t handle,uint64_t va) {
 }
 void beforeSubmit() {
     using Clock=gaokun::NmPort;
+    // Only a pinned UBWC reader waiting on a newer, already queued fence
+    // needs a turn. Never hold the submit lock while yielding. Poll, unmap
+    // and close continue to run, so the reader must revalidate its source.
+    if(auto *panel=gaokun::livePanel) {
+        auto &scan=panel->scanFence;
+        const auto token=scan.active();
+        while(token && scan.active()==token && gaokun::gaokun_live_valid() &&
+              !panel->get(panel->stop) && !panel->get(panel->stopping)) {
+            const unsigned left=scan.remaining(Clock::monotonicUs());
+            if(!left)break;
+            gaokun::gaokun_live_drop();
+            gaokun_display_gate_released();
+            const bool slept=gaokun_wait_rotation(&scan.ticket,token,left);
+            gaokun::gaokun_live_resume();
+            if(!slept)break;
+        }
+    }
     if(!handoff.active())return;
     const auto start=Clock::monotonicUs();
     bool canWait=true;
@@ -883,7 +904,8 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
     }
     if(n>0 && size_t(n)<capacity) {
         const int more=snprintf(text+n,capacity-size_t(n),
-            " gpuUs=%u posts=%u drains=%u stallUs=%llu ubwc=%u uflips=%u uerr=%u ue=%x/%x md=%x ud=%x/%x/%x/%x",
+            " catchup=%u swait=%u smiss=%u gpuUs=%u posts=%u drains=%u stallUs=%llu ubwc=%u uflips=%u uerr=%u ue=%x/%x md=%x ud=%x/%x/%x/%x",
+            p->get(p->caughtUp),p->get(p->scanWaits),p->get(p->scanMisses),
             p->get(p->lastGpuUs),
             p->ubwcScan.active() ? p->ubwcScan.posts : p->get(p->scan.posts),
             p->get(p->scan.drains),
@@ -893,6 +915,20 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
             p->ubwcDbg[0], p->ubwcDbg[1], p->ubwcDbg[2], p->ubwcDbg[3]);
         if(more>0 && size_t(more)<capacity-size_t(n))n+=more;
     }
+#if GK3_MAIN
+    // The governor owns the hardware reads. Sample its last acknowledged
+    // level alongside the display counters for cold/warm frame comparisons.
+    if(n>0 && size_t(n)<capacity && gaokun::dcvs::get(gaokun::dcvs::st.enabled)) {
+        const auto &s=gaokun::dcvs::st;
+        using gaokun::dcvs::get;
+        const int more=snprintf(text+n,capacity-size_t(n),
+            " dcvs=%u level=%u loadPct=%u temp_dC=%u reason=%u invalid=%u rec=%u",
+            get(s.stage),get(s.current),get(s.busy),get(s.temperature),
+            get(s.reason),get(s.bad),get(s.recoveries));
+        if(more>0 && size_t(more)<capacity-size_t(n))n+=more;
+        else text[n]='\0';
+    }
+#endif
     return n>0 && size_t(n)<capacity?n+1:0;
 }
 extern "C" int gaokun_cadence_read(char *text, size_t capacity);

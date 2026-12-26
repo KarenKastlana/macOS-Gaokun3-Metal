@@ -10,7 +10,7 @@ IOReturn installScanPair(bool ubwcFull=false);
 using PanelCheck=bool (*)(const NativeAdrenoMemory *);
 bool panelWc(uint64_t h,uint64_t va,uint64_t bytes,PanelCheck check) {
     if(!check || !attached_ || poisoned_ || !h || !writeCombinedTrusted() ||
-       bytes!=2560u*1600*8 || va<0x20000000 || va>0x60000000-bytes || (va&4095))return false;
+       bytes!=2560u*1600*8 || !gkproof::frameAddress(va,bytes))return false;
     const auto *m=find(h);
     if(!m || m->handle!=h || m->iova!=va || m->permissions!=3 || m->coherent ||
        m->writeback || m->shareability!=2 || !m->spans || m->spans!=m->mapped_spans ||

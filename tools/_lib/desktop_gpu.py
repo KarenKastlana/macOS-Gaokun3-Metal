@@ -238,7 +238,7 @@ extern "C" unsigned gaokun_ttbr_mode(void);
 extern "C" IOReturn gaokun_create_process_vm(void **,NativeAdrenoVm **);
 extern "C" IOReturn gaokun_destroy_process_vm(void *);
 // Per-process pagetable (gpu-ttbr=1/2): every non-desktop process gets its own
-// isolated NativeAdrenoVm + ASID + full 1.5 GiB VA window with no slot cap.
+// isolated NativeAdrenoVm + ASID + full 3.5 GiB VA window with no slot cap.
 // Legacy gk-apps=1/2: shared-VM fallback with 12 slots.
 static bool appTask() {
     if(gaokun_ttbr_mode()!=0) {
@@ -563,7 +563,8 @@ static bool appTask() {
         )
         mnt_new = (
             "    unsigned slot=NativeAdrenoMaxClients;\n"
-            "    bool wantPerProc=!kernel && strncmp(name_,\"WindowServer\",sizeof name_)!=0 && gaokun_ttbr_mode()!=0;\n"
+            "    const bool isolated=gaokun_ttbr_mode()!=0;\n"
+            "    const bool wantPerProc=!kernel && strncmp(name_,\"WindowServer\",sizeof name_)!=0 && isolated;\n"
             "    void *pHandle=nullptr;\n"
             "    NativeAdrenoVm *targetVm=g.vm;\n"
             "    uint32_t qBase=0;\n"
@@ -582,11 +583,18 @@ static bool appTask() {
             "        if(kernel)slot=g.kernel_client?NativeAdrenoMaxClients:0;\n"
             "        else {\n"
             '            if(!strncmp(name_,"WindowServer",sizeof name_) && !g.slots[0])slot=0;\n'
-            "            for(unsigned i=1;slot==NativeAdrenoMaxClients && i<NativeAdrenoMaxClients;++i)if(!g.slots[i])slot=i;\n"
+            "            // CB0 slots 1 and 2 overlap the expanded compositor aperture.\n"
+            "            for(unsigned i=isolated?3:1;slot==NativeAdrenoMaxClients && i<NativeAdrenoMaxClients;++i)\n"
+            "                if(!g.slots[i])slot=i;\n"
             "        }\n"
             "        if(slot<NativeAdrenoMaxClients) {\n"
             "            qBase=slot*NativeAdrenoAbiMaxQueues;\n"
             "            wStart=kClientWindows[slot].start;wBytes=kClientWindows[slot].bytes;\n"
+            "            if(!kernel && slot==0) {\n"
+            "                const bool dedicated=isolated && !g.slots[1] && !g.slots[2];\n"
+            "                wStart=gkproof::frameBase;\n"
+            "                wBytes=gkproof::windowEnd(dedicated)-wStart;\n"
+            "            }\n"
             "            opened=core->open(NativeAdrenoAbiVersion,g.vm,g.submit,g.ring,g.input_bits,g.output_bits);\n"
             "        }\n"
             "    }"
@@ -603,6 +611,7 @@ static bool appTask() {
         scope_new = (
             "        const IOReturn scoped=kernel?core->setScope(0,0,0):core->setScope(qBase,wStart,wBytes);\n"
             "        if(scoped==kIOReturnSuccess) {\n"
+            "            if(!kernel && slot==0)__atomic_store_n(&gkproof::activeEnd,wStart+wBytes,__ATOMIC_RELEASE);\n"
             "            core_=core;core=nullptr;slot_=slot;kernel_=kernel;perProc_=wantPerProc;procVm_=pHandle;procVmObj_=targetVm;live_=true;ok=true;\n"
             "            if(kernel)g.kernel_client=true;else if(!wantPerProc)g.slots[slot]=true;"
         )

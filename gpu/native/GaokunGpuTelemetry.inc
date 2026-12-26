@@ -2,7 +2,9 @@
 // Included once by GaokunDesktop.cpp. The journal worker owns the samples.
 // No vote, keepalive, selector change, IRQ acknowledgement or CP packet.
 #include "GaokunResources.h"
+#include "GaokunDcvs.h"
 #include <mach/mach_time.h>
+extern "C" uint32_t gaokun_table_fences[16];
 extern "C" unsigned gaokun_gpuss_temperature(int *);
 extern "C" unsigned gaokun_gpu_telemetry(char (*)[96],bool);
 
@@ -46,8 +48,6 @@ static bool accessible(const Platform &p) {
            word(p.io[2], ahbFence, fence) && !fence && !faulted(p.events);
 }
 
-struct Counters { uint64_t xo, cp, busy; };
-
 static unsigned readCounters(const Platform &p, Counters &sample) {
     const auto &gmu = p.io[2];
     const auto &gpu = p.io[7];
@@ -62,6 +62,12 @@ static unsigned readCounters(const Platform &p, Counters &sample) {
     uint64_t before, after;
     if (!pair(gmu, alwaysLo, before) || !pair(gmu, busyLo, sample.busy)) return 4;
     if (!accessible(p)) return 1;
+    if (__atomic_load_n(&gaokun_table_fences[0], __ATOMIC_ACQUIRE)) {
+        auto *s = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+        if (!s || !s->ring || s->ring->fenceValue(&sample.done)) return 4;
+        for (const auto &fence : gaokun_table_fences)
+            sample.observeTable(__atomic_load_n(&fence, __ATOMIC_ACQUIRE));
+    }
     if (!pair(gpu, cpLo, sample.cp) || !pair(gmu, alwaysLo, after)) return 4;
     if (!accessible(p)) return 1;
     // 19.2 MHz. Discard a window stretched past 1 ms by preemption.
@@ -85,9 +91,9 @@ extern "C" unsigned gaokun_gpu_telemetry(char (*rows)[96],bool control) {
     absolutetime_to_nanoseconds(end - start, &elapsed);
     if (!rc && elapsed > 1000000) rc = 5;
     absolutetime_to_nanoseconds(start + (end - start) / 2, &ns);
-    snprintf(rows[0], 96, "A1 rc=%u bootKHz=%u mask=%u temp_dC=%d cpuUs=%llu", rc,
+    snprintf(rows[0], 96, "A1 rc=%u bootKHz=%u mask=%u temp_dC=%d cpuUs=%llu table=%u", rc,
              unsigned(s->device->request.gpu_hz / 1000), mask, peak,
-             (unsigned long long)(ns / 1000));
+             (unsigned long long)(ns / 1000), v.table);
     unsigned count=1;
     if (!rc) snprintf(rows[count++], 96, "A1 xo=%llu cp=%llu busy=%llu",
                       (unsigned long long)v.xo, (unsigned long long)v.cp, (unsigned long long)v.busy);
