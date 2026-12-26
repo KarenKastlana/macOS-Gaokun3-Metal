@@ -398,7 +398,21 @@ extern "C" void gaokun_gpu_log(const char *format,...) {
     va_start(args,format);
     vsnprintf(text,sizeof(text),format,args);
     va_end(args);
-    IOLog("GK3GPU %s\n",text);
+    auto has = [](const char *hay, const char *needle) {
+        for (; *hay; ++hay) {
+            const char *a = hay, *b = needle;
+            while (*b && *a == *b) { ++a; ++b; }
+            if (!*b) return true;
+        }
+        return false;
+    };
+    unsigned verbose=0;
+    const bool loud = (PE_parse_boot_argn("gaokun-verbose",&verbose,sizeof(verbose)) && verbose==1) ||
+        has(text,"fault") || has(text,"error") || has(text,"fail") ||
+        has(text,"mismatch") || has(text,"expired") || has(text,"unavailable") ||
+        has(text,"refused") || has(text,"registered") || has(text,"publish=") ||
+        has(text,"status=") || has(text,"submitted=");
+    if (loud) IOLog("GK3GPU %s\n",text);
     if (!beginLog()) return;
     LogIO io{LogIO::ms()+150};
     auto *line=journal.out->text;

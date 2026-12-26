@@ -50,7 +50,7 @@ void native_exit_trace(int pid,const char *name,int status) {
     gaokun_wallpaper_exit(name,status);
 #endif
     unsigned enabled=0;
-    if (status && GK_BOOT_ARG("exec-log",&enabled,sizeof(enabled)) && enabled==1) {
+    if (status && PE_parse_boot_argn("exec-log",&enabled,sizeof(enabled)) && enabled==1) {
         IOLog("Gaokun3: exit pid=%d name=%.16s status=%#x\n",pid,name?name:"?",status);
     }
 }

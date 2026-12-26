@@ -185,9 +185,11 @@ struct Spi {
         const char *err=GaokunGeniSpi::acquireFifoSession(
             gcc, voteBus, wrapper, se, geni,
             0U, 0U, 9600000U, 19200000U);
-        IOLog("GK3Touch: SE6 %s dmaMode=%x gsi=%x activity=%x rx=%u\n",
-              err?err:"fifo",geni.info.dmaModeEn,geni.info.gsiBefore,
-              geni.info.dmaDebug,geni.info.rxFifoDepth);
+        unsigned verboseSpi=0;
+        if(err || (PE_parse_boot_argn("gaokun-verbose",&verboseSpi,sizeof(verboseSpi)) && verboseSpi==1))
+            IOLog("GK3Touch: SE6 %s dmaMode=%x gsi=%x activity=%x rx=%u\n",
+                  err?err:"fifo",geni.info.dmaModeEn,geni.info.gsiBefore,
+                  geni.info.dmaDebug,geni.info.rxFifoDepth);
         if(err) {
             releaseGeni();
             return err;
@@ -489,8 +491,10 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
         rc=sampleSpiWithRetry(2,5,[&]{return readAndDecodeOnce(contacts,hdr);},
                               [](unsigned ms){IOSleep(ms);},outcome);
     }
-    if(bus.useGeni)IOLog("GK3Touch: GENI frame=%s rc=%d us=%u\n",
-        bus.chunked?"trunks":"full",rc,GaokunTouchStats::get(gTouch.rawUs));
+    unsigned verboseSpi=0;
+    if(bus.useGeni && (rc!=0 || (PE_parse_boot_argn("gaokun-verbose",&verboseSpi,sizeof(verboseSpi)) && verboseSpi==1)))
+        IOLog("GK3Touch: GENI frame=%s rc=%d us=%u\n",
+              bus.chunked?"trunks":"full",rc,GaokunTouchStats::get(gTouch.rawUs));
 #endif
     if(outcome==kSpiOk)GaokunTouchStats::bump(gTouch.rawOk);
     else if(outcome==kSpiFwReset)GaokunTouchStats::bump(gTouch.fwReset);
@@ -548,11 +552,14 @@ bool openSpi() {
             bus.dev.bus={Spi::transferGeni,&bus};
             bus.dev.reset=Spi::reset;bus.dev.delay_us=Spi::delay;bus.dev.hw_ctx=&bus;
             int grc=himax_probe(&bus.dev);
-            IOLog("GK3Touch: GENI SPI probe=%d chip=%x stage=%s hw=%x fw=%x depth=%u div=%u hwcg=%x rcg=%x/%x/%x\n",
-                  grc,bus.dev.ic_id,bus.dev.stage?bus.dev.stage:"unknown",
-                  bus.geni.info.qupHwVer,bus.geni.info.fwRev,bus.geni.info.txFifoDepth,
-                  bus.geni.clkDiv,bus.geni.hwcgMask,
-                  bus.geni.rcgCmd,bus.geni.rcgCfg,bus.geni.rcgDfsr);
+            unsigned verboseSpi=0;
+            if(grc || bus.dev.ic_id!=HIMAX_IC_ID ||
+               (PE_parse_boot_argn("gaokun-verbose",&verboseSpi,sizeof(verboseSpi)) && verboseSpi==1))
+                IOLog("GK3Touch: GENI SPI probe=%d chip=%x stage=%s hw=%x fw=%x depth=%u div=%u hwcg=%x rcg=%x/%x/%x\n",
+                      grc,bus.dev.ic_id,bus.dev.stage?bus.dev.stage:"unknown",
+                      bus.geni.info.qupHwVer,bus.geni.info.fwRev,bus.geni.info.txFifoDepth,
+                      bus.geni.clkDiv,bus.geni.hwcgMask,
+                      bus.geni.rcgCmd,bus.geni.rcgCfg,bus.geni.rcgDfsr);
             if(!grc && bus.dev.ic_id==HIMAX_IC_ID) {
                 bus.rawChanged=false;
                 bus.mailbox={};

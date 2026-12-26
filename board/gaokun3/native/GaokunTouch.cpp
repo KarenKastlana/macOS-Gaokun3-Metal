@@ -63,7 +63,9 @@ class GaokunTouch : public IOHIDDevice {
             }
 #endif
             GaokunTouchStats::set(gTouch.matched,1);
-            IOLog("GK3Touch: event service attached\n");
+            unsigned verboseTouch=0;
+            if (PE_parse_boot_argn("gaokun-verbose",&verboseTouch,sizeof(verboseTouch)) && verboseTouch==1)
+                IOLog("GK3Touch: event service attached\n");
             break;
         }
         return true;
@@ -282,16 +284,20 @@ bool configurePanel() {
     }
     const auto reset=gaokun::resetHid(g_i2c,kTouchAddr,h.wCommandRegister,h.wMaxInputLength,
                                      [](unsigned ms){ IOSleep(ms); });
-    IOLog("GK3Touch: HX83121A power=%d reset=%d ack=%d read=%d wake=%d\n",
-          reset.power,reset.reset,reset.ack,reset.read,reset.wake);
-    if (!reset.ack || reset.power || reset.reset || reset.read || reset.wake) return false;
+    const bool resetFailed = !reset.ack || reset.power || reset.reset || reset.read || reset.wake;
+    unsigned verboseTouch=0;
+    const bool logTouch = resetFailed || (PE_parse_boot_argn("gaokun-verbose",&verboseTouch,sizeof(verboseTouch)) && verboseTouch==1);
+    if (logTouch)
+        IOLog("GK3Touch: HX83121A power=%d reset=%d ack=%d read=%d wake=%d\n",
+              reset.power,reset.reset,reset.ack,reset.read,reset.wake);
+    if (resetFailed) return false;
     uint8_t descriptor[712];
     reg[0]=uint8_t(h.wReportDescRegister);
     reg[1]=uint8_t(h.wReportDescRegister>>8);
     if (g_i2c.writeRead(kTouchAddr,reg,2,descriptor,sizeof(descriptor)) ||
         !parseTouchReportDescriptor(descriptor,sizeof(descriptor),g_layout)) return false;
     const auto &t=g_layout;
-    IOLog("GK3Touch: rid=%u bytes=%u slots=%u\n",t.reportId,t.reportBytes,t.slotCount);
+    if (logTouch) IOLog("GK3Touch: rid=%u bytes=%u slots=%u\n",t.reportId,t.reportBytes,t.slotCount);
     return t.reportId==1 && t.reportBytes==42 && t.slotCount==5 &&
            t.slots[0].x.maxVal==4096 && t.slots[0].y.maxVal==4096 && !t.contactCount.valid;
 }

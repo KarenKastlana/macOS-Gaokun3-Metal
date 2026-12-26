@@ -669,8 +669,10 @@ void run(void *,wait_result_t) {
                  native_legacy_swap_accepted_count,native_legacy_swap_rejected_count,
                  native_legacy_transfer_calls,native_legacy_transfer_status,
                  __atomic_load_n(&gk_scaled_frames,__ATOMIC_RELAXED));
+        unsigned verboseSession=0;
+        const bool logSession=PE_parse_boot_argn("gaokun-verbose",&verboseSession,sizeof(verboseSession)) && verboseSession==1;
         for (unsigned i=0;i<10;++i)
-            if (p[i]!=previous.pid[i]) IOLog("GK3Session: %s pid %d -> %d\n",names[i],previous.pid[i],p[i]);
+            if (logSession && p[i]!=previous.pid[i]) IOLog("GK3Session: %s pid %d -> %d\n",names[i],previous.pid[i],p[i]);
         previous=now;
         unsigned count=6;
 #if GK3_MAIN

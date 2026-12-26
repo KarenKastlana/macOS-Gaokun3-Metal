@@ -733,6 +733,21 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
         "    if (!nm_v2_bootarg_set(\"ca-triple-buffer=0\")) {\n",
         "NativeAdrenoMetalV2.mm default-enable ca-triple-buffer",
     )
+    # Keep CLI stderr clean (e.g. fastfetch) unless NATIVE_METAL_STDERR=1; os_log and NATIVE_METAL_DIAG_LOG remain active.
+    mm_txt = must_replace(
+        mm_txt,
+        "    fputs(line, stderr);\n"
+        "    fflush(stderr);\n",
+        "    static const bool sStderrEnabled = []() -> bool {\n"
+        "        const char *e = getenv(\"NATIVE_METAL_STDERR\");\n"
+        "        return e && e[0] == '1';\n"
+        "    }();\n"
+        "    if (sStderrEnabled) {\n"
+        "        fputs(line, stderr);\n"
+        "        fflush(stderr);\n"
+        "    }\n",
+        "NativeAdrenoMetalV2.mm gate nm_v2_diag_logf stderr on NATIVE_METAL_STDERR=1",
+    )
     mm_path.write_text(mm_txt, encoding="utf-8")
 
     print(f"[m2-stage] Staged complete NativeMetal A690 source tree into {src}", flush=True)

@@ -526,7 +526,9 @@ void runW3Boot(bool epQuiescent, const GaokunWifi::Report &rep, char *row, size_
                  fwFail ? fwFail : "open", fwSrc, ferr);
         return;
     }
-    IOLog("[GAOKUN-WIFI] W3 loaded amss.bin bytes=%u src=%u\n", fwBytes, fwSrc);
+    unsigned verboseWifi=0;
+    const bool logWifi = PE_parse_boot_argn("gaokun-verbose",&verboseWifi,sizeof(verboseWifi)) && verboseWifi==1;
+    if (logWifi) IOLog("[GAOKUN-WIFI] W3 loaded amss.bin bytes=%u src=%u\n", fwBytes, fwSrc);
     GaokunWifi::Paging::Plan paging{};
     unsigned requested = 0, tailRequested = 0;
     const bool pagingArg = PE_parse_boot_argn("gaokun-wifi-paging", &requested, sizeof(requested));
@@ -564,8 +566,8 @@ void runW3Boot(bool epQuiescent, const GaokunWifi::Report &rep, char *row, size_
             return;
         }
         live->paging = paging;
-        if (paging.mode == 5) IOLog("[GAOKUN-WIFI] W6 policy PHDR14+15 rw=%u\n", paging.writablePages());
-        if (paging.mode == 4) IOLog("[GAOKUN-WIFI] W4 policy PHDR14+tail8 rw=%u\n", paging.writablePages());
+        if (logWifi && paging.mode == 5) IOLog("[GAOKUN-WIFI] W6 policy PHDR14+15 rw=%u\n", paging.writablePages());
+        if (logWifi && paging.mode == 4) IOLog("[GAOKUN-WIFI] W4 policy PHDR14+tail8 rw=%u\n", paging.writablePages());
     }
 
     // 2. Collect physical segments and attach SID 0x60100 while BME=0.
@@ -726,9 +728,10 @@ void runW3Boot(bool epQuiescent, const GaokunWifi::Report &rep, char *row, size_
         bar.write(MB::kMhiCtrl, MB::kMhiCtrlReset);
         IOSleep(10);
         const uint32_t socVer = chipRead(MB::kTcsrSocHwVersion);
-        IOLog("[GAOKUN-WIFI] W3 chipReset ltssm=%x hot=%x cookie=%x warm=%x cause=%x gr=%x->%x st=%x->%x soc=%x ver=%x\n",
-              ltssm, hot, cookie, warm, cause, grBefore, grAfter,
-              stBefore, bar.read(MB::kMhiStatus), socVer, bar.read(MB::kMhiVer));
+        if (logWifi)
+            IOLog("[GAOKUN-WIFI] W3 chipReset ltssm=%x hot=%x cookie=%x warm=%x cause=%x gr=%x->%x st=%x->%x soc=%x ver=%x\n",
+                  ltssm, hot, cookie, warm, cause, grBefore, grAfter,
+                  stBefore, bar.read(MB::kMhiStatus), socVer, bar.read(MB::kMhiVer));
     }
 
     // 6. Disable EP ASPM L0s/L1 and point MSI (4 vectors) at sinkIova (Gts8WifiProbe.cpp).
@@ -920,8 +923,9 @@ void runW3Boot(bool epQuiescent, const GaokunWifi::Report &rep, char *row, size_
             }
         }
         if (phase != lastPhase) {
-            IOLog("[GAOKUN-WIFI] W3 phase %u->%u ee=%u st=%x ms=%u ack=%u\n",
-                  lastPhase, phase, boot.ee, boot.state, totalMs, totalAcked);
+            if (logWifi)
+                IOLog("[GAOKUN-WIFI] W3 phase %u->%u ee=%u st=%x ms=%u ack=%u\n",
+                      lastPhase, phase, boot.ee, boot.state, totalMs, totalAcked);
             lastPhase = phase;
             phaseMs = 0U;
         } else if (phaseMs >= 10000U) {
