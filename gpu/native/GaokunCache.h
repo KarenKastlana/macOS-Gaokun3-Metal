@@ -121,6 +121,7 @@ struct Plan {
 };
 // Enter and leave holding the publication lock. The wait drops it.
 void beforeSubmit();
+bool rotationPending();
 void queuedRotation(uint32_t producer,uint64_t handle,uint64_t va);
 uint32_t checkPresent(void *vm,gkproof::Request request,uint64_t last,uint64_t submitted,
                       uint64_t sequence,const Manifest &manifest,const Plan &resolved);
@@ -270,8 +271,8 @@ bool skipFrame(Counters &c,const Mapping &m,const uint64_t *refs,size_t count,
     if(!c.wcEnabled() || c.enabled()!=scoped || !refs || !count || !mem ||
        c.liveInputBytes!=frame || mem->bytes()!=frame || !mem->imported())return false;
     if(!trusted || !m.handle || m.coherent || m.writeback || m.shareability!=2 ||
-       m.permissions!=3 || m.iova<0x20000000ull || m.iova>0x60000000ull-frame ||
-       (m.iova&4095) || !m.spans || m.spans!=m.mapped_spans ||
+       m.permissions!=3 || !gkproof::frameAddress(m.iova,frame) ||
+       !m.spans || m.spans!=m.mapped_spans ||
        m.spans!=mem->spanCount() || mem->readOnly() || mem->quarantined()) {
         c.add(WcDenied);return false;
     }

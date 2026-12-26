@@ -24,8 +24,12 @@ bool gaokun_native_view(void);
 #if GK3_MAIN
 extern "C" unsigned gaokun_runtime_hz(void);
 extern "C" {
+extern uint32_t gk_display_submit;
+void gaokun_capture_scan(uint32_t);
+void gaokun_release_scan(uint32_t);
 uint32_t gaokun_scan_waiter=0;
 bool gaokun_wait_rotation(uint32_t *,uint32_t,uint32_t);
+void gaokun_rotation_wake(uint32_t *);
 }
 unsigned trialQualified=0;
 #endif
@@ -36,7 +40,7 @@ struct LivePanel {
     bool pairRequested=false;
     bool descriptorRequested=false;
     bool nativeView=false,softwareView=false;
-    bool guardStream=false, preserveSeed=false, tileMode=false;
+    bool guardStream=false, preserveSeed=false, tileMode=false, guard120=false;
     unsigned seedViews=0;
     unsigned guarded=0,retries=0,rescued=0;
     bool blitRequested=false;
@@ -50,8 +54,10 @@ struct LivePanel {
 #if GK3_MAIN
     // Only the submit lock owner mutates recovery. One matching ordered
     // scanout advances it, never a guessed VBlank or a user-space timer.
-    bool flow=false;
+    bool flow=false, orderedScan=false;
     gkproof::Recovery recovery{};
+    gkproof::ScanFence scanFence{};
+    unsigned caughtUp=0,scanWaits=0,scanMisses=0;
     unsigned resumed=0,overlapped=0,blocked=0,aborts=0;
     // Session publishes the read-only mapping, then the converter owns the
     // experiment until it publishes a single immutable result to the HUD.
@@ -234,6 +240,39 @@ struct LivePanel {
         }
         return 0;
     }
+#if GK3_MAIN
+    // The descriptor remains prepared by the display work loop. Do not carry
+    // a VM mapping across the unlock or retire a user's jobs on this path.
+    bool catchUp(Desktop &s,uint32_t &fence) {
+        // A grant belongs to one producer and mapping. Following a later
+        // page-table fence may never change the identity of a grant.
+        if(!scanFence.eligible(orderedScan,gkcache::rotationPending()))return false;
+        auto &ring=*s.ring;
+        const uint32_t tail=ring.lastSubmitted();
+        uint32_t epoch=0;
+        bool waited=false;
+        auto poll=[&](uint32_t &seen) {
+            epoch=gaokun_flush_epoch();
+            return gaokun_live_valid() && !faulted(s.platform->events) &&
+                !get(stopping) && !get(stop) && job.armed && !pendingHandle &&
+                !__atomic_load_n(&s.platform->events.stopping,__ATOMIC_ACQUIRE) &&
+                ring.lastSubmitted()==tail && !ring.fenceValue(&seen);
+        };
+        auto pause=[&](unsigned left) {
+            waited=true;
+            gaokun_live_drop();
+            const bool slept=gaokun_await_flush(epoch,left);
+            gaokun_live_resume();
+            return slept;
+        };
+        const bool reserved=scanFence.active()==fence;
+        const bool ok=scanFence.follow(fence,tail,NmPort::monotonicUs,poll,pause);
+        if(waited)bump(scanWaits);
+        if(waited || reserved)gaokun_rotation_wake(&scanFence.ticket);
+        bump(ok?caughtUp:scanMisses);
+        return ok;
+    }
+#endif
     bool convert(Desktop &s,volatile void *dst,uint64_t stride,const void *src,
                  const uint8_t *lut,uint32_t fence,void (*maintain)(void *),void *ctx,
                  bool &discard,nm::live::Segment segment=nullptr,void *memory=nullptr) {
@@ -249,8 +288,11 @@ struct LivePanel {
         bool useFullUbwc=false;
         unsigned ubwcPhysSlot=1U;
 #if GK3_MAIN
-        if(ubwcScanRequested && !ubwcFailed && !job.input8 && job.paired && get(frames)>=8) {
-            if(!bus.mayWait())return false;
+        // CB0 has either the two UBWC aliases or the two packed aliases for
+        // the whole boot. The second RGB565 alias is not valid in UBWC mode.
+        if(ubwcScanRequested && get(frames)>=8) {
+            if(ubwcFailed || job.input8 || !job.paired)return false;
+            if(!split || !bus.mayWait() || !gaokun_can_await_flush())return false;
             if(stride!=6400 || !bus.open() || !openFullUbwcMdss()) {
                 ubwcFailed=true;
                 return false;
@@ -330,10 +372,10 @@ struct LivePanel {
         auto match=[this,sourceBytes](auto *spans,size_t count){
             return samePages(job.pages,spans,count,sourceBytes);
         };
-        auto current=[&] {
-            return s.ring->lastSubmitted()==fence && !faulted(p.events) &&
-                   !__atomic_load_n(&p.events.stopping,__ATOMIC_ACQUIRE);
+        auto healthy=[&] {
+            return !faulted(p.events) && !__atomic_load_n(&p.events.stopping,__ATOMIC_ACQUIRE);
         };
+        auto current=[&] {return s.ring->lastSubmitted()==fence && healthy();};
         auto produced=[&] {
             // Match native_adreno_fences_detail. The completion cursor may
             // still be behind the DMA word when the user wait was delegated.
@@ -341,7 +383,7 @@ struct LivePanel {
             return fence && !s.ring->poisoned() && !s.ring->fenceValue(&seen) && seen==fence;
         };
         uint64_t checkedVa=0,checkedHandle=0;
-        bool descriptorMatched=false,descriptorWc=false,descriptorSw=false;
+        bool descriptorMatched=false,descriptorWc=false,descriptorSw=false,gateHeld=false;
 #if GK3_MAIN
         bool tried=false;
 #endif
@@ -367,8 +409,8 @@ struct LivePanel {
                 if(!sourcePages(job.pages,segment,memory,sourceBytes))bump(descriptorBad);
                 else if(takeForScan()) {
                     bool wb=false;
-                    if(current() && gaokun_descriptor_isolated() &&
-                       s.vm.compositorSource(0x20000000,0x60000000,sourceBytes,match,
+                    if((current() || (useFullUbwc && healthy())) && gaokun_descriptor_isolated() &&
+                       s.vm.compositorSource(gkproof::frameBase,gkproof::frameEnd(),sourceBytes,match,
                                              checkedVa,checkedHandle,wb)) {
                         descriptorWc=!wb && nativeView && !job.input8 &&
                             s.vm.panelWc(checkedHandle,checkedVa,sourceBytes,gaokun_wc_pages);
@@ -376,11 +418,15 @@ struct LivePanel {
                         // views. Reuse the producer fence and pinned descriptor,
                         // never the WC skip, for these exact mappings only.
                         descriptorSw=!wb && !descriptorWc && softwareView && nativeView &&
-                            !job.input8 && produced() &&
+                            !job.input8 && current() && produced() &&
                             s.vm.panelWc(checkedHandle,checkedVa,sourceBytes,gaokun_sw_pages);
                         descriptorMatched=wb || descriptorWc || descriptorSw;
                     }
-                    gaokun_live_drop();
+                    // Full UBWC verifies the private GPU marker, never the
+                    // sampled linear pixels. A coherent/WC descriptor needs
+                    // no CPU access between the two mapping checks.
+                    gateHeld=useFullUbwc && descriptorMatched && !descriptorSw;
+                    if(!gateHeld)gaokun_live_drop();
                 }
             }
             if(descriptorMatched) {
@@ -391,7 +437,7 @@ struct LivePanel {
                 // submission. A cold read can fault here without holding the
                 // submit lock. Revalidate the exact handle and fence below.
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                grid(accepted,remember);
+                if(!useFullUbwc)grid(accepted,remember);
             } else {
                 bump(descriptorSlow);
                 maintain(ctx);
@@ -424,18 +470,39 @@ struct LivePanel {
         auto raced=[&] {
             bump(raceSrc);bump(changed);discard=true;return false;
         };
-        if (!takeForScan()) {
+        if (!gateHeld && !takeForScan()) {
             if(retried)return raced();
             bump(busy);return false;
         }
         uint64_t va=0,h=0;
         bool coherent=false;
+#if GK3_MAIN
+        if(gateHeld) {
+            // A switch back from a per-process VM can itself append a
+            // framed NOP. Include it in the fixed tail before rechecking
+            // all source pages, the import handle and its cache policy.
+            if(!healthy() || get(stopping) || get(stop) || !job.armed ||
+               s.ring->lastSubmitted()<fence) {
+                gaokun_live_drop();
+                return raced();
+            }
+            if(s.submit.ensureTable(&s.vm,&clock,true)!=kIOReturnSuccess) {
+                gaokun_live_drop();
+                halt(20);
+                return false;
+            }
+            if(!current() && !catchUp(s,fence)) {
+                gaokun_live_drop();
+                return raced();
+            }
+        }
+#endif
         if(!current() || (retried && (get(stop) || !job.armed))) {
             gaokun_live_drop();
             if(retried)return raced();
             bump(changed);return false;
         }
-        if(!s.vm.compositorSource(0x20000000,0x60000000,sourceBytes,match,va,h,coherent)) {
+        if(!s.vm.compositorSource(gkproof::frameBase,gkproof::frameEnd(),sourceBytes,match,va,h,coherent)) {
             bump(missVm);bump(unmatched);gaokun_live_drop();return false;
         }
         if(descriptorMatched) {
@@ -467,7 +534,7 @@ struct LivePanel {
                 uint64_t nextVa=0,nextHandle=0;
                 bool nextCoherent=false;
                 if(!current() || get(stop) || !job.armed ||
-                   !s.vm.compositorSource(0x20000000,0x60000000,sourceBytes,match,
+                   !s.vm.compositorSource(gkproof::frameBase,gkproof::frameEnd(),sourceBytes,match,
                                           nextVa,nextHandle,nextCoherent) ||
                    nextVa!=va || nextHandle!=h || nextCoherent!=coherent) {
                     gaokun_live_drop();return raced();
@@ -508,7 +575,7 @@ struct LivePanel {
         if (!current()) {
             bump(changed);
         } else {
-            if (s.submit.ensureTable(&s.vm,&clock,true)!=kIOReturnSuccess) result=20;
+            if (!gateHeld && s.submit.ensureTable(&s.vm,&clock,true)!=kIOReturnSuccess) result=20;
             else if (overlap) {
 #if GK3_MAIN
                 if(useFullUbwc) {
@@ -540,6 +607,7 @@ struct LivePanel {
 #if GK3_MAIN
                     // issueWith retained this mapping and submitted fence+1.
                     // The next producer can queue behind it on the same ring.
+                    if(useFullUbwc)gaokun_release_scan(fence);
                     if(postFenceRequested)gkcache::queuedRotation(fence,h,va);
 #endif
                     if(timed)issueEnd=NmPort::monotonicUs();
@@ -628,7 +696,10 @@ struct LivePanel {
                     ubwcFailed=true;
                     return false;
                 }
-                if(!ubwcFlagsInit[0])(void)initUbwcFlags(0U);
+                if(!ubwcFlagsInit[0] && !initUbwcFlags(0U)) {
+                    ubwcFailed=true;
+                    return false;
+                }
                 ubwcNextSlot=1U;
             } else {
                 if(!ubwcScan.present(ubwcNextSlot,true,asyncFlip)) {
@@ -797,6 +868,25 @@ struct LivePanel {
     }
 };
 LivePanel *livePanel;
+#if GK3_MAIN
+// The capture reserves scheduling order, never a surface or a VM pointer.
+// Only a pending user submission on a working UBWC desktop qualifies.
+extern "C" void gaokun_capture_scan(uint32_t target) {
+    auto *panel=livePanel;
+    if(!panel || !panel->ubwcScanRequested || !panel->split ||
+       !panel->scanFence.eligible(panel->orderedScan,gkcache::rotationPending()) ||
+       target!=__atomic_load_n(&gk_display_submit,__ATOMIC_ACQUIRE) ||
+       panel->get(panel->stopping) || panel->get(panel->stop) ||
+       !panel->get(panel->ubwcScan.flips) || panel->get(panel->ubwcScan.restores) ||
+       panel->get(panel->ubwcScan.ubwcErrors) || !gaokun_descriptor_isolated())return;
+    panel->scanFence.reserve(target,NmPort::monotonicUs());
+}
+extern "C" void gaokun_release_scan(uint32_t target) {
+    auto *panel=__atomic_load_n(&published,__ATOMIC_ACQUIRE)?livePanel:nullptr;
+    if(panel && panel->scanFence.release(target))
+        gaokun_rotation_wake(&panel->scanFence.ticket);
+}
+#endif
 // NativeAdrenoVm::unmap is already under g.lock. A matching close/free may
 // overtake the waiter. Only that source may join its in-flight rotation.
 // Keep the original nonzero-jobs veto for every other reference or failure.
@@ -852,7 +942,8 @@ extern "C" int gaokun_live_present(volatile void *dst,uint64_t length,uint64_t s
     // Do not read a possibly reused source a second time on the failed
     // swap. Subsequent swaps use the ordinary, gated CPU fallback.
 #if GK3_MAIN
-    if(!ok && livePanel->ubwcScanRequested && livePanel->ubwcScan.active()) {
+    if(!ok && livePanel->ubwcScanRequested &&
+       (livePanel->ubwcScan.active() || livePanel->ubwcScan.held())) {
         // A transient source race must not write linear BGRA over the two live UBWC pages.
         discard=true;
         if(!livePanel->job.armed || livePanel->get(livePanel->stop) || livePanel->ubwcFailed) {
@@ -919,7 +1010,11 @@ extern "C" bool gaokun_live_return(bool shutdown) {
         n->bus.pause();
     }
     bool ok=!(n->job.scanTarget && n->get(n->stop)) &&
-            (n->ubwcScan.active() ? n->ubwcScan.restore(true) : n->scan.restore());
+            (n->ubwcScanRequested ? n->ubwcScan.restore(true) : n->scan.restore());
+    if(ok && n->ubwcScanRequested) {
+        // A subsequent linear CPU frame may overwrite the first flag plane.
+        n->ubwcFlagsInit[0]=false;
+    }
     if(ok && !shutdown)n->bump(n->scan.cpu);
     __atomic_store_n(&n->held,0u,__ATOMIC_RELEASE);
     return ok;

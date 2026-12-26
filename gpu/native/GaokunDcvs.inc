@@ -8,11 +8,13 @@
 extern "C" uint32_t gk_display_submit;
 extern "C" void gaokun_dcvs_retire(char *,size_t);
 
+extern "C" int gaokun_dcvs_read(char *,size_t);
+
 namespace gaokun::dcvs {
 enum Stage : unsigned { Sampling, Running, Retired, Failed };
 struct State {
     unsigned enabled, stop, stage, current, reason, changes, high, bad, error, fwError;
-    unsigned cooling, hottest, polls, busy, demand;
+    unsigned cooling, hottest, polls, busy, demand, recoveries, temperature, invalidReason;
 };
 static State st{};
 static unsigned get(const unsigned &n) {return __atomic_load_n(&n,__ATOMIC_ACQUIRE);}
@@ -21,21 +23,6 @@ static uint64_t nowUs() {
     uint64_t ns=0;
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
     return ns/1000;
-}
-
-// Feed the independently sampled busy and CP counters through the same
-// bounds as the host decoder. No division until the reference is credible.
-struct Reading { telemetry::Counters c; uint64_t us; };
-static bool loadPct(const Reading &a,const Reading &b,unsigned &pct) {
-    if(!a.us || b.us<=a.us || b.c.xo<=a.c.xo || b.c.cp<a.c.cp ||
-       b.c.busy<a.c.busy)return false;
-    const uint64_t dt=b.us-a.us, ticks=b.c.xo-a.c.xo;
-    if(dt<30000 || dt>10000000 || ticks>200000000 ||
-       ticks*1000<dt*192*98 || ticks*1000>dt*192*102)return false;
-    const uint64_t active=b.c.busy-a.c.busy, cycles=b.c.cp-a.c.cp;
-    if(active>ticks || (active && !cycles) || cycles>ticks*696900/19200)return false;
-    pct=unsigned(active*100/ticks);
-    return true;
 }
 
 // Only the worker owns the live HFI queue, including the last floor vote.
@@ -91,7 +78,12 @@ static void run(void *cookie,wait_result_t) {
     Policy policy{};
     Reading last{};
     uint32_t submitted=get(gk_display_submit);
-    unsigned misses=0;
+    unsigned misses=0, faults=0;
+    Qualification recovery{};
+    bool recheck=false;
+    // Keep the qualified GMU-only cadence on the SYSMEM profile.
+    // CP table-switch validation applies to the ordered M9 path.
+    const bool checkCp=livePanel && livePanel->orderedScan;
     const bool rotationGuard=livePanel && livePanel->timed;
     while(!get(st.stop)) {
         if(rotationGuard && !gaokun_rotation_active()) {
@@ -102,37 +94,53 @@ static void run(void *cookie,wait_result_t) {
         int peak=0;
         const unsigned mask=gaokun_gpuss_temperature(&peak);
         const auto start=nowUs();
-        const unsigned rc=telemetry::readCounters(p,sample.c);
-        sample.us=nowUs();
+        const unsigned rc=telemetry::readCounters(p,sample.c,checkCp);
+        const auto end=nowUs();
+        sample.us=start+(end-start)/2;
         const auto seq=get(gk_display_submit);
         const bool demand=seq!=submitted;
         submitted=seq;
         unsigned busy=0;
-        const bool ok=!rc && sample.us-start<=1000;
+        const bool ok=!rc && end>=start && end-start<=1000;
         if(!last.us && ok) {
             last=sample;
-            IOSleep(50);
+            IOSleep(checkCp?50:20);
             continue;
         }
-        const bool valid=ok && sample.us-last.us<=500000 && loadPct(last,sample,busy);
+        const bool valid=ok && sample.us-last.us<=500000 && loadPct(last,sample,busy,checkCp);
+        // A run of unreliable deltas during heavy context switching must
+        // return to the floor. Requalify here, with the same owner and HFI
+        // queue, before allowing another demand vote. Never retry an HFI
+        // error or keep polling a device that has become inaccessible.
+        const bool sensors=mask==255 && peak>0 && peak<=1250;
+        const bool fault=rc>=1 && rc<=3;
+        faults=fault ? faults+1 : 0;
+        if(recheck && recovery.observe(valid && sensors && peak<=cool,
+                                        sample.c.busy>last.c.busy)) {
+            recheck=false;
+            recovery={};
+            put(st.recoveries,get(st.recoveries)+1);
+        }
         last=ok ? sample : Reading{};
         const unsigned cur=get(st.current);
-        auto decision=policy.step(cur,sample.us,demand,busy,mask,peak,valid);
+        auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid);
         if(get(st.stop))break;
         put(st.reason,decision.reason);
         put(st.polls,get(st.polls)+1);
         put(st.demand,get(st.demand)+unsigned(demand));
         put(st.busy,valid ? busy : 101);
         put(st.cooling,policy.cooling);
+        put(st.temperature,sensors ? unsigned(peak) : 0);
         if(mask==255 && peak>0 && unsigned(peak)>get(st.hottest))put(st.hottest,unsigned(peak));
         if(decision.reason==Invalid) {
             put(st.bad,get(st.bad)+1);
-            ++misses;
+            put(st.invalidReason,rc ? rc : !ok ? 5u : !valid ? 6u : 7u);
+            if(++misses>=3)recheck=true;
         } else misses=0;
         if(decision.level!=cur && !send(p,decision.level))break;
-        if(misses>=3) {put(st.error,104);break;}
+        if(faults>=3) {put(st.error,104);break;}
         if(get(st.stop))break;
-        IOSleep(50);
+        IOSleep(misses>=3 ? 200 : checkCp ? 50 : decision.level==floorLevel ? 25 : 16);
     }
     // No new request after a failed HFI transaction. Report the last ACK
     // and uncertainty explicitly. A failed budget check sent no command.
@@ -148,19 +156,16 @@ static void run(void *cookie,wait_result_t) {
 static unsigned sample(Platform &p,char (*rows)[96],unsigned rc,unsigned mask,
                        int peak,const telemetry::Counters &v,uint64_t us) {
     static Reading last{};
-    static unsigned good;
-    static bool progress;
+    static Qualification start;
     put(st.enabled,1);
     if(get(st.stage)==Sampling && !get(st.stop)) {
         unsigned busy=0;
         const Reading cur{v,us};
         const bool usable=!rc && mask==255 && peak>0 && peak<=cool;
-        if(usable && loadPct(last,cur,busy)) {
-            if(good<3)++good;
-            progress|=cur.c.cp>last.c.cp && cur.c.busy>last.c.busy;
-        } else {good=0; progress=false;}
+        const bool checkCp=livePanel && livePanel->orderedScan;
+        const bool ready=start.observe(usable && loadPct(last,cur,busy,checkCp),cur.c.busy>last.c.busy);
         last=usable?cur:Reading{};
-        if(good>=3 && progress && !get(st.stop)) {
+        if(ready && !get(st.stop)) {
             if(!dcvsBudget(p.rsc,*p.device,6)) {
                 put(st.error,102);put(st.stage,Failed);
             } else {
@@ -173,13 +178,26 @@ static unsigned sample(Platform &p,char (*rows)[96],unsigned rc,unsigned mask,
         }
     }
     snprintf(rows[0],96,"DCVS state=%u good=%u ack=%u high=%u votes=%u reason=%u err=%u fw=%u",
-        get(st.stage),good,get(st.current),get(st.high),get(st.changes),get(st.reason),
+        get(st.stage),start.good,get(st.current),get(st.high),get(st.changes),get(st.reason),
         get(st.error),get(st.fwError));
-    snprintf(rows[1],96,"DCVS polls=%u active=%u busy=%u bad=%u cooling=%u max_dC=%u",
-        get(st.polls),get(st.demand),get(st.busy),get(st.bad),get(st.cooling),get(st.hottest));
+    snprintf(rows[1],96,"DCVS polls=%u active=%u busy=%u bad=%u cooling=%u max_dC=%u rec=%u",
+        get(st.polls),get(st.demand),get(st.busy),get(st.bad),get(st.cooling),get(st.hottest),
+        get(st.recoveries));
     return 2;
 }
 } // namespace gaokun::dcvs
+
+extern "C" int gaokun_dcvs_read(char *text,size_t bytes) {
+    using namespace gaokun::dcvs;
+    if(!text || !bytes)return 0;
+    const int n=snprintf(text,bytes,
+        "state=%u ack=%u high=%u votes=%u reason=%u err=%u fw=%u polls=%u active=%u "
+        "busy=%u bad=%u lastBad=%u cooling=%u max_dC=%u",
+        get(st.stage),get(st.current),get(st.high),get(st.changes),get(st.reason),
+        get(st.error),get(st.fwError),get(st.polls),get(st.demand),get(st.busy),
+        get(st.bad),get(st.invalidReason),get(st.cooling),get(st.hottest));
+    return n>0 && size_t(n)<bytes?n+1:0;
+}
 
 extern "C" void gaokun_dcvs_retire(char *text,size_t bytes) {
     using namespace gaokun::dcvs;

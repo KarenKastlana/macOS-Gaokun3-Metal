@@ -3,6 +3,7 @@
 // r2d_{setup_common,src_buffer,dst_buffer,run}, NativeMetal f99ddcd
 // swapped destination rectangle. All words checked against A6XX packers.
 #pragma once
+#include "GaokunPresentProof.h"
 namespace gaokun::nm::blit {
 using namespace gaokun::a690;
 constexpr uint64_t page=16384,sourceBytes=2560*1600*8;
@@ -15,8 +16,7 @@ constexpr uint64_t scan(unsigned slot){return 0x90000000ULL+slot*(plane+page);}
 inline unsigned encode(uint32_t *out,unsigned cap,uint64_t src,uint64_t dst,
                        uint64_t stamp,uint32_t seq,unsigned slot,unsigned rot,bool live) {
     if(!out || cap<67 || slot>1 || (rot!=1 && rot!=3) || stamp!=marker(slot) || !seq ||
-       dst!=(live?scan(slot):stamp+page) || src<0x20000000 ||
-       src>0x60000000-sourceBytes || (src&4095))return 0;
+       dst!=(live?scan(slot):stamp+page) || !gkproof::frameAddress(src,sourceBytes))return 0;
     Pm4Builder b(kChipIdA690,out,cap);
     DrawStateGroup off{};
     off.disableAllGroups=true;
@@ -62,7 +62,7 @@ inline unsigned encodeUbwc4(uint32_t *out,unsigned cap,uint64_t src,uint64_t fla
                             uint64_t stamp,uint32_t seq,unsigned slot) {
     if(!out || cap<74 || slot>1 || stamp!=marker(slot) || !seq ||
        (flagVa!=0x90000000ULL && flagVa!=0x91000000ULL) ||
-       src<0x20000000 || src>0x60000000-sourceBytes || (src&4095))return 0;
+       !gkproof::frameAddress(src,sourceBytes))return 0;
     const uint64_t pixelVa = flagVa + 0x14000ULL;
     Pm4Builder b(kChipIdA690,out,cap);
     DrawStateGroup off{};

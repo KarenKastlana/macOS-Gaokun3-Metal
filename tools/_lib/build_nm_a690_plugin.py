@@ -83,7 +83,7 @@ def pinned_unixnu_script(name: str) -> bytes:
                                     PINS["UniXNU-latest"] + ":scripts/" + name])
 
 
-def stage_full_a690_tree(work_root: Path) -> tuple[Path, Path]:
+def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> tuple[Path, Path]:
     src = work_root / "src"
     if src.exists():
         shutil.rmtree(src)
@@ -201,6 +201,33 @@ def stage_full_a690_tree(work_root: Path) -> tuple[Path, Path]:
 
     b_rs = src / "rust/backend-xnu-adreno/src/lib.rs"
     b_txt = b_rs.read_text(encoding="utf-8")
+    # Keep small objects above the compositor's video and scanout surfaces.
+    # The last free interval can be a tiny alignment gap after just one BO.
+    b_txt = must_replace(
+        b_txt, "    free_ranges: BTreeMap<u64, u64>,\n",
+        "    free_ranges: BTreeMap<u64, u64>,\n    small_top_down: bool,\n",
+        "IOVA allocator aperture policy",
+    )
+    b_txt = must_replace(
+        b_txt, "        Ok(Self { free_ranges })",
+        "        let small_top_down = va_size >= (1u64 << 30) || va_start >= (1u64 << 32);\n"
+        "        Ok(Self { free_ranges, small_top_down })",
+        "IOVA allocator retain initial aperture class",
+    )
+    b_txt = must_replace(
+        b_txt,
+        """            let td = self
+                .free_ranges
+                .values()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+                >= (1u64 << 30)
+                || self.free_ranges.keys().next_back().copied().unwrap_or(0) >= (1u64 << 32);
+            (pref, td)""",
+        "            (pref, self.small_top_down)",
+        "IOVA allocator stable small object direction",
+    )
     b_txt = must_replace(
         b_txt,
         "        let mut st = NativeAdrenoAbiStatus::default();\n"
@@ -512,6 +539,27 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     # 6. Patch ObjC driver (`NativeAdrenoMetalV2.mm`): Adreno 690 naming + UBWC OFF by default on A690.
     mm_path = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     mm_txt = mm_path.read_text(encoding="utf-8")
+    mm_txt = must_replace(
+        mm_txt,
+        """        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
+        gNmCaTripleBufCur.store(wantTriple, std::memory_order_relaxed);""",
+        """        // nextWakeupTime runs under the display lock. CASetDebugOption
+        // synchronously notifies Server::debug_changed, which takes it again.
+        static std::atomic<bool> pending{false};
+        if (!pending.exchange(true, std::memory_order_acq_rel)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                const bool enabled = access("/tmp/nm_disable_triple_buf", F_OK) != 0;
+                if (enabled != gNmCaTripleBufCur.load(std::memory_order_relaxed)) {
+                    gNmCaSetDebugOption(gNmCaTripleBufOptIdx, enabled);
+                    gNmCaTripleBufCur.store(enabled, std::memory_order_release);
+                    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: live triple buffering %u",
+                           (unsigned)enabled);
+                }
+                pending.store(false, std::memory_order_release);
+            });
+        }""",
+        "defer live CA option notifications until after the display callback",
+    )
     # Mesa freedreno_devices.py a690, freedreno_dev_info.py and tu_setup_pvtmem().
     # Hardware indexes this BO by physical SP, including SP6 and SP7.
     mm_txt = must_replace(mm_txt, "nm_v2_compute_a740_pvtmem_layout",
@@ -635,44 +683,22 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
                       "!sDisableHeapDepthUbwc && !is3D && mips == 1 &&"):
         mm_txt = must_replace(mm_txt, condition, "nm_v2_heap_batch_ubwc(chipId) && " + condition,
                               "A690 heap layout " + condition)
-    # Keep WindowServer on verified 3D SYSMEM render passes (not untested A750 compute imageblocks)
-    # by defaulting MTLGPUFamilyApple4 to NO on Adreno 690 unless NM_V2_ENABLE_WS_APPLE4=1.
-    mm_txt = must_replace(
-        mm_txt,
-        "        case MTLGPUFamilyApple4: {\n"
-        "            // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)\n"
-        "            // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,\n"
-        "            // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls\n"
-        "            // back to PingPong multi-pass render encoders (~168 renderEnc/f and ~91 heapTex/f in\n"
-        "            // Weather / Liquid Glass); with Apple4=YES it uses explicit compute imageblock shaders\n"
-        "            // (`BlurStateCompute`, `backdrop_capture_compute_tile_lp{h,f}`, `variable_blur_*_compute`)\n"
-        "            // while `supportsTileShaders` stays NO. Scoped strictly to WindowServer so other apps\n"
-        "            // never assume unsupported render-pass tile shaders.\n"
-        "            static const BOOL sWsApple4 = []() {\n"
-        "                if (!nm_v2_is_window_server_proc()) return NO;\n"
-        "                const char *dis = getenv(\"NM_V2_DISABLE_WS_APPLE4\");\n"
-        "                if (dis && dis[0] != '\\0' && dis[0] != '0') return NO;\n"
-        "                if (access(\"/tmp/nm_disable_ws_apple4\", F_OK) == 0) return NO;\n"
-        "                return YES;\n"
-        "            }();\n"
-        "            return sWsApple4;\n"
-        "        }\n",
-        "        case MTLGPUFamilyApple4: {\n"
-        "            if (nm_v2_state_chip_id(nm_v2_state(self)) == 0x06090000u) {\n"
-        "                const char *en = getenv(\"NM_V2_ENABLE_WS_APPLE4\");\n"
-        "                return (nm_v2_is_window_server_proc() && en && en[0] == '1') ? YES : NO;\n"
-        "            }\n"
-        "            static const BOOL sWsApple4 = []() {\n"
-        "                if (!nm_v2_is_window_server_proc()) return NO;\n"
-        "                const char *dis = getenv(\"NM_V2_DISABLE_WS_APPLE4\");\n"
-        "                if (dis && dis[0] != '\\0' && dis[0] != '0') return NO;\n"
-        "                if (access(\"/tmp/nm_disable_ws_apple4\", F_OK) == 0) return NO;\n"
-        "                return YES;\n"
-        "            }();\n"
-        "            return sWsApple4;\n"
-        "        }\n",
-        "NativeAdrenoMetalV2.mm Apple4 off by default on A690",
-    )
+    # Preserve the pinned WindowServer-only implementation when requested.
+    # It checks both upstream kill switches and never enables tile shaders.
+    apple4 = "        case MTLGPUFamilyApple4: {\n"
+    if not ws_compute_blur:
+        mm_txt = must_replace(
+            mm_txt, apple4, apple4 +
+            "            if (nm_v2_state_chip_id(nm_v2_state(self)) == 0x06090000u) {\n"
+            '                const char *en = getenv("NM_V2_ENABLE_WS_APPLE4");\n'
+            "                return (nm_v2_is_window_server_proc() && en && en[0] == '1') ? YES : NO;\n"
+            "            }\n", "A690 WindowServer Apple4 opt-in",
+        )
+    else:
+        policy = mm_txt[mm_txt.index(apple4):mm_txt.index("            return sWsApple4;")]
+        if not all(k in policy for k in ("if (!nm_v2_is_window_server_proc()) return NO;",
+                                         "NM_V2_DISABLE_WS_APPLE4", "/tmp/nm_disable_ws_apple4")):
+            raise RuntimeError("unreviewed NativeMetal WindowServer Apple4 policy")
     # Keep A690 on verified SYSMEM direct rendering by default (avoiding A740-hardcoded
     # NM_ADRENO740_GMEM_BASE=0x01000000 and tile_align_w=96 in gmem_a740.cpp) unless
     # NATIVE_METAL_FORCE_GMEM=1 is explicitly set.
@@ -697,6 +723,15 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
         "    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem);\n"
         "    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n",
         "NativeAdrenoMetalV2.mm A690 default SYSMEM render_mode",
+    )
+    # Default-enable ca-triple-buffer unless ca-triple-buffer=0 (NativeMetal-upstream 5a3b1bf).
+    mm_txt = must_replace(
+        mm_txt,
+        "    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY\n"
+        "    if (nm_v2_bootarg_set(\"ca-triple-buffer=1\")) {\n",
+        "    // 1. ca-triple-buffer (default on; override with ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY\n"
+        "    if (!nm_v2_bootarg_set(\"ca-triple-buffer=0\")) {\n",
+        "NativeAdrenoMetalV2.mm default-enable ca-triple-buffer",
     )
     mm_path.write_text(mm_txt, encoding="utf-8")
 
@@ -828,6 +863,31 @@ def build_signed_arm64e_bundle(work_root: Path, src: Path) -> Path:
     # Use distinct offline candidate bundle identifier so it cannot be confused with signed Turnip.
     old_id = "org.blu-sharky.NativeAdrenoMetal"
     txt = must_replace(txt, old_id, "org.gaokun3.NativeAdrenoMetalA690", "bundle id", count=2)
+    # ProjectMalum 5a43ce1 & a5777c1: export only the principal MTLDevice class and Tier-B
+    # dlopen probe C symbols (hiding weak C++/Mesa/Rust symbols from dyld so apps shipping
+    # their own LLVM do not collide), and omit the STABS debug map (-Wl,-S) so builder paths
+    # are not embedded in the bundle.
+    export_list = work_root / "exported_symbols.txt"
+    export_list.write_text(
+        "\n".join([
+            "_OBJC_CLASS_$_NativeAdrenoMetalDevice",
+            "_nm_air_compiler_create",
+            "_nm_air_compiler_destroy",
+            "_nm_v2_device_create",
+            "_nm_v2_a690_ensure_event_scratch_va",
+            "_nm_pm4_a690_set_event_scratch_va",
+            "_nm_pm4_a740_emit_batch_inprocess",
+            "_nm_pm4_a740_result_free",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    export_flag = repr(f"-Wl,-exported_symbols_list,{export_list}")
+    txt = must_replace(
+        txt,
+        "        '-Wl,-dead_strip', f'-Wl,-map,{link_map}',",
+        f"        '-Wl,-dead_strip', '-Wl,-S', {export_flag}, f'-Wl,-map,{{link_map}}',",
+        "build-native-metal-plugin.py symbol isolation and debug-map strip",
+    )
     script.write_text(txt, encoding="utf-8")
 
     # Ensure Mesa ir3_spill.c OOM fix (patches/mesa-ir3-spill-oom.patch) is applied
@@ -984,13 +1044,37 @@ def stage_ws_post_submit(src: Path) -> None:
     print("Staged A690 M6, inline submit + descriptor-qualified post-submit waits", flush=True)
 
 
+NM_95 = "f99ddcd97ed79c839f8fc0fdd13e231c379d2d00"
+
+
+def stage_iosurface_views(src: Path) -> None:
+    """Keep the IOSurface root kind on sRGB, plane and nested texture views."""
+    path = "rust/native-metal-v2-ffi/src/lib.rs"
+    raw = subprocess.check_output(["git", "-C", REFS / "NativeMetal-latest", "show", f"{NM_95}:{path}"])
+    if hashlib.sha256(raw).hexdigest() != "4547eaeae75b2e3e967ac534cab8c9e8a208ae251833da10ed7e30e8ed6f3ab2":
+        raise RuntimeError("unreviewed NativeMetal IOSurface view source")
+
+    # Reuse only the token constructor. Keep the A690 import and cache policy
+    # for ordinary buffers, including views over shared MTLBuffer storage.
+    def token(text: str) -> str:
+        start = text.index("    let seq = d.next_view_seq.fetch_add", text.index("fn resource_create_view_impl("))
+        return text[start:text.index("    let view_align =", start)]
+
+    target = src / path
+    text = target.read_text()
+    old, new = token(text), token(raw.decode())
+    if "root_tok.kind == ResourceKind::ExternalIoSurface" not in new or "kind: if view_kind == 0" not in old:
+        raise RuntimeError("unexpected NativeMetal view token")
+    target.write_text(must_replace(text, old, new, "NativeMetal #95 IOSurface root kind"))
+
+
 def stage_ws_adaptive(src: Path, work_root: Path) -> None:
     """Bring over #95's live-rate branch only, after the qualified M6 patch.
 
     Keep the pinned A690 PM4, per-surface query, IPC and synchronisation
     rules. Do not take the A750 emitters or the general capture wait bypass.
     """
-    rev = "f99ddcd97ed79c839f8fc0fdd13e231c379d2d00"
+    rev = NM_95
     path = "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     raw = subprocess.check_output(["git", "-C", REFS / "NativeMetal-latest", "show", f"{rev}:{path}"])
     if hashlib.sha256(raw).hexdigest() != "a40abc55474be751b835ba5963211aa17e366e19f30fbd1e8096073d3bf8656c":
@@ -1125,6 +1209,10 @@ def stage_ws_capture_fix(src: Path) -> None:
     anchor = '        fprintf(fp, "  GK_POST:'
     text = must_replace(text, anchor, CAPTURE_REPORT + anchor, "capture counters in the CPU report")
     target.write_text(text)
+    # 7b8620c excludes all external updates from capture waits. Identify
+    # the live panel separately and carry this update across the RT queue.
+    patch = ROOT / "gpu/native/nm-async-panel.patch"
+    subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=src, check=True)
     print("Staged NativeMetal 7b8620c compositor capture-sync exemption", flush=True)
 
 
@@ -1207,12 +1295,14 @@ def stage_ws_gmem(src: Path) -> None:
 
     # 2. Patch NativeAdrenoMetalV2.mm: arm M9 from kern.bootargs, A690 UBWC guard, GMEM request.
     mm_path = src / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+    shutil.copyfile(ROOT / "gpu/native/GaokunPrivateTile.h", mm_path.parent / "GaokunPrivateTile.h")
     mm_txt = mm_path.read_text(encoding="utf-8")
 
     anchor = 'static inline BOOL nm_v2_is_window_server_proc(void) {'
     mm_txt = must_replace(
         mm_txt,
         anchor,
+        '#include "GaokunPrivateTile.h"\n'
         'extern "C" void nm_v2_a690_set_m9_flags(uint32_t flags);\nstatic std::atomic<uint32_t> gGkM9Flags{0u};\nstatic std::atomic<uint32_t> gGkM9Counters[4]{}; // [0]=ubwc_alloc [1]=gmem_req [2]=sysmem_req [3]=ds_blocked\n'
         + anchor,
         'M9 NativeAdrenoMetalV2.mm atomic flags & counters',
@@ -1238,7 +1328,26 @@ def stage_ws_gmem(src: Path) -> None:
     mm_txt = must_replace(
         mm_txt,
         '    const BOOL ubwcEligible =\n        !sDisableUbwc &&\n        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&\n        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&\n        desc.width >= NM_A740_UBWC_MIN_WIDTH &&\n        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||\n         is3dUbwc ||\n         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&\n          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&\n          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));\n',
-        '    const BOOL a690DsBlocked = (chipId == 0x06090000u) && isDepthStencil;\n    if (a690DsBlocked && !sDisableUbwc) gGkM9Counters[3].fetch_add(1u, std::memory_order_relaxed);\n    const BOOL a690ColorUbwcOk = (chipId != 0x06090000u) ||\n        (!isDepthStencil && !is3D && isPrivOrMem && sampleCount == 1 && mips == 1 && layers == 1 &&\n         desc.width >= 256 && desc.height >= 256 && desc.allowGPUOptimizedContents &&\n         ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&\n         ((desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) == 0));\n    const BOOL ubwcEligible =\n        !sDisableUbwc && !a690DsBlocked && a690ColorUbwcOk &&\n        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&\n        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&\n        desc.width >= NM_A740_UBWC_MIN_WIDTH &&\n        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||\n         is3dUbwc ||\n         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&\n          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&\n          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));\n',
+        """    const BOOL a690DsBlocked = (chipId == 0x06090000u) && isDepthStencil;
+    if (a690DsBlocked && !sDisableUbwc) gGkM9Counters[3].fetch_add(1u, std::memory_order_relaxed);
+    const BOOL a690ColorUbwcOk = (chipId != 0x06090000u) ||
+        gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc()) ||
+        ((desc.pixelFormat == MTLPixelFormatBGRA8Unorm || desc.pixelFormat == MTLPixelFormatRGBA8Unorm) &&
+         !isDepthStencil && !is3D && isPrivOrMem && sampleCount == 1 && mips == 1 && layers == 1 &&
+         desc.width >= 256 && desc.height >= 256 && desc.allowGPUOptimizedContents &&
+         ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+         ((desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) == 0));
+    const BOOL ubwcEligible =
+        !sDisableUbwc && !a690DsBlocked && a690ColorUbwcOk &&
+        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
+        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
+        desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
+         is3dUbwc ||
+         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
+          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
+          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
+""",
         'M9 NativeAdrenoMetalV2.mm A690 private color UBWC guard & broken_ds_ubwc_quirk',
     )
     mm_txt = must_replace(
@@ -1257,6 +1366,31 @@ def stage_ws_gmem(src: Path) -> None:
     print('Staged A690 M9 (gkh=8): 4 MiB on-chip GMEM binning + standalone private 2D color UBWC 4.0', flush=True)
 
 
+def report_ws_compute_blur(src: Path) -> None:
+    """Count imageblock setup attempts and successful pipeline binds, not completed frames."""
+    path = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    text = path.read_text()
+    marks = (
+        ("static std::atomic<uint32_t> gGkM9Flags{0u};", "static std::atomic<uint32_t> gGkCvBlur[4]{};"),
+        ("        const NSUInteger w = _imageblockWidth ?: threadsPerThreadgroup.width;",
+         "        gGkCvBlur[1].fetch_add(1u, std::memory_order_relaxed);"),
+        ("    if (![self _flushComputePipeline]) return;",
+         "    if (_pipeline->_imageblockSampleBytes) gGkCvBlur[2].fetch_add(1u, std::memory_order_relaxed);"),
+        ("    const BOOL pipelineJustChanged = _computePipelineDirty;",
+         "    if (!_pipeline->_imageblockSampleBytes) gGkCvBlur[3].fetch_add(1u, std::memory_order_relaxed);"),
+    )
+    for anchor, extra in marks:
+        text = must_replace(text, anchor, anchor + "\n" + extra, "WindowServer compute blur counters")
+    ret = "            return sWsApple4;"
+    text = must_replace(text, ret,
+                        "            if (sWsApple4) gGkCvBlur[0].store(1u, std::memory_order_relaxed);\n" + ret,
+                        "WindowServer Apple4 policy counter")
+    marker = '        fprintf(fp, "  GK_M9:'
+    report = ('        fprintf(fp, "  GK_BLUR: enabled=%u img=%u ok=%u other=%u\\n", '
+              'gGkCvBlur[0].load(), gGkCvBlur[1].load(), gGkCvBlur[2].load(), gGkCvBlur[3].load());\n')
+    path.write_text(must_replace(text, marker, report + marker, "WindowServer compute blur report"))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--work-dir", type=Path, default=OUT_ROOT)
@@ -1268,9 +1402,13 @@ def main() -> None:
     profile.add_argument("--ws-adaptive", action="store_true", help="A690 M7 live panel clock on top of M6")
     profile.add_argument("--ws-tiles", action="store_true", help="M8 private compositor color targets with gkh=7")
     profile.add_argument("--ws-gmem", action="store_true", help="M9 A690 4 MiB GMEM binning + private color UBWC4 with gkh=8")
+    ap.add_argument("--ws-compute-blur", action="store_true",
+                    help="use NativeMetal's WindowServer-only Apple4 compute blur on the M9 build")
     ap.add_argument("--ws-capture-fix", action="store_true",
                     help="add NativeMetal 7b8620c compositor capture-sync exemption (with --ws-tiles or --ws-gmem)")
     args = ap.parse_args()
+    if args.ws_compute_blur and not (args.ws_gmem and args.ws_capture_fix):
+        ap.error("--ws-compute-blur requires --ws-gmem and --ws-capture-fix")
     if args.ws_capture_fix and not (args.ws_tiles or args.ws_gmem):
         ap.error("--ws-capture-fix extends the M8 --ws-tiles or M9 --ws-gmem release")
     if (args.ws_tiles or args.ws_gmem) and (args.skip_tier_a or args.skip_tier_b):
@@ -1282,24 +1420,28 @@ def main() -> None:
     if (args.ws_scanout or args.ws_post_submit or args.ws_adaptive or args.ws_tiles or args.ws_gmem) and (work_root == OUT_ROOT.resolve() or work_root.exists()):
         ap.error("WS trials require a new, separate --work-dir")
     work_root.mkdir(parents=True, exist_ok=True)
-    src, _ = stage_full_a690_tree(work_root)
+    src, _ = stage_full_a690_tree(work_root, ws_compute_blur=args.ws_compute_blur)
     if args.ws_scanout:
         stage_ws_scanout(src)
     if args.ws_post_submit or args.ws_adaptive or args.ws_tiles or args.ws_gmem:
         stage_ws_post_submit(src)
     if args.ws_adaptive or args.ws_tiles or args.ws_gmem:
         stage_ws_adaptive(src, work_root)
+    if args.ws_tiles or args.ws_gmem:
+        stage_iosurface_views(src)
     if args.ws_tiles:
         stage_ws_tiles(src)
     if args.ws_capture_fix:
         stage_ws_capture_fix(src)
     if args.ws_gmem:
         stage_ws_gmem(src)
+    if args.ws_compute_blur:
+        report_ws_compute_blur(src)
 
     if not args.skip_tier_a:
         test_private_memory(work_root, src)
         run_tier_a_host_e2e(work_root, src)
-        if args.ws_tiles:
+        if args.ws_tiles or args.ws_gmem:
             test_ws_tiles(work_root, src)
     if not args.skip_tier_b:
         bundle = build_signed_arm64e_bundle(work_root, src)

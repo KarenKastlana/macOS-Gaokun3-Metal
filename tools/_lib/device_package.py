@@ -156,7 +156,10 @@ CPU8 = "gk8"
 WIFI_EARLY = "gw"
 # gk-pt=1: diagnostic, make the first framed submission switch the CP to the kernel table (M0).
 GK_PT = "gk-pt"
-EXPERIMENTS = (GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+UBWC_SCAN = "gk-ubwc-scan"
+GPU_TTBR = "gpu-ttbr"
+LIVE_COVER = "gk-live-cover"
+EXPERIMENTS = (LIVE_COVER, UBWC_SCAN, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -199,6 +202,7 @@ def options(raw):
                 or token == "gaokun-osk=2"
                 or token == CPU8 + "=2"
                 or (key == HANDOFF_RETRY and v in ("2", "3", "4", "5", "6", "7", "8"))
+                or token == GPU_TTBR + "=2"
                 or token == GPU_CACHE + "=2"
                 or (key == LIVE_BO and v in FLEX_MODES)
                 or token == WIFI_PROBE + "=2"
@@ -253,6 +257,13 @@ def options(raw):
                 and (values.get(HANDOFF_RETRY,"1") == "1" or
                      (values.get(HANDOFF_RETRY) in ("2","3","4","5","6","7","8") and values.get(LIVE_WAKE) == "1")),
                 "bounded retries require the original half-float M6/M7 desktop")
+    if values.get(GPU_TTBR, "0") != "0":
+        require(release_os.ACTIVE and values.get(NM_PROBE) == "6" and values.get(GK_PT) != "1",
+                "per-process GPU tables require the 26C62 NativeMetal desktop without the table probe")
+    if values.get(UBWC_SCAN) == "1":
+        require(values.get(DPU_PAIR) == "9" and values.get(HANDOFF_RETRY) in ("7", "8")
+                and values.get(LIVE_WAKE) == "1" and values.get(CA_8BIT, "0") == "0",
+                "UBWC scanout requires a half-float desktop with live timing and gkh=7 or 8")
     if APP_METAL in values:
         require(values.get(NM_PROBE) == "6" and values.get(DPU_PAIR) == "9",
                 "app Metal requires the NativeMetal M7/M8 desktop")
@@ -311,17 +322,29 @@ def options(raw):
     if values.get(LIVE_BO) in SCOPED_MODES:
         require(values.get(LIVE_DCVS) == "1" and GPU_CACHE not in values,
                 "scoped imports require mode 6 timing without legacy cache")
+    mode = values.get("gaokun-cover")
+    # The same M9 bundle supports SYSMEM (7) and GMEM (8). Both use
+    # two UBWC scanout buffers. This flag selects the render path only.
+    m9 = (release_os.ACTIVE and values.get(PROFILE_KEY) == "1"
+          and values.get(DPU_PAIR) == "9" and values.get(HANDOFF_RETRY) in ("7", "8")
+          and values.get(LIVE_WAKE) == values.get(PRESENT_KEEP) == "1"
+          and values.get(WIFI_PROBE) == "5" and not {GK_PT, APP_METAL}.intersection(values))
+    combined = (m9 and mode == "1" and values.get(UBWC_SCAN) == "1"
+                and values.get(GPU_TTBR) == "2" and not requires_mp_probe(values)
+                and not {MP_PROOF, MP_POOL, MP_AUDIT, MP_CB, MP_CHECK, MP_S2,
+                         USBC_PORTS, USBC_RESET, USBC_SURVEY, BT_SURVEY}.intersection(values))
+    if LIVE_COVER in values:
+        require(combined, "live cover requires the verified M9 UBWC + TTBR2 profile")
     if any(values.get(k) == "1" for k in (MDSS_ROUTE, LIVE_DCVS)):
         require(release_os.ACTIVE and values.get(NM_PROBE) == "6"
-                and values.get("gaokun-cover", "0") == "0"
+                and (mode in (None, "0") or combined)
                 and not any(values.get(k, "0") != "0" for k in
                             (GPU_STATS, DPU_PROBE, FRAME_TRACE, MP_CHECK, MP_AUDIT, MP_PROOF)),
                 "live display requires isolated mode 6 and a single display survey")
-    mode = values.get("gaokun-cover")
     if values.get(WIFI_PROBE) == "5":
         legacy = {WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN,
                   WIFI_DP, WIFI_UI, WIFI_BURST, USBC_RESET, AUDIO_SURVEY}
-        require(mode in (None, "0") and
+        require((mode in (None, "0") or combined) and
                 not legacy.intersection(values) and not requires_mp_probe(values),
                 "ath11k needs its combined service cache and exclusive PCIe4 ownership")
     if WIFI_UI in values or WIFI_BURST in values:
@@ -481,6 +504,22 @@ def validate_mp_update(selected):
             ),
             "MP host deployment requires WC and the complete nested route check",
         )
+
+
+def validate_gpu_options(selected, kernel):
+    """Check opt-in scanout and page-table support in the selected payload."""
+    scan = selected.get(UBWC_SCAN) == "1"
+    ttbr = selected.get(GPU_TTBR, "0")
+    if not scan and ttbr == "0":
+        return
+    image = kernel.read_bytes()
+    if scan:
+        require(b"gk-ubwc-scan\0" in image and b"uflips=%u uerr=%u" in image,
+                "selected image lacks UBWC scanout")
+    if ttbr != "0":
+        marker = b"GKPT checkCpSwitch=" if ttbr == "2" else b"GKPT mode=1"
+        require(b"gpu-ttbr\0" in image and marker in image,
+                "selected image lacks the requested GPU page-table mode")
 
 
 def requires_mp_probe(selected):

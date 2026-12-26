@@ -32,6 +32,7 @@
 #include "GaokunCoherence.h"
 #include "../../board/gaokun3/display/GaokunScale.h"
 namespace gkpreflight { Gate gate{}; }
+namespace gkproof { uint64_t activeEnd=sharedEnd; }
 namespace gkcache {
 Counters stats{};
 Counters wcAudit{};
@@ -105,6 +106,9 @@ Desktop *published;
 // Inside the existing CB0 aperture but outside the client's VA range, with
 // seven unmapped guard pages before the CP. No extra MMIO or context bank.
 constexpr uint64_t nmBase = ringVa - 0x10000;
+static_assert(info.va_start==gkproof::frameBase &&
+              info.va_start+info.va_size==gkproof::isolatedEnd &&
+              gkproof::isolatedEnd+nm::live::page==nm::blit::ib);
 static_assert(info.va_start+info.va_size <= nmBase &&
               nmBase+nm::roBytes+nm::rwBytes < ringVa);
 struct NmPort {
@@ -383,6 +387,8 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
                     /* gkh=8 is the M9 flow: GMEM binning + private color UBWC4 in the signed plugin. Keep the full flow ladder and
                      * the tile-mode policy request set for it too; only the plugin knows whether a given allocation is tiled/GMEM. */
                     livePanel->tileMode=livePanel->flow && (flow==7 || flow==8);
+                    livePanel->guard120=livePanel->flow && flow==7;
+                    livePanel->orderedScan=livePanel->flow && flow==8;
                     gkcache::stats.profileImports=livePanel->flow && adaptive;
                     livePanel->scan.intervals.enabled=livePanel->postFenceRequested;
                     livePanel->clock=clock;
@@ -687,7 +693,18 @@ extern "C" bool gaokun_descriptor_isolated(void) {
 namespace gkcache {
 static gkproof::Lease trial{};
 static gkproof::Handoff handoff{};
+bool rotationPending() {return handoff.active()!=0;}
 static gkproof::Stream stream{};
+static unsigned guardLimit=gkproof::Handoff::maxGuardUs;
+enum GuardStat { Pauses, Ordered, Different, Missed, RingGap, NewHandle, OldProof, NoProof, GuardCount };
+static unsigned guardStats[GuardCount]{};
+static uint64_t guardWaitUs;
+static void countGuard(GuardStat i) {
+    __atomic_add_fetch(&guardStats[i],1u,__ATOMIC_RELAXED);
+}
+static unsigned guardBudget() {
+    return __atomic_load_n(&guardLimit,__ATOMIC_ACQUIRE);
+}
 static unsigned handoffStats[4]{};
 static uint64_t waitedUs;
 static unsigned waiting;
@@ -697,8 +714,17 @@ extern "C" void gaokun_display_gate_released(void);
 // Only the serialized display reader may acknowledge this *after* issue().
 // No acknowledgement retires a VM job or manufactures a completion.
 static void resolveRotation(uint32_t producer,uint64_t handle,uint64_t va,uint64_t timeout) {
+    const bool guarded=handoff.guardUs!=0;
     const auto result=handoff.end(producer,handle,va);
     if(result==gkproof::Handoff::Empty)return;
+    if(guarded) {
+        // The caller received zero and still does its full producer wait.
+        // An abandoned delay is neither a failed grant nor a completion.
+        countGuard(result==gkproof::Handoff::Queued?Ordered:
+                   result==gkproof::Handoff::Different?Different:Missed);
+        if(waiting)gaokun_rotation_wake(&handoff.ticket);
+        return;
+    }
     if(result!=gkproof::Handoff::Queued) {
         auto *p=gaokun::livePanel;
         if(!p || !p->flow || result!=gkproof::Handoff::Expired || !timeout ||
@@ -715,25 +741,57 @@ void queuedRotation(uint32_t producer,uint64_t handle,uint64_t va) {
 }
 void beforeSubmit() {
     using Clock=gaokun::NmPort;
+    if(!rotationPending() && (!gaokun::livePanel || !gaokun::livePanel->scanFence.active()))return;
+    const auto arrival=Clock::monotonicUs();
+    // Let the captured producer's rotation queue before the next render.
+    // Only submitters yield, with a single deadline across all wakeups.
+    // Poll, unmap and close still run, so the reader revalidates its source.
+    if(auto *panel=gaokun::livePanel; panel && panel->orderedScan && !rotationPending()) {
+        auto &scan=panel->scanFence;
+        const auto token=scan.active();
+        while(token && scan.active()==token && gaokun::gaokun_live_valid() &&
+              !panel->get(panel->stop) && !panel->get(panel->stopping)) {
+            const unsigned left=scan.remaining(Clock::monotonicUs());
+            if(!left)break;
+            gaokun::gaokun_live_drop();
+            gaokun_display_gate_released();
+            const bool slept=gaokun_wait_rotation(&scan.ticket,token,left);
+            gaokun::gaokun_live_resume();
+            if(!slept)break;
+        }
+    }
     if(!handoff.active())return;
-    const auto start=Clock::monotonicUs();
+    bool guarded=handoff.guardUs!=0;
     bool canWait=true;
     while(const auto token=handoff.active()) {
         const auto now=Clock::monotonicUs();
-        const auto left=handoff.remaining(now);
-        if(!canWait || !left || now-start>=gkproof::Handoff::budget ||
-           !gaokun::gaokun_live_valid()) {
+        auto left=handoff.waitLeft(arrival,now);
+        if(handoff.guardUs) {
+            left=handoff.guardLeft(arrival,now,guardBudget());
+            if(!canWait || !left || !trial.open(now) || !gaokun::gaokun_live_valid() ||
+               gaokun::gaokun_runtime_hz()!=120 || !gaokun_descriptor_isolated()) {
+                resolveRotation(0,0,0,0);
+                break;
+            }
+        } else if(guarded) {
+            // A real grant replaced the optional wait. Keep the original
+            // arrival as the upper bound even when the ticket changed.
+            guarded=false;
+            canWait=true;
+        }
+        if(!handoff.guardUs && (!canWait || !left ||
+           !gaokun::gaokun_live_valid())) {
             // Only a real elapsed deadline on a healthy queue can requalify.
             // A waiter error, changed client or poisoned ring ends the trial.
             auto *p=gaokun::livePanel;
             const bool elapsed=canWait && p && p->flow && !p->get(p->stop) &&
-                !p->get(p->stopping) && now>=handoff.since && !left &&
+                !p->get(p->stopping) && now>=handoff.since && !handoff.remaining(now) &&
                 gaokun::gaokun_live_valid() && gaokun_descriptor_isolated();
             if(elapsed && p->softwareView) {
                 // One read of the DMA word, with no wait or retirement.
                 auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
                 uint32_t observed=0;
-                if(!handoff.remaining(start))p->bump(p->expiredBefore);
+                if(arrival>=handoff.since && !handoff.remaining(arrival))p->bump(p->expiredBefore);
                 if(s && s->ring && !s->ring->fenceValue(&observed) && observed==token)
                     p->bump(p->expiredSeen);
             }
@@ -747,8 +805,13 @@ void beforeSubmit() {
         gaokun::gaokun_live_resume();
         --waiting;
     }
+    if(guarded) {
+        countGuard(Pauses);
+        __atomic_add_fetch(&guardWaitUs,Clock::monotonicUs()-arrival,__ATOMIC_RELAXED);
+        return;
+    }
     __atomic_add_fetch(&handoffStats[0],1u,__ATOMIC_RELAXED);
-    __atomic_add_fetch(&waitedUs,Clock::monotonicUs()-start,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&waitedUs,Clock::monotonicUs()-arrival,__ATOMIC_RELAXED);
 }
 static unsigned reasons[gkproof::Total]{};
 static bool trialPresent() {
@@ -771,32 +834,51 @@ uint32_t checkPresent(void *vm,gkproof::Request request,uint64_t last,uint64_t s
     auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
     auto why=gkproof::Off;
     if(s && vm==&s->vm && trialPresent() && gaokun_descriptor_isolated() &&
+       !gaokun::livePanel->scanFence.active() &&
        gaokun::gaokun_live_valid() &&
        (gaokun::livePanel->flow || !gaokun::livePanel->pendingHandle)) {
         auto &p=*gaokun::livePanel;
         const uint64_t now=gaokun::NmPort::monotonicUs();
         uint64_t selected=0;
+        bool old=false,blocked=false;
         bool sw=false;
         why=gkproof::qualify(request,last,submitted,sequence,manifest,resolved,
             [&](uint64_t handle,uint64_t va) {
                 uint64_t stamp=0;
                 if(!s->vm.panelMapping(handle,va,gkproof::bytes,&stamp,false,
                        p.nativeView?gaokun::gaokun_wc_pages:nullptr,
-                       p.softwareView?gaokun::gaokun_sw_pages:nullptr,&sw) ||
-                   !gkproof::recent(now,stamp))return false;
+                       p.softwareView?gaokun::gaokun_sw_pages:nullptr,&sw))return false;
+                if(!gkproof::recent(now,stamp)) {
+                    old=true;
+                    return false;
+                }
                 // A previous rotation can still be pending on this same CP
                 // ring, strictly before the new producer. No overlapping
                 // read of the same BO, no alias and no second live ticket.
                 if(p.flow && !p.recovery.permits(p.pendingHandle,handle,stamp)) {
+                    blocked=true;
                     p.bump(p.blocked);
                     return false;
                 }
                 selected=handle;
                 return true;
             });
+        const auto next=s->vm.nextHandle();
+        if(p.guardStream && why==gkproof::Eligible && stream.last) {
+            if(request.fence!=stream.last+2)countGuard(RingGap);
+            if(next!=stream.water)countGuard(NewHandle);
+        }
         const bool steady=!p.guardStream ||
-            stream.regular(now,request.fence,s->vm.nextHandle(),why==gkproof::Eligible);
-        if(why==gkproof::Eligible && !steady && trial.open(now))p.bump(p.guarded);
+            stream.regular(now,request.fence,next,why==gkproof::Eligible);
+        if(why==gkproof::Stale && !blocked)countGuard(old?OldProof:NoProof);
+        if(why==gkproof::Eligible && !steady && trial.open(now)) {
+            p.bump(p.guarded);
+            // Reuse the one serialized rotation ticket only to pace the
+            // next submit. No grant, no bypass of Stream or the user wait.
+            const auto us=guardBudget();
+            if(us && !sw && p.guard120 && p.ubwcScanRequested && !p.recovery.remaining &&
+               gaokun::gaokun_runtime_hz()==120)handoff.begin(request,selected,now,us);
+        }
         if(why==gkproof::Eligible && steady && trial.open(now) && handoff.begin(request,selected,now)) {
             why=gkproof::Grant;
             if(sw)p.bump(p.swGrants);
@@ -883,7 +965,8 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
     }
     if(n>0 && size_t(n)<capacity) {
         const int more=snprintf(text+n,capacity-size_t(n),
-            " gpuUs=%u posts=%u drains=%u stallUs=%llu ubwc=%u uflips=%u uerr=%u ue=%x/%x md=%x ud=%x/%x/%x/%x",
+            " catchup=%u swait=%u smiss=%u gpuUs=%u posts=%u drains=%u stallUs=%llu ubwc=%u uflips=%u uerr=%u ue=%x/%x md=%x ud=%x/%x/%x/%x",
+            p->get(p->caughtUp),p->get(p->scanWaits),p->get(p->scanMisses),
             p->get(p->lastGpuUs),
             p->ubwcScan.active() ? p->ubwcScan.posts : p->get(p->scan.posts),
             p->get(p->scan.drains),
@@ -893,6 +976,20 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
             p->ubwcDbg[0], p->ubwcDbg[1], p->ubwcDbg[2], p->ubwcDbg[3]);
         if(more>0 && size_t(more)<capacity-size_t(n))n+=more;
     }
+#if GK3_MAIN
+    // The governor owns the hardware reads. Sample its last acknowledged
+    // level alongside the display counters for cold/warm frame comparisons.
+    if(n>0 && size_t(n)<capacity && gaokun::dcvs::get(gaokun::dcvs::st.enabled)) {
+        const auto &s=gaokun::dcvs::st;
+        using gaokun::dcvs::get;
+        const int more=snprintf(text+n,capacity-size_t(n),
+            " dcvs=%u level=%u loadPct=%u temp_dC=%u reason=%u invalid=%u rec=%u",
+            get(s.stage),get(s.current),get(s.busy),get(s.temperature),
+            get(s.reason),get(s.bad),get(s.recoveries));
+        if(more>0 && size_t(more)<capacity-size_t(n))n+=more;
+        else text[n]='\0';
+    }
+#endif
     return n>0 && size_t(n)<capacity?n+1:0;
 }
 extern "C" int gaokun_cadence_read(char *text, size_t capacity);
@@ -904,13 +1001,31 @@ extern "C" int gaokun_cadence_read(char *text, size_t capacity) {
        !(gaokun::livePanel->ubwcScan.active() ? gaokun::livePanel->ubwcScan.intervals.snapshot(v)
                                               : gaokun::livePanel->scan.intervals.snapshot(v)))return 0;
     const auto reasons=[](unsigned i){return __atomic_load_n(&gkcache::reasons[i],__ATOMIC_RELAXED);};
+    const auto guard=[](unsigned i){return __atomic_load_n(&gkcache::guardStats[i],__ATOMIC_RELAXED);};
     const int n=snprintf(text,capacity,
-        "hz=%u seen=%u gaps=%u late=%u bins=%u/%u/%u/%u/%u/%u/%u ok=%u go=%u",
+        "hz=%u seen=%u gaps=%u late=%u bins=%u/%u/%u/%u/%u/%u/%u ok=%u go=%u"
+        " off=%u order=%u access=%u stale=%u pause=%u hit=%u other=%u miss=%u waitUs=%llu gap=%u alloc=%u"
+        " aged=%u unknown=%u",
         gaokun::gaokun_runtime_hz(),v[Hist::Seen],v[Hist::Gaps],v[Hist::Late],
-        v[0],v[1],v[2],v[3],v[4],v[5],v[6],reasons(gkproof::Eligible),reasons(gkproof::Grant));
+        v[0],v[1],v[2],v[3],v[4],v[5],v[6],reasons(gkproof::Eligible),reasons(gkproof::Grant),
+        reasons(gkproof::Off),reasons(gkproof::Order),reasons(gkproof::Access),reasons(gkproof::Stale),
+        guard(gkcache::Pauses),guard(gkcache::Ordered),guard(gkcache::Different),guard(gkcache::Missed),
+        (unsigned long long)__atomic_load_n(&gkcache::guardWaitUs,__ATOMIC_RELAXED),
+        guard(gkcache::RingGap),guard(gkcache::NewHandle),guard(gkcache::OldProof),
+        guard(gkcache::NoProof));
     return n>0 && size_t(n)<capacity?n+1:0;
 }
 extern "C" int gaokun_present_try(unsigned seconds);
+extern "C" unsigned gaokun_guard_us(void);
+extern "C" int gaokun_guard_try(unsigned us);
+extern "C" unsigned gaokun_guard_us(void) {
+    return gkcache::guardBudget();
+}
+extern "C" int gaokun_guard_try(unsigned us) {
+    if(us>gkproof::Handoff::maxGuardUs)return 0;
+    __atomic_store_n(&gkcache::guardLimit,us,__ATOMIC_RELEASE);
+    return 1;
+}
 extern "C" int gaokun_present_seconds(void) {
     const auto now=gaokun::NmPort::monotonicUs();
     const auto left=gkcache::trial.left(now);

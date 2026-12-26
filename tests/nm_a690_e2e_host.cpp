@@ -30,6 +30,7 @@
 #include "NativeMetalV2FFI.h"
 #include "native_metal/command_batch.h"
 #include "pm4_a740/pm4_a740_cabi.h"
+#include "a690_compat.hpp"
 
 #ifdef NM_DLOPEN_PROBE
 #include <dlfcn.h>
@@ -632,6 +633,16 @@ int run_dlopen_probe(const std::string &exe_path, const std::string &ib_dir) {
 } // namespace
 
 int main(int argc, char **argv) {
+    // Compare every possible type-4 offset and the start of each tail to
+    // the two original Linux and Mesa predicates, including overlaps.
+    for (uint32_t reg = 0; reg < (1u << 18); ++reg) {
+        const bool original = nm::pm4::a690::is_a7xx_only_reg(reg) ||
+                              nm::pm4::a690::is_protected_reg(reg);
+        assert(nm::pm4::a690::should_drop_reg(reg) == original);
+    }
+    static_assert(nm::pm4::a690::should_drop_reg(0x11c00u));
+    static_assert(nm::pm4::a690::should_drop_reg(0x40000u));
+    static_assert(nm::pm4::a690::should_drop_reg(UINT32_MAX));
 #ifndef NM_DLOPEN_PROBE
     if (argc == 3 && std::strcmp(argv[1], "--e2e") == 0) {
         return run_e2e(argv[2]);

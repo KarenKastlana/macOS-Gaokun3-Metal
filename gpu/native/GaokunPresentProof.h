@@ -13,6 +13,26 @@ constexpr uint32_t granted=0x474b5941U;
 constexpr uint32_t rgbaHalf=0x52476841U;
 constexpr uint64_t bytes=2560ULL*1600*8;
 constexpr uint64_t lifetimeUs=250000;
+
+// Slot 0 shares CB0 with legacy clients. With separate application page
+// tables it can also use the next 512 MiB, up to the live rotation guard.
+constexpr uint64_t frameBase=0x20000000ULL;
+constexpr uint64_t sharedEnd=0x60000000ULL;
+constexpr uint64_t isolatedEnd=0x80000000ULL;
+constexpr uint64_t windowEnd(bool isolated) {
+    return isolated ? isolatedEnd : sharedEnd;
+}
+#if defined(GK3_MAIN) && GK3_MAIN
+extern uint64_t activeEnd;
+inline uint64_t frameEnd() {return __atomic_load_n(&activeEnd,__ATOMIC_ACQUIRE);}
+#else
+// User space can nominate a target. The kernel rechecks the live scope,
+// mapping, page identity, ownership and completed producer before use.
+constexpr uint64_t frameEnd() {return isolatedEnd;}
+#endif
+inline bool frameAddress(uint64_t va,uint64_t size,uint64_t end=frameEnd()) {
+    return size && va>=frameBase && va<end && size<=end-va && !(va&4095);
+}
 struct Request { uint64_t fence,va; };
 static_assert(sizeof(Request)==16 && offsetof(Request,va)==8);
 
@@ -21,16 +41,22 @@ static_assert(sizeof(Request)==16 && offsetof(Request,va)==8);
 struct Writes {
     uint64_t va;
     bool blocked;
-    void note(uint64_t target) {
-        if (!target || (va && va!=target)) blocked=true;
-        else va=target;
+    uint64_t update;
+    void note(uint64_t target,uint64_t start=0) {
+        if (!target || (va && (va!=target || update!=start))) blocked=true;
+        else { va=target; update=start; }
     }
     uint64_t target() const { return blocked?0:va; }
+    // External updates begin on the compositor thread. Their submissions
+    // can run on the RT executor while finishExternalUpdate drains it.
+    static bool current(uint64_t stamp,uint64_t start,uint64_t now) {
+        return stamp && stamp==start && now>=start && now-start<150000000ULL;
+    }
 };
 inline bool exact(uint32_t fourcc,uint64_t width,uint64_t height,uint64_t stride,
                   uint64_t va,uint64_t size) {
     return fourcc==rgbaHalf && width==2560 && height==1600 && stride==20480 &&
-        va>=0x20000000ULL && va<=0x60000000ULL-bytes && !(va&4095) && size==bytes;
+        size==bytes && frameAddress(va,size);
 }
 inline bool recent(uint64_t now,uint64_t proof) {
     return proof && now>=proof && now-proof<=lifetimeUs;
@@ -43,12 +69,18 @@ inline bool recent(uint64_t now,uint64_t proof) {
 // survives an unlock. Timeout is a failed experiment, never a fence signal.
 struct Handoff {
     static constexpr uint32_t budget=32000;
+    // Less than one 120 Hz period. The first queued rotation wakes it.
+    static constexpr uint32_t maxGuardUs=6000;
     uint32_t ticket=0;
+    // Under the submit lock. Nonzero only for a synchronous producer.
+    uint32_t guardUs=0;
     uint64_t handle=0,va=0,since=0;
     enum Outcome { Empty, Queued, Different, Expired };
     uint32_t active() const {return __atomic_load_n(&ticket,__ATOMIC_ACQUIRE);}
-    bool begin(Request q,uint64_t h,uint64_t now) {
-        if(active() || !q.fence || q.fence>=UINT32_MAX || !h || !q.va || !now)return false;
+    bool begin(Request q,uint64_t h,uint64_t now,unsigned guard=0) {
+        if(active() || !q.fence || q.fence>=UINT32_MAX || !h || !q.va || !now ||
+           guard>maxGuardUs)return false;
+        guardUs=guard;
         handle=h;va=q.va;since=now;
         __atomic_store_n(&ticket,uint32_t(q.fence),__ATOMIC_RELEASE);
         return true;
@@ -57,14 +89,89 @@ struct Handoff {
         if(!active() || now<since || now-since>=budget)return 0;
         return budget-unsigned(now-since);
     }
+    // A lock drop can hand the submitter a different ticket. A fresh
+    // reservation must not extend the original submitter's wait.
+    unsigned waitLeft(uint64_t arrival,uint64_t now) const {
+        if(!arrival || now<arrival || now-arrival>=budget)return 0;
+        const auto cap=budget-unsigned(now-arrival),left=remaining(now);
+        return cap<left?cap:left;
+    }
+    // The optional wait starts on arrival of the next submit. It cannot
+    // extend either the captured deadline or a shorter live limit.
+    unsigned guardLeft(uint64_t start,uint64_t now,unsigned limit) const {
+        const auto cap=guardUs<limit?guardUs:limit;
+        if(!start || now<start || now-start>=cap)return 0;
+        const auto gap=cap-unsigned(now-start),left=remaining(now);
+        return gap<left?gap:left;
+    }
     Outcome end(uint32_t producer,uint64_t h,uint64_t address) {
         const auto captured=active();
         if(!captured)return Empty;
         const auto result=!producer ? Expired :
             (producer==captured && h==handle && address==va ? Queued : Different);
         handle=va=since=0;
+        guardUs=0;
         __atomic_store_n(&ticket,0u,__ATOMIC_RELEASE);
         return result;
+    }
+};
+
+// The validated swap gets the next turn on the single CP ring. The ticket
+// orders submissions only. Completion still requires the CP's DMA timestamp.
+// Begin and read the deadline under the submit lock. The display work loop
+// can cancel a matching ticket without taking that lock.
+struct ScanFence {
+    static constexpr unsigned budgetUs=Handoff::budget;
+    // Both checks and reservation happen under the submit lock.
+    static bool eligible(bool ordered,bool handoffPending) {
+        return ordered && !handoffPending;
+    }
+    uint32_t ticket=0;
+    uint64_t since=0;
+    uint32_t active() const {return __atomic_load_n(&ticket,__ATOMIC_ACQUIRE);}
+    bool reserve(uint32_t producer,uint64_t now) {
+        if(!producer || producer==UINT32_MAX || !now || active())return false;
+        since=now;
+        __atomic_store_n(&ticket,producer,__ATOMIC_RELEASE);
+        return true;
+    }
+    bool release(uint32_t producer) {
+        return producer && __atomic_compare_exchange_n(&ticket,&producer,0u,false,
+                                                       __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+    }
+    unsigned remaining(uint64_t now) const {
+        if(!active() || now<since || now-since>=budgetUs)return 0;
+        return budgetUs-unsigned(now-since);
+    }
+    // poll checks the ring and reads its DMA timestamp under the lock.
+    // pause drops the lock, waits for a hint, then reacquires it. Neither
+    // the interrupt nor the passage of time is a completion.
+    template<class Clock,class Poll,class Pause>
+    bool follow(uint32_t &producer,uint32_t tail,Clock now,Poll poll,Pause pause) {
+        if(!producer || tail<=producer || tail==UINT32_MAX)return false;
+        // A page-table switch can append a NOP after capture. Keep the
+        // original ticket and deadline while following this one fixed tail.
+        uint32_t token=active();
+        if(token && token!=producer)return false;
+        uint32_t previous=producer;
+        for(;;) {
+            if(token && active()!=token)break;
+            uint32_t seen=0;
+            if(!poll(seen) || seen<previous || seen>tail)break;
+            if(seen==tail) {
+                producer=tail;
+                break;
+            }
+            previous=seen;
+            if(!token) {
+                if(!reserve(tail,now()))break;
+                token=tail;
+            }
+            const unsigned left=remaining(now());
+            if(!left || !pause(left))break;
+        }
+        release(token);
+        return producer==tail;
     }
 };
 

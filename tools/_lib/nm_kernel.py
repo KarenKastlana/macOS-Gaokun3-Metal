@@ -153,8 +153,9 @@ def stage(source: Path, gen: Path):
     if not (root / ".build/native/rotate565_bgra/GaokunPackedBgraIR3.inc").is_file():
         from rotate565_tiled import build as build_tiled
         build_tiled(bgra=True)
-    if not (root / ".build/native/ubwc4/GaokunUbwc4IR3.inc").is_file():
-        build_ubwc4()
+    # This also runs both DPU and packer tests against the current headers.
+    # An existing shader says nothing about the display state machine.
+    build_ubwc4()
     for name, (src, expected) in ROTATE_INPUTS.items():
         data = (root / src / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:

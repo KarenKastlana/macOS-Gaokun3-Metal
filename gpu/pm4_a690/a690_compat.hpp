@@ -83,8 +83,10 @@ inline constexpr RegRange kA690ProtectedRanges[] = {
     {0x0fc00u, 0x11bffu},
 };
 
+inline constexpr uint32_t kProtectedTail = 0x11c00u;
+static_assert((kProtectedTail & 63u) == 0);
 inline constexpr bool is_protected_reg(uint32_t reg) {
-    if (reg >= 0x11c00u) return true;
+    if (reg >= kProtectedTail) return true;
     for (const auto &r : kA690ProtectedRanges) {
         if (reg >= r.lo && reg <= r.hi) return true;
     }
@@ -136,8 +138,25 @@ inline constexpr bool is_a7xx_only_reg(uint32_t reg) {
     return false;
 }
 
+// Compile the union of the existing Linux and Mesa ranges once. A batch
+// checks the same offsets on every draw. Keep the predicates above as
+// independently testable references for both source tables.
+struct RegMask {
+    uint64_t bits[kProtectedTail / 64]{};
+    template<size_t N>
+    constexpr void mark(const RegRange (&ranges)[N]) {
+        for (const auto &r : ranges)
+            for (uint32_t i = r.lo; i <= r.hi && i < kProtectedTail; ++i)
+                bits[i >> 6] |= uint64_t{1} << (i & 63u);
+    }
+    constexpr RegMask() {
+        mark(kA690ProtectedRanges);
+        mark(kA7xxOnlyRanges);
+    }
+};
+inline constexpr RegMask kDropMask{};
 inline constexpr bool should_drop_reg(uint32_t reg) {
-    return is_a7xx_only_reg(reg) || is_protected_reg(reg);
+    return reg >= kProtectedTail || ((kDropMask.bits[reg >> 6] >> (reg & 63u)) & 1u);
 }
 
 // Special register IDs requiring behavioral translation on A690:

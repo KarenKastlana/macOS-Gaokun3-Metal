@@ -866,6 +866,35 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "    );",
         "sysmem_3d.cpp set A690 RB_RENDER_CNTL FLAG_MRTS",
     )
+    # Fast chaining changes the flag-buffer address but skips RB_RENDER_CNTL.
+    # Gen6 must switch FLAG_MRTS along with a linear <-> UBWC transition.
+    sys3d = must_replace(
+        sys3d,
+        "        (writer.sysmem_mrt_dirty_mask() == 1u) &&\n"
+        "        writer.sysmem_fast_chain();",
+        "        (writer.sysmem_mrt_dirty_mask() == 1u) &&\n"
+        "        writer.a690_rb_render_flag_mrts() == static_cast<uint8_t>(color_is_ubwc[0]) &&\n"
+        "        writer.sysmem_fast_chain();",
+        "sysmem_3d.cpp reprogram Gen6 FLAG_MRTS when compression changes",
+    )
+    sys3d = must_replace(
+        sys3d,
+        """    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,
+    // tu_shader.cc:2426-2485): only IJ_PERSP_CENTER_RHW forces ij_linear_{pixel,sample}, NOT frag_face/fragcoord!
+    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;""",
+        """    // A690 needs the linear pixel plane for FragFace and FragCoord even
+    // without an explicit varying (Mesa tu_shader.cc, GRAS and RB interp).
+    const bool need_size = frag_face || fragcoord_compmask != 0u ||
+                           (valid_regid(ij_regid[3]) && !sample_shading);""",
+        "sysmem_3d.cpp Gen6 FragFace and FragCoord interpolation",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;",
+        "FLUSH_PER_OVERLAP_AND_OVERWRITE;",
+        "sysmem_3d.cpp Gen6 raster-order pass state",
+        count=2,
+    )
     sys3d_path.write_text(sys3d, encoding="utf-8")
 
     # 4b. Patch `src/gmem_a740.cpp`: exact A690 4 MiB GMEM geometry (64x32 align, 1024x1024 max,
@@ -1006,6 +1035,26 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     em_path = stage_dir / "src/emitter.cpp"
     em = em_path.read_text(encoding="utf-8")
 
+    # A barrier between draws cannot order overlapping primitives within
+    # one draw. Use GRAS primitive ordering for linear attachments too.
+    em = must_replace(
+        em,
+        """                    // SYSMEM passes emit explicit FB-fetch barriers before every FB-fetch draw.
+                    // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
+                    // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
+                    // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
+                    const bool want_flush =
+                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);""",
+        """                    // Gen6 also needs primitive ordering within a single linear FB-fetch draw.
+                    const bool want_flush = pstate.pass_raster_order_feedback || reads_fb;""",
+        "emitter.cpp order all Gen6 framebuffer fetches",
+    )
+    em = must_replace(
+        em,
+        "dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;",
+        "FLUSH_PER_OVERLAP_AND_OVERWRITE;",
+        "emitter.cpp Gen6 sysmem feedback mode",
+    )
     em = must_replace(
         em,
         "std::atomic<int> g_a740_3d_sysmem_1x_override{-1};\n"
@@ -1020,9 +1069,13 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     # store, <=16 tiles, and either multi-draw >=256K px or cleared >=1M px).
     em = must_replace(
         em,
-        "                    const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;\n",
         "                    const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;\n"
-        "                    if (!preferGmem1x && rp.render_mode == NM_RENDER_MODE_GMEM && can_fallback_to_sysmem(rp)) {\n"
+        "                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false);\n",
+        "                    const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;\n"
+        "                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false);\n"
+        "                    const bool feedback = raster_order_feedback || facts.fb_mask || facts.fb_barriers;\n"
+        "                    if ((!preferGmem1x || feedback) && rp.render_mode == NM_RENDER_MODE_GMEM &&\n"
+        "                        can_fallback_to_sysmem(rp)) {\n"
         "                        rp.render_mode = NM_RENDER_MODE_SYSMEM;\n"
         "                    }\n",
         "emitter.cpp SYSMEM-first unless opt-in A690 GMEM",

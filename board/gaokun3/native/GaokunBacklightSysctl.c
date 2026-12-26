@@ -76,6 +76,18 @@ static int gaokun_cadence_sysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_cadence, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_cadence_sysctl, "A",
             "Confirmed DPU flip observation intervals, 1-6 and 7+ VBlanks");
+extern int gaokun_dcvs_read(char *, size_t);
+static int gaokun_dcvs_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if(req->newptr)return EPERM;
+    char text[256];
+    int n=gaokun_dcvs_read(text,sizeof(text));
+    return n>0 && (size_t)n<=sizeof(text) ? SYSCTL_OUT(req,text,(size_t)n) : EAGAIN;
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_dcvs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_dcvs_sysctl, "A",
+            "A690 DCVS votes, last GMU ACK, telemetry and thermal guard");
+
 extern int gaokun_present_try(unsigned seconds);
 static int gaokun_present_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -88,6 +100,19 @@ static int gaokun_present_sysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_present, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, gaokun_present_sysctl, "I",
             "Seconds left for verified WindowServer post-submit trial (0 stops, max 90)");
+
+extern unsigned gaokun_guard_us(void);
+extern int gaokun_guard_try(unsigned);
+static int gaokun_guard_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value=(int)gaokun_guard_us(),changed=0;
+    const int error=sysctl_io_number(req,value,sizeof value,&value,&changed);
+    if(error || !changed)return error;
+    return gaokun_guard_try((unsigned)value)?0:EINVAL;
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_guard_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_guard_sysctl, "I",
+            "Maximum delay in us for a following submit on the 120 Hz gkh=7 path (0 stops)");
 
 // NativeMetal 24d15979 nm_v2_ca_panel_hz reads this 32-bit value to
 // stop applying the boot-time early wakeup phase after a live mode change.

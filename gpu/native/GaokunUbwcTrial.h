@@ -2,6 +2,7 @@
 // A single live image, no new DMA mapping. GPU and display addresses name the
 // same retired 500-page GOP half in their respective, unrelated address spaces.
 #pragma once
+#include "GaokunPresentProof.h"
 #include "../display/GaokunUbwc4Commands.h"
 #include "../../board/gaokun3/display/GaokunDpuUbwcRot.h"
 
@@ -19,8 +20,8 @@ static_assert(trialLayout.flagBytes==192*rows/4 && trialLayout.pixelBytes==10240
 // touch transform, panel clock or allocator for this diagnostic.
 inline unsigned encode(unsigned slot,uint64_t target,uint64_t src,uint64_t base,uint64_t marker,
                        uint32_t serial,const ubwc4_pack::Program &program,ubwc4_pack::Commands &cmd) {
-    if(slot>1 || target!=packed::gpu(slot) || src<0x20000000 || (src&4095) ||
-       src>0x60000000-pitch*1600 || !base || !marker || ((base|marker)&16383))return 0;
+    if(slot>1 || target!=packed::gpu(slot) || !gkproof::frameAddress(src,pitch*1600) ||
+       !base || !marker || ((base|marker)&16383))return 0;
     using C=ubwc4_pack::Commands;
     const ubwc4_pack::Job j{true,2560,rows,2*pitch,15,src+crop*pitch,target+trialPad,
                             base+offsetof(C,code),base+offsetof(C,table),marker};

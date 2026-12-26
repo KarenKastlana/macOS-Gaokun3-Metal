@@ -39,6 +39,7 @@ extern "C" uint64_t gk_swap_stats[gkswap::Count];
 GaokunScanout gkScanout{};
 GaokunPanelHandoff gPanelHandoff{};
 GaokunRuntimeRate gRuntimeRate{};
+extern "C" void gaokun_display_rate_changed(void);
 extern "C" bool gaokun_scan_gate(bool,bool);
 extern "C" unsigned gaokun_runtime_hz(void);
 extern "C" unsigned gaokun_runtime_hz(void) {return gRuntimeRate.hz();}
@@ -564,27 +565,31 @@ void run(void *,wait_result_t) {
     const bool dpu120=PE_parse_boot_argn("gaokun-dpu-hz",&dpuHz,sizeof(dpuHz)) && dpuHz==120U;
     unsigned nm=0;
     const bool mode6=GK_BOOT_ARG("gaokun-nm",&nm,sizeof(nm)) && nm==6;
-    const bool displayTrial=mode6 && !enabled("gaokun-cover") &&
+    unsigned cover=0, pairMode=0, rateEpoch=0;
+    PE_parse_boot_argn("gaokun-cover",&cover,sizeof(cover));
+    GK_BOOT_ARG("gk-pair",&pairMode,sizeof(pairMode));
+    const bool withCover=GaokunPanelMode::liveWithCover(cover,enabled("gk-live-cover"),
+        pairMode,wifiMode,enabled("gk-ubwc-scan"),dpu120 || enabled("gk-mdss") ||
+        enabled("gaokun-usb-audit") || enabled("gaokun-usb-proof") || enabled("gaokun-usb-pool"));
+    const bool displayTrial=mode6 && (!cover || withCover) &&
         !enabled("gaokun-dpu-probe") && !gpuStats && !enabled("gaokun-gpu-dcvs");
-    const bool mdssRoute=displayTrial && enabled("gk-mdss");
+    const bool mdssRoute=displayTrial && !withCover && enabled("gk-mdss");
     const bool liveDcvs=displayTrial && enabled("gk-dcvs");
-    unsigned pairMode=0, rateEpoch=0;
     const bool rateTrial=liveDcvs && !dpu120 && !mdssRoute &&
-        GK_BOOT_ARG("gk-pair",&pairMode,sizeof(pairMode)) && GaokunPanelMode::runtime(pairMode);
+        GaokunPanelMode::runtime(pairMode);
     const bool panelTrial=rateTrial && pairMode==6;
     const bool packTrial=rateTrial && GaokunPanelMode::pack(pairMode);
     const bool adopt=rateTrial && GaokunPanelMode::needsLease(pairMode);
     unsigned boMode=0,surveyTurn=0;
-    const bool flexSurvey=adopt &&
+    const bool flexSurvey=adopt && !withCover &&
         GK_BOOT_ARG("gk-bo",&boMode,sizeof(boMode)) && boMode>=2 && boMode<=5;
     const bool queueTrial=flexSurvey && enabled("gkq") && enabled("gk-fb-irq");
     bool sawRotation=false;
     const bool dpuProbe=enabled("gaokun-dpu-probe") || mdssRoute || dpu120;
     static char surveyRows[2][96];
     static char periphRows[3][96],portRows[2][96];
-    unsigned portReset=0,cover=0;
+    unsigned portReset=0;
     PE_parse_boot_argn("gaokun-usbc-reset",&portReset,sizeof(portReset));
-    PE_parse_boot_argn("gaokun-cover",&cover,sizeof(cover));
     const bool externalOnly=(wifiMode==5 && !cover) || enabled("gaokun-usbc-ports") || enabled("gaokun-wifi-ipcr");
     const bool portCheck=enabled("gaokun-usbc-ports") && !cover && portReset<=2 &&
         (!portReset || wifiMode<2);
@@ -744,11 +749,14 @@ void run(void *,wait_result_t) {
 #endif
 #if GK3_MAIN
         if(gpuStats)count+=gaokun_gpu_telemetry(rows+count,gpuDcvs);
-        // The governor validates three consecutive samples and actual CP
+        // The governor validates three consecutive samples and actual GMU
         // progress before starting. Never start it during boot or an NM fault.
-        if(liveDcvs && desktop && !cover) {
+        // The panel handshake is independent of the cover. Wait for the
+        // one-shot DRV2 transaction to retire before allowing GMU votes.
+        if(liveDcvs && desktop) {
             sawRotation=sawRotation || gaokun_rotation_active();
-            count+=gaokun_gpu_telemetry(rows+count,sawRotation);
+            if(!cover || (withCover && gkusb::coverHostReady()))
+                count+=gaokun_gpu_telemetry(rows+count,sawRotation);
         }
         if(flexSurvey && boMode>=4)
             count+=gaokun_idle_frames_sample(rows+count,desktop && sawRotation && !cover,
@@ -808,8 +816,11 @@ void run(void *,wait_result_t) {
                 __atomic_store_n(&gSurveyDone,1U,__ATOMIC_RELEASE);
             }
             // Publish the panel identity and IRQ guard before accepting any request.
-            if(get(gTouch.ready) && get(gTouch.bound) && get(gTouch.bus)==3 &&
-               get(gTouch.rawOk)>=2 && (!gAdoptPanel || gShortenLock))gRuntimeRate.enable();
+            if(!gRuntimeRate.load() && get(gTouch.ready) && get(gTouch.bound) &&
+               get(gTouch.bus)==3 && get(gTouch.rawOk)>=2 && (!gAdoptPanel || gShortenLock)) {
+                gRuntimeRate.enable();
+                gaokun_display_rate_changed();
+            }
             if(gAdoptPanel)
                 snprintf(rows[count++],96,"DE2 gate=%u state=%u tries=%u done=%u line=%u mask=%u",
                     unsigned(gShortenLock!=nullptr),get(gE2Status),get(gE2Attempts),get(gE2Done),
@@ -957,6 +968,7 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
         if(gAdoptPanel && (!gShortenLock || !gaokun_panel_lease(true))) {
             // Separate a missing DSI lease from DPU geometry rejection.
             gRuntimeRate.complete(180-next,6);
+            gaokun_display_rate_changed();
             return false;
         }
         auto timingGate=[](bool acquire,void *)->bool {
@@ -1043,6 +1055,7 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
             GaokunDsiProbe::fetchRow(fetchAfter,fetchLog,sizeof(fetchLog));
         }
         gRuntimeRate.complete(applied,code);
+        gaokun_display_rate_changed();
         IOLog("GK3Rate: target=%u hz=%u result=%s rc=%u w=%x %s\n",
               next,applied,result?result:"no-receipt",code,unsigned(rep.writesMask),fetchLog);
     }

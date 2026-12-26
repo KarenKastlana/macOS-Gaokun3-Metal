@@ -75,6 +75,7 @@ def main() -> None:
     # flags passed to menu() belong in its validator. Apply profile defaults.
     opts = device_package.effective(args.boot_args)
     if args.boot_args:
+        device_package.validate_gpu_options(opts, root / device_package.D31)
         if opts.get(device_package.HANDOFF_RETRY) == "8":
             require(opts.get(device_package.LIVE_WAKE) == "1", "gkh=8 requires gkl=1 (M9 GMEM plugin)")
         body = device_package.menu(release, single=True, flags=args.boot_args)

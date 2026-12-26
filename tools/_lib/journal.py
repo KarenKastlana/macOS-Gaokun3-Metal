@@ -1234,6 +1234,10 @@ def gpu_counter_interval(prev, cur):
     """A690 CP0 and CX busy deltas over a common, validated 19.2 MHz interval."""
     if prev.get("A1.rc") != 0 or cur.get("A1.rc") != 0:
         return {"error": "missing_or_invalid_sample"}
+    # CP0 can grow past its previous reading even after the prologue
+    # reset. Never infer frequency across different table submissions.
+    if prev.get("A1.table") != cur.get("A1.table"):
+        return {"error": "table_switch"}
     deltas = {}
     for field in ("xo", "cp", "busy", "cpuUs"):
         key = "A1." + field

@@ -19,5 +19,11 @@ constexpr bool descriptor(unsigned p) { return p == 8 || postFence(p); }
 constexpr bool imports(unsigned p) { return p == 7 || descriptor(p); }
 constexpr bool needsLease(unsigned p) { return p == 4 || pack(p) || imports(p); }
 constexpr bool runtime(unsigned p) { return p == 3 || needsLease(p); }
+// Only the normal MP host is eligible. No MP diagnostics, route probes or
+// changes to controller ownership belong to the display worker.
+constexpr bool liveWithCover(unsigned cover, bool optIn, unsigned pair, unsigned wifi,
+                             bool ubwc, bool survey) {
+    return cover==1 && optIn && postFence(pair) && wifi==5 && ubwc && !survey;
+}
 constexpr unsigned scanout(unsigned p) { return needsLease(p) ? 4u : p; }
 }

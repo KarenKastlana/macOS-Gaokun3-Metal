@@ -10,7 +10,16 @@
      RingTableWords = 7,
      RingMemWrite = 0x3d,
      RingTableSnapshotWords = 6,
-@@ -117,21 +120,10 @@
+@@ -102,6 +105,8 @@
+ /* GPU page table switches: [0] by the CP (CP_SMMU_TABLE_UPDATE in a framed prologue), [1] by the CPU while the GPU was idle, [2] process
+  * tables made, [3] process tables freed, [4] live process tables, [5] their peak, [6] the last failure (IOReturn), [7] its step. */
+ extern "C" {volatile uint32_t native_adreno_table_switches[8];}
++// Newer switches can still be queued when a preceding one has already retired.
++extern "C" {uint32_t gaokun_table_fences[16];}
+ IOReturn NativeAdrenoRing::poison()
+ {
+     poisoned_=true;return kIOReturnIOError;
+@@ -117,21 +122,10 @@
      if(io_.write32(io_.cookie,RingWptr,value))return poison();
      if(!io_.fence_status)return kIOReturnSuccess;
      uint32_t status=0;
@@ -36,7 +45,7 @@
  }
  IOReturn NativeAdrenoRing::readRptr(uint32_t *value)
  {
-@@ -192,68 +184,37 @@
+@@ -192,68 +186,37 @@
      for(uint32_t i=0;i<count;++i)words[at+1+i]=payload[i];
      return at+1+count;
  }
@@ -130,7 +139,7 @@
  }
  /* Writes the timestamp fence that makes a submission observable. */
  IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
-@@ -263,52 +224,14 @@
+@@ -263,52 +226,14 @@
      if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success ||
          AdrenoPM4Type7(RingFenceOpcode,4,&words[2])!=AdrenoPM4Success)return poison();
      words[1]=seqno;
@@ -185,7 +194,7 @@
  IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdrenoRingCache *cache,
      void *ring,size_t ring_bytes,uint64_t ring_iova,void *fence,size_t fence_bytes,uint64_t fence_iova)
  {
-@@ -335,29 +258,11 @@
+@@ -335,29 +260,11 @@
  IOReturn NativeAdrenoRing::attachSecondary(const NativeAdrenoRingIo *io,const NativeAdrenoRingCache *cache,
      void *ring,size_t ring_bytes,uint64_t ring_iova,void *fence,size_t fence_bytes,uint64_t fence_iova)
  {
@@ -217,7 +226,7 @@
  }
  /* The KMD postamble initializes performance-counter SRAM after saving a context.
   * Hardware packet fields: adreno_pm4.xml CP_REG_RMW, CP_WAIT_REG_MEM and CP_SET_AMBLE. */
-@@ -611,8 +516,10 @@
+@@ -611,8 +518,10 @@
      const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
      const bool reset=framed && reset_pending_,table=reset && table_pending_;
      /* A plain (kernel) submission cannot carry the switch: a pending table waits for the next framed one. */
@@ -230,7 +239,7 @@
      if(word_count>size_words-extra-8)return kIOReturnNoResources;
      uint32_t rptr=0;IOReturn status=readRptr(&rptr);
      if(status)return status;
-@@ -626,9 +533,7 @@
+@@ -626,9 +535,7 @@
      for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
      at=(at+(uint32_t)word_count)&mask;
      uint32_t end=0;
@@ -241,7 +250,21 @@
      if(status)return status;
      /* Whole-ring publication is deliberate: a submission may wrap, and one
       * clean of the owned pool is cheaper than a split range proof. */
-@@ -686,4 +591,4 @@
+@@ -648,7 +555,12 @@
+     else restore_wptr_=true;
+     next_=end;seqno_=number;*fence=number;++submissions_;
+     if(reset)reset_pending_=false;
+-    if(table) {table_pending_=false;native_adreno_table_switches[0]=native_adreno_table_switches[0]+1;}
++    if(table) {
++        table_pending_=false;
++        const uint32_t index=native_adreno_table_switches[0];
++        __atomic_store_n(&gaokun_table_fences[index%16],number,__ATOMIC_RELEASE);
++        native_adreno_table_switches[0]=index+1;
++    }
+     return kIOReturnSuccess;
+ }
+ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
+@@ -686,4 +598,4 @@
          if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
          if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
      }

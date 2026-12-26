@@ -23,6 +23,7 @@
 #include "../gpu/display/GaokunUbwc4Layout.h"
 #include "../board/gaokun3/display/GaokunDpuUbwcRot.h"
 #include "../gpu/native/GaokunUbwcTrial.h"
+#include "../board/gaokun3/display/GaokunPanelMode.h"
 
 namespace {
 
@@ -403,6 +404,43 @@ void verifyFullFrameMesaTilingDifferential(const struct fd_dev_info &a690Info) {
 
 void verifyDpu8DualVigEndToEndAndFaults(const struct fd_dev_info &a690Info) {
     using namespace dpu_ubwc_rot;
+    static_assert(GaokunPanelMode::liveWithCover(1,true,9,5,true,false));
+    static_assert(!GaokunPanelMode::liveWithCover(1,false,9,5,true,false));
+    static_assert(!GaokunPanelMode::liveWithCover(2,true,9,5,true,false));
+    static_assert(!GaokunPanelMode::liveWithCover(1,true,9,5,true,true));
+    static_assert(!GaokunPanelMode::liveWithCover(1,true,6,5,true,false));
+    static_assert(!GaokunPanelMode::liveWithCover(1,true,9,4,true,false));
+    static_assert(!GaokunPanelMode::liveWithCover(1,true,9,5,false,false));
+    // PR #7 uses portrait A2D output and address-only flips. Start with the
+    // non-console slot, then drain the delayed post before a rate switch.
+    for (bool fault : {false, true}) {
+        using namespace GaokunDpuProbe;
+        MockMdssBus mdss;
+        MockDpuBus dpu;
+        dpu.initLinearDualVig(false);
+        Scanout<MockMdssBus,MockDpuBus> scan(mdss,dpu);
+        const SurfaceDesc slots[]={fullUbwcSurface(1),fullUbwcSurface(0)};
+        assert(scan.preflight<true>(16U,true));
+        assert(scan.enter(slots,2,Orientation::ClockwiseMac));
+        assert(scan.readyForTiming() && scan.acquireFlagIova(1)==slots[1].flagIova);
+        for(unsigned i=0;i<2;++i) {
+            const auto b=kVigBase+i*kSsppStride;
+            assert(dpu.read(b+kSsppSrcFmtOff)==kSrcFmtXbgr8888UbwcNoRot);
+            assert(dpu.read(b+kSsppSrc0AddrOff)==slots[0].pixelIova);
+        }
+        assert(scan.present(1,true,true));
+        if(fault)dpu.injectVig1UbwcErrOnFlush=1;
+        dpu.pause();
+        if(fault) {
+            assert(!scan.readyForTiming() && scan.lastError()==Error::UbwcDecodeErr);
+            dpu.injectVig1UbwcErrOnFlush=0;
+        } else {
+            assert(scan.readyForTiming() && scan.acquireFlagIova(0)==slots[0].flagIova);
+            assert(scan.present(0,true) && scan.readyForTiming());
+        }
+        assert(scan.restore(true) && !scan.active() && !scan.held());
+        assert(mdss.read(GaokunDsiProbe::kMdssUbwcStaticOff)==0x102eU);
+    }
     {
         using namespace GaokunDpuProbe;
         struct LockedMdss {

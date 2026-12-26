@@ -57,7 +57,9 @@ def a690_compiler_flags():
                "HAVE___BUILTIN_POPCOUNT", "HAVE___BUILTIN_POPCOUNTLL", "HAVE___BUILTIN_FFS",
                "HAVE___BUILTIN_FFSLL", "HAVE_FUNC_ATTRIBUTE_CONST", "HAVE_FUNC_ATTRIBUTE_PURE",
                "HAVE_FUNC_ATTRIBUTE_MALLOC", "HAVE_FUNC_ATTRIBUTE_FORMAT")
-    cmd = ["clang++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+    # UniXNU prepends LLVM to PATH inside the kernel build. Always link with
+    # the same Xcode ASan runtime as the standalone host archive.
+    cmd = ["/usr/bin/clang++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
            "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     for include in includes:
         cmd.extend(["-isystem", str(include)])

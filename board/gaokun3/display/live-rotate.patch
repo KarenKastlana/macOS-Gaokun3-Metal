@@ -1,6 +1,6 @@
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -59,4 +59,14 @@
+@@ -59,4 +59,17 @@
  extern "C" bool gaokun_display_query(uint32_t,uint32_t *,uint32_t *,uint32_t *);
  extern "C" void gaokun_frame_trace_copy(bool,bool,uint32_t,uint64_t);
 +extern "C" bool gaokun_defer_surface_flush(void);
@@ -8,6 +8,9 @@
 +extern "C" bool gaokun_native_view(void);
 +extern "C" bool gaokun_live_return(bool);
 +extern "C" unsigned gaokun_runtime_hz(void);
++extern "C" int gaokun_request_hz(unsigned);
++extern "C" void gaokun_display_rate_changed(void);
++extern "C" void gaokun_release_scan(uint32_t);
 +extern "C" bool gaokun_bgra_source(void);
 +extern "C" bool gaokun_scan_gate(bool,bool);
 +extern "C" int gaokun_live_present(volatile void *,uint64_t,uint64_t,const void *,
@@ -15,19 +18,54 @@
 +                                    uint64_t (*)(void *,uint64_t,uint64_t *),void *);
  extern "C" void gaokun_frame_trace_fence(uint32_t);
  // Timer readiness, producer waits, checked frames, half frames, wait peak and slow fences.
-@@ -1370,7 +1380,25 @@
+@@ -712,5 +725,7 @@
+         stagedE1={};
+     }
+-    void disarmFenceWatch() {
++    void disarmFenceWatch(bool cancelScan=true) {
++        if(cancelScan && !directOn && fenceFor && fenceCaptured)
++            gaokun_release_scan(fenceTarget);
+         if(fenceWatchArmed) {
+             fenceWatchArmed=false;
+@@ -727,5 +742,7 @@
+     }
+     static void fenceWakeFired(OSObject *owner,IOInterruptEventSource *,int) {
+-        static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);
++        auto *display=static_cast<NativeLegacyDisplay *>(owner);
++        display->syncPanelRate(false);
++        display->fenceTick(true);
+     }
+     bool presentNotDue(const OriginalLegacySwapRequest *request) {
+@@ -996,5 +1013,6 @@
+         const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
+         if(ready) {
+-            disarmFenceWatch();
++            // The copy owns the reservation until rotation is queued.
++            disarmFenceWatch(false);
+             if(fenceTimer)fenceTimer->cancelTimeout();
+             traceGpuComplete=true;
+@@ -1372,7 +1390,34 @@
      }
      static void vsyncFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->vsyncTick();}
++    bool dualPanelRate=false;
++    unsigned requestedPanelHz=0;
 +    // Only publish hardware-confirmed rates. Run on the existing display
 +    // work loop; an SPI IRQ/sysctl caller never mutates timer or IOMFB state.
 +    void syncPanelRate(bool tick) {
 +        if(!primary)return;
 +        const unsigned hz=gaokun_runtime_hz();
 +        if(hz!=60 && hz!=120)return;
++        // A saved mode can arrive before the SPI owner has qualified the
++        // panel. Consume it once, leaving a newer selection pending if busy.
++        unsigned target=__atomic_load_n(&requestedPanelHz,__ATOMIC_ACQUIRE);
++        if(target && gaokun_request_hz(target))
++            __atomic_compare_exchange_n(&requestedPanelHz,&target,0u,false,
++                                        __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
 +        if(tick)(void)gaokun_scan_gate(false,false);
 +        if(hz==vsyncHz || !vsyncTimer)return;
 +        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
 +        vsyncHz=hz;
++        if(dualPanelRate)setProperty("DPTimingModeId",kDisplayTimingID+(hz==120),32);
 +        const auto now=mach_absolute_time();
 +        vsyncNext=tick?now:now+vsyncInterval;
 +        vsyncPllAnchor=0;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
@@ -41,7 +79,7 @@
 +        syncPanelRate(true);
          if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
          const uint64_t now=mach_absolute_time();
-@@ -1571,6 +1599,7 @@
+@@ -1573,6 +1618,7 @@
      bool getRefreshAttributes(uint64_t *words,bool fixed) override {
          if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
 -        unsigned hz=native_legacy_refresh_hz();
@@ -51,26 +89,32 @@
 +        if(!applied && (hz<=60 || hz>240))return true;
          unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
          const uint64_t interval=(1ull<<32)/hz;
-@@ -1586,4 +1615,5 @@
+@@ -1588,4 +1634,5 @@
      bool kicking=false,rekick=false;
      void kickSwapQueue() override {
 +        syncPanelRate(false);
          armVsync();
          if(kicking){rekick=true;return;}
-@@ -1644,4 +1674,5 @@
+@@ -1646,4 +1693,5 @@
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              directToBoot();
 +            if(!gaokun_live_return(false)) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              noteScanTaken(request,&scanBlank);
              if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-@@ -1679,4 +1710,5 @@
-         unsigned retire=0,cpuPresent=0;
-         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
--        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
-+        if(!PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent)))
-+            PE_parse_boot_argn("gkcp",&cpuPresent,sizeof(cpuPresent));
-         if(!(retire==1 || cpuPresent==1 || force))return false;
-@@ -1780,6 +1812,13 @@
+@@ -1702,4 +1750,10 @@
+             if(fenceSlow)__atomic_fetch_add(&gk_present[5],1u,__ATOMIC_RELAXED);
+         }
++        // An early exit, unsupported mapping or failed copy must let the
++        // next submitter run. A queued rotation already released this target.
++        struct ScanGuard {
++            uint32_t target;
++            ~ScanGuard() {if(target)gaokun_release_scan(target);}
++        } scanGuard{gateTarget};
+         noteSurface(surface,memory);
+         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+@@ -1778,7 +1832,14 @@
+             return;
+         }
 -        // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
 -        // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
 -        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
@@ -86,8 +130,7 @@
 +        if(keepMode && !source)source=memory->map(access|kIOMapCopybackCache);
          if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
              OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
-         }
-@@ -1794,7 +1833,24 @@
+@@ -1796,7 +1857,24 @@
              flush_dcache64(srcBase+begin,unsigned(left<chunk?left:chunk),false);
          };
 -        if(!landscapeGop(video) || (srcBase&0x3fff) || srcSize>256ull*1024*1024 ||
@@ -115,7 +158,7 @@
 +        else __asm__ volatile("dsb sy" ::: "memory");
          if(ratio==2 || landscapeGop(video)) {
              auto dst=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
-@@ -1810,5 +1866,35 @@
+@@ -1812,5 +1890,35 @@
                          unsigned flat=0;
                          const bool runs=half && PE_parse_boot_argn("gaokun-flat-runs",&flat,sizeof(flat)) && flat==1;
 -                        copied=half ?
@@ -152,51 +195,72 @@
 +                        if(!liveResult && gaokun_live_return(false))copied=half ?
                              gaokunLandscape<uint64_t>(dst,bootMapping->getLength(),video.v_rowBytes,src,
                                  allocation,sourceStride,width,height,ratio,[lut](uint64_t p){return gkpanel::bgra(p,lut);},runs) :
-@@ -1816,5 +1902,5 @@
+@@ -1818,5 +1926,5 @@
                                  allocation,sourceStride,width,height,ratio,[](uint32_t p){return p;});
                      } else {
 -                        copied=half ?
 +                        if(gaokun_live_return(false))copied=half ?
                              gaokunLandscapeScaled<uint64_t>(dst,bootMapping->getLength(),video.v_rowBytes,src,
                                  allocation,sourceStride,sr.x,sr.y,sr.w,sr.h,dr.x,dr.y,dr.w,dr.h,width,height,
-@@ -1825,5 +1911,5 @@
+@@ -1827,5 +1935,5 @@
                      }
                  }
 -            } else copied=half ?
 +            } else if(gaokun_live_return(false))copied=half ?
                  gkpanel::reduce<uint64_t>(dst,bootMapping->getLength(),video.v_rowBytes,src,
                      allocation,sourceStride,width,height,halfTable(),lit) :
-@@ -2132,6 +2132,12 @@ public:
-         word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
+@@ -1929,5 +2037,6 @@
+         unsigned retire=0,cpuPresent=0;
+         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
+-        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
++        if(!PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent)))
++            PE_parse_boot_argn("gkcp",&cpuPresent,sizeof(cpuPresent));
+         if(!(retire==1 || cpuPresent==1 || force))return false;
+         if(!activateOnlyPendingSwap(request))return false;
+@@ -2315,4 +2424,10 @@
          word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
          OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
 +        OSObject *timing120=nullptr;
-+        if(hz==60) {
++        if(primary && hz==60) {
 +            word(56,120u<<16);
 +            word(68,(uint32_t)((uint64_t)hTotal*vTotal*120u));
 +            timing120=native_legacy_ioav_timing(timingData,2,4);
 +        }
          OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
          OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
-         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
-@@ -2147,6 +2153,11 @@ public:
-             ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
+@@ -2330,4 +2445,12 @@
              if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
              native_legacy_ioav_timing_colors(timing,timingColors);
 +            if(timing120) {
 +                ident(timing120,kDisplayTimingID+1);
-+                if(timings->setObject(timing120))
++                if(timings->setObject(timing120)) {
 +                    native_legacy_ioav_timing_colors(timing120,timingColors);
++                    dualPanelRate=true;
++                    setProperty("DPTimingModeId",kDisplayTimingID+(gaokun_runtime_hz()==120),32);
++                }
 +            }
              if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
                 !putString(product,"ProductName","UniXNU Display"))break;
-             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
-@@ -2173,7 +2184,7 @@ public:
-         } while(false);
+@@ -2356,5 +2479,5 @@
          OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
          OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
 -        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
 +        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);OSSafeReleaseNULL(timing120);
          return done;
      }
-     // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
+@@ -2469,7 +2592,13 @@
+     uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
++        if(colorID!=kDisplayColorID || (timingID!=kDisplayTimingID &&
++           !(dualPanelRate && timingID==kDisplayTimingID+1)))return kIOReturnBadArgument;
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
++        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);
++        if(dualPanelRate) {
++            const unsigned hz=timingID==kDisplayTimingID ? 60u : 120u;
++            __atomic_store_n(&requestedPanelHz,hz,__ATOMIC_RELEASE);
++            gaokun_display_rate_changed();
++        } else setProperty("DPTimingModeId",timingID,32);
+         return kIOReturnSuccess;
+     }
