@@ -15,8 +15,8 @@ CFLAGS   := --target=aarch64-unknown-windows \
             -fshort-wchar -fno-builtin -O2 -Wall -Wextra -Werror \
             -std=c11 -I.
 ASFLAGS  := --target=aarch64-unknown-windows -c
-LDFLAGS  := /subsystem:efi_boot_service_driver /entry:EfiDriverEntry \
-            /nodefaultlib /dll /driver /base:0 /align:4096 /filealign:512
+LDFLAGS  := /subsystem:efi_runtime_driver /entry:EfiDriverEntry \
+            /nodefaultlib /dll /driver /base:0 /align:4096 /filealign:512 /nxcompat:no
 
 .PHONY: all clean
 

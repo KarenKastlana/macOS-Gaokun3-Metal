@@ -26,22 +26,6 @@ static void con_puts(EFI_SYSTEM_TABLE *st, const CHAR16 *s) {
     }
 }
 
-static bool wcs_contains(const CHAR16 *haystack, const CHAR16 *needle) {
-    if (!haystack || !needle) {
-        return false;
-    }
-    for (UINTN i = 0; haystack[i] != 0; ++i) {
-        UINTN j = 0;
-        while (needle[j] != 0 && haystack[i + j] == needle[j]) {
-            ++j;
-        }
-        if (needle[j] == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static EFI_STATUS load_tcblaunch(EFI_HANDLE image, void **out_buf, UINTN *out_size) {
     EFI_LOADED_IMAGE_PROTOCOL *li = NULL;
     EFI_STATUS status = gBS->HandleProtocol(image, &gEfiLoadedImageProtocolGuid, (void **)&li);
@@ -61,13 +45,18 @@ static EFI_STATUS load_tcblaunch(EFI_HANDLE image, void **out_buf, UINTN *out_si
         return status;
     }
 
-    static const CHAR16 kPathPrimary[]  = u"\\EFI\\UniXNU\\Drivers\\tcblaunch.exe";
-    static const CHAR16 kPathFallback[] = u"\\tcblaunch.exe";
+    static const CHAR16 kPathDrivers[]  = u"\\EFI\\UniXNU\\Drivers\\tcblaunch.exe";
+    static const CHAR16 kPathUniXnu[]   = u"\\EFI\\UniXNU\\tcblaunch.exe";
+    static const CHAR16 kPathRoot[]     = u"\\tcblaunch.exe";
+    static const CHAR16 *const kPaths[] = { kPathDrivers, kPathUniXnu, kPathRoot };
 
     EFI_FILE_PROTOCOL *file = NULL;
-    status = root->Open(root, &file, kPathPrimary, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status)) {
-        status = root->Open(root, &file, kPathFallback, EFI_FILE_MODE_READ, 0);
+    status = EFI_NOT_FOUND;
+    for (UINTN i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
+        status = root->Open(root, &file, kPaths[i], EFI_FILE_MODE_READ, 0);
+        if (!EFI_ERROR(status) && file) {
+            break;
+        }
     }
     root->Close(root);
     if (EFI_ERROR(status) || !file) {
@@ -96,22 +85,20 @@ static EFI_STATUS load_tcblaunch(EFI_HANDLE image, void **out_buf, UINTN *out_si
         return EFI_LOAD_ERROR;
     }
 
-    // Allocate a full 2 MiB runtime buffer (zero-padded) so QHEE can verify the PE cleanly.
-    EFI_PHYSICAL_ADDRESS tcb_phys = 0;
-    UINTN tcb_pages = SL_TCB_MAX_BYTES / 0x1000U;
-    status = gBS->AllocatePages(AllocateAnyPages, EfiRuntimeServicesData, tcb_pages, &tcb_phys);
-    if (EFI_ERROR(status)) {
+    // Read raw PE into temporary pool; sl_create_data() unpacks PE sections
+    // by VirtualAddress into the 2 MiB loader buffer expected by QHEE.
+    void *buf = NULL;
+    status = gBS->AllocatePool(EfiBootServicesData, file_sz, &buf);
+    if (EFI_ERROR(status) || !buf) {
         file->Close(file);
-        return status;
+        return EFI_ERROR(status) ? status : EFI_OUT_OF_RESOURCES;
     }
-    void *buf = (void *)(uintptr_t)tcb_phys;
-    gBS->SetMem(buf, SL_TCB_MAX_BYTES, 0);
 
     UINTN read_sz = file_sz;
     status = file->Read(file, &read_sz, buf);
     file->Close(file);
     if (EFI_ERROR(status) || read_sz != file_sz) {
-        gBS->FreePages(tcb_phys, tcb_pages);
+        gBS->FreePool(buf);
         return EFI_ERROR(status) ? status : EFI_LOAD_ERROR;
     }
 
@@ -161,21 +148,13 @@ static void flush_memory_regions(void) {
 }
 
 static void flush_current_stack(void) {
-    if (!gLastMap || gLastDescSize < sizeof(EFI_MEMORY_DESCRIPTOR)) {
-        return;
-    }
     uint64_t sp;
     __asm__ volatile("mov %0, sp" : "=r"(sp));
-    for (UINTN off = 0; off + gLastDescSize <= gLastMapSize; off += gLastDescSize) {
-        const EFI_MEMORY_DESCRIPTOR *d =
-            (const EFI_MEMORY_DESCRIPTOR *)((const uint8_t *)gLastMap + off);
-        uint64_t start = d->PhysicalStart;
-        uint64_t end = start + (d->NumberOfPages << 12);
-        if (sp >= start && sp < end) {
-            sl_dcache_clean_invalidate((const void *)(uintptr_t)start, (UINTN)(end - start));
-            return;
-        }
-    }
+    // Flush only the single 4 KiB page containing the active SP so we never
+    // walk stale BootServices maps or fault on an unmapped guard page above
+    // StackTop (all BootServicesData was already cleaned before ExitBootServices).
+    uint64_t page = sp & ~0xFFFULL;
+    sl_dcache_clean_invalidate((const void *)(uintptr_t)page, 0x1000U);
 }
 
 static EFI_STATUS EFIAPI hooked_exit_boot_services(EFI_HANDLE ImageHandle, UINTN MapKey) {
@@ -202,15 +181,20 @@ static EFI_STATUS EFIAPI hooked_exit_boot_services(EFI_HANDLE ImageHandle, UINTN
 
     if (sl_setjmp(&g_sl_jmp_buf) == 0) {
         flush_current_stack();
-        sl_dcache_clean_invalidate(&g_sl_el2_ctx, sizeof(g_sl_el2_ctx));
         sl_dcache_clean_invalidate(&g_sl_jmp_buf, sizeof(g_sl_jmp_buf));
+        // CRITICAL: Never read or flush gSl.tz_data / gSl.tcb_buf after SL_CMD_PREPARE!
+        // Qualcomm QHEE unmaps tz_data and tcb_buf from HLOS Stage-2 page tables
+        // during SL_CMD_PREPARE to prevent post-verification tampering; any EL1
+        // load or `dc civac` on tz_data triggers an immediate Stage-2 Data Abort.
+        // tz_data, tcb_buf, tcg_buf, and .text.Sl were already cleaned to PoC in
+        // sl_create_data() and flush_memory_regions() before SL_CMD_PREPARE.
         (void)sl_smc(&gSl, SL_CMD_LAUNCH);
         for (;;) {
             __asm__ volatile("wfe");
         }
     }
 
-    // Resumed in EL2 via sl_el2_entry -> sl_longjmp_el2.
+    // Resumed in EL2 VHE mode (DAIF masked) via sl_el2_entry -> sl_longjmp_el2.
     if (current_el() != 2ULL) {
         for (;;) {
             __asm__ volatile("wfe");
@@ -230,11 +214,9 @@ EFI_STATUS EFIAPI EfiDriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
         return EFI_SUCCESS;
     }
 
-    if (!wcs_contains(SystemTable->FirmwareVendor, u"Qualcomm")) {
-        con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: non-Qualcomm firmware; skipping\r\n");
-        return EFI_SUCCESS;
-    }
-
+    // Do not filter on SystemTable->FirmwareVendor: OEM BIOSes (e.g. Huawei
+    // MateBook E Go GK-W7X BIOS 9.01) report OEM vendor strings rather than
+    // "Qualcomm", while SL_CMD_IS_AVAILABLE authoritatively probes QHEE.
     void *tcb_buf = NULL;
     UINTN tcb_size = 0;
     EFI_STATUS status = load_tcblaunch(ImageHandle, &tcb_buf, &tcb_size);
@@ -244,12 +226,14 @@ EFI_STATUS EFIAPI EfiDriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
     }
 
     status = sl_create_data(gBS, tcb_buf, tcb_size, &gSl);
+    gBS->FreePool(tcb_buf);
     if (EFI_ERROR(status)) {
         con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: sl_create_data failed\r\n");
         return status;
     }
 
     if (sl_smc(&gSl, SL_CMD_IS_AVAILABLE) != 0ULL) {
+        sl_free_data(gBS, &gSl);
         con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: SL_CMD_IS_AVAILABLE rejected\r\n");
         return EFI_UNSUPPORTED;
     }
