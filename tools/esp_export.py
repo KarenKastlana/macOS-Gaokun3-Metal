@@ -24,7 +24,6 @@ _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
 
 from paths import ROOT, runtime_dir  # noqa: E402
-import device_package  # noqa: E402
 
 BLS_ENTRY = "loader/entries/gaokun3-unixnu.conf"
 BLS_DATA = b"title macOS 27.3 - UniXNU\nversion 26C62\nefi /EFI/BOOT/BOOTAA64.EFI\n"
@@ -47,6 +46,27 @@ def copy_file(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
 
 
+def select_trustcache(opts: dict[str, str], search_dirs: list[Path]) -> Path | None:
+    """Match device_install.py trustcache selection for OSK / Wi-Fi boot flags."""
+    need_wifi = opts.get("gaokun-wifi") in ("5", "6")
+    need_osk = opts.get("gaokun-osk") == "1"
+    if need_wifi:
+        target = "Wifi.trustcache"
+    elif need_osk:
+        target = "Keyboard.trustcache"
+    else:
+        return None
+    for directory in search_dirs:
+        candidate = directory / target
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    searched = ", ".join(str(d / target) for d in search_dirs)
+    raise SystemExit(
+        f"[esp_export] boot args require {target} (gaokun-wifi={opts.get('gaokun-wifi', '')}, "
+        f"gaokun-osk={opts.get('gaokun-osk', '')}) but it was not found in: {searched}"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--output", required=True, type=Path, help="new/empty directory to receive the ESP tree")
@@ -66,6 +86,8 @@ def main() -> None:
     require(args.darwinboot.is_file(), f"missing upstream DarwinBoot: {args.darwinboot}")
     require(args.slbounce.is_file(), f"missing slbounce output: {args.slbounce}")
     require(args.tcblaunch.is_file(), f"missing legacy tcblaunch.exe: {args.tcblaunch}")
+
+    import device_package  # noqa: E402
 
     name = args.package or (device_package.OUT / "candidate").read_text().strip()
     root, manifest = device_package.package(reference=name)
@@ -93,6 +115,16 @@ def main() -> None:
         shutil.copyfile(path, dst)
     if args.boot_args:
         (out / device_package.MENU).write_bytes(device_package.menu(release, single=True, flags=args.boot_args))
+    final_opts = device_package.options(entry.get("args", ""))
+    trust = select_trustcache(final_opts, [device_package.OUT / name, device_package.OUT])
+    if trust is not None:
+        copy_file(trust, out / (device_package.D31 + ".trustcache"))
+    if final_opts.get("gk8") == "2":
+        adt_out = out / (device_package.D31 + ".adt")
+        adt_bytes = adt_out.read_bytes()
+        if b"cpu7\x00" not in adt_bytes:
+            import device_install  # noqa: E402
+            adt_out.write_bytes(device_install._expand_cpu8_adt(adt_bytes))
     # 2. Boot-time drivers: open-source slbounce plus the two upstream UniXNU outputs.
     copy_file(args.slbounce, out / "EFI/UniXNU/Drivers/Gaokun3SlBounce.efi")
     copy_file(args.darwinboot, out / "EFI/UniXNU/Drivers/DarwinBoot.efi")

@@ -26,6 +26,7 @@ def _run_lib(script: str, *args: str) -> None:
     pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{_LIB}:{pp}" if pp else str(_LIB)
     env.setdefault("NATIVE_METAL_A690_DESKTOP", "1")
+    env.setdefault("CCC_OVERRIDE_OPTIONS", "# +-Wno-incompatible-sysroot")
     subprocess.run([sys.executable, "-B", str(_LIB / script), *args], cwd=_ROOT, env=env, check=True)
 
 
