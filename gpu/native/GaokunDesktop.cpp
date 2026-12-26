@@ -974,7 +974,8 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
             unsigned(p->ubwcScan.active()), p->ubwcScan.flips, unsigned(p->ubwcScan.lastError()),
             p->ubwcScan.lastVig0Err, p->ubwcScan.lastVig1Err, p->ubwcScan.liveMdss144,
             p->ubwcDbg[0], p->ubwcDbg[1], p->ubwcDbg[2], p->ubwcDbg[3]);
-        if(more>0 && size_t(more)<capacity-size_t(n))n+=more;
+        if(more<=0 || size_t(more)>=capacity-size_t(n))return 0;
+        n+=more;
     }
 #if GK3_MAIN
     // The governor owns the hardware reads. Sample its last acknowledged
@@ -986,8 +987,8 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
             " dcvs=%u level=%u loadPct=%u temp_dC=%u reason=%u invalid=%u rec=%u",
             get(s.stage),get(s.current),get(s.busy),get(s.temperature),
             get(s.reason),get(s.bad),get(s.recoveries));
-        if(more>0 && size_t(more)<capacity-size_t(n))n+=more;
-        else text[n]='\0';
+        if(more<=0 || size_t(more)>=capacity-size_t(n))return 0;
+        n+=more;
     }
 #endif
     return n>0 && size_t(n)<capacity?n+1:0;

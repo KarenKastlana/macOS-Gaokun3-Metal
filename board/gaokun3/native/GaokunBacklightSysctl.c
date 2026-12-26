@@ -55,23 +55,31 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_pt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKE
 extern int gaokun_present_seconds(void);
 // sheng 608c3a2 BootDiagExport.c uses fixed CTLTYPE_STRING snapshots.
 // No MMIO here. Only the serialized display worker can advance the counts.
+// XNU retries EAGAIN inside sysctl. A disabled or busy snapshot must return
+// to the reader even when the counters cannot advance.
+static int gaokun_snapshot_out(struct sysctl_req *req, char *text, size_t capacity, int n) {
+    if (n <= 0) return EBUSY;
+    if ((size_t)n > capacity) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, (size_t)n);
+}
+
 extern int gaokun_cadence_read(char *, size_t);
 extern int gaokun_pace_read(char *, size_t);
 static int gaokun_pace_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char text[768];
+    if(req->newptr)return EPERM;
+    char text[1280]; // All optional groups with full-width counters, including NUL.
     int n=gaokun_pace_read(text,sizeof(text));
-    return n>0 ? SYSCTL_OUT(req,text,n) : EAGAIN;
+    return gaokun_snapshot_out(req, text, sizeof(text), n);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_pace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_pace_sysctl, "A", "A690 bounded submit handoff counters");
 static int gaokun_cadence_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     if(req->newptr)return EPERM;
-    char text[192];
+    char text[512]; // The guard and handoff fields bring the maximum to 399 bytes.
     int n=gaokun_cadence_read(text,sizeof(text));
-    if(n<=0 || (size_t)n>sizeof(text))return EAGAIN;
-    return SYSCTL_OUT(req,text,(size_t)n);
+    return gaokun_snapshot_out(req, text, sizeof(text), n);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_cadence, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_cadence_sysctl, "A",
@@ -82,7 +90,7 @@ static int gaokun_dcvs_sysctl SYSCTL_HANDLER_ARGS {
     if(req->newptr)return EPERM;
     char text[256];
     int n=gaokun_dcvs_read(text,sizeof(text));
-    return n>0 && (size_t)n<=sizeof(text) ? SYSCTL_OUT(req,text,(size_t)n) : EAGAIN;
+    return gaokun_snapshot_out(req, text, sizeof(text), n);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_dcvs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_dcvs_sysctl, "A",
