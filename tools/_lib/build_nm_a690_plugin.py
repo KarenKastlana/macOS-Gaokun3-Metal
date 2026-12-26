@@ -201,6 +201,33 @@ def stage_full_a690_tree(work_root: Path) -> tuple[Path, Path]:
 
     b_rs = src / "rust/backend-xnu-adreno/src/lib.rs"
     b_txt = b_rs.read_text(encoding="utf-8")
+    # Keep small objects above the compositor's video and scanout surfaces.
+    # The last free interval can be a tiny alignment gap after just one BO.
+    b_txt = must_replace(
+        b_txt, "    free_ranges: BTreeMap<u64, u64>,\n",
+        "    free_ranges: BTreeMap<u64, u64>,\n    small_top_down: bool,\n",
+        "IOVA allocator aperture policy",
+    )
+    b_txt = must_replace(
+        b_txt, "        Ok(Self { free_ranges })",
+        "        let small_top_down = va_size >= (1u64 << 30) || va_start >= (1u64 << 32);\n"
+        "        Ok(Self { free_ranges, small_top_down })",
+        "IOVA allocator retain initial aperture class",
+    )
+    b_txt = must_replace(
+        b_txt,
+        """            let td = self
+                .free_ranges
+                .values()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+                >= (1u64 << 30)
+                || self.free_ranges.keys().next_back().copied().unwrap_or(0) >= (1u64 << 32);
+            (pref, td)""",
+        "            (pref, self.small_top_down)",
+        "IOVA allocator stable small object direction",
+    )
     b_txt = must_replace(
         b_txt,
         "        let mut st = NativeAdrenoAbiStatus::default();\n"
@@ -512,6 +539,27 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     # 6. Patch ObjC driver (`NativeAdrenoMetalV2.mm`): Adreno 690 naming + UBWC OFF by default on A690.
     mm_path = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     mm_txt = mm_path.read_text(encoding="utf-8")
+    mm_txt = must_replace(
+        mm_txt,
+        """        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
+        gNmCaTripleBufCur.store(wantTriple, std::memory_order_relaxed);""",
+        """        // nextWakeupTime runs under the display lock. CASetDebugOption
+        // synchronously notifies Server::debug_changed, which takes it again.
+        static std::atomic<bool> pending{false};
+        if (!pending.exchange(true, std::memory_order_acq_rel)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                const bool enabled = access("/tmp/nm_disable_triple_buf", F_OK) != 0;
+                if (enabled != gNmCaTripleBufCur.load(std::memory_order_relaxed)) {
+                    gNmCaSetDebugOption(gNmCaTripleBufOptIdx, enabled);
+                    gNmCaTripleBufCur.store(enabled, std::memory_order_release);
+                    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: live triple buffering %u",
+                           (unsigned)enabled);
+                }
+                pending.store(false, std::memory_order_release);
+            });
+        }""",
+        "defer live CA option notifications until after the display callback",
+    )
     # Mesa freedreno_devices.py a690, freedreno_dev_info.py and tu_setup_pvtmem().
     # Hardware indexes this BO by physical SP, including SP6 and SP7.
     mm_txt = must_replace(mm_txt, "nm_v2_compute_a740_pvtmem_layout",
@@ -1207,12 +1255,14 @@ def stage_ws_gmem(src: Path) -> None:
 
     # 2. Patch NativeAdrenoMetalV2.mm: arm M9 from kern.bootargs, A690 UBWC guard, GMEM request.
     mm_path = src / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+    shutil.copyfile(ROOT / "gpu/native/GaokunPrivateTile.h", mm_path.parent / "GaokunPrivateTile.h")
     mm_txt = mm_path.read_text(encoding="utf-8")
 
     anchor = 'static inline BOOL nm_v2_is_window_server_proc(void) {'
     mm_txt = must_replace(
         mm_txt,
         anchor,
+        '#include "GaokunPrivateTile.h"\n'
         'extern "C" void nm_v2_a690_set_m9_flags(uint32_t flags);\nstatic std::atomic<uint32_t> gGkM9Flags{0u};\nstatic std::atomic<uint32_t> gGkM9Counters[4]{}; // [0]=ubwc_alloc [1]=gmem_req [2]=sysmem_req [3]=ds_blocked\n'
         + anchor,
         'M9 NativeAdrenoMetalV2.mm atomic flags & counters',
@@ -1238,7 +1288,26 @@ def stage_ws_gmem(src: Path) -> None:
     mm_txt = must_replace(
         mm_txt,
         '    const BOOL ubwcEligible =\n        !sDisableUbwc &&\n        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&\n        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&\n        desc.width >= NM_A740_UBWC_MIN_WIDTH &&\n        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||\n         is3dUbwc ||\n         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&\n          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&\n          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));\n',
-        '    const BOOL a690DsBlocked = (chipId == 0x06090000u) && isDepthStencil;\n    if (a690DsBlocked && !sDisableUbwc) gGkM9Counters[3].fetch_add(1u, std::memory_order_relaxed);\n    const BOOL a690ColorUbwcOk = (chipId != 0x06090000u) ||\n        (!isDepthStencil && !is3D && isPrivOrMem && sampleCount == 1 && mips == 1 && layers == 1 &&\n         desc.width >= 256 && desc.height >= 256 && desc.allowGPUOptimizedContents &&\n         ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&\n         ((desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) == 0));\n    const BOOL ubwcEligible =\n        !sDisableUbwc && !a690DsBlocked && a690ColorUbwcOk &&\n        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&\n        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&\n        desc.width >= NM_A740_UBWC_MIN_WIDTH &&\n        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||\n         is3dUbwc ||\n         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&\n          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&\n          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));\n',
+        """    const BOOL a690DsBlocked = (chipId == 0x06090000u) && isDepthStencil;
+    if (a690DsBlocked && !sDisableUbwc) gGkM9Counters[3].fetch_add(1u, std::memory_order_relaxed);
+    const BOOL a690ColorUbwcOk = (chipId != 0x06090000u) ||
+        gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc()) ||
+        ((desc.pixelFormat == MTLPixelFormatBGRA8Unorm || desc.pixelFormat == MTLPixelFormatRGBA8Unorm) &&
+         !isDepthStencil && !is3D && isPrivOrMem && sampleCount == 1 && mips == 1 && layers == 1 &&
+         desc.width >= 256 && desc.height >= 256 && desc.allowGPUOptimizedContents &&
+         ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+         ((desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) == 0));
+    const BOOL ubwcEligible =
+        !sDisableUbwc && !a690DsBlocked && a690ColorUbwcOk &&
+        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
+        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
+        desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
+         is3dUbwc ||
+         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
+          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
+          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
+""",
         'M9 NativeAdrenoMetalV2.mm A690 private color UBWC guard & broken_ds_ubwc_quirk',
     )
     mm_txt = must_replace(
@@ -1299,7 +1368,7 @@ def main() -> None:
     if not args.skip_tier_a:
         test_private_memory(work_root, src)
         run_tier_a_host_e2e(work_root, src)
-        if args.ws_tiles:
+        if args.ws_tiles or args.ws_gmem:
             test_ws_tiles(work_root, src)
     if not args.skip_tier_b:
         bundle = build_signed_arm64e_bundle(work_root, src)
