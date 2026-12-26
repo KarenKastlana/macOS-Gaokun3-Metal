@@ -24,6 +24,9 @@ bool gaokun_native_view(void);
 #if GK3_MAIN
 extern "C" unsigned gaokun_runtime_hz(void);
 extern "C" {
+extern uint32_t gk_display_submit;
+void gaokun_capture_scan(uint32_t);
+void gaokun_release_scan(uint32_t);
 uint32_t gaokun_scan_waiter=0;
 bool gaokun_wait_rotation(uint32_t *,uint32_t,uint32_t);
 void gaokun_rotation_wake(uint32_t *);
@@ -259,11 +262,10 @@ struct LivePanel {
             gaokun_live_resume();
             return slept;
         };
+        const bool reserved=scanFence.active()==fence;
         const bool ok=scanFence.follow(fence,tail,NmPort::monotonicUs,poll,pause);
-        if(waited) {
-            bump(scanWaits);
-            gaokun_rotation_wake(&scanFence.ticket);
-        }
+        if(waited)bump(scanWaits);
+        if(waited || reserved)gaokun_rotation_wake(&scanFence.ticket);
         bump(ok?caughtUp:scanMisses);
         return ok;
     }
@@ -600,6 +602,7 @@ struct LivePanel {
 #if GK3_MAIN
                     // issueWith retained this mapping and submitted fence+1.
                     // The next producer can queue behind it on the same ring.
+                    if(useFullUbwc)gaokun_release_scan(fence);
                     if(postFenceRequested)gkcache::queuedRotation(fence,h,va);
 #endif
                     if(timed)issueEnd=NmPort::monotonicUs();
@@ -857,6 +860,24 @@ struct LivePanel {
     }
 };
 LivePanel *livePanel;
+#if GK3_MAIN
+// The capture reserves scheduling order, never a surface or a VM pointer.
+// Only a pending user submission on a working UBWC desktop qualifies.
+extern "C" void gaokun_capture_scan(uint32_t target) {
+    auto *panel=livePanel;
+    if(!panel || !panel->ubwcScanRequested || !panel->split ||
+       target!=__atomic_load_n(&gk_display_submit,__ATOMIC_ACQUIRE) ||
+       panel->get(panel->stopping) || panel->get(panel->stop) ||
+       !panel->get(panel->ubwcScan.flips) || panel->get(panel->ubwcScan.restores) ||
+       panel->get(panel->ubwcScan.ubwcErrors) || !gaokun_descriptor_isolated())return;
+    panel->scanFence.reserve(target,NmPort::monotonicUs());
+}
+extern "C" void gaokun_release_scan(uint32_t target) {
+    auto *panel=__atomic_load_n(&published,__ATOMIC_ACQUIRE)?livePanel:nullptr;
+    if(panel && panel->scanFence.release(target))
+        gaokun_rotation_wake(&panel->scanFence.ticket);
+}
+#endif
 // NativeAdrenoVm::unmap is already under g.lock. A matching close/free may
 // overtake the waiter. Only that source may join its in-flight rotation.
 // Keep the original nonzero-jobs veto for every other reference or failure.

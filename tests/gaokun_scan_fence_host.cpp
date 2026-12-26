@@ -75,5 +75,42 @@ int main() {
     dma=46;
     assert(scan.follow(producer,46,now,poll,noSleep));
     assert(producer==46 && !scan.active());
+
+    // A duplicate poll cannot extend a pending swap. A late cancellation
+    // cannot release the next producer, even if its DMA timestamp is ready.
+    assert(!scan.reserve(0,time) && !scan.reserve(UINT32_MAX,time));
+    assert(scan.reserve(46,time));
+    time+=1300;
+    assert(!scan.reserve(46,time) && !scan.reserve(47,time));
+    assert(scan.remaining(time)==ScanFence::budgetUs-1300);
+    assert(scan.release(46) && !scan.release(46));
+    assert(scan.reserve(47,time) && !scan.release(46));
+    assert(!scan.follow(producer,48,now,poll,noSleep));
+    assert(scan.active()==47 && producer==46);
+    assert(scan.release(47));
+
+    // A switch back to CB0 may append a NOP. Keep the original reservation
+    // across the unlock, and charge the wait to the original time budget.
+    assert(scan.reserve(producer,time));
+    time+=21000;
+    assert(scan.follow(producer,47,now,poll,[&](unsigned left) {
+        assert(scan.active()==46 && left==ScanFence::budgetUs-21000);
+        dma=47;
+        return true;
+    }));
+    assert(producer==47 && !scan.active());
+    assert(scan.reserve(producer,time));
+    time+=ScanFence::budgetUs;
+    assert(!scan.follow(producer,48,now,poll,noSleep));
+    assert(producer==47 && !scan.active());
+
+    // A cancellation during a wait cannot re-arm or grant completion.
+    assert(scan.reserve(producer,time));
+    assert(!scan.follow(producer,48,now,poll,[&](unsigned) {
+        assert(scan.release(producer));
+        dma=48;
+        return true;
+    }));
+    assert(producer==47 && !scan.active());
     std::puts("PASS UBWC scan fence");
 }

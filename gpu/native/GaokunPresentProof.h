@@ -88,15 +88,25 @@ struct Handoff {
     }
 };
 
-// A swap may reach the display worker after a second client advanced the
-// single CP ring. Wait for one fixed tail, never chase a moving queue. The
-// display worker owns the ticket under the submit lock. Other submitters
-// may read it while asleep but must observe the same absolute time limit.
+// The validated swap gets the next turn on the single CP ring. The ticket
+// orders submissions only. Completion still requires the CP's DMA timestamp.
+// Begin and read the deadline under the submit lock. The display work loop
+// can cancel a matching ticket without taking that lock.
 struct ScanFence {
     static constexpr unsigned budgetUs=32000;
     uint32_t ticket=0;
     uint64_t since=0;
     uint32_t active() const {return __atomic_load_n(&ticket,__ATOMIC_ACQUIRE);}
+    bool reserve(uint32_t producer,uint64_t now) {
+        if(!producer || producer==UINT32_MAX || active())return false;
+        since=now;
+        __atomic_store_n(&ticket,producer,__ATOMIC_RELEASE);
+        return true;
+    }
+    bool release(uint32_t producer) {
+        return producer && __atomic_compare_exchange_n(&ticket,&producer,0u,false,
+                                                       __ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+    }
     unsigned remaining(uint64_t now) const {
         if(!active() || now<since || now-since>=budgetUs)return 0;
         return budgetUs-unsigned(now-since);
@@ -106,9 +116,14 @@ struct ScanFence {
     // the interrupt nor the passage of time is a completion.
     template<class Clock,class Poll,class Pause>
     bool follow(uint32_t &producer,uint32_t tail,Clock now,Poll poll,Pause pause) {
-        if(!producer || tail<=producer || tail==UINT32_MAX || active())return false;
+        if(!producer || tail<=producer || tail==UINT32_MAX)return false;
+        // A page-table switch can append a NOP after capture. Keep the
+        // original ticket and deadline while following this one fixed tail.
+        uint32_t token=active();
+        if(token && token!=producer)return false;
         uint32_t previous=producer;
         for(;;) {
+            if(token && active()!=token)break;
             uint32_t seen=0;
             if(!poll(seen) || seen<previous || seen>tail)break;
             if(seen==tail) {
@@ -116,14 +131,14 @@ struct ScanFence {
                 break;
             }
             previous=seen;
-            if(!active()) {
-                since=now();
-                __atomic_store_n(&ticket,tail,__ATOMIC_RELEASE);
+            if(!token) {
+                if(!reserve(tail,now()))break;
+                token=tail;
             }
             const unsigned left=remaining(now());
             if(!left || !pause(left))break;
         }
-        __atomic_store_n(&ticket,0u,__ATOMIC_RELEASE);
+        release(token);
         return producer==tail;
     }
 };

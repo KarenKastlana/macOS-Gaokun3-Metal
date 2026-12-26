@@ -719,9 +719,9 @@ void queuedRotation(uint32_t producer,uint64_t handle,uint64_t va) {
 }
 void beforeSubmit() {
     using Clock=gaokun::NmPort;
-    // Only a pinned UBWC reader waiting on a newer, already queued fence
-    // needs a turn. Never hold the submit lock while yielding. Poll, unmap
-    // and close continue to run, so the reader must revalidate its source.
+    // Let the captured producer's rotation queue before the next render.
+    // Only submitters yield, with a single deadline across all wakeups.
+    // Poll, unmap and close still run, so the reader revalidates its source.
     if(auto *panel=gaokun::livePanel) {
         auto &scan=panel->scanFence;
         const auto token=scan.active();

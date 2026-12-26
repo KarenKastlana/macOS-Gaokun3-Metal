@@ -5,6 +5,7 @@
 extern "C" {
 uint32_t gk_query[4], gk_fast_query[5], gk_fast_enabled;
 void gaokun_publish_window(bool);
+void gaokun_capture_scan(uint32_t);
 bool gaokun_display_query(uint32_t, uint32_t *, uint32_t *, uint32_t *);
 }
 static GaokunFenceWindow gkWindow{};
@@ -51,7 +52,8 @@ extern "C" void gaokun_publish_window(bool enter) {
 #endif
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *);
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *);
-extern "C" bool native_adreno_fences_detail(uint32_t *issued,uint32_t *done,uint32_t *detail) {
+static bool readGaokunFences(uint32_t *issued,uint32_t *done,uint32_t *detail,
+                            [[maybe_unused]] bool capture) {
     if(detail){detail[0]=detail[1]=0;detail[2]=1;}
     if(!issued || !done || !__atomic_load_n(&g.published,__ATOMIC_ACQUIRE))return false;
     if(!IOLockTryLock(g.lock)) {
@@ -68,11 +70,18 @@ extern "C" bool native_adreno_fences_detail(uint32_t *issued,uint32_t *done,uint
             !g.ring->fenceValue(&observed) && observed<=*issued;
     if(ok)*done=observed;
 #if GK3_MAIN
+    // Only the first successful query for this swap can reserve the FIFO.
+    // Do it under the lock that supplied the real target, before a second
+    // submitter can ring the doorbell. IRQ rechecks never reserve a turn.
+    if(capture && ok && observed<*issued)gaokun_capture_scan(*issued);
     __atomic_add_fetch(&gk_query[ok?(observed==*issued?1:2):3],1u,__ATOMIC_RELAXED);
 #endif
     if(detail){detail[0]=observed;detail[2]=ok?2:3;}
     IOLockUnlock(g.lock);
     return ok;
+}
+extern "C" bool native_adreno_fences_detail(uint32_t *issued,uint32_t *done,uint32_t *detail) {
+    return readGaokunFences(issued,done,detail,false);
 }
 extern "C" bool native_adreno_fences(uint32_t *issued,uint32_t *done) {
     return native_adreno_fences_detail(issued,done,nullptr);
@@ -85,7 +94,7 @@ extern "C" bool native_adreno_fences(uint32_t *issued,uint32_t *done) {
 extern "C" bool gaokun_display_query(uint32_t target, uint32_t *issued,
                                      uint32_t *done, uint32_t *detail) {
     if (!__atomic_load_n(&gk_fast_enabled, __ATOMIC_ACQUIRE))
-        return native_adreno_fences_detail(issued, done, detail);
+        return readGaokunFences(issued, done, detail, !target);
     if (!issued || !done || !detail || !__atomic_load_n(&g.published, __ATOMIC_ACQUIRE))
         return false;
     auto note = [](unsigned index) {
@@ -106,7 +115,7 @@ extern "C" bool gaokun_display_query(uint32_t target, uint32_t *issued,
         }
         if (result == GaokunFenceWindow::Changed) note(2);
     }
-    const bool ok = native_adreno_fences_detail(issued, done, detail);
+    const bool ok = readGaokunFences(issued, done, detail, !target);
     if (!ok && detail[2] == 1) note(target ? 4 : 3);
     return ok;
 }
