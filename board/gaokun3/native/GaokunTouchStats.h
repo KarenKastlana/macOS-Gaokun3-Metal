@@ -75,7 +75,7 @@ struct GaokunTouchStats {
     uint32_t ready, matched, reports, down, up, hidErrors, lastError;
 #if GK3_NATIVE_TOUCH
     uint32_t bound,peak,palms,bus,checksum,rawOk,rawUs,fwReset;
-    uint32_t missingHeader,torn,realigned,guardReads,recoveries;
+    uint32_t missingHeader,torn,realigned,guardReads,recoveries,dupes,irqLatch;
     uint32_t filterHz,timedScans;
     uint32_t noHdrZero,noHdrOnes,noHdrShifted,noHdrOther,lastBadHdr,lastShiftOff;
     uint32_t rateCmd,rateOk,rateZero,rateHeader,rateTorn,rateError;

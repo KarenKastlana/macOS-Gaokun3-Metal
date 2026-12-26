@@ -460,16 +460,24 @@ const char *transferFifo(Bus &se, const Info &info,
         if (rx && rxDone < len) {
             const uint32_t rxStat = se.read(kGeniRxFifoStatus);
             const unsigned wc = rxStat & kRxFifoWcMask;
-            const bool hasLast = (rxStat & kRxFifoLast) != 0U;
-            const unsigned lastValid = (rxStat >> 28) & kRxFifoLastValidMask;
-            for (unsigned w = 0; w < wc && rxDone < len; ++w) {
-                const uint32_t word = se.read(kGeniRxFifo0);
-                unsigned bytes = 4U;
-                if (hasLast && w + 1U == wc && lastValid > 0U && lastValid <= 4U) {
-                    bytes = lastValid;
-                }
-                for (unsigned b = 0; b < bytes && rxDone < len; ++b) {
-                    rx[rxDone++] = static_cast<uint8_t>((word >> (b * 8U)) & 0xffU);
+            if (wc) {
+                const bool hasLast = (rxStat & kRxFifoLast) != 0U;
+                const unsigned lastValid = (rxStat >> 28) & kRxFifoLastValidMask;
+                for (unsigned w = 0; w < wc && rxDone < len; ++w) {
+                    const uint32_t word = se.read(kGeniRxFifo0);
+                    unsigned bytes = 4U;
+                    if (hasLast && w + 1U == wc && lastValid > 0U && lastValid <= 4U) {
+                        bytes = lastValid;
+                    }
+                    const size_t rem = len - rxDone;
+                    if (bytes == 4U && rem >= 4U) {
+                        memcpy(rx + rxDone, &word, 4U);
+                        rxDone += 4U;
+                    } else {
+                        for (unsigned b = 0; b < bytes && rxDone < len; ++b) {
+                            rx[rxDone++] = static_cast<uint8_t>((word >> (b * 8U)) & 0xffU);
+                        }
+                    }
                 }
                 progressed = true;
             }
@@ -477,28 +485,37 @@ const char *transferFifo(Bus &se, const Info &info,
 
         // 2. Feed TX FIFO while space and RX headroom are available.
         if (tx && txDone < len) {
-            const uint32_t txUsed = se.read(kGeniTxFifoStatus) & kTxFifoWcMask;
-            if (txUsed < maxFifoWords) {
-                const unsigned avail = maxFifoWords - txUsed;
-                for (unsigned w = 0; w < avail && txDone < len; ++w) {
-                    const size_t chunk = (len - txDone < 4U) ? (len - txDone) : 4U;
-                    const size_t inFlight = (txDone > rxDone) ? (txDone - rxDone) : 0U;
-                    if (rx && inFlight + chunk > maxInFlight) break;
-                    uint32_t word = 0U;
-                    for (size_t b = 0; b < chunk; ++b) {
-                        word |= uint32_t(tx[txDone++]) << (b * 8U);
+            const size_t inFlightNow = (rx && txDone > rxDone) ? (txDone - rxDone) : 0U;
+            if (!rx || inFlightNow < maxInFlight) {
+                const uint32_t txUsed = se.read(kGeniTxFifoStatus) & kTxFifoWcMask;
+                if (txUsed < maxFifoWords) {
+                    const unsigned avail = maxFifoWords - txUsed;
+                    for (unsigned w = 0; w < avail && txDone < len; ++w) {
+                        const size_t rem = len - txDone;
+                        const size_t chunk = (rem < 4U) ? rem : 4U;
+                        const size_t inFlight = (txDone > rxDone) ? (txDone - rxDone) : 0U;
+                        if (rx && inFlight + chunk > maxInFlight) break;
+                        uint32_t word = 0U;
+                        if (chunk == 4U) {
+                            memcpy(&word, tx + txDone, 4U);
+                            txDone += 4U;
+                        } else {
+                            for (size_t b = 0; b < chunk; ++b) {
+                                word |= uint32_t(tx[txDone++]) << (b * 8U);
+                            }
+                        }
+                        se.write(kGeniTxFifo0, word);
+                        progressed = true;
                     }
-                    se.write(kGeniTxFifo0, word);
-                    progressed = true;
                 }
             }
         }
 
-        // 3. Check IRQ / completion / errors.
+        // 3. Check IRQ / completion / errors (avoid per-iteration GENI_STATUS MMIO read).
         const uint32_t irq = se.read(kGeniMIrqStatus);
         st.lastIrq = irq;
-        st.lastStatus = se.read(kGeniStatus);
         if (irq & kMIrqErrors) {
+            st.lastStatus = se.read(kGeniStatus);
             se.write(kGeniMIrqClear, irq);
             st.txBytes = txDone;
             st.rxBytes = rxDone;
@@ -507,6 +524,7 @@ const char *transferFifo(Bus &se, const Info &info,
             return "geni-err";
         }
         if (irq & kMIrqCmdDone) {
+            st.lastStatus = se.read(kGeniStatus);
             se.write(kGeniMIrqClear, irq);
             // Final RX drain after CMD_DONE.
             if (rx && rxDone < len) {
@@ -519,8 +537,14 @@ const char *transferFifo(Bus &se, const Info &info,
                     unsigned bytes = 4U;
                     if (hasLast && w + 1U == wc && lastValid > 0U && lastValid <= 4U)
                         bytes = lastValid;
-                    for (unsigned b = 0; b < bytes && rxDone < len; ++b)
-                        rx[rxDone++] = static_cast<uint8_t>((word >> (b * 8U)) & 0xffU);
+                    const size_t rem = len - rxDone;
+                    if (bytes == 4U && rem >= 4U) {
+                        memcpy(rx + rxDone, &word, 4U);
+                        rxDone += 4U;
+                    } else {
+                        for (unsigned b = 0; b < bytes && rxDone < len; ++b)
+                            rx[rxDone++] = static_cast<uint8_t>((word >> (b * 8U)) & 0xffU);
+                    }
                 }
             }
             st.txBytes = txDone;
@@ -530,6 +554,8 @@ const char *transferFifo(Bus &se, const Info &info,
         }
         if (!progressed) se.delayUs(1U);
     }
+
+    st.lastStatus = se.read(kGeniStatus);
 
     st.txBytes = txDone;
     st.rxBytes = rxDone;

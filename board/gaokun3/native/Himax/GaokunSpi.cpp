@@ -55,10 +55,20 @@ struct GeniMmioBus {
         mappedLen=length;
         return true;
     }
+    static bool isFifoHotReg(uint32_t offset) {
+        return offset == GaokunGeniSpi::kGeniRxFifo0 ||
+               offset == GaokunGeniSpi::kGeniTxFifo0 ||
+               offset == GaokunGeniSpi::kGeniRxFifoStatus ||
+               offset == GaokunGeniSpi::kGeniTxFifoStatus ||
+               offset == GaokunGeniSpi::kGeniMIrqStatus;
+    }
     uint32_t read(uint32_t offset) const {
         if(!window || (offset&3U) || offset+4U>mappedLen)return UINT32_MAX;
         const auto v=reinterpret_cast<volatile const uint32_t *>(window->getVirtualAddress())[offset/4U];
-        __asm__ volatile("dsb ld":::"memory");
+        // Device-nGnRnE (kIOMapInhibitCache) strictly orders accesses within SE6;
+        // omit per-word dsb stalls on hot FIFO data/status registers.
+        if(mappedBase!=GaokunGeniSpi::kQup0Se6Base || !isFifoHotReg(offset))
+            __asm__ volatile("dsb ld":::"memory");
         return v;
     }
     void write(uint32_t offset,uint32_t value) {
@@ -70,7 +80,8 @@ struct GeniMmioBus {
             (offset==GaokunGeniSpi::kGeniDmaModeEn && (value&1U)) ||
             offset==GaokunGeniSpi::kSeDmaDebug0))return;
         reinterpret_cast<volatile uint32_t *>(window->getVirtualAddress())[offset/4U]=value;
-        __asm__ volatile("dsb st":::"memory");
+        if(mappedBase!=GaokunGeniSpi::kQup0Se6Base || offset!=GaokunGeniSpi::kGeniTxFifo0)
+            __asm__ volatile("dsb st":::"memory");
     }
     void delayUs(unsigned us) { IODelay(us); }
 };
@@ -80,11 +91,12 @@ struct Spi {
     IOMemoryMap *map;
     volatile uint32_t *regs;
     uint32_t ctl[7],latch[7];
+    uint32_t irqIntrCfg;
     bool claimed;
 #if GK3_MAIN
-    bool useGeni, chunked, singleScan, timedFilter, rawChanged;
-    uint64_t lastContact;
-    unsigned geniErrLogs;
+    bool useGeni, chunked, singleScan, timedFilter, rawChanged, irqLatch, hasLastHash;
+    uint64_t lastContact, lastFrameHash;
+    unsigned geniErrLogs, dupeStreak;
     GeniMmioBus gcc, voteBus, wrapper, se;
     GaokunGeniSpi::Session geni;
     geni_frame::ScanMailbox mailbox;
@@ -117,9 +129,24 @@ struct Spi {
         // pinctrl-sc8280xp.c: GPIO154..157 function=1 (qup6), drive=2mA (0).
         // GPIO175 is unbiased as in ts0_default and HakiOS.
         // Keep active-low CS (GPIO157) pulled up (3) to avoid transient assert during mux switch.
-        return configureMux(miso,1,1) && configureMux(mosi,1,1) &&
-            configureMux(clk,1,1) && configureMux(cs,1,3) &&
-            configure(irq,0,false,false) && configure(rst,0,true,true) && configure(mode,0,true,false);
+        if(!(configureMux(miso,1,1) && configureMux(mosi,1,1) &&
+             configureMux(clk,1,1) && configureMux(cs,1,3) &&
+             configure(irq,0,false,false) && configure(rst,0,true,true) && configure(mode,0,true,false)))
+            return false;
+#if GK3_MAIN
+        // Enable TLMM hardware falling-edge raw status latch on GPIO175 with
+        // INTR_ENABLE=0 (zero GIC summary IRQ delivery):
+        // pinctrl-sc8280xp.c + pinctrl-msm.c: RAW_STATUS_EN(bit4)=1,
+        // DECT(bits3:2)=2 (falling edge), POL(bit1)=1, INTR_ENABLE(bit0)=0 -> 0x1a.
+        const uint32_t cfg=(at(irq,2)&~0x1fu)|0x1au;
+        at(irq,2)=cfg;
+        __asm__ volatile("dsb sy":::"memory");
+        at(irq,3)=0u;
+        __asm__ volatile("dsb sy":::"memory");
+        irqLatch=((at(irq,2)&0x1fu)==0x1au);
+        GaokunTouchStats::set(gTouch.irqLatch,unsigned(irqLatch));
+#endif
+        return true;
     }
     bool claim() {
         auto *mem=IODeviceMemory::withRange(tlmm,extent);
@@ -134,6 +161,7 @@ struct Spi {
             unsigned function=(ctl[i]&mux)>>2;
             if(ctl[i]==~0u || (function && !(pin>=miso && pin<=cs && function==1)))return false;
         }
+        irqIntrCfg=at(irq,2);
         claimed=true;
         return configureGpioSpiPins();
     }
@@ -244,6 +272,13 @@ struct Spi {
 #endif
         level(rst,false);IOSleep(20);
         // Return the original pinmux (including GPIO174 MODE) before releasing GENI clocks or reset.
+        at(irq,2)=irqIntrCfg;
+        at(irq,3)=0u;
+#if GK3_MAIN
+        irqLatch=false;
+        hasLastHash=false;
+        dupeStreak=0;
+#endif
         for(unsigned i=0;i<6;++i) {
             at(pins[i],1)=latch[i];at(pins[i],0)=ctl[i];
         }
@@ -258,7 +293,15 @@ struct Spi {
     }
 };
 Spi bus{};
-int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2]) {
+int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2], bool dedupe = false) {
+#if GK3_MAIN
+    // Clear the hardware falling-edge latch right before reading the event stack
+    // so any edge arriving after this read starts is preserved for the next frame.
+    if(bus.useGeni && bus.irqLatch) {
+        bus.at(irq,3)=0u;
+        __asm__ volatile("dsb st":::"memory");
+    }
+#endif
     const uint64_t start=mach_absolute_time();
     int rc;
 #if GK3_MAIN
@@ -273,6 +316,24 @@ int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2]) {
     if(rc)return rc;
     if(hdr){hdr[0]=bus.wire[0];hdr[1]=bus.wire[1];}
 #if GK3_MAIN
+    uint64_t frameHash=0;
+    int hashRc=0;
+    if(bus.useGeni && !bus.chunked) {
+        hashRc=gk_hx_frame_hash(bus.wire,sizeof(bus.wire),&frameHash);
+        if(hashRc<0) {
+            // cd0835c himax_anchor: an update can shift a valid record inside
+            // the window. Never feed hx-algo a partial or unchecked matrix.
+            if(geni_frame::alignRecord(reinterpret_cast<uint8_t *>(bus.wire),sizeof(bus.wire))) {
+                GaokunTouchStats::bump(gTouch.realigned);
+                hashRc=gk_hx_frame_hash(bus.wire,sizeof(bus.wire),&frameHash);
+            }
+        }
+        if(hashRc==0 && dedupe && bus.hasLastHash && frameHash==bus.lastFrameHash && bus.dupeStreak<2U) {
+            ++bus.dupeStreak;
+            GaokunTouchStats::bump(gTouch.dupes);
+            return kSpiDuplicate;
+        }
+    }
     unsigned filterHz=0;
     if(bus.useGeni && bus.timedFilter) {
         uint64_t elapsed=0;
@@ -283,13 +344,7 @@ int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2]) {
 #endif
     rc=gk_hx_decode(bus.solver,bus.wire,sizeof(bus.wire),contacts);
 #if GK3_MAIN
-    if(bus.useGeni && !bus.chunked && (rc==-1 || rc==-2)) {
-        // cd0835c himax_anchor: an update can shift a valid record inside
-        // the window. Never feed hx-algo a partial or unchecked matrix.
-        if(geni_frame::alignRecord(reinterpret_cast<uint8_t *>(bus.wire),sizeof(bus.wire))) {
-            GaokunTouchStats::bump(gTouch.realigned);
-            rc=gk_hx_decode(bus.solver,bus.wire,sizeof(bus.wire),contacts);
-        }
+    if(bus.useGeni && !bus.chunked) {
         if(rc==-1) {
             GaokunTouchStats::bump(gTouch.missingHeader);
             uint32_t shiftOff=0U;
@@ -303,6 +358,11 @@ int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2]) {
             else GaokunTouchStats::bump(gTouch.noHdrOther);
         }
         if(rc==-2) GaokunTouchStats::bump(gTouch.torn);
+        if(rc>=0 && hashRc==0) {
+            bus.lastFrameHash=frameHash;
+            bus.hasLastHash=true;
+            bus.dupeStreak=0;
+        }
     }
     // Do not consume an interval for a rejected or torn frame. A real UP
     // ends the series so a long idle never changes the next DOWN.
@@ -319,7 +379,17 @@ int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2]) {
 }
 #if GK3_MAIN
 bool geniTrunks() {return bus.useGeni && bus.chunked;}
-bool geniPending() {return bus.useGeni && !(bus.at(irq,1)&1U);}
+bool geniPending() {
+    if(!bus.useGeni)return false;
+    return (bus.irqLatch && (bus.at(irq,3)&1U)) || !(bus.at(irq,1)&1U);
+}
+void geniAckPending() {
+    if(bus.useGeni && bus.irqLatch) {
+        bus.at(irq,3)=0u;
+        __asm__ volatile("dsb st":::"memory");
+    }
+}
+bool geniIrqLatched() {return bus.useGeni && bus.irqLatch;}
 bool geniStartingContact() {return bus.useGeni && gk_hx_starting(bus.solver);}
 bool requestScan120() {
     using Mailbox=geni_frame::ScanMailbox;
@@ -353,6 +423,8 @@ static bool restartRaw(bool report) {
     if(stage!=hxrate::Ready)return false;
     bus.rawChanged=false;
     bus.lastContact=0;
+    bus.hasLastHash=false;
+    bus.dupeStreak=0;
     gk_hx_begin(bus.solver);
     IOSleep(25);
     return true;
@@ -374,9 +446,10 @@ bool armRawScan120() {
 bool restoreRawScan60() {
     return !bus.rawChanged || restartRaw(false);
 }
-int sampleScan120(GkContact contacts[10]) {
+int sampleScan120(GkContact contacts[10], bool dedupe) {
     const auto zeros=GaokunTouchStats::get(gTouch.noHdrZero);
-    const int rc=sampleSpi(contacts);
+    const int rc=sampleSpi(contacts, dedupe);
+    if(rc==kSpiDuplicate)return rc;
     if(rc==-1 && !bus.chunked) {
         uint16_t bits=0;
         for(auto word:bus.wire)bits|=word;
@@ -424,19 +497,21 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
     else if(outcome==kSpiBadFrame)GaokunTouchStats::bump(gTouch.checksum);
     return rc;
 }
-int sampleSpi(GkContact contacts[10]) {
+int sampleSpi(GkContact contacts[10], bool dedupe) {
     if(!bus.solver || !bus.claimed)return -1;
 #if GK3_MAIN
     // As in Linux, one frame per iteration. No 5-read stall before the
     // touch worker can decide whether a loss needs a genuine cancellation.
     if(bus.singleScan) {
-        const int rc=readAndDecodeOnce(contacts,nullptr);
+        const int rc=readAndDecodeOnce(contacts,nullptr,dedupe);
+        if(rc==kSpiDuplicate)return rc;
         if(rc>=0)GaokunTouchStats::bump(gTouch.rawOk);
         else if(rc==-3)GaokunTouchStats::bump(gTouch.fwReset);
         else if(rc!=-10)GaokunTouchStats::bump(gTouch.checksum);
         return rc;
     }
 #endif
+    (void)dedupe;
     SpiRetryOutcome outcome=kSpiBadFrame;
     const int rc=sampleSpiWithRetry(
         5,4,
@@ -461,6 +536,9 @@ bool openSpi() {
     bus.singleScan=GK_BOOT_ARG("gaokun-touch-geni",&geniOn,sizeof(geniOn)) && geniOn==1;
     unsigned timed=0,extra=0;
     bus.lastContact=0;
+    bus.hasLastHash=false;
+    bus.dupeStreak=0;
+    bus.irqLatch=false;
     bus.timedFilter=bus.singleScan && GK_BOOT_ARG("gaokun-touch-sync",&timed,sizeof(timed))
         && timed==1 && !(PE_parse_boot_argn("gaokun-touch-filter",&extra,sizeof(extra)) && extra==1);
     if(bus.singleScan) {

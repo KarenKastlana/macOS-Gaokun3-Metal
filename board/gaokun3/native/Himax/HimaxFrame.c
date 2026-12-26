@@ -24,6 +24,20 @@ unsigned gk_hx_set_interval(void *state,uint64_t ns) {
     a->filter_rate_hz=hz>120?120:hz?(int)hz:1;
     return (unsigned)a->filter_rate_hz;
 }
+int gk_hx_frame_hash(const uint16_t *frame, size_t length, uint64_t *hashOut) {
+    if (!frame || length != 5132 || frame[0] != 0xa55a) return -1;
+    uint32_t sum = 0;
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned i = 1; i < 2 + HX_PIXELS + 128; ++i) {
+        const uint16_t w = frame[i];
+        sum += w;
+        h ^= (uint64_t)w;
+        h *= 1099511628211ULL;
+    }
+    if (!sum || (sum & 0xffff)) return -2;
+    if (hashOut) *hashOut = h;
+    return 0;
+}
 int gk_hx_decode(void *state,const uint16_t *frame,size_t length,struct GkContact contacts[10]) {
     if(!state || !frame || !contacts || length!=5132 || frame[0]!=0xa55a)return -1;
     uint32_t sum=0;

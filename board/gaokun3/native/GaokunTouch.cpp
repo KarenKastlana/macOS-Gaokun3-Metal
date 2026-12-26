@@ -47,6 +47,7 @@ class GaokunTouch : public IOHIDDevice {
 #endif
     gaokun::TouchPointer pointer;
     IONotifier *notification=nullptr;
+    IOBufferMemoryDescriptor *reportBuf=nullptr;
     uint8_t last=0;
     static bool published(void *target,void *,IOService *event,IONotifier *) {
         auto *self=static_cast<GaokunTouch *>(target);
@@ -68,9 +69,16 @@ class GaokunTouch : public IOHIDDevice {
         return true;
     }
     bool send(const uint8_t *bytes,unsigned n) {
-        auto *buf=IOBufferMemoryDescriptor::withBytes(bytes,n,kIODirectionNone);
-        IOReturn rc=buf?handleReport(buf,kIOHIDReportTypeInput,0):kIOReturnNoMemory;
-        OSSafeReleaseNULL(buf);
+        IOReturn rc=kIOReturnNoMemory;
+        if (reportBuf && n<=reportBuf->getCapacity()) {
+            memcpy(reportBuf->getBytesNoCopy(),bytes,n);
+            reportBuf->setLength(n);
+            rc=handleReport(reportBuf,kIOHIDReportTypeInput,0);
+        } else {
+            auto *buf=IOBufferMemoryDescriptor::withBytes(bytes,n,kIODirectionNone);
+            rc=buf?handleReport(buf,kIOHIDReportTypeInput,0):kIOReturnNoMemory;
+            OSSafeReleaseNULL(buf);
+        }
         if (rc!=kIOReturnSuccess) {
             GaokunTouchStats::set(gTouch.lastError,uint32_t(rc));
             GaokunTouchStats::bump(gTouch.hidErrors);
@@ -105,7 +113,11 @@ public:
         setProperty("GaokunTouchLastShiftOff",get(gTouch.lastShiftOff),32);
         setProperty("GaokunTouchTorn",get(gTouch.torn),32);
         setProperty("GaokunTouchAligned",get(gTouch.realigned),32);
+        setProperty("GaokunTouchLow",get(gTouch.low),32);
         setProperty("GaokunTouchGuardReads",get(gTouch.guardReads),32);
+        setProperty("GaokunTouchDupes",get(gTouch.dupes),32);
+        setProperty("GaokunTouchPalms",get(gTouch.palms),32);
+        setProperty("GaokunTouchIrqLatch",get(gTouch.irqLatch),32);
         if(get(gTouch.timedScans)) {
             setProperty("GaokunTouchFilterHz",get(gTouch.filterHz),32);
             setProperty("GaokunTouchTimedScans",get(gTouch.timedScans),32);
@@ -181,7 +193,9 @@ public:
             notification=IOService::addMatchingNotification(gIOFirstPublishNotification,match,published,this,nullptr);
             match->release();
         }
+        reportBuf=IOBufferMemoryDescriptor::withCapacity(64,kIODirectionNone);
         if (!IOHIDDevice::start(provider)) {
+            OSSafeReleaseNULL(reportBuf);
             if (notification) {notification->remove(); notification=nullptr;}
             return false;
         }
@@ -191,6 +205,7 @@ public:
     void stop(IOService *provider) override {
         GaokunTouchStats::set(gTouch.ready,0);
         if (notification) {notification->remove(); notification=nullptr;}
+        OSSafeReleaseNULL(reportBuf);
         IOHIDDevice::stop(provider);
     }
 #if GK3_NATIVE_TOUCH
@@ -360,21 +375,43 @@ bool runSpi() {
     if(geni==1)resyncPolicy.useLinuxFrameLimit();
     gaokun::SpiReportPace cadence{};
     gaokun::ScanRecovery recovery{};
+    uint32_t lastReportPolls=0;
     auto sample=[&] {
-        if(!liveRate || gRuntimeRate.hz()!=120)return gaokun::sampleSpi(track);
+        const bool dedupe=active || gaokun::geniStartingContact();
+        if(!liveRate || gRuntimeRate.hz()!=120)return gaokun::sampleSpi(track, dedupe);
         const auto zeros=GaokunTouchStats::get(gTouch.rateZero);
-        const int rc=gaokun::sampleScan120(track);
-        recovery.observe(rc==-1 && GaokunTouchStats::get(gTouch.rateZero)!=zeros);
+        const int rc=gaokun::sampleScan120(track, dedupe);
+        if(rc!=gaokun::kSpiDuplicate)
+            recovery.observe(rc==-1 && GaokunTouchStats::get(gTouch.rateZero)!=zeros);
         return rc;
     };
     auto pace=[&] {
         if(GaokunTouchStats::get(gTouch.bus)==3) {
-            // Accelerate the second debounce sample without emitting a
-            // speculative press. The Linux tracker still owns DOWN/UP.
-            const unsigned wait=cadence.waitMs(active || gaokun::geniStartingContact(),
-                                               resyncPolicy.consecutiveFailures);
-            const bool low=gaokun::waitForReport(wait,gaokun::geniPending,
-                                                 [](unsigned ms){IOSleep(ms);});
+            const bool busy=active || gaokun::geniStartingContact();
+            const unsigned fails=resyncPolicy.consecutiveFailures;
+            const bool idle=cadence.isIdle(busy,fails);
+            const unsigned wait=cadence.waitMs(busy,fails);
+            bool low=false;
+            if(fails>=2U) {
+                // Back off unconditionally on repeated failures so a stuck-low
+                // IRQ line cannot exhaust resync limits in a tight loop.
+                IOSleep(wait);
+                low=gaokun::geniPending();
+            } else if(idle) {
+                // Idle: pace at ~60 Hz to save CPU/battery, then phase-lock to
+                // the next fresh GPIO175 edge so idle reads never collide with
+                // an in-flight IC update.
+                IOSleep(8U);
+                gaokun::geniAckPending();
+                low=gaokun::waitForReport(wait,gaokun::geniPending,
+                                          [](unsigned ms){IOSleep(ms);},false);
+            } else {
+                // Active / warm / single-glitch recovery: wait in 1 ms steps for
+                // the hardware-latched GPIO175 edge across the full scan period.
+                if(fails==1U) IOSleep(1U);
+                low=gaokun::waitForReport(wait,gaokun::geniPending,
+                                          [](unsigned ms){IOSleep(ms);},true);
+            }
             GaokunTouchStats::bump(low?gTouch.low:gTouch.guardReads);
         } else IOSleep(active?1:24);
     };
@@ -382,6 +419,20 @@ bool runSpi() {
 #endif
     while(GaokunTouchStats::get(gTouch.ready)) {
         GaokunTouchStats::bump(gTouch.polls);
+#if GK3_MAIN
+        if(count==gaokun::kSpiDuplicate) {
+            // Duplicate raw ADC frame (IC has not refreshed event stack yet):
+            // do not feed zero-displacement frame into hx-algo or bump failures.
+            // Do not clear irqLatch here: if a new edge arrived during the read,
+            // wake immediately to fetch the fresh frame.
+            const bool low=gaokun::waitForReport(10U,gaokun::geniPending,
+                                                 [](unsigned ms){IOSleep(ms);},true);
+            GaokunTouchStats::bump(low?gTouch.low:gTouch.guardReads);
+            if(!GaokunTouchStats::get(gTouch.ready))break;
+            count=sample();
+            continue;
+        }
+#endif
         if(count<0) {
 #if GK3_MAIN
             const auto action=resyncPolicy.onSample(count);
@@ -482,7 +533,13 @@ bool runSpi() {
             active=count!=0;
         }
 #if GK3_MAIN
-        if(geni==1 && !(GaokunTouchStats::get(gTouch.polls)&127U))touch->reportSpi();
+        if(geni==1 && !active && count==0) {
+            const uint32_t polls=GaokunTouchStats::get(gTouch.polls);
+            if(polls-lastReportPolls>=128U) {
+                lastReportPolls=polls;
+                touch->reportSpi();
+            }
+        }
         if(count==0 && GaokunTouchStats::get(gTouch.bus)==3 &&
            ((panelTrial && gPanelHandoff.claim(count,gaokun::geniStartingContact())) ||
             (liveRate && gRuntimeRate.pending() && !gaokun::geniStartingContact()))) {

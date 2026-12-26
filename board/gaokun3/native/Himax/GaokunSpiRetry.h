@@ -201,35 +201,41 @@ struct SpiResyncPolicy {
 };
 
 // Linux hx-algo uses a two-frame start debounce and assumes ~120 Hz.
-// On #18226 GPIO175 only caught 301/1730 reports, even during a drag.
-// A 5.39 ms transfer leaves about 3 ms in an active scan period. Keep
-// polling the low level, but bound the wait independently of the pin.
+// Synchronize reads to GPIO175 (hardware falling-edge latch + level-low)
+// with a guard timeout covering a full 60/120 Hz scan period so reads do
+// not overtake an in-flight IC update or produce duplicate zero-velocity frames.
 struct SpiReportPace {
     unsigned warm = 0;
 
     unsigned waitMs(bool contact, unsigned failures) {
-        // Keep failure retry >= 5 ms (> half an IC scan period) so retries
-        // never burn through resync limits inside a single in-flight IC update.
         if (failures) {
-            if (contact) return failures == 1U ? 5U : failures == 2U ? 10U : failures == 3U ? 20U : 40U;
+            // Single glitch while touching: sync to the very next frame (<=10 ms)
+            // instead of stalling 15-35 ms and breaking fast-drag tracking.
+            // Repeated failures back off cleanly so resync limits are not burned.
+            if (contact) return failures == 1U ? 10U : failures == 2U ? 12U : failures == 3U ? 20U : 40U;
             return failures >= 4U ? 80U : 10U << (failures - 1U);
         }
         if (contact) {
             warm = 25;
-            return 2;
+            return 18;
         }
         if (warm) {
             --warm;
-            return 6;
+            return 18;
         }
         return 12;
+    }
+
+    bool isIdle(bool contact, unsigned failures) const {
+        return !contact && !failures && warm == 0U;
     }
 };
 
 template<class Pending, class Sleep>
-bool waitForReport(unsigned limit,Pending pending,Sleep sleep) {
+bool waitForReport(unsigned limit,Pending pending,Sleep sleep,bool fine=false) {
+    if(pending())return true;
     while(limit) {
-        const unsigned step=limit>8U?2U:1U;
+        const unsigned step=(!fine && limit>8U)?2U:1U;
         sleep(step);
         if(pending())return true;
         limit-=step;
