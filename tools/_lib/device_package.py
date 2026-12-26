@@ -321,7 +321,7 @@ def options(raw):
     if values.get(WIFI_PROBE) == "5":
         legacy = {WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN,
                   WIFI_DP, WIFI_UI, WIFI_BURST, USBC_RESET, AUDIO_SURVEY}
-        require(values.get(OSK) == "1" and mode in (None, "0") and
+        require(mode in (None, "0") and
                 not legacy.intersection(values) and not requires_mp_probe(values),
                 "ath11k needs its combined service cache and exclusive PCIe4 ownership")
     if WIFI_UI in values or WIFI_BURST in values:
@@ -751,8 +751,14 @@ def abi(folder):
 
         # A typed override replaces one opaque Apple import. Keep both
         # previous layouts verifiable for installed and rollback images.
+        # Async cover USB pipe layout (PR #4+) adds 3 PIPE_IMPORTS (7 vs 4).
+        async_pipe = int(
+            "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj.original"
+            in dict(defs)
+        )
         count = (
             307
+            + 3 * async_pipe
             - int(BUFFER_OVERRIDE in nm)
             - int(DMA_OVERRIDE in nm)
             - sum(
@@ -1056,6 +1062,22 @@ def abi(folder):
         "linked native imports, root policy and physical symbols",
     )
     return release
+
+
+def service_trust(folder, selected):
+    """Pick the signed superset for the agents enabled by this menu."""
+    wifi = selected.get(WIFI_PROBE) == "5"
+    if not wifi and selected.get(OSK) != "1":
+        return folder / "Desktop.trustcache"
+    # Wifi.trustcache always extends the keyboard cache, even when the
+    # OSK agent is disabled. Verify both layers independently of autostart.
+    kernel = folder / "kernel.macho"
+    osk.validate_cache(folder, kernel.read_bytes())
+    if wifi:
+        from wifi import services
+        services.validate(folder, kernel)
+        return folder / services.TRUST
+    return folder / osk.TRUST
 
 
 def package(*, installed=False, reference=None):

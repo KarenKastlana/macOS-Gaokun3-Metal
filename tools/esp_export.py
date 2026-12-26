@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import shutil
 import sys
 import struct
@@ -20,11 +19,9 @@ import tomllib
 import uuid
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
 
-from paths import ROOT, runtime_dir  # noqa: E402
-import device_package  # noqa: E402
+from paths import ROOT  # noqa: E402
 
 BLS_ENTRY = "loader/entries/gaokun3-unixnu.conf"
 BLS_DATA = b"title macOS 27.3 - UniXNU\nversion 26C62\nefi /EFI/BOOT/BOOTAA64.EFI\n"
@@ -67,13 +64,17 @@ def main() -> None:
     require(args.slbounce.is_file(), f"missing slbounce output: {args.slbounce}")
     require(args.tcblaunch.is_file(), f"missing legacy tcblaunch.exe: {args.tcblaunch}")
 
+    import device_package  # noqa: E402
+
     name = args.package or (device_package.OUT / "candidate").read_text().strip()
-    root, manifest = device_package.package(reference=name)
+    root, _ = device_package.package(reference=name)
     toml_path = root / device_package.MENU
     cfg = tomllib.loads(toml_path.read_text())
     release = cfg["entry"][0]["title"].split(" - ")[1].split()[0]
+    # The menu also contains XNU-only arguments such as -v. Only the board
+    # flags passed to menu() belong in its validator. Apply profile defaults.
+    opts = device_package.effective(args.boot_args)
     if args.boot_args:
-        opts = device_package.options(args.boot_args)
         if opts.get(device_package.HANDOFF_RETRY) == "8":
             require(opts.get(device_package.LIVE_WAKE) == "1", "gkh=8 requires gkl=1 (M9 GMEM plugin)")
         body = device_package.menu(release, single=True, flags=args.boot_args)
@@ -84,6 +85,7 @@ def main() -> None:
     require([d["path"] for d in cfg["driver"]] ==
             ["Drivers/Gaokun3SlBounce.efi", "Drivers/DarwinBoot.efi"], "unexpected driver order")
 
+    trust = device_package.service_trust(device_package.OUT / name, opts) if args.boot_args else None
     out.mkdir(parents=True, exist_ok=True)
     # 1. Validated kernel payloads and menu from make kernel / make package.
     for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "sha256.json"):
@@ -92,7 +94,13 @@ def main() -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dst)
     if args.boot_args:
-        (out / device_package.MENU).write_bytes(device_package.menu(release, single=True, flags=args.boot_args))
+        (out / device_package.MENU).write_bytes(body)
+    if trust is not None:
+        copy_file(trust, out / (device_package.D31 + ".trustcache"))
+    if "gk8=2" in entry["args"].split():
+        adt_out = out / (device_package.D31 + ".adt")
+        import device_install
+        adt_out.write_bytes(device_install._expand_cpu8_adt(adt_out.read_bytes()))
     # 2. Boot-time drivers: open-source slbounce plus the two upstream UniXNU outputs.
     copy_file(args.slbounce, out / "EFI/UniXNU/Drivers/Gaokun3SlBounce.efi")
     copy_file(args.darwinboot, out / "EFI/UniXNU/Drivers/DarwinBoot.efi")
@@ -120,7 +128,8 @@ def main() -> None:
         lines.append(f"{h}  {rel}")
     (out / "SHA256SUMS").write_text("\n".join(lines) + "\n")
     require(all((out / rel).is_file() for rel in (device_package.D31, device_package.MENU)), "package copy incomplete")
-    print(f"[esp_export] wrote {out} ({len(lines)} files, {sum((out/p).stat().st_size for p in out.rglob("*") if p.is_file())} bytes)")
+    total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+    print(f"[esp_export] wrote {out} ({len(lines)} files, {total} bytes)")
     print("[esp_export] copy the directory contents to the FAT32 ESP root (p5), then select the Visor entry \"macOS 27.3 - UniXNU\"")
     if not args.esp_partuuid:
         print("[esp_export] note: GK3LOG.BIN not generated (pass --esp-partuuid <your p5 PARTUUID> to create the 4 MiB log header)")

@@ -63,6 +63,7 @@ from device_package import (
     menu,
     options,
     package,
+    service_trust,
     requires_mp_probe,
     validate_mp_update,
 )
@@ -1476,8 +1477,8 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
         "bad boot target",
     )
     sources = {p.replace(D31, slot): root / p for p in m if p != MENU}
-    if keyboard == "1":
-        trust = folder / (services.TRUST if ath else osk.TRUST)
+    if keyboard == "1" or ath:
+        trust = service_trust(folder, effective(flags))
         sources[slot + ".trustcache"] = trust
         m = dict(m)
         m[D31 + ".trustcache"] = digest(trust)

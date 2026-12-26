@@ -2,7 +2,8 @@
 
 from paths import kernel_src_pins
 import hashlib
-import json
+import time
+import urllib.error
 import urllib.request
 
 from d30 import R, require
@@ -16,8 +17,17 @@ def pinned(directory, base, name, digest):
     path = directory / name
     if not path.exists():
         directory.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(base + name, timeout=25) as stream:
-            data = stream.read(200000)
+        req = urllib.request.Request(base + name, headers={"User-Agent": "gaokun3-macos-build/1.0"})
+        for attempt in range(6):
+            try:
+                with urllib.request.urlopen(req, timeout=25) as stream:
+                    data = stream.read(200000)
+                break
+            except (urllib.error.URLError, TimeoutError) as exc:
+                if attempt == 5 or (isinstance(exc, urllib.error.HTTPError)
+                                    and exc.code not in (408, 429) and exc.code < 500):
+                    raise
+                time.sleep(1.5 * (attempt + 1))
         require(hashlib.sha256(data).hexdigest() == digest, "unexpected input " + name)
         path.write_bytes(data)
     data = path.read_bytes()

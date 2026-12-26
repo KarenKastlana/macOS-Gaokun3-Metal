@@ -54,6 +54,7 @@ def kernel_cpp(tree, src, obj, extra):
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-Wno-incompatible-sysroot",
         "-Wno-unused-parameter",
         "-Wno-c99-designator",
         "-Wno-unnecessary-virtual-specifier",
