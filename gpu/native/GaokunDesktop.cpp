@@ -691,6 +691,19 @@ extern "C" bool gaokun_descriptor_isolated(void) {
     return s && s->vm.cacheIsolated() && gkcache::singleClient();
 }
 namespace gkcache {
+// The publication lock serializes this check with waitOutside() and finish().
+// Require the live VM, the pinned source and the exact UBWC rotation at the
+// ring tail. The new producer follows that reader on the same ordered ring.
+bool rotationReads(const void *vm,uint64_t handle) {
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || vm!=&s->vm || !handle || !gaokun::livePanel || !s->ring)return false;
+    const auto &p=*gaokun::livePanel;
+    return p.orderedScan && p.split && p.ubwcScanRequested && p.pendingHandle==handle &&
+           !p.job.armed && !p.job.input8 && p.job.seq && s->ring->lastSubmitted()==p.job.seq &&
+           !p.get(p.stop) && !p.get(p.stopping) && p.get(p.ubwcScan.flips) &&
+           !p.get(p.ubwcScan.restores) && !p.get(p.ubwcScan.ubwcErrors) &&
+           gaokun::gaokun_live_valid() && gaokun_descriptor_isolated();
+}
 static gkproof::Lease trial{};
 static gkproof::Handoff handoff{};
 bool rotationPending() {return handoff.active()!=0;}
@@ -918,8 +931,9 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
         n+=more;
     }
     if(p->nativeView && n>0 && size_t(n)<capacity) {
-        const int more=snprintf(text+n,capacity-size_t(n)," views=%u kept=%u lost=%u",
-            p->get(p->wcViews),p->get(p->wcUsed),p->get(p->wcLost));
+        const int more=snprintf(text+n,capacity-size_t(n)," views=%u kept=%u lost=%u wcrot=%llu",
+            p->get(p->wcViews),p->get(p->wcUsed),p->get(p->wcLost),
+            (unsigned long long)gkcache::stats.read(gkcache::WcRotation));
         if(more<=0 || size_t(more)>=capacity-size_t(n))return 0;
         n+=more;
     }

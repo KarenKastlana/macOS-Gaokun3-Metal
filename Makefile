@@ -1,9 +1,10 @@
 # macos-gaokun3 — reproducible build entrypoints
 PYTHON ?= python3
 
-.PHONY: help fetch ath11k-fetch mesa slbounce plugin kernel package deploy verify logs clean local-rotate local-nm-rotate
+.PHONY: check-candidates help fetch ath11k-fetch mesa slbounce plugin kernel package deploy verify logs clean local-rotate local-nm-rotate
 
 help:
+	@echo "  make check-candidates - Run offline Python and sanitized native tests"
 	@echo "Targets:"
 	@echo "  make fetch        - Clone/checkout pinned public upstreams into .build/{upstream,src}/"
 	@echo "  make ath11k-fetch - Prepare the pinned ath11k Wi-Fi source cache in .build/wifi/"
@@ -64,3 +65,6 @@ local-nm-rotate: local-rotate
 
 clean:
 	rm -rf .build/efi .build/native .build/nm_a690_plugin .build/pm4_a690 .build/build .build/reports
+
+check-candidates:
+	$(PYTHON) -B tests/check_rework.py

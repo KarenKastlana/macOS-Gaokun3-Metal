@@ -42,7 +42,7 @@
                  if(m.jobs)gkcache::stats.add(gkcache::FullHeld);
              }
 +            if(wc && gkcache::skipFrame(gkcache::stats,m,plan->handles,plan->count,
-+                                          true,writeCombinedTrusted(),gaokun_wc_pages,known)) {
++                                          true,writeCombinedTrusted(),gaokun_wc_pages,known,this)) {
 +                __asm__ volatile("dsb sy":::"memory");
 +                skip+=m.memory->bytes();
 +                continue;

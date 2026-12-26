@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Offline checks for the published rework source tree. No device required."""
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def hosts(work):
+    flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+             "-fno-sanitize-recover=all", "-I", ROOT / "board/gaokun3/native"]
+    for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "dcvs_host", "gaokun_dcvs_host",
+                 "gaokun_scan_fence_host", "gaokun_wc_frame_host", "slbounce_host"):
+        c = name == "slbounce_host"
+        source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
+        compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
+        sp.run([*compiler, *flags, source, "-o", work/name], check=True)
+        sp.run([work/name], check=True)
+        print("PASS", name, flush=True)
+
+
+if __name__ == "__main__":
+    sp.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", ROOT / "tests"], check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        hosts(Path(tmp))
