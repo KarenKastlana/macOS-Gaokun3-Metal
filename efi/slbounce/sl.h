@@ -39,11 +39,12 @@ typedef struct __attribute__((aligned(8))) {
 
 _Static_assert(sizeof(sl_jmp_buf_t) == 0xA8, "sl_jmp_buf_t layout mismatch");
 
-// Context passed in x0 to sl_el2_entry.
-typedef struct __attribute__((aligned(16))) {
-    sl_jmp_buf_t *jmp_buf;    // 0x00
-    uint64_t      fb_addr;    // 0x08 (0 in driver mode; non-zero only for visual test)
-    uint64_t      fb_stride;  // 0x10
+// Inline EL2 launch context embedded inside sl_tz_data_t at offset 0x68.
+// QHEE / tcblaunch.exe passes x0 = &tz_data->el2_ctx (NOT tz_data->ctx_ptr) to sl_el2_entry.
+typedef struct __attribute__((packed)) {
+    uint64_t jmp_buf_phys;    // 0x68: physical address of g_sl_jmp_buf
+    uint64_t fb_addr;         // 0x70: 0 in driver mode; non-zero only for visual test
+    uint64_t fb_stride;       // 0x78: 0 in driver mode
 } sl_el2_ctx_t;
 
 // 4 KiB SMC parameter page passed to QHEE (SMC 0xC3000001).
@@ -52,7 +53,7 @@ typedef struct __attribute__((packed)) {
     uint32_t param_size;      // 0x04: 0x10
     uint32_t cmd;             // 0x08: SL_CMD_*
     uint32_t reserved;        // 0x0C: 0
-    uint64_t tcb_phys;        // 0x10: tcblaunch.exe physical address
+    uint64_t tcb_phys;        // 0x10: unpacked 2 MiB tcblaunch.exe physical address
     uint64_t tcb_size;        // 0x18: SL_TCB_MAX_BYTES when loaded, else 0
     uint64_t tz_data_phys;    // 0x20: tz_data physical address
     uint64_t tz_data_size;    // 0x28: tz_data->this_size
@@ -79,12 +80,16 @@ typedef struct __attribute__((packed)) {
     uint64_t tb_virt;         // 0x50: page-aligned base of .text.Sl
     uint64_t tb_phys;         // 0x58: identity-mapped (== tb_virt)
     uint64_t tb_size;         // 0x60: SL_TB_SIZE (0x2000)
-    uint64_t ctx_ptr;         // 0x68: &g_sl_el2_ctx
+    sl_el2_ctx_t el2_ctx;     // 0x68..0x7F: inline context passed by address in x0
 } sl_tz_data_t;
 
 _Static_assert(offsetof(sl_tz_data_t, this_size) == 0x20, "tz_data::this_size offset");
 _Static_assert(offsetof(sl_tz_data_t, entry_point) == 0x48, "tz_data::entry_point offset");
-_Static_assert(offsetof(sl_tz_data_t, ctx_ptr) == 0x68, "tz_data::ctx_ptr offset");
+_Static_assert(offsetof(sl_tz_data_t, tb_virt) == 0x50, "tz_data::tb_virt offset");
+_Static_assert(offsetof(sl_tz_data_t, tb_phys) == 0x58, "tz_data::tb_phys offset");
+_Static_assert(offsetof(sl_tz_data_t, tb_size) == 0x60, "tz_data::tb_size offset");
+_Static_assert(offsetof(sl_tz_data_t, el2_ctx) == 0x68, "tz_data::el2_ctx offset");
+_Static_assert(sizeof(sl_tz_data_t) == 0x80, "sl_tz_data_t size mismatch");
 
 typedef struct {
     bool                 ready;
@@ -101,15 +106,20 @@ typedef struct {
 // Assembly routines in .text.Sl (page-aligned, identity-mapped).
 uint64_t sl_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
 void     sl_el2_entry(sl_el2_ctx_t *ctx);
-int      sl_setjmp(sl_jmp_buf_t *env);
+int      sl_setjmp(sl_jmp_buf_t *env) __attribute__((returns_twice));
 void     sl_longjmp_el2(sl_jmp_buf_t *env, int val) __attribute__((noreturn));
 
 // C helpers in sl.c.
 void       sl_dcache_clean_invalidate(const void *addr, UINTN size);
 uint64_t   sl_smc(sl_state_t *st, uint32_t cmd);
-EFI_STATUS sl_create_data(EFI_BOOT_SERVICES *bs, void *tcb_pe, UINTN tcb_size, sl_state_t *out);
+EFI_STATUS sl_create_data(
+    EFI_BOOT_SERVICES *bs,
+    const void *raw_pe,
+    UINTN raw_size,
+    sl_state_t *out
+);
+void       sl_free_data(EFI_BOOT_SERVICES *bs, sl_state_t *st);
 
 extern sl_jmp_buf_t g_sl_jmp_buf;
-extern sl_el2_ctx_t g_sl_el2_ctx;
 
 #endif // GAOKUN3_SL_H

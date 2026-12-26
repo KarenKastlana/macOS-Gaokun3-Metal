@@ -104,8 +104,8 @@ python3 tools/fetch.py --dry-run
 export UNIXNU_IPSW="$PWD/.build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw"
 # Rust 工具链与 rust-src 见第 1 节（RUSTUP_HOME 指向 $PWD/.build/rustup）
 
-# 1. 构建开源 EL1->EL2 跳板驱动（产出 .build/efi/slbounce/Gaokun3SlBounce.efi）
-make slbounce
+# 1. 仅当需要构建新的华为引导组合时执行。已有可用引导可跳过。
+make efi-pair
 
 # 2. 首次构建一次 Mesa 编译器归档（精确锁定提交 85fda3b3…，上游脚本自动拉取/打补丁/编译到 .build/upstream/UniXNU-latest/{build,.cache}，
 #    并在 .build/build/mesa-tu、.build/build/mesa-tu-macos27、.build/.cache/mesa-work 建立软链；已存在时增量，几秒完成）
@@ -151,7 +151,7 @@ python3 tools/build_kernel.py --package-only
 
 ### 组装 `p5`（`MAC27EFI`）目录
 
-除本仓库产出的 `Gaokun3SlBounce.efi` 和内核启动包外，`EFI/BOOT/BOOTAA64.EFI` 与 `EFI/UniXNU/Drivers/DarwinBoot.efi` 由上游 `UniXNU`（`.build/upstream/UniXNU-latest`）构建。完整的 `p5` 引导目录结构如下：
+引导组合和内核包分开构建。下图展示导出后的结构。
 
 ```text
 MAC27EFI (p5)
@@ -163,7 +163,7 @@ MAC27EFI (p5)
     └── UniXNU/
         ├── unixnu.toml                    # 驱动加载顺序：Gaokun3SlBounce.efi -> DarwinBoot.efi
         ├── Drivers/
-        │   ├── Gaokun3SlBounce.efi        # make slbounce 产出
+        │   ├── Gaokun3SlBounce.efi        # 与 DarwinBoot 配套
         │   └── DarwinBoot.efi             # UniXNU 产出
         └── Payloads/
             ├── kernel-d31.macho           # make kernel 产出（支持 d31 / d32 双槽切换）
@@ -173,32 +173,13 @@ MAC27EFI (p5)
             └── kernel-d31.macho.gpuaddon
 ```
 
-### 从上游 UniXNU 构建 `BOOTAA64.EFI` 与 `DarwinBoot.efi`
+### 按 BIOS 批次保留可回退的引导组合
 
-`make fetch` 只取上游 `UniXNU` 的**浅克隆**（不含子模块）。下面两个 EFI 需在同一份已固定的上游源码 `.build/upstream/UniXNU-latest` 中构建：
+已经能启动的设备可以保留原有引导。PR #14 作者报告华为 GK-W7X BIOS 9.01 可启动，其他批次仍需验证。只更新内核时无需更换这三个 EFI 文件，也不会更新主板 BIOS。
 
-```bash
-brew install llvm lld dtc meson ninja
-cd .build/upstream/UniXNU-latest
+需要测试该组合时，在 macOS 构建机上安装 LLVM、LLD、NASM 和构建依赖，运行 `make efi-pair`。它复用 UniXNU 的构建脚本和 [LordCasser/DarwinBoot 的交接实现](https://github.com/LordCasser/DarwinBoot/commit/ff0b3391002824eb2b334d9f3613ee1bd848ab25)。源码版本锁在 `pins/sources.lock.toml`，产物和校验清单位于 `.build/efi/pair/`。只运行 `make slbounce` 不会生成配套加载器。
 
-# 1. 取回加载器/DarwinBoot 所需子模块（GitHub 可访问）
-git submodule update --init --recursive drivers/DarwinBoot drivers/GopFramebuffer
-
-# 2. EDK2 基础树：package/build.sh 默认找 <UniXNU>/Mu_Basecore，build-darwinboot.sh 默认找 <UniXNU>/package/Mu_Basecore。
-#    放在 package/Mu_Basecore 并显式 export，两个脚本都会使用它（要求 microsoft/mu_basecore release/202608）。
-git clone --depth=1 --branch release/202608 https://github.com/microsoft/mu_basecore package/Mu_Basecore
-export UNIXNU_EDK2="$PWD/package/Mu_Basecore"
-
-# 3. 构建 UniXNU UEFI 加载器（脚本自动创建 .cache/toolchain 并使用 brew llvm/lld）
-./scripts/build-unixnu.sh -b RELEASE
-# 输出：Build/Out/AARCH64-RELEASE/UniXNU.efi（以及 UniXNUDxe.efi 等）-> 部署为 EFI/BOOT/BOOTAA64.EFI
-
-# 4. 构建 DarwinBoot.efi（TARGET=DEBUG/CLANGPDB，OUTPUT_DIRECTORY=build/DarwinBoot）
-./scripts/build-darwinboot.sh
-# 输出：build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi -> 部署为 EFI/UniXNU/Drivers/DarwinBoot.efi
-```
-
-> 上述是上游脚本自带的构建入口；本仓库的 `tools/esp_export.py` 只是把这些预先构建好的 EFI 与内核包组装成一个目录。上游 EDK2 版本的固定/差异请以 `UniXNU-latest/package/build.sh` 与 `scripts/build-darwinboot.sh` 的错误提示为准。
+先在独立可恢复的启动介质上验证冷启动、重启和回退。内核菜单里的另一个启动项共用同一套 EFI，无法恢复发生在加载内核之前的故障。详见[引导组合说明](efi/slbounce/README.md)。
 
 ## 4. 部署到平板、启动参数与在线更新
 
@@ -209,13 +190,13 @@ export UNIXNU_EDK2="$PWD/package/Mu_Basecore"
 ```bash
 python3 tools/esp_export.py \
   --output .build/esp-export \
-  --loader .build/upstream/UniXNU-latest/Build/Out/AARCH64-RELEASE/UniXNU.efi \
-  --darwinboot .build/upstream/UniXNU-latest/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi \
-  --slbounce .build/efi/slbounce/Gaokun3SlBounce.efi \
+  --efi-dir .build/efi/pair \
   --tcblaunch /path/to/legacy/tcblaunch.exe \
-  --esp-partuuid <你的 p5 的 PARTUUID>
+  --esp-partuuid "$ESP_PARTUUID"
 # 可选：--boot-args "gk3=1 ..." 用 device_package.menu() 重新生成 unixnu.toml
 ```
+
+上例的 `ESP_PARTUUID` 是目标 EFI 分区的 GPT 标识。若不生成持久日志，可省去该参数。专用 MAC27EFI 镜像工具与内核日志写入器仍要求项目指定的分区标识和几何。使用原有启动服务驱动时，可用 `--loader`、`--darwinboot`、`--slbounce` 显式指定同一套已验证文件，不能与 `--efi-dir` 混用。
 
 导出目录包含 `EFI/BOOT/BOOTAA64.EFI`、`EFI/UniXNU/Drivers/{Gaokun3SlBounce,DarwinBoot}.efi`、`EFI/UniXNU/Payloads/kernel-d31.macho*`（由 `tools/build_kernel.py` 的候选打包产出复制）、单条目 `unixnu.toml`、Visor 菜单项 `loader/entries/gaokun3-unixnu.conf`、`tcblaunch.exe`、可选的 4 MiB `GK3LOG.BIN`（`--esp-partuuid` 写入你的分区 UUID）与 `SHA256SUMS`。它**不**写入设备、不识别分区号、不修改 EFI 变量。之后用你自己的工具把目录内容复制到目标 ESP 根目录（例如在 Ubuntu 中挂载自己的 p5 后 `rsync -a --delete .build/esp-export/ /mnt/esptarget/`），并在 Visor 菜单中选择 `macOS 27.3 - UniXNU`。若目标机器尚未有共享 APFS 容器/系统卷，仅部署 EFI 还不能启动（见第 2 节）。
 

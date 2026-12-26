@@ -5,12 +5,15 @@
 
     .section .text.Sl,"ax"
     .p2align 12
+.Lsl_tb_base:
 
     .global sl_smc_call
 sl_smc_call:
     mrs     x9, DAIF
     stp     x9, x30, [sp, #-16]!
     msr     DAIFSet, #2                 // mask IRQ during SMC
+    mov     x4, xzr
+    mov     x5, xzr
     smc     #0
     ldp     x9, x30, [sp], #16
     msr     DAIF, x9
@@ -86,11 +89,18 @@ sl_setjmp:
 
     .global sl_longjmp_el2
 sl_longjmp_el2:
+    // Install resident EfiRuntimeServicesCode EL2 vector table in both
+    // VBAR_EL2 and TPIDR_EL2 so EL2 exceptions park cleanly in resident
+    // runtime code rather than vectoring into reclaimed UEFI BootServices memory.
+    adr     x2, sl_el2_park_vectors
+    msr     TPIDR_EL2, x2
+
     tlbi    alle2
     dsb     ish
     tlbi    alle2
+    dsb     ish
+    isb
 
-    ldr     x2, [x0, #0x68]
     msr     VBAR_EL2, x2
     isb
 
@@ -110,7 +120,7 @@ sl_longjmp_el2:
     msr     CNTHCTL_EL2, x2
 
     ldr     x2, [x0, #0x78]
-    msr     CPACR_EL1, x2
+    msr     CPACR_EL1, x2               // aliased to CPTR_EL2 under E2H=1
     isb
 
     ldr     x2, [x0, #0x80]
@@ -148,10 +158,29 @@ sl_longjmp_el2:
     ldp     x29, x30, [x0, #0x50]
     ldr     x2, [x0, #0x60]
     mov     sp, x2
-    ldr     x2, [x0, #0xa0]
-    msr     DAIF, x2
+
+    // Keep all interrupts masked after ExitBootServices.
+    msr     DAIFSet, #0xf
     isb
 
     cmp     w1, #0
     csinc   w0, w1, wzr, ne
     br      x30
+
+    // Resident 2 KiB-aligned EL2 vector table in EfiRuntimeServicesCode (.text.Sl)
+    // so VBAR_EL2 never references reclaimed UEFI BootServices memory.
+    .p2align 11
+sl_el2_park_vectors:
+    .rept   16
+    b       .Lel2_park
+    .p2align 7
+    .endr
+.Lel2_park:
+    msr     DAIFSet, #0xf
+1:
+    wfe
+    b       1b
+
+    // Pad .text.Sl to full SL_TB_SIZE (0x2000) so tz_data->tb_phys + 0x2000
+    // stays 100% within executable runtime code and never overlaps .reloc.
+    .space  0x2000 - (. - .Lsl_tb_base), 0

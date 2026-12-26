@@ -7,7 +7,8 @@ help:
 	@echo "Targets:"
 	@echo "  make fetch        - Clone/checkout pinned public upstreams into .build/{upstream,src}/"
 	@echo "  make ath11k-fetch - Prepare the pinned ath11k Wi-Fi source cache in .build/wifi/"
-	@echo "  make slbounce     - Build open-source Gaokun3SlBounce.efi (requires LLVM clang + lld-link)"
+	@echo "  make efi-pair     - Build matched Huawei runtime driver + DarwinBoot + UniXNU"
+	@echo "  make slbounce     - Compile the standalone runtime driver only"
 	@echo "  make mesa         - Build pinned Mesa compiler archives (requires full Xcode + Rust; run once before plugin/kernel)"
 	@echo "  make plugin       - Build arm64e NativeMetal A690 GPU plugin (M8b default; M9: tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir <new>)"
 	@echo "  make kernel       - Build ath11k Wi-Fi core, XNU kernel (26C62), and boot package"
@@ -25,6 +26,10 @@ ath11k-fetch:
 
 mesa:
 	$(PYTHON) -B tools/_lib/bootstrap_mesa.py
+
+.PHONY: efi-pair
+efi-pair:
+	$(PYTHON) -B tools/build_efi.py
 
 slbounce:
 	$(MAKE) -C efi/slbounce

@@ -18,6 +18,7 @@ typedef uint64_t EFI_PHYSICAL_ADDRESS;
 typedef uint64_t EFI_VIRTUAL_ADDRESS;
 typedef uint16_t CHAR16;
 
+#define EFI_MEMORY_RP 0x0000000000002000ULL
 #define EFIAPI
 #define EFI_ERROR_BIT        (1ULL << 63)
 #define EFI_ERROR(s)         (((s) & EFI_ERROR_BIT) != 0)

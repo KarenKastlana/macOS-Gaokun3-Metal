@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
 
 from paths import ROOT  # noqa: E402
+import efi_pair  # noqa: E402
 
 BLS_ENTRY = "loader/entries/gaokun3-unixnu.conf"
 BLS_DATA = b"title macOS 27.3 - UniXNU\nversion 26C62\nefi /EFI/BOOT/BOOTAA64.EFI\n"
@@ -48,9 +49,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--output", required=True, type=Path, help="new/empty directory to receive the ESP tree")
     ap.add_argument("--package", default=None, help="built kernel SHA-256 or candidate name (default: .build/native/candidate)")
-    ap.add_argument("--loader", required=True, type=Path, help="upstream-built UniXNU.efi -> EFI/BOOT/BOOTAA64.EFI")
-    ap.add_argument("--darwinboot", required=True, type=Path, help="upstream-built DarwinBoot.efi -> EFI/UniXNU/Drivers/DarwinBoot.efi")
-    ap.add_argument("--slbounce", type=Path, default=ROOT / ".build/efi/slbounce/Gaokun3SlBounce.efi", help="make slbounce output")
+    ap.add_argument("--efi-dir", type=Path, help="verified output of make efi-pair")
+    ap.add_argument("--loader", type=Path, help="explicit UniXNU.efi for an existing loader set")
+    ap.add_argument("--darwinboot", type=Path, help="matching DarwinBoot.efi")
+    ap.add_argument("--slbounce", type=Path, help="matching Gaokun3SlBounce.efi")
     ap.add_argument("--tcblaunch", required=True, type=Path, help="legacy signed tcblaunch.exe (user supplied)")
     ap.add_argument("--boot-args", default="", help="optional full EXPANDED board flag set (e.g. gaokun-bl=1 ... gkh=8 gkl=1, or gk8=0 for 7-core); regenerates unixnu.toml with device_package.menu()")
     ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for the optional GK3LOG.BIN header)")
@@ -59,9 +61,18 @@ def main() -> None:
     out: Path = args.output.expanduser().resolve()
     require(not out.exists() or (out.is_dir() and not any(out.iterdir())),
             f"output must not exist or be empty: {out}")
-    require(args.loader.is_file(), f"missing upstream UniXNU loader: {args.loader}")
-    require(args.darwinboot.is_file(), f"missing upstream DarwinBoot: {args.darwinboot}")
-    require(args.slbounce.is_file(), f"missing slbounce output: {args.slbounce}")
+    if args.efi_dir:
+        if args.loader or args.darwinboot or args.slbounce:
+            ap.error("--efi-dir cannot be mixed with individual EFI paths")
+        files = tuple(args.efi_dir / name for name in efi_pair.NAMES)
+    else:
+        if not args.loader or not args.darwinboot:
+            ap.error("use --efi-dir or provide both --loader and --darwinboot")
+        files = (args.loader, args.darwinboot, args.slbounce or ROOT / ".build/efi/slbounce/Gaokun3SlBounce.efi")
+    try:
+        loader, darwinboot, slbounce = efi_pair.read_set(files, paired=bool(args.efi_dir))
+    except (OSError, ValueError) as error:
+        ap.error(str(error))
     require(args.tcblaunch.is_file(), f"missing legacy tcblaunch.exe: {args.tcblaunch}")
 
     import device_package  # noqa: E402
@@ -102,10 +113,13 @@ def main() -> None:
         adt_out = out / (device_package.D31 + ".adt")
         import device_install
         adt_out.write_bytes(device_install._expand_cpu8_adt(adt_out.read_bytes()))
-    # 2. Boot-time drivers: open-source slbounce plus the two upstream UniXNU outputs.
-    copy_file(args.slbounce, out / "EFI/UniXNU/Drivers/Gaokun3SlBounce.efi")
-    copy_file(args.darwinboot, out / "EFI/UniXNU/Drivers/DarwinBoot.efi")
-    copy_file(args.loader, out / "EFI/BOOT/BOOTAA64.EFI")
+    # 2. Write only the bytes validated above, even if a new build has started.
+    drivers = out / "EFI/UniXNU/Drivers"
+    drivers.mkdir(parents=True, exist_ok=True)
+    (drivers / "Gaokun3SlBounce.efi").write_bytes(slbounce)
+    (drivers / "DarwinBoot.efi").write_bytes(darwinboot)
+    (out / "EFI/BOOT").mkdir(parents=True, exist_ok=True)
+    (out / "EFI/BOOT/BOOTAA64.EFI").write_bytes(loader)
     # 3. EL2 trampoline and the Visor menu entry that points at the same volume loader.
     copy_file(args.tcblaunch, out / "tcblaunch.exe")
     bls = out / BLS_ENTRY

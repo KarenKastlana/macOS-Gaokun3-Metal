@@ -34,10 +34,12 @@ python3 tools/fetch.py --dry-run
 ### 3. Build
 
 ```bash
-make slbounce   # -> .build/efi/slbounce/Gaokun3SlBounce.efi
+make efi-pair   # optional matched Huawei loader set in .build/efi/pair
 make plugin     # -> arm64e NativeMetal A690 GPU plugin
 make kernel     # -> ath11k Wi-Fi core + XNU 26C62 kernel + validated p5 package
 ```
+
+Existing working loaders can stay in place. For the optional BIOS 9.01 path, read the [pairing and recovery notes](efi/slbounce/README.md) first.
 
 ### 4. Deploy & Inspect Logs
 

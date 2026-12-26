@@ -3,13 +3,12 @@
 // Derived from TravMurav/slbounce (3-Clause BSD).
 
 #include "sl.h"
+#include "sl_image.h"
 
 sl_jmp_buf_t g_sl_jmp_buf;
-sl_el2_ctx_t g_sl_el2_ctx = {
-    .jmp_buf   = &g_sl_jmp_buf,
-    .fb_addr   = 0,
-    .fb_stride = 0,
-};
+// Keep a relocated pointer in .data so lld-link always emits a non-empty .reloc
+// directory for UEFI PeCoffLoaderRelocateImage.
+void *g_sl_reloc_anchor = &g_sl_jmp_buf;
 
 static uint64_t dcache_line_size(void) {
     uint64_t ctr;
@@ -46,58 +45,53 @@ uint64_t sl_smc(sl_state_t *st, uint32_t cmd) {
     return sl_smc_call(SL_SMC_FAST_CALL, (uint64_t)(uintptr_t)buf, (uint64_t)cmd, 0ULL);
 }
 
-static uint16_t rd16(const uint8_t *p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-
-static uint32_t rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-EFI_STATUS sl_create_data(EFI_BOOT_SERVICES *bs, void *tcb_pe, UINTN tcb_size, sl_state_t *out) {
-    if (!bs || !tcb_pe || !out || tcb_size < 0x200 || tcb_size > SL_TCB_MAX_BYTES) {
+EFI_STATUS sl_create_data(
+    EFI_BOOT_SERVICES *bs,
+    const void *raw_pe,
+    UINTN raw_size,
+    sl_state_t *out
+) {
+    if (!bs || !raw_pe || !out || raw_size < 0x200 || raw_size > SL_TCB_MAX_BYTES) {
         return EFI_INVALID_PARAMETER;
     }
 
-    const uint8_t *pe = (const uint8_t *)tcb_pe;
-    if (rd16(pe) != 0x5A4D) { // "MZ"
-        return EFI_LOAD_ERROR;
-    }
-    uint32_t lfanew = rd32(pe + 0x3C);
-    if ((uint64_t)lfanew + 0xB0 > tcb_size) {
-        return EFI_LOAD_ERROR;
-    }
-    const uint8_t *nt = pe + lfanew;
-    if (rd32(nt) != 0x00004550U || rd16(nt + 0x18) != 0x020BU) { // "PE\0\0" + PE32+
-        return EFI_LOAD_ERROR;
-    }
+    const uint8_t *pe = (const uint8_t *)raw_pe;
+    sl_image_t image;
+    if (!sl_validate_image(pe, raw_size, &image)) return EFI_LOAD_ERROR;
+    const uint8_t *cert = pe + image.cert_offset;
+    uint32_t cert_size = image.cert_size;
 
-    // DataDirectory[4] = IMAGE_DIRECTORY_ENTRY_SECURITY (offset 0xA8 from NT header in PE32+).
-    uint32_t cert_offt = rd32(nt + 0xA8);
-    uint32_t cert_size = rd32(nt + 0xAC);
-    if (cert_size < 8U || (uint64_t)cert_offt + (uint64_t)cert_size > tcb_size) {
-        return EFI_LOAD_ERROR;
+    // Allocate 2 MiB loader buffer and unpack PE headers + sections by VirtualAddress
+    // (matches TravMurav/slbounce load_pe_image EfiLoaderData layout).
+    UINTN tcb_pages = SL_TCB_MAX_BYTES / 0x1000U;
+    EFI_PHYSICAL_ADDRESS tcb_phys = 0;
+    EFI_STATUS status = bs->AllocatePages(AllocateAnyPages, EfiLoaderData, tcb_pages, &tcb_phys);
+    if (EFI_ERROR(status)) {
+        return status;
     }
-
-    // Validate WIN_CERTIFICATE header: wRevision == 0x0200, wCertificateType == 0x0002 (PKCS#7).
-    const uint8_t *cert = pe + cert_offt;
-    if (rd16(cert + 4) != 0x0200U || rd16(cert + 6) != 0x0002U) {
-        return EFI_LOAD_ERROR;
+    uint8_t *tcb_img = (uint8_t *)(uintptr_t)tcb_phys;
+    bs->SetMem(tcb_img, SL_TCB_MAX_BYTES, 0);
+    bs->CopyMem(tcb_img, pe, image.headers);
+    for (uint32_t i = 0; i < image.count; ++i) {
+        const uint8_t *sec = image.sections + i * 40U;
+        uint32_t raw = rd32(sec + 16);
+        if (raw) bs->CopyMem(tcb_img + rd32(sec + 12), pe + rd32(sec + 20), raw);
     }
 
     UINTN pages = (cert_size >> 12) + 0x1FU;
     EFI_PHYSICAL_ADDRESS base = 0;
-    EFI_STATUS status = bs->AllocatePages(AllocateAnyPages, EfiRuntimeServicesData, pages, &base);
+    status = bs->AllocatePages(AllocateAnyPages, EfiLoaderData, pages, &base);
     if (EFI_ERROR(status)) {
+        bs->FreePages(tcb_phys, tcb_pages);
         return status;
     }
     bs->SetMem((void *)(uintptr_t)base, pages * 0x1000ULL, 0);
 
     EFI_PHYSICAL_ADDRESS tcg_buf = 0;
-    status = bs->AllocatePages(AllocateAnyPages, EfiRuntimeServicesData, SL_TCG_BUF_PAGES, &tcg_buf);
+    status = bs->AllocatePages(AllocateAnyPages, EfiLoaderData, SL_TCG_BUF_PAGES, &tcg_buf);
     if (EFI_ERROR(status)) {
         bs->FreePages(base, pages);
+        bs->FreePages(tcb_phys, tcb_pages);
         return status;
     }
     bs->SetMem((void *)(uintptr_t)tcg_buf, SL_TCG_BUF_BYTES, 0xFF);
@@ -130,9 +124,11 @@ EFI_STATUS sl_create_data(EFI_BOOT_SERVICES *bs, void *tcb_pe, UINTN tcb_size, s
     tz_data->tb_virt      = tb_base;
     tz_data->tb_phys      = tb_base;
     tz_data->tb_size      = SL_TB_SIZE;
-    tz_data->ctx_ptr      = (uint64_t)(uintptr_t)&g_sl_el2_ctx;
+    tz_data->el2_ctx.jmp_buf_phys = (uint64_t)(uintptr_t)&g_sl_jmp_buf;
+    tz_data->el2_ctx.fb_addr      = 0ULL;
+    tz_data->el2_ctx.fb_stride    = 0ULL;
 
-    // Self-check invariants expected by QHEE.
+    // Self-check invariants expected by QHEE / tcblaunch.exe.
     if (tz_data->this_size <= tz_data->cert_offt ||
         tz_data->this_size - tz_data->cert_offt < tz_data->cert_size ||
         tz_data->this_size <= tz_data->tcg_offt ||
@@ -140,12 +136,14 @@ EFI_STATUS sl_create_data(EFI_BOOT_SERVICES *bs, void *tcb_pe, UINTN tcb_size, s
         tz_data->tb_virt != tz_data->tb_phys) {
         bs->FreePages(tcg_buf, SL_TCG_BUF_PAGES);
         bs->FreePages(base, pages);
+        bs->FreePages(tcb_phys, tcb_pages);
         return EFI_LOAD_ERROR;
     }
 
-    sl_dcache_clean_invalidate(tcb_pe, SL_TCB_MAX_BYTES);
+    sl_dcache_clean_invalidate(tcb_img, SL_TCB_MAX_BYTES);
     sl_dcache_clean_invalidate((void *)(uintptr_t)base, pages * 0x1000ULL);
     sl_dcache_clean_invalidate((void *)(uintptr_t)tcg_buf, SL_TCG_BUF_BYTES);
+    sl_dcache_clean_invalidate((const void *)(uintptr_t)tb_base, SL_TB_SIZE);
 
     out->ready        = true;
     out->alloc_base   = base;
@@ -154,7 +152,31 @@ EFI_STATUS sl_create_data(EFI_BOOT_SERVICES *bs, void *tcb_pe, UINTN tcb_size, s
     out->smc_buf      = smc_buf;
     out->tz_data      = tz_data;
     out->tz_data_size = this_size;
-    out->tcb_buf      = tcb_pe;
-    out->tcb_size     = tcb_size;
+    out->tcb_buf      = tcb_img;
+    out->tcb_size     = SL_TCB_MAX_BYTES;
     return EFI_SUCCESS;
+}
+
+void sl_free_data(EFI_BOOT_SERVICES *bs, sl_state_t *st) {
+    if (!bs || !st) {
+        return;
+    }
+    if (st->tcg_buf) {
+        bs->FreePages(st->tcg_buf, SL_TCG_BUF_PAGES);
+    }
+    if (st->alloc_base && st->alloc_pages) {
+        bs->FreePages(st->alloc_base, st->alloc_pages);
+    }
+    if (st->tcb_buf) {
+        bs->FreePages((EFI_PHYSICAL_ADDRESS)(uintptr_t)st->tcb_buf, SL_TCB_MAX_BYTES / 0x1000U);
+    }
+    st->ready = false;
+    st->alloc_base = 0;
+    st->alloc_pages = 0;
+    st->tcg_buf = 0;
+    st->smc_buf = NULL;
+    st->tz_data = NULL;
+    st->tz_data_size = 0;
+    st->tcb_buf = NULL;
+    st->tcb_size = 0;
 }

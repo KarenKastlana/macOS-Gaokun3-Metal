@@ -1,19 +1,28 @@
 # Gaokun3SlBounce.efi
 
-Open-source, standalone UEFI boot service driver (`BSD-3-Clause`) that transitions Qualcomm SC8280XP platforms (such as the Huawei MateBook E Go / `gaokun3`) from EL1 to EL2 via the Qualcomm Secure Launch SMC interface (`0xC3000001`) before `DarwinBoot.efi` launches XNU.
+Open-source, standalone UEFI runtime driver (`BSD-3-Clause`) that transitions Qualcomm SC8280XP platforms (such as the Huawei MateBook E Go / `gaokun3`, including OEM BIOS 9.01) from EL1 to EL2 at `ExitBootServices()` via the Qualcomm Secure Launch SMC interface (`0xC3000001`) before `DarwinBoot.efi` launches XNU.
 
 Based on the Secure Launch protocol documented and implemented in [TravMurav/slbounce](https://github.com/TravMurav/slbounce).
 
-## Build
+## Choose the loader set
 
-Requires LLVM (`clang` and `lld-link`, e.g. `brew install llvm` on macOS or `apt install clang lld` on Linux) — no EDK2 or `gnu-efi` tree needed:
+The [original report](https://github.com/gaokun3/macos/pull/14) covers the Huawei GK-W7X on BIOS 9.01. Treat other firmware batches as untested. A kernel update can leave all existing EFI files alone. This driver does not flash or update the BIOS.
 
-```bash
-make -C efi/slbounce
-```
+For the optional runtime driver, run `make efi-pair` at the repository root on macOS with the project build prerequisites, Homebrew LLVM, LLD and NASM. This runs the pinned UniXNU scripts in an isolated directory. It pairs this driver with [DarwinBoot ff0b339](https://github.com/LordCasser/DarwinBoot/blob/ff0b3391002824eb2b334d9f3613ee1bd848ab25/DarwinBootPkg/Driver/Entry.S#L86-L169), which checks the exception level **after** ExitBootServices and supports the EL1h handoff. The stock EL1-only entry point is incompatible with this path.
 
-Output binary: `.build/efi/slbounce/Gaokun3SlBounce.efi` (AArch64 PE32+ EFI Boot Service Driver, 4 KiB-aligned `.text.Sl` bounce page).
+Use `tools/esp_export.py --efi-dir .build/efi/pair` with the normal export arguments and a compatible, signed `tcblaunch.exe`. Keep the three binaries and `efi-pair.json` together on the build host. The export check matches revisions and hashes to catch mixed files. Firmware still authenticates the launch image. Existing boot-service driver sets can use explicit `--loader`, `--darwinboot` and `--slbounce` paths.
 
-## Runtime Requirement
+For standalone compile checks only, `make slbounce` builds the driver with clang and lld-link on macOS or Linux. Use `python3 -B tests/test_efi_pair.py` and compile `tests/slbounce_host.c` on the host to check the pairing and bounds logic.
 
-Place a **legacy** `tcblaunch.exe` binary on the EFI System Partition (`\tcblaunch.exe` or `\EFI\UniXNU\tcblaunch.exe`) — newer Windows 11 ARM64 versions may not work with the EL2 bounce. You can download the verified legacy binary from `https://github.com/gaokun3/packages/blob/main/platform/el2/tcblaunch.exe` (see `firmware/README.md`). Load `Gaokun3SlBounce.efi` before `DarwinBoot.efi` in `EFI/UniXNU/unixnu.toml`.
+## Recovery and verification
+
+Keep a separate, known-working EFI boot path. All kernel entries in a menu share the same EFI chain. An exception after boot services exit can park the CPU before XNU runs. Record the BIOS version and the three hashes before testing a new batch. Confirm both cold and warm boots and recovery before replacing a working set.
+
+The driver looks for the launch file in `\EFI\UniXNU\Drivers`, then `\EFI\UniXNU`, then the ESP root. Keep one copy. It bounds PE32+ headers, mapped sections and certificate records before allocation. It snapshots the original firmware memory descriptors for each map key. Only the live hook frame needs a second stack clean, bounded by the containing region and including the saved FP/LR.
+
+## Qualcomm QHEE / OEM BIOS Invariants
+
+- Do not filter on `SystemTable->FirmwareVendor`: OEM BIOSes (such as Huawei BIOS 9.01) report OEM vendor strings instead of `"Qualcomm"`; `SL_CMD_IS_AVAILABLE` authoritatively probes QHEE.
+- Unpack `tcblaunch.exe` PE headers and sections by `VirtualAddress` into a 2 MiB `EfiLoaderData` buffer; QHEE verifies the unpacked image, not raw file offsets.
+- Embed `sl_el2_ctx_t` inline at `sl_tz_data_t + 0x68` (`tcblaunch.exe` passes `x0 = tz_data + 0x68` directly to `sl_el2_entry`).
+- Never read or flush `tz_data` or `tcb_buf` after `SL_CMD_PREPARE`: QHEE removes both from HLOS Stage-2 page tables during `SL_CMD_PREPARE`, so any subsequent EL1 access or `dc civac` causes an immediate Stage-2 Data Abort.

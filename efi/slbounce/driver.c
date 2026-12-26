@@ -4,14 +4,13 @@
 // Derived from TravMurav/slbounce (3-Clause BSD).
 
 #include "sl.h"
+#include "sl_map.h"
 
 static EFI_BOOT_SERVICES     *gBS;
 static EFI_GET_MEMORY_MAP     gOrigGetMemoryMap;
 static EFI_EXIT_BOOT_SERVICES gOrigExitBootServices;
 
-static EFI_MEMORY_DESCRIPTOR *gLastMap;
-static UINTN                  gLastMapSize;
-static UINTN                  gLastDescSize;
+static sl_map_t               gMap;
 static sl_state_t             gSl;
 
 static uint64_t current_el(void) {
@@ -24,22 +23,6 @@ static void con_puts(EFI_SYSTEM_TABLE *st, const CHAR16 *s) {
     if (st && st->ConOut && st->ConOut->OutputString) {
         st->ConOut->OutputString(st->ConOut, s);
     }
-}
-
-static bool wcs_contains(const CHAR16 *haystack, const CHAR16 *needle) {
-    if (!haystack || !needle) {
-        return false;
-    }
-    for (UINTN i = 0; haystack[i] != 0; ++i) {
-        UINTN j = 0;
-        while (needle[j] != 0 && haystack[i + j] == needle[j]) {
-            ++j;
-        }
-        if (needle[j] == 0) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static EFI_STATUS load_tcblaunch(EFI_HANDLE image, void **out_buf, UINTN *out_size) {
@@ -61,13 +44,18 @@ static EFI_STATUS load_tcblaunch(EFI_HANDLE image, void **out_buf, UINTN *out_si
         return status;
     }
 
-    static const CHAR16 kPathPrimary[]  = u"\\EFI\\UniXNU\\Drivers\\tcblaunch.exe";
-    static const CHAR16 kPathFallback[] = u"\\tcblaunch.exe";
+    static const CHAR16 kPathDrivers[]  = u"\\EFI\\UniXNU\\Drivers\\tcblaunch.exe";
+    static const CHAR16 kPathUniXnu[]   = u"\\EFI\\UniXNU\\tcblaunch.exe";
+    static const CHAR16 kPathRoot[]     = u"\\tcblaunch.exe";
+    static const CHAR16 *const kPaths[] = { kPathDrivers, kPathUniXnu, kPathRoot };
 
     EFI_FILE_PROTOCOL *file = NULL;
-    status = root->Open(root, &file, kPathPrimary, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status)) {
-        status = root->Open(root, &file, kPathFallback, EFI_FILE_MODE_READ, 0);
+    status = EFI_NOT_FOUND;
+    for (UINTN i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
+        status = root->Open(root, &file, kPaths[i], EFI_FILE_MODE_READ, 0);
+        if (!EFI_ERROR(status) && file) {
+            break;
+        }
     }
     root->Close(root);
     if (EFI_ERROR(status) || !file) {
@@ -96,22 +84,20 @@ static EFI_STATUS load_tcblaunch(EFI_HANDLE image, void **out_buf, UINTN *out_si
         return EFI_LOAD_ERROR;
     }
 
-    // Allocate a full 2 MiB runtime buffer (zero-padded) so QHEE can verify the PE cleanly.
-    EFI_PHYSICAL_ADDRESS tcb_phys = 0;
-    UINTN tcb_pages = SL_TCB_MAX_BYTES / 0x1000U;
-    status = gBS->AllocatePages(AllocateAnyPages, EfiRuntimeServicesData, tcb_pages, &tcb_phys);
-    if (EFI_ERROR(status)) {
+    // Read raw PE into temporary pool; sl_create_data() unpacks PE sections
+    // by VirtualAddress into the 2 MiB loader buffer expected by QHEE.
+    void *buf = NULL;
+    status = gBS->AllocatePool(EfiBootServicesData, file_sz, &buf);
+    if (EFI_ERROR(status) || !buf) {
         file->Close(file);
-        return status;
+        return EFI_ERROR(status) ? status : EFI_OUT_OF_RESOURCES;
     }
-    void *buf = (void *)(uintptr_t)tcb_phys;
-    gBS->SetMem(buf, SL_TCB_MAX_BYTES, 0);
 
     UINTN read_sz = file_sz;
     status = file->Read(file, &read_sz, buf);
     file->Close(file);
     if (EFI_ERROR(status) || read_sz != file_sz) {
-        gBS->FreePages(tcb_phys, tcb_pages);
+        gBS->FreePool(buf);
         return EFI_ERROR(status) ? status : EFI_LOAD_ERROR;
     }
 
@@ -130,60 +116,54 @@ static EFI_STATUS EFIAPI hooked_get_memory_map(
     EFI_STATUS status = gOrigGetMemoryMap(
         MemoryMapSize, MemoryMap, MapKey, DescriptorSize, DescriptorVersion
     );
-    if (!EFI_ERROR(status) && MemoryMap && MemoryMapSize && DescriptorSize &&
-        *DescriptorSize >= sizeof(EFI_MEMORY_DESCRIPTOR)) {
-        gLastMap = MemoryMap;
-        gLastMapSize = *MemoryMapSize;
-        gLastDescSize = *DescriptorSize;
+    gMap.bytes = 0;
+    if (EFI_ERROR(status)) return status;
+    if (!MemoryMapSize || !DescriptorSize || !MapKey ||
+        !sl_snapshot(&gMap, gBS, MemoryMap, *MemoryMapSize, *DescriptorSize, *MapKey)) {
+        return EFI_OUT_OF_RESOURCES;
     }
     return status;
 }
 
-static void flush_memory_regions(void) {
-    if (!gLastMap || gLastDescSize < sizeof(EFI_MEMORY_DESCRIPTOR)) {
-        return;
+// Allocate before installing either hook. The final map must not change
+// between a successful GetMemoryMap and the matching ExitBootServices.
+static EFI_STATUS reserve_map(void) {
+    UINTN bytes = 0, key, stride;
+    uint32_t version;
+    EFI_STATUS rc = gBS->GetMemoryMap(&bytes, NULL, &key, &stride, &version);
+    if (rc != EFI_BUFFER_TOO_SMALL || !bytes || bytes > UINT64_MAX / 2) {
+        return EFI_OUT_OF_RESOURCES;
     }
-    // Flush Loader/BootServices/RuntimeServices/Conventional/ACPI regions (mask 0x27E).
+    gMap.capacity = bytes < 32768 ? 65536 : 2 * bytes;
+    return gBS->AllocatePool(EfiBootServicesData, gMap.capacity, (void **)&gMap.data);
+}
+
+static uint64_t flush_memory_regions(uint64_t sp) {
+    uint64_t stack_end = 0;
     const uint32_t mask = (1U << EfiLoaderCode) | (1U << EfiLoaderData) |
                           (1U << EfiBootServicesCode) | (1U << EfiBootServicesData) |
                           (1U << EfiRuntimeServicesCode) | (1U << EfiRuntimeServicesData) |
                           (1U << EfiACPIReclaimMemory);
-    for (UINTN off = 0; off + gLastDescSize <= gLastMapSize; off += gLastDescSize) {
-        const EFI_MEMORY_DESCRIPTOR *d =
-            (const EFI_MEMORY_DESCRIPTOR *)((const uint8_t *)gLastMap + off);
-        if (d->Type <= EfiACPIReclaimMemory && ((mask >> d->Type) & 1U)) {
-            sl_dcache_clean_invalidate(
-                (const void *)(uintptr_t)d->PhysicalStart,
-                (UINTN)(d->NumberOfPages << 12)
-            );
-        }
+    for (UINTN off = 0; off < gMap.bytes; off += gMap.stride) {
+        const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(gMap.data + off);
+        if (d->Type > EfiACPIReclaimMemory || !((mask >> d->Type) & 1U) ||
+            (d->Attribute & EFI_MEMORY_RP)) continue;
+        uint64_t end;
+        if (!sl_region_end(d, &end)) return 0;
+        if (d->PhysicalStart <= sp && sp < end) stack_end = end;
+        sl_dcache_clean_invalidate((const void *)(uintptr_t)d->PhysicalStart, end - d->PhysicalStart);
     }
-}
-
-static void flush_current_stack(void) {
-    if (!gLastMap || gLastDescSize < sizeof(EFI_MEMORY_DESCRIPTOR)) {
-        return;
-    }
-    uint64_t sp;
-    __asm__ volatile("mov %0, sp" : "=r"(sp));
-    for (UINTN off = 0; off + gLastDescSize <= gLastMapSize; off += gLastDescSize) {
-        const EFI_MEMORY_DESCRIPTOR *d =
-            (const EFI_MEMORY_DESCRIPTOR *)((const uint8_t *)gLastMap + off);
-        uint64_t start = d->PhysicalStart;
-        uint64_t end = start + (d->NumberOfPages << 12);
-        if (sp >= start && sp < end) {
-            sl_dcache_clean_invalidate((const void *)(uintptr_t)start, (UINTN)(end - start));
-            return;
-        }
-    }
+    return stack_end;
 }
 
 static EFI_STATUS EFIAPI hooked_exit_boot_services(EFI_HANDLE ImageHandle, UINTN MapKey) {
-    if (!gLastMap || gLastDescSize < sizeof(EFI_MEMORY_DESCRIPTOR)) {
-        return EFI_NOT_READY;
-    }
+    if (!gMap.bytes || gMap.key != MapKey) return EFI_INVALID_PARAMETER;
 
-    flush_memory_regions();
+    uint64_t sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    uint64_t fp = (uintptr_t)__builtin_frame_address(0);
+    UINTN stack_bytes = sl_live_stack(sp, fp, flush_memory_regions(sp));
+    if (!stack_bytes) return EFI_LOAD_ERROR;
 
     EFI_STATUS status = gOrigExitBootServices(ImageHandle, MapKey);
     if (EFI_ERROR(status)) {
@@ -201,16 +181,23 @@ static EFI_STATUS EFIAPI hooked_exit_boot_services(EFI_HANDLE ImageHandle, UINTN
     }
 
     if (sl_setjmp(&g_sl_jmp_buf) == 0) {
-        flush_current_stack();
-        sl_dcache_clean_invalidate(&g_sl_el2_ctx, sizeof(g_sl_el2_ctx));
+        // Outer frames were cleaned before EBS. No map walk or speculative
+        // read of a guard page after the firmware has withdrawn ranges.
+        sl_dcache_clean_invalidate((const void *)(uintptr_t)sp, stack_bytes);
         sl_dcache_clean_invalidate(&g_sl_jmp_buf, sizeof(g_sl_jmp_buf));
+        // CRITICAL: Never read or flush gSl.tz_data / gSl.tcb_buf after SL_CMD_PREPARE!
+        // Qualcomm QHEE unmaps tz_data and tcb_buf from HLOS Stage-2 page tables
+        // during SL_CMD_PREPARE to prevent post-verification tampering; any EL1
+        // load or `dc civac` on tz_data triggers an immediate Stage-2 Data Abort.
+        // tz_data, tcb_buf, tcg_buf, and .text.Sl were already cleaned to PoC in
+        // sl_create_data() and flush_memory_regions() before SL_CMD_PREPARE.
         (void)sl_smc(&gSl, SL_CMD_LAUNCH);
         for (;;) {
             __asm__ volatile("wfe");
         }
     }
 
-    // Resumed in EL2 via sl_el2_entry -> sl_longjmp_el2.
+    // Resumed in EL2 VHE mode (DAIF masked) via sl_el2_entry -> sl_longjmp_el2.
     if (current_el() != 2ULL) {
         for (;;) {
             __asm__ volatile("wfe");
@@ -230,11 +217,9 @@ EFI_STATUS EFIAPI EfiDriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
         return EFI_SUCCESS;
     }
 
-    if (!wcs_contains(SystemTable->FirmwareVendor, u"Qualcomm")) {
-        con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: non-Qualcomm firmware; skipping\r\n");
-        return EFI_SUCCESS;
-    }
-
+    // Do not filter on SystemTable->FirmwareVendor: OEM BIOSes (e.g. Huawei
+    // MateBook E Go GK-W7X BIOS 9.01) report OEM vendor strings rather than
+    // "Qualcomm", while SL_CMD_IS_AVAILABLE authoritatively probes QHEE.
     void *tcb_buf = NULL;
     UINTN tcb_size = 0;
     EFI_STATUS status = load_tcblaunch(ImageHandle, &tcb_buf, &tcb_size);
@@ -244,25 +229,39 @@ EFI_STATUS EFIAPI EfiDriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
     }
 
     status = sl_create_data(gBS, tcb_buf, tcb_size, &gSl);
+    gBS->FreePool(tcb_buf);
     if (EFI_ERROR(status)) {
         con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: sl_create_data failed\r\n");
         return status;
     }
 
     if (sl_smc(&gSl, SL_CMD_IS_AVAILABLE) != 0ULL) {
+        sl_free_data(gBS, &gSl);
         con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: SL_CMD_IS_AVAILABLE rejected\r\n");
         return EFI_UNSUPPORTED;
     }
 
+    status = reserve_map();
+    if (EFI_ERROR(status) || !gMap.data) {
+        sl_free_data(gBS, &gSl);
+        return EFI_OUT_OF_RESOURCES;
+    }
+    uint32_t crc = gBS->Hdr.CRC32;
     gOrigGetMemoryMap     = gBS->GetMemoryMap;
     gOrigExitBootServices = gBS->ExitBootServices;
     gBS->GetMemoryMap     = hooked_get_memory_map;
     gBS->ExitBootServices = hooked_exit_boot_services;
     gBS->Hdr.CRC32        = 0;
-    if (gBS->CalculateCrc32) {
-        gBS->CalculateCrc32(gBS, gBS->Hdr.HeaderSize, &gBS->Hdr.CRC32);
+    if (!gBS->CalculateCrc32 ||
+        EFI_ERROR(gBS->CalculateCrc32(gBS, gBS->Hdr.HeaderSize, &gBS->Hdr.CRC32))) {
+        gBS->ExitBootServices = gOrigExitBootServices;
+        gBS->GetMemoryMap = gOrigGetMemoryMap;
+        gBS->Hdr.CRC32 = crc;
+        gBS->FreePool(gMap.data);
+        sl_free_data(gBS, &gSl);
+        return EFI_LOAD_ERROR;
     }
 
-    con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: EL1->EL2 ExitBootServices hook armed\r\n");
+    con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: EL1->EL2 ExitBootServices hook armed [DB2]\r\n");
     return EFI_SUCCESS;
 }
