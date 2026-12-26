@@ -13,12 +13,15 @@
 //   - FEAT_DIT     : MRS/MSR DIT, MSR DIT #imm
 //   - FEAT_SSBS    : MRS/MSR SSBS, MSR SSBS #imm
 //   - FEAT_SB      : SB (0xd50330ff)
+//   - FEAT_SPECRES : CFP RCTX, DVP RCTX, CPP RCTX
+//   - FEAT_DPB/DPB2: DC CVAP, DC CVADP (emulated via DC CVAC)
 //
 // All arithmetic is pure integer (never clobbers live NEON/FP registers or FPCR/FPSR)
 // and reads/writes XNU's spilled arm_neon_saved_state64_t buffer directly so results
 // persist across exception_return.
 #include <stdint.h>
 #include <stddef.h>
+#include "GaokunIsaEmuOps.h"
 
 extern "C" {
 int copyin(const uint64_t user_addr, void *kernel_addr, size_t nbytes);
@@ -66,6 +69,43 @@ static inline int readInsn(uint64_t pc, int isEl1, uint32_t *out) {
         return 0;
     }
     return copyin(pc, out, sizeof(*out));
+}
+
+// Privilege- and fault-safe PoC data cache clean for emulated DC CVAP/CVADP.
+// SC8280XP has no persistent memory tier, so cleaning to PoC (DC CVAC) satisfies
+// PoP/PoDP ordering. For EL0 traps, validate SCTLR_EL1.UCI, TTBR0 range, and
+// read permission via copyin + IRQ-masked AT S1E0R before issuing DC CVAC so an
+// invalid or kernel-space user pointer never faults EL1.
+static inline bool cleanDataCachePoC(uint64_t va, int isEl1) {
+    if (isEl1) {
+        if (kvtophys(va) == 0ULL) return false;
+        __asm__ volatile("dc cvac, %0\n dsb ish" :: "r"(va) : "memory");
+        return true;
+    }
+    uint64_t sctlr = 0ULL;
+    __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(sctlr));
+    if ((sctlr & (1ULL << 26)) == 0ULL) return false; // SCTLR_EL1.UCI disabled
+    if (!gaokun_isa::isEl0UserVa(va)) return false;
+    uint8_t probe = 0U;
+    if (copyin(va, &probe, sizeof(probe)) != 0) return false;
+
+    uint64_t daif = 0ULL;
+    uint64_t par = 1ULL;
+    __asm__ volatile(
+        "mrs %0, DAIF\n"
+        "msr DAIFSet, #0x3\n"
+        "at s1e0r, %2\n"
+        "isb\n"
+        "mrs %1, PAR_EL1\n"
+        : "=&r"(daif), "=&r"(par)
+        : "r"(va)
+        : "memory");
+    bool ok = (par & 1ULL) == 0ULL;
+    if (ok) {
+        __asm__ volatile("dc cvac, %0\n dsb ish" :: "r"(va) : "memory");
+    }
+    __asm__ volatile("msr DAIF, %0" :: "r"(daif) : "memory");
+    return ok;
 }
 
 // ---- Pure-Integer Bit Helpers (FEAT_SHA3 & FEAT_SHA512) ----
@@ -517,7 +557,7 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
         return 1;
     }
 
-    // 2. System / PSTATE: SB, DIT, SSBS, AXFLAG, XAFLAG
+    // 2. System / PSTATE: SB, SPECRES, DPB/DPB2, DIT, SSBS, AXFLAG, XAFLAG
     if (top == 0xD5U) {
         if (insn == 0xD50330FFU) { // SB
             __asm__ volatile("dsb sy\n isb" ::: "memory");
@@ -525,25 +565,27 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
             __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
             return 1;
         }
+        if (gaokun_isa::isSpecresRctx(insn)) { // CFP/DVP/CPP RCTX
+            __asm__ volatile("dsb ish\n isb" ::: "memory");
+            ss->pc = pc + 4ULL;
+            __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+            return 1;
+        }
+        if (gaokun_isa::isDcCvapOrCvadp(insn)) { // DC CVAP / DC CVADP
+            uint64_t va = readGprXzr(ss, rd);
+            if (!cleanDataCachePoC(va, is_el1)) return 0;
+            ss->pc = pc + 4ULL;
+            __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+            return 1;
+        }
         if (insn == 0xD500405FU) { // AXFLAG
-            uint32_t c = (ss->cpsr >> 29) & 1U;
-            uint32_t z = (ss->cpsr >> 30) & 1U;
-            uint32_t v = (ss->cpsr >> 28) & 1U;
-            uint32_t nz = z | c;
-            uint32_t nc = c & (v ^ 1U);
-            ss->cpsr = (ss->cpsr & ~0xF0000000U) | (nz << 30) | (nc << 29);
+            ss->cpsr = gaokun_isa::applyAxflag(ss->cpsr);
             ss->pc = pc + 4ULL;
             __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
             return 1;
         }
         if (insn == 0xD500403FU) { // XAFLAG
-            uint32_t c = (ss->cpsr >> 29) & 1U;
-            uint32_t z = (ss->cpsr >> 30) & 1U;
-            uint32_t nn = (c ^ 1U) & (z ^ 1U);
-            uint32_t nz = z & c;
-            uint32_t nc = c | z;
-            uint32_t nv = (c ^ 1U) & z;
-            ss->cpsr = (ss->cpsr & ~0xF0000000U) | (nn << 31) | (nz << 30) | (nc << 29) | (nv << 28);
+            ss->cpsr = gaokun_isa::applyXaflag(ss->cpsr);
             ss->pc = pc + 4ULL;
             __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
             return 1;
