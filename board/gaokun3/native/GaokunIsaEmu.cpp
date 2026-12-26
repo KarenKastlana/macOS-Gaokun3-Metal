@@ -19,6 +19,7 @@
 // persist across exception_return.
 #include <stdint.h>
 #include <stddef.h>
+#include "GaokunIsaEmuOps.h"
 
 extern "C" {
 int copyin(const uint64_t user_addr, void *kernel_addr, size_t nbytes);
@@ -526,24 +527,13 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
             return 1;
         }
         if (insn == 0xD500405FU) { // AXFLAG
-            uint32_t c = (ss->cpsr >> 29) & 1U;
-            uint32_t z = (ss->cpsr >> 30) & 1U;
-            uint32_t v = (ss->cpsr >> 28) & 1U;
-            uint32_t nz = z | c;
-            uint32_t nc = c & (v ^ 1U);
-            ss->cpsr = (ss->cpsr & ~0xF0000000U) | (nz << 30) | (nc << 29);
+            ss->cpsr = gaokun_isa::applyAxflag(ss->cpsr);
             ss->pc = pc + 4ULL;
             __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
             return 1;
         }
         if (insn == 0xD500403FU) { // XAFLAG
-            uint32_t c = (ss->cpsr >> 29) & 1U;
-            uint32_t z = (ss->cpsr >> 30) & 1U;
-            uint32_t nn = (c ^ 1U) & (z ^ 1U);
-            uint32_t nz = z & c;
-            uint32_t nc = c | z;
-            uint32_t nv = (c ^ 1U) & z;
-            ss->cpsr = (ss->cpsr & ~0xF0000000U) | (nn << 31) | (nz << 30) | (nc << 29) | (nv << 28);
+            ss->cpsr = gaokun_isa::applyXaflag(ss->cpsr);
             ss->pc = pc + 4ULL;
             __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
             return 1;
