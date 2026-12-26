@@ -132,7 +132,7 @@ enum Metric : unsigned {
     FullKeep, FullOmit, FullHeld, FlexCalls, FlexFailed, Wide, WideApplied,
     Unresolved, Truncated, Both, OtherReason, WcPublish, WcRetire, WcAttr, WcHeld, WcDenied,
     WcDefault, IdlePublish, IdleRetire, IdleReferenced, IdleBusy, IdleUnknown,
-    Profiled, ProfileWb, ProfileWc, ProfileOther, ProfileSplit, Metrics
+    Profiled, ProfileWb, ProfileWc, ProfileOther, ProfileSplit, WcRotation, Metrics
 };
 // M5 backend-xnu-adreno/abi.rs. Count *exclusive* reasons. Unknown or
 // contradictory flags must never turn an incomplete list into a trusted one.
@@ -256,16 +256,19 @@ inline bool absent(const uint64_t *set,size_t count,uint64_t handle) {
 // count cannot prove the GPU has no pending access. Called with g.lock held.
 template<class Job,size_t N>
 bool knownOwners(const Counters &c,const Job (&jobs)[N]) {
-    if(!c.idleEnabled())return false;
+    // An ordered reader still needs a complete job list when idle-frame
+    // omission is disabled, for example with a keyboard cover attached.
+    if(!c.wcEnabled())return false;
     for(const auto &j:jobs)if(j.active && !j.scoped)return false;
     return true;
 }
+bool rotationReads(const void *vm, uint64_t handle);
 // Adreno740 0bd6c5e45288 NativeAdrenoPagesUncached / holdsCpuLines, adapted
 // for 16 KiB CPU pages. Never change WIMG, never rely on an import-time flag.
 // The VM gate covers pin accounting, validation and the caller's barrier.
 template<class Mapping,class Check>
 bool skipFrame(Counters &c,const Mapping &m,const uint64_t *refs,size_t count,
-               bool publish,bool trusted,Check allPagesWc,bool known) {
+               bool publish,bool trusted,Check allPagesWc,bool known,const void *publisher=nullptr) {
     constexpr size_t frame=2560u*1600*8;
     const auto *mem=m.memory;
     if(!c.wcEnabled() || c.enabled()!=scoped || !refs || !count || !mem ||
@@ -277,10 +280,17 @@ bool skipFrame(Counters &c,const Mapping &m,const uint64_t *refs,size_t count,
         c.add(WcDenied);return false;
     }
     // Submit has already held the unique manifest references. Completion
-    // has released them. Any other job (including rotation) keeps maintenance.
+    // has released them. Only an ordered read of this exact frame can add
+    // a second pin at publish. Keep both references until their own fences.
     const bool unused=absent(refs,count,m.handle);
     const unsigned current=publish && !unused ? 1u : 0u;
     if(m.jobs!=current || mem->deviceReferences()!=1u+current) {
+        if(current && known && publisher && m.jobs==2 && mem->deviceReferences()==3 &&
+           rotationReads(publisher,m.handle)) {
+            if(!allPagesWc(mem)) {c.add(WcAttr);return false;}
+            c.add(WcRotation);
+            return true;
+        }
         if(c.idleEnabled())c.add(IdleBusy);
         c.add(WcHeld);return false;
     }
