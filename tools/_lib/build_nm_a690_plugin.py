@@ -1450,6 +1450,8 @@ def main() -> None:
         stage_ws_capture_fix(src)
     if args.ws_gmem:
         stage_ws_gmem(src)
+        patch = ROOT / "gpu/native/nm-filter-waves.patch"
+        subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=src, check=True)
     if args.ws_compute_blur:
         report_ws_compute_blur(src)
 
