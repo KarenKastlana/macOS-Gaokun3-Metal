@@ -120,7 +120,10 @@ extern "C" IOReturn gaokun_create_process_vm(void **outHandle, NativeAdrenoVm **
         p->vm.keepStreamsOnFailure();
         rc = p->vm.attach(&s->device->lease.io, &p->config, &s->device->bank[0].state,
                           &lower, nullptr, 131072, 262144);
-        if (!rc) p->attached = true;
+        if (!rc) {
+            p->attached = true;
+            (void)p->vm.prepareCacheIndex();
+        }
     }
     if (!rc) rc = p->vm.installCp(perproc::savedCpFixed, perproc::savedCpCount);
     if (rc) {

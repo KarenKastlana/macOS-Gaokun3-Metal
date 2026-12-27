@@ -1,14 +1,17 @@
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
-@@ -145,6 +145,14 @@
+@@ -145,6 +145,17 @@
      uint32_t input_bits=0,output_bits=0;
      uint32_t opened=0,closed=0;
  } g;
 +}
++extern "C" unsigned gaokun_ttbr_mode(void);
 +
-+// The physical A690 has a single address space. No narrowing when a
-+// second connection can own mappings in this VM. Called under g.lock.
++// In legacy shared-VM mode, no narrowing when a second connection can own
++// mappings in this VM. Under per-process pagetables (gpu-ttbr=1/2), each
++// connection owns a private NativeAdrenoVm exclusively. Called under g.lock.
 +bool gkcache::singleClient() {
++    if(gaokun_ttbr_mode()!=0u)return !g.kernel_client;
 +    unsigned clients=0;
 +    for(bool active:g.slots)clients+=active;
 +    return !g.kernel_client && clients==1;

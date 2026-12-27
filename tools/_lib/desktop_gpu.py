@@ -492,7 +492,7 @@ static bool appTask() {
             "        if(retired)status=retired;else ++stats_.references_retired;\n"
             "    }\n"
             "    if(status) {if(isolated){job={};return kIOReturnSuccess;}return poison();}\n"
-            "    const bool scoped=!isolated && job.scoped && avm->cacheIsolated() && gkcache::singleClient();\n"
+            "    const bool scoped=job.scoped && avm->cacheIsolated() && gkcache::singleClient();\n"
             "    if(avm->acquireImported(scoped?job.handles:nullptr,job.count,\n"
             "            scoped && gkcache::knownOwners(gkcache::stats,jobs_))) {\n"
             "        if(isolated){job={};return kIOReturnSuccess;}\n"
