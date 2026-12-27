@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Gts8WifiStack.cpp polling path, without the SM8450 MSI handler or test client.
+// SC8280XP PCIe4 Wi-Fi worker loop with DesignWare MSI IRQ (SPI 141) and instant TX wakeup.
     nw_wifi_set_platform(&platform);
     int err = serviceStart();
     if (!err && gaokun_ath_healthy()) err = nw_wifi_start(&platform, &board);
-    if (err) { gaokun_ath_fail(err); return; }
-    uint64_t slice = nowNs(), next = 0;
+    if (err || !gaokun_ath_healthy()) { gaokun_ath_fail(err ? err : EIO); return; }
+    uint32_t wifiIrq = 1;
+    PE_parse_boot_argn("gaokun-wifi-irq", &wifiIrq, sizeof wifiIrq);
+    int msiRc = 0;
+    if (wifiIrq) {
+        msiRc = msiAttach();
+        const auto snap = gMsi.snapshot();
+        IOLog("GK3WIFI-MSI spi=%u st=%u rc=%d\n", kMsiSpi, snap.state, msiRc);
+    }
+    uint64_t slice = nowNs(), next = 0, nextDiag = 0;
     bool net = false;
     unsigned gw = 0;
     const bool early = PE_parse_boot_argn("gw", &gw, sizeof gw) && gw == 1;
@@ -15,13 +23,18 @@
         if (stage >= 4 && !net && sheng_ethernet_ifnet()) {
             nw_wifi_status status{};
             nw_wifi_status_get(&status);
-            if (!gaokun_ath_bind(status.mac)) { gaokun_ath_fail(ENXIO); return; }
+            if (!gaokun_ath_bind(status.mac)) {
+                msiQuiesce();
+                gaokun_ath_fail(ENXIO);
+                return;
+            }
             publishAddress(status.mac);
             sheng_wifi_net_start(status.mac);
             net = true;
         }
-        if (nowMs() >= next) {
-            next = nowMs() + 500;
+        const uint64_t now = nowMs();
+        if (now >= next) {
+            next = now + 500;
             bool service;
             IOLockLock(gClientLock);
             service = gClient != nullptr;
@@ -29,7 +42,7 @@
             if (early && net && !discovery.done) {
                 nw_wifi_status state{};
                 nw_wifi_status_get(&state);
-                const auto action = discovery.step(nowMs(), net, service, state.state == NW_STA_IDLE,
+                const auto action = discovery.step(now, net, service, state.state == NW_STA_IDLE,
                                                    nw_wifi_stats.scans);
                 if (action == gaokun_wifi_boot::Discovery::Ready) {
                     gaokun_wifi_power_ready();
@@ -42,12 +55,33 @@
             gaokun_ath_report(stage, nw_wifi_stats.last_err, nw_wifi_stats.scans,
                 nw_wifi_stats.bss_seen, nw_wifi_stats.frames, gMem.peak,
                 unsigned(net) | (unsigned(service) << 1));
+            if (now >= nextDiag) {
+                nextDiag = now + 5000;
+                nw_wifi_status st{};
+                nw_wifi_status_get(&st);
+                const auto snap = gMsi.snapshot();
+                char msiInfo[128];
+                snprintf(msiInfo, sizeof msiInfo,
+                         "irq=%u live=%u rc=%d cnt=%u bits=%x fb=%u tx=%u00k rssi=%d",
+                         unsigned(snap.state == gaokun_wifi_msi::Active), unsigned(snap.live),
+                         msiRc, snap.count, snap.bits, snap.fallbackPolls,
+                         unsigned(st.tx_rate_100kbps), int(st.signal_dbm));
+                if (auto *plat = IOService::getPlatform()) {
+                    if (auto *s = OSString::withCString(msiInfo)) {
+                        plat->setProperty("GaokunWifiMsi", s);
+                        s->release();
+                    }
+                }
+            }
         }
         if (!busy) {
-            if (!__atomic_exchange_n(&gWake, 0U, __ATOMIC_ACQ_REL)) IOSleep(1);
+            const unsigned requested = gMsi.live() ? nw_wifi_wait_ms(1000) : 1;
+            const unsigned wait = gMsi.waitBudget(nowMs(), requested);
+            if (wait) msiWait(wait);
             slice = nowNs();
         } else if (nowNs() - slice >= 2000000) {
             thread_yield_to_preemption();
             slice = nowNs();
         }
     }
+    msiQuiesce();

@@ -108,8 +108,9 @@ struct RadioBar {
     uint32_t baseline=0,evt=0,errors=0;
     bool good=true;
     uint32_t erdb=0,chdb=0;
-    bool link() const {
-        return !stopping() && WB::linkAction(dbi.read(0x728U),0)==WB::LinkAction::Poll;
+    bool link() const { return !stopping() && physicalLink(); }
+    bool physicalLink() const {
+        return WB::linkAction(dbi.read(0x728U),0)==WB::LinkAction::Poll;
     }
     bool healthy() {
         namespace P=GaokunNvme::Pcie;

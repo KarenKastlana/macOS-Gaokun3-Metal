@@ -3,6 +3,7 @@
 // Only the arena is visible to the chip. The original firmware containers,
 // control socket and network buffers never appear in the stream table.
 extern "C" int gaokun_wifi_service_result;
+extern "C" void gaokun_wifi_msi_quiesce(void) __attribute__((weak_import));
 extern "C" void gts8_wifi_stack_run(vm_offset_t,uint32_t,vm_offset_t,GaokunAthDma *,uint64_t,uint32_t);
 extern "C" void gaokun_wifi_net_stats(char *);
 struct AthOwner {
@@ -79,6 +80,7 @@ struct AthOwner {
     }
     void quiesce() {
         // Do not release or remap pages once the stream may have been published.
+        if(gaokun_wifi_msi_quiesce)gaokun_wifi_msi_quiesce();
         io.good=false;
         if(master && WB::linkAction(io.dbi.read(0x728),0)==WB::LinkAction::Poll &&
            io.cfg.read(0)==GaokunWifi::kExpectedId) {
@@ -128,6 +130,16 @@ extern "C" void gaokun_ath_fail(int error) {
 extern "C" bool gaokun_ath_healthy(void);
 extern "C" bool gaokun_ath_healthy(void) {
     return ath && ath->io.healthy();
+}
+// Only the worker may call healthy(): it mutates good, evt and errors.
+// The owner's DBI mapping stays pinned for the hardware lifetime.
+extern "C" bool gaokun_ath_irq_link(void);
+extern "C" bool gaokun_ath_irq_link(void) {
+    return ath && ath->io.physicalLink();
+}
+extern "C" bool gaokun_ath_stopping(void);
+extern "C" bool gaokun_ath_stopping(void) {
+    return stopping();
 }
 extern "C" void gaokun_ath_report(unsigned,int,unsigned,unsigned,unsigned,unsigned,unsigned);
 extern "C" void gaokun_ath_report(unsigned stage,int err,unsigned scans,unsigned bss,
