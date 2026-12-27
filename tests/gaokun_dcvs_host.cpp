@@ -27,6 +27,47 @@ int main() {
     b.c.table=17;
     c.c.table=21;
     assert(loadPct(b,c,pct)); // queued at b, retired before c
+    {
+        // From an A690 trace. The table-3706 IB straddles the sample.
+        // Its tail is too large for a second reset, but the delta fits.
+        Reading start{{960000,32000000,480000,0,3703},50000};
+        start.c.observeTable(3703,3703);
+        Reading mid{{1920000,3669163,1200000,0,3705},100000};
+        mid.c.observeTable(3704,3706);
+        mid.c.observeTable(3706,3706);
+        assert(start.c.confirmsReset(3703) && mid.c.confirmsReset(3706));
+        assert(loadPct(start,mid,pct) && pct==75);
+        Reading end{{2900104,36339340,2108913,0,3713},151047};
+        end.c.observeTable(3706,3706);
+        assert(end.c.confirmsReset(3706) && loadPct(mid,end,pct) && pct==92);
+        auto stale = end.c;
+        stale.observeTable(3708,3706);
+        assert(!stale.confirmsReset(3706)); // stale marker after a newer retirement
+        end.c.cp=1;
+        assert(!loadPct(mid,end,pct)); // only the timestamp advanced
+        end.c.cp=mid.c.cp+36000000;
+        assert(!loadPct(mid,end,pct)); // impossible cycle delta
+        end.c.cp=mid.c.cp+1;
+        end.c.resetFence=3704;
+        assert(!loadPct(mid,end,pct));
+
+        Reading pending{{1920000,100000,1200000,0,3703},100000};
+        pending.c.observeTable(3703,3703);
+        pending.c.observeTable(3704,3703);
+        assert(pending.c.confirmsReset(3703) && !loadPct(start,pending,pct));
+        assert(!pending.c.confirmsReset(3704)); // no matching marker observed
+        pending.c.observeTable(3704,3704);
+        assert(pending.c.confirmsReset(3704) && loadPct(start,pending,pct));
+        pending.c.cp=0;
+        assert(!loadPct(start,pending,pct));
+        pending.c.cp=35000000;
+        assert(!loadPct(start,pending,pct));
+        pending.c.observeTable(3705,3705);
+        assert(!pending.c.confirmsReset(3705)); // skipped an unfinished submission
+        pending.c.done=UINT32_MAX;
+        pending.c.observeTable(UINT32_MAX,UINT32_MAX);
+        assert(pending.c.confirmsReset(UINT32_MAX));
+    }
     b.c.cp=0;
     b.c.table=15;
     assert(!loadPct(a,b,pct));
