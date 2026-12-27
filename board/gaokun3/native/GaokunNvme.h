@@ -496,7 +496,7 @@ const char *readController(Bus &bus, Report &r) {
     r.admin = queueLayout(r);
     if (r.identify) {
         if (!r.temporary || r.mapped != 0x3de00000 || r.command != 6 ||
-            r.cc != 0x460001 || r.csts != 1 || r.version != 0x10300 ||
+            r.cc != 0x460001 || r.csts != 1 || r.version < 0x10000U ||
             (r.capHi & 0xf002fU) != 0x20 || (r.capLo & 0xffff) < 15 ||
             strcmp(r.admin, "configured") || r.aqa != 0x10001) return "profile";
         return bus.runIdentify(r);
@@ -593,9 +593,10 @@ const char *probe(Bus &bus, Report &r, Bus *dbi = nullptr) {
     if (!cfg) return "cfg-atu";
     if (!bus.map(kCfg, 4096)) return "cfg";
     r.id = bus.read(0);
-    if (!(r.id & 0xffffU) || (r.id & 0xffffU) == 0xffffU) return "absent";
+    const uint32_t vid = r.id & 0xffffU;
+    if (!vid || vid == 0xffffU || (r.id >> 16) == 0xffffU) return "absent";
     r.classCode = bus.read(8) >> 8;
-    if (r.id!=0x1001126f || r.classCode != 0x010802) return "class";
+    if (r.classCode != 0x010802U) return "class";
     r.bar = bus.read(0x10);
     const uint32_t kind = r.bar & 7U;
     if ((kind != 0 && kind != 4) || (kind == 4 && bus.read(0x14))) return "bar-type";
