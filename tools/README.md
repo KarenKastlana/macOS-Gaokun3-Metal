@@ -13,6 +13,7 @@ The commands below are the user-facing entry points. Internal helpers live under
 | `python3 tools/nvme_esp_tool.py` | — | Build or check a 1 GiB `MAC27EFI` FAT32 image with its 4 MiB log. Check file chains for each menu slot and its requested GPU and Wi-Fi files. `verify-nvme` also checks the GPT and APFS layout read-only. Check file contents separately with `SHA256SUMS`. |
 | `python3 tools/fetch.py --video-planes` | — | Fetch the pinned TB710FU two-plane patch. Pass `--sync-video-planes` with the M9 plugin build. |
 | `python3 tools/fetch.py --audio-hal` | — | Fetch the pinned Pipa CoreAudio source without changing the normal kernel pins. |
+| `python3 tools/fetch.py --audio-mic` | — | After `make fetch`, fetch the pinned sheng input helpers. Run [the host-only microphone test](../board/gaokun3/AUDIO.md#内置麦克风准备) with `python3 -B tests/check_mic.py`. |
 | `python3 tools/build_adsp_efi.py --firmware /path/to/qcadsp8280.mbn` | — | Build the per-entry `AdspTrial.efi` for internal boot. |
 | `python3 tools/build_audio_hal.py` | — | Build, sign and test the output-only `GaokunAudio.driver`. Installation is separate. |
 | `make check-candidates` | — | Run offline packaging and native tests. Use `python3 -B tests/check_iris.py` and `python3 -B tests/check_adsp.py` after fetching the media dependencies. |

@@ -177,3 +177,8 @@ sha256 = "ab9c3d4e3b84813ffdc14540fc8d955e84bca6dcb3e6f2c3d175c471d2b2710a"
 [audio_hal]
 url = "https://github.com/DevEslam1/UniXNU-pipa-macos27.git"
 commit = "13ed0feb5ba402dc44a7750718da509a72aecbbe"
+
+# Only used by host tests. Keep the deployed output HAL and its ABI pinned.
+[audio_mic]
+url = "https://github.com/UniXNU/UniXNU-sheng.git"
+commit = "82b9ecf61bb4509fd69581cc8e160cc4a2e81272"

@@ -60,3 +60,17 @@ test ! -e "$hal" && sudo ditto GaokunAudio.driver "$hal" &&
 - **功放**。仅使用 GPIO 178/179 和 LPI 10/11。基于 [WSA883x 驱动](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/sound/soc/codecs/wsa883x.c) 和 R35 初始化，检查保护状态、过流和限流、TAGC、VAGC、时钟及 PDM 看门狗。保持数字静音，先送零，按顺序开启 DRE 和 PA，再将增益交回 DRE。退出先静音、关闭 PA 和看门狗，最后将 SD_N 拉低。PCM 限定在半幅以内，起声用 20 ms 淡入。WSA 的 RX0、RX1 为 −3 dB，PA 启动控制值为 15，开启 COMP 后切回 DRE。保留限流与热保护，未做扬声器专用声学校准。
 - **并发**。Q6APM 的 SID 0x0c01 使用 CB103，八个 4 KiB 槽仅允许 DSP 读取。仅在分配和拆除时与 CB101/102 串行，运行期间各管自己的 DMA。早期视频活动时音频报 `-16`，因为两个精确的视频 SID 被误判为冲突。现在只认可视频当前持有的精确槽对。未知路由、错误上下文及重叠别名仍被拒绝。
 - **手动诊断**。保留 EFI 入口但去掉 `gk-spk=1`，在独立测试启动中按序执行 `sudo sysctl -w kern.gaokun_adsp_probe=N`，每步核查状态。1–4 是 SMEM、SPF、Q6PRM 和宏版本，5–8 是数字时钟、建图关图、只读路由核查及 32 KiB 映射闭环。9 枚举并复位，10 静音配置两颗芯片，11 发送 16 段全零 PCM。12 会实际播放左右短音，确认安全后再执行。13 仅在上述诊断通过后发布服务。自动启动不执行 12。
+
+## 内置麦克风准备
+
+**仅通过主机测试**。日用内核和 HAL 仍只提供外放。以下命令在完成常规 `make fetch` 的构建机上执行，使用合成样本，不访问麦克风。
+
+```sh
+python3 tools/fetch.py --audio-mic
+python3 -B tests/check_mic.py
+```
+
+- 沿用[同机 R35 采集图](https://github.com/grayawa/Gaokun3-UniXNU/blob/691328224104a897131ad26764e4edf09c563a2d/UniXNU-gaokun3/drivers/GaokunR3Support/GaokunAudio.cpp#L1898-L1917)，首测选 `VA_CODEC_DMA_TX_0`、48 kHz、单声道、16 位，每 10 ms 读 480 帧（960 字节）。[主机测试](../../tests/adsp_capture_host.cpp)检查建图、配置、拆图及 READ 报文。
+- [R35 解析器](https://github.com/grayawa/Gaokun3-UniXNU/blob/691328224104a897131ad26764e4edf09c563a2d/UniXNU-gaokun3/drivers/GaokunR3Support/qcom/QcomAudioReach.c#L478-L487)将偏移固定为零。[同机 Linux 的 V2 结构](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/sound/soc/qcom/qdsp6/audioreach.h#L378-L395)在载荷第 20 字节给出数据偏移，第 24 字节才是时间戳。[采集适配](native/GaokunAdspCapture.h)核对令牌、端口、地址、句柄与有效区间。真机仍需确认回包长度和布局。
+- [输入适配](native/GaokunMicInput.h)复用 [sheng 的单声道转换与增益](https://github.com/UniXNU/UniXNU-sheng/blob/82b9ecf61bb4509fd69581cc8e160cc4a2e81272/hal/ShengAudioMic.h)，保留现有 v1 控制区。覆盖回绕、旧采样、欠载补零与饱和测试。
+- 下一步先单独验证一路 DMIC 时钟、偏置和 VA 路由。为采集单独分配限界可写、不可执行的槽位，保持 CB103 外放页只读。按提交令牌跟踪在途请求，完成后同步缓存，超时隔离槽位。确认停止采集后时钟、映射和句柄均可回收，再接入 CoreAudio 的授权输入和双向并发测试。

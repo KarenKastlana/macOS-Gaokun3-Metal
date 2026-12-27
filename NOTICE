@@ -24,6 +24,7 @@ Build-time dependencies declared in `pins/sources.lock.toml` are fetched separat
 - `grayawa/Gaokun3-UniXNU` — Gaokun3 SC8280XP DTS, QcomGpr, QcomAudioReach, WSA/SoundWire and output service (69132822, BSD-2-Clause-Patent)
 - `yzddmr6/onepluspad-2pro-macos` & `breezeczz/UniXNU-caihong` — Darwin bundle identity and macOS 27.3 APFS integration
 - `UniXNU/UniXNU-sheng` — SMEM, SMP2P and GLINK transport at d2e65cc1 (BSD-2-Clause-Patent)
+- `UniXNU/UniXNU-sheng` — optional microphone helpers and host test at 82b9ecf6 (BSD-2-Clause-Patent)
 - `stephan-gh/qebspil` — SC8280XP ADSP EFI preloader at 8e4d9e67 and pinned gnu-efi headers. See efi/adsp and the generated COPYING file. Supply board firmware separately.
 - `TravMurav/slbounce` — Qualcomm Secure Launch EL1-to-EL2 reference
 - `limingerf/UniXNU-tb710fu` — two-plane IOSurface patch 0008, VtHost finish guard, VideoToolbox test and Tb710fuIrisVideo startup worker at 4c507c15 (BSD-2-Clause-Patent)

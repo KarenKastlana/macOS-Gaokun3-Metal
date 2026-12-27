@@ -16,7 +16,7 @@ The internal test system uses the [daily flags](board/gaokun3/configs/rework-dai
 | [External boot](docs/USB-TRIAL-BOOT.md) | A 64 GiB image booted over either USB-C port with `gaokun-usb-store=2`. Internal boot still works. | Verified with a directly attached BOT bridge. Automatic fallback, UAS and arbitrary enclosures are unverified. |
 | [Video decode](board/gaokun3/VIDEO.md) | Iris VPU2 and VideoToolbox. H.264, HEVC Main and Main10 passed 2,164 isolated frame checks and 894 AVPlayer/Metal readbacks. Automatic registration worked across two boots. | Requires `--iris-vt`, `gk-vfw=1 gk-vt=1` and the pinned VPU image on Data. Encoding is disabled. Safari and 4K need separate verification. |
 | [Built-in speakers](board/gaokun3/AUDIO.md) | Stereo CoreAudio output at 48 kHz. Both channels were heard. Audio and HEVC Main10 passed playback in both start orders. | Internal speaker EFI entry and HAL required. The current speaker driver has output only. |
-| Built-in microphones | No capture device has passed end-to-end testing. | DMIC capture is the next development task. |
+| [Built-in microphones](board/gaokun3/AUDIO.md#内置麦克风准备) | No input device yet. | Host tests cover VA graph packets and synthetic mono readback. DMIC routing, capture DMA and CoreAudio input await hardware tests. |
 | Bluetooth | No verified controller for daily use. | Work is paused. |
 
 ## Latest internal deployment
