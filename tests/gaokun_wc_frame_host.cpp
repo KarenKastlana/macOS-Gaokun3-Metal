@@ -34,7 +34,51 @@ bool gkcache::rotationReads(const void *owner, uint64_t source) {
     return owner==&vm && source==handle;
 }
 
+static void testAliasRetirement() {
+    Memory memory;
+    Mapping live[] = {{&memory, 1}, {&memory, 2}, {&memory, 3}, {&memory, 4}};
+    // Slots 1 and 2 alias slot 0. Slot 3 has no provable owner.
+    uint32_t blockers[] = {0, 1, 1, UINT32_MAX};
+    unsigned count = 3;
+    unsigned probes = 0;
+    auto remove = [&](size_t slot) {
+        live[slot].memory = nullptr;
+        gkcache::retireAliases(blockers, count, slot, live, 4, [&](const Mapping &m) {
+            ++probes;
+            // After 0 retires, 1 and 2 still overlap each other.
+            if (m.handle == 2) return live[2].memory ? 3u : 0u;
+            assert(m.handle == 3);
+            return live[1].memory ? 2u : 0u;
+        });
+    };
+    remove(0);
+    assert(probes == 2 && count == 3 && blockers[1] == 3 && blockers[2] == 2);
+    assert(blockers[3] == UINT32_MAX);
+    // Reusing the old peer slot must not inherit a dependency.
+    live[0] = {&memory, 5};
+    remove(0);
+    assert(probes == 2 && count == 3);
+    remove(2);
+    assert(probes == 3 && count == 1 && !blockers[1] && !blockers[2]);
+    remove(3);
+    assert(!count && !blockers[3] && probes == 3);
+
+    // An isolated pair must stop blocking in either unmap order.
+    for (size_t first = 0; first < 2; ++first) {
+        live[0] = {&memory, 1};
+        live[1] = {&memory, 2};
+        blockers[1] = 1;
+        count = 1;
+        probes = 0;
+        remove(first);
+        assert(!count && !blockers[1] && probes == (first == 0));
+        remove(1 - first);
+        assert(!count && probes == (first == 0));
+    }
+}
+
 int main() {
+    testAliasRetirement();
     using namespace gkcache;
     Counters c{}, audit{};
     c.mode=scoped;
