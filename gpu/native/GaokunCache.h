@@ -245,6 +245,24 @@ bool wcPages(const Memory *m,uint64_t base,uint64_t size,unsigned wc,unsigned wb
         return attr;
     },&audit,16383);
 }
+// A nonzero blocker is a peer slot plus one, or UINT32_MAX for a
+// conservative failure. The caller has removed the retiring mapping and
+// its ranges under the publication lock. Only recheck dependent slots.
+template<class Mapping, class Check>
+void retireAliases(uint32_t *blockers, unsigned &count, size_t retired,
+                   const Mapping *mappings, size_t high, Check check) {
+    if (blockers[retired]) {
+        blockers[retired] = 0;
+        --count;
+    }
+    if (!count) return;
+    for (size_t i = 0; i < high; ++i) {
+        if (!mappings[i].memory || blockers[i] != retired + 1) continue;
+        blockers[i] = check(mappings[i]);
+        if (!blockers[i]) --count;
+    }
+}
+
 bool singleClient(); // caller holds the NativeAdreno publication lock
 // Only an explicitly validated, non-empty selection may omit an import.
 inline bool absent(const uint64_t *set,size_t count,uint64_t handle) {
