@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "../board/gaokun3/display/GaokunPanelMode.h"
 #include "../gpu/native/GaokunPresentProof.h"
 #include <cassert>
 #include <cstdio>
@@ -126,5 +127,23 @@ int main() {
         return true;
     }));
     assert(producer==47 && !scan.active());
+    // Live cover gating: enable flex/WSQ/A2O on daily cover once host is ready,
+    // never on unopted cover, non-postFence pair modes, or before coverHostReady().
+    static_assert(GaokunPanelMode::liveWithCover(1,true,9,5,true,false));
+    static_assert(!GaokunPanelMode::liveWithCover(1,false,9,5,true,false));
+    static_assert(GaokunPanelMode::liveReady(0,false,false));
+    static_assert(!GaokunPanelMode::liveReady(1,false,true));
+    static_assert(!GaokunPanelMode::liveReady(1,true,false));
+    static_assert(GaokunPanelMode::liveReady(1,true,true));
+    static_assert(GaokunPanelMode::liveFlex(true,0,false,5));
+    static_assert(GaokunPanelMode::liveFlex(true,1,true,5));
+    static_assert(!GaokunPanelMode::liveFlex(true,1,false,5));
+    static_assert(!GaokunPanelMode::liveFlex(false,1,true,5));
+    static_assert(!GaokunPanelMode::liveFlex(true,1,true,1));
+    static_assert(!GaokunPanelMode::liveFlex(true,1,true,6));
+    assert(GaokunPanelMode::liveReady(1,true,true));
+    assert(!GaokunPanelMode::liveReady(1,true,false));
+    assert(GaokunPanelMode::liveFlex(true,1,true,5));
+    assert(!GaokunPanelMode::liveFlex(true,1,false,5));
     std::puts("PASS UBWC scan fence");
 }
