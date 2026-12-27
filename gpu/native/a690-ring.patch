@@ -1,16 +1,18 @@
 --- a/NativeAdrenoRing.cpp
 +++ b/NativeAdrenoRing.cpp
-@@ -62,6 +62,9 @@
+@@ -62,6 +62,11 @@
       * switch tables), then CP_THREAD_CONTROL SYNC_THREADS|BR so BV cannot run ahead while BR switches. The CACHE_INVALIDATE that follows
       * in the entry is the UCHE flush Linux sends after the switch. */
      RingSmmuTableUpdate = 0x53,
 +    RingSetProtectedMode = 0x5f, /* CP_SET_PROTECTED_MODE, adreno_pm4.xml */
-+    RingA6xxTableWords = 20,      /* a6xx_set_pagetable() Gen6: 2+2+5+2+7+2 words */
++    RingA6xxCounterOffset = 16,   /* after RPTR, timestamp and both reserved BV words */
++    RingA6xxTableWords = 25,      /* Gen6: 2+2+5+2+7+2, then MEM_WRITE(4) + WAIT_MEM_WRITES(1) */
++    RingWaitMemWrites = 0x12,
 +    RingA6xxPrologueWords = 6,    /* UCHE + CCU depth + CCU color invalidates, as xVanTuring/Adreno650 emits */
      RingTableWords = 7,
      RingMemWrite = 0x3d,
      RingTableSnapshotWords = 6,
-@@ -102,6 +105,8 @@
+@@ -102,6 +107,8 @@
  /* GPU page table switches: [0] by the CP (CP_SMMU_TABLE_UPDATE in a framed prologue), [1] by the CPU while the GPU was idle, [2] process
   * tables made, [3] process tables freed, [4] live process tables, [5] their peak, [6] the last failure (IOReturn), [7] its step. */
  extern "C" {volatile uint32_t native_adreno_table_switches[8];}
@@ -19,7 +21,7 @@
  IOReturn NativeAdrenoRing::poison()
  {
      poisoned_=true;return kIOReturnIOError;
-@@ -117,21 +122,10 @@
+@@ -117,21 +124,10 @@
      if(io_.write32(io_.cookie,RingWptr,value))return poison();
      if(!io_.fence_status)return kIOReturnSuccess;
      uint32_t status=0;
@@ -45,7 +47,7 @@
  }
  IOReturn NativeAdrenoRing::readRptr(uint32_t *value)
  {
-@@ -192,68 +186,37 @@
+@@ -192,68 +188,43 @@
      for(uint32_t i=0;i<count;++i)words[at+1+i]=payload[i];
      return at+1+count;
  }
@@ -53,7 +55,7 @@
 -static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end)
 +// SC8280XP A690, single CP thread. Ported from xVanTuring/Adreno650
 +// 01db67e, NativeAdrenoRing::emitPrologue. Do not emit A7xx BR/BV packets.
-+IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool,bool table,uint32_t *end,uint32_t)
++IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool,bool table,uint32_t *end,uint32_t number)
  {
 -    const uint64_t to=fence_iova+RingStampOffset+(uint64_t)(seqno&63)*16+(end?8:0);
 -    const uint32_t payload[3]={RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
@@ -108,6 +110,12 @@
 -        const uint32_t sram[6]={RingWaitWriteEq,RingPerfctrSramInitStatus,0,1,1,0};
          if(n)n=packet(words,n,RingWaitRegMem,sram,6);
 +        if(n)n=packet(words,n,RingSetProtectedMode,&on,1);
++        // Publish the completed SRAM reset before the user IB. The render
++        // timestamp at +4 still belongs exclusively to CACHE_FLUSH_TS.
++        const uint64_t address=fence_iova_+RingA6xxCounterOffset;
++        const uint32_t epoch[]={(uint32_t)address,(uint32_t)(address>>32),number};
++        if(n)n=packet(words,n,RingMemWrite,epoch,3);
++        if(n)n=packet(words,n,RingWaitMemWrites,nullptr,0);
 +        if(!n)return poison();
      }
 -    const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;
@@ -139,7 +147,7 @@
  }
  /* Writes the timestamp fence that makes a submission observable. */
  IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
-@@ -263,52 +226,14 @@
+@@ -263,52 +234,14 @@
      if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success ||
          AdrenoPM4Type7(RingFenceOpcode,4,&words[2])!=AdrenoPM4Success)return poison();
      words[1]=seqno;
@@ -194,7 +202,7 @@
  IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdrenoRingCache *cache,
      void *ring,size_t ring_bytes,uint64_t ring_iova,void *fence,size_t fence_bytes,uint64_t fence_iova)
  {
-@@ -335,29 +260,11 @@
+@@ -335,29 +268,11 @@
  IOReturn NativeAdrenoRing::attachSecondary(const NativeAdrenoRingIo *io,const NativeAdrenoRingCache *cache,
      void *ring,size_t ring_bytes,uint64_t ring_iova,void *fence,size_t fence_bytes,uint64_t fence_iova)
  {
@@ -226,7 +234,22 @@
  }
  /* The KMD postamble initializes performance-counter SRAM after saving a context.
   * Hardware packet fields: adreno_pm4.xml CP_REG_RMW, CP_WAIT_REG_MEM and CP_SET_AMBLE. */
-@@ -611,8 +518,10 @@
+@@ -499,6 +414,14 @@
+     *value=fence_[1];
+     return kIOReturnSuccess;
+ }
++IOReturn NativeAdrenoRing::counterProgress(uint32_t *done,uint32_t *epoch)
++{
++    if(!epoch)return kIOReturnBadArgument;
++    const auto rc=fenceValue(done); // cache.acquire covers the whole fence page
++    if(rc)return rc;
++    *epoch=fence_[RingA6xxCounterOffset/4];
++    return kIOReturnSuccess;
++}
+ IOReturn NativeAdrenoRing::submitUnfenced(const uint32_t *words,size_t word_count)
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+@@ -611,8 +534,10 @@
      const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
      const bool reset=framed && reset_pending_,table=reset && table_pending_;
      /* A plain (kernel) submission cannot carry the switch: a pending table waits for the next framed one. */
@@ -239,7 +262,7 @@
      if(word_count>size_words-extra-8)return kIOReturnNoResources;
      uint32_t rptr=0;IOReturn status=readRptr(&rptr);
      if(status)return status;
-@@ -626,9 +535,7 @@
+@@ -626,9 +551,7 @@
      for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
      at=(at+(uint32_t)word_count)&mask;
      uint32_t end=0;
@@ -250,7 +273,7 @@
      if(status)return status;
      /* Whole-ring publication is deliberate: a submission may wrap, and one
       * clean of the owned pool is cheaper than a split range proof. */
-@@ -648,7 +555,12 @@
+@@ -648,7 +571,12 @@
      else restore_wptr_=true;
      next_=end;seqno_=number;*fence=number;++submissions_;
      if(reset)reset_pending_=false;
@@ -264,10 +287,21 @@
      return kIOReturnSuccess;
  }
  NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
-@@ -686,4 +598,4 @@
+@@ -686,4 +614,4 @@
          if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
          if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
      }
 -}
 +}
 \ No newline at end of file
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -179,6 +179,8 @@
+     IOReturn restartSecondary(uint32_t completed);
+     /* The fence value the CP last wrote, read even when the ring is poisoned (the recovery's starting point). */
+     IOReturn fenceValue(uint32_t *value);
++    /* DCVS only. The counter epoch is not a render completion. */
++    IOReturn counterProgress(uint32_t *done,uint32_t *epoch);
+     /* Words without a timestamp fence, for the restart's CP init and secure-mode packets (a7xx_cp_init and a6xx_hw_init send theirs
+      * outside any submission and wait with a6xx_idle); no fence number is used, so the replayed submissions keep theirs. */
+     IOReturn submitUnfenced(const uint32_t *words,size_t word_count);

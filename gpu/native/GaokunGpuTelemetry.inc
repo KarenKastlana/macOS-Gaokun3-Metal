@@ -64,11 +64,28 @@ static unsigned readCounters(const Platform &p, Counters &sample, bool includeCP
     if (!accessible(p)) return 1;
     if (includeCP && __atomic_load_n(&gaokun_table_fences[0], __ATOMIC_ACQUIRE)) {
         auto *s = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
-        if (!s || !s->ring || s->ring->fenceValue(&sample.done)) return 4;
+        // Bracket the CP read with the independent, GPU-written reset
+        // marker. Never use the marker to retire work.
+        uint32_t firstDone, first, second;
+        if (!s || !s->ring || s->ring->counterProgress(&firstDone, &first) ||
+            !pair(gpu, cpLo, sample.cp) ||
+            s->ring->counterProgress(&sample.done, &second) ||
+            second < first || sample.done < firstDone) return 4;
+        // One forward transition can straddle the MMIO reads. Discard
+        // that CP value and sample the new epoch once within the same
+        // XO window. A second transition or any I/O error fails closed.
+        if (first != second) {
+            uint32_t done, epoch;
+            if (!pair(gpu, cpLo, sample.cp) ||
+                s->ring->counterProgress(&done, &epoch) ||
+                epoch != second || done < sample.done) return 4;
+            sample.done = done;
+        }
         for (const auto &fence : gaokun_table_fences)
-            sample.observeTable(__atomic_load_n(&fence, __ATOMIC_ACQUIRE));
-    }
-    if ((includeCP && !pair(gpu, cpLo, sample.cp)) || !pair(gmu, alwaysLo, after)) return 4;
+            sample.observeTable(__atomic_load_n(&fence, __ATOMIC_ACQUIRE), second);
+        if (!sample.confirmsReset(second)) return 4;
+    } else if (includeCP && !pair(gpu, cpLo, sample.cp)) return 4;
+    if (!pair(gmu, alwaysLo, after)) return 4;
     if (!accessible(p)) return 1;
     // 19.2 MHz. Discard a window stretched past 1 ms by preemption.
     if (!before || after <= before || after - before > 19200) return 5;

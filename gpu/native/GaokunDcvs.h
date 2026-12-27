@@ -8,10 +8,18 @@ struct Counters {
     uint32_t table, done;
     uint32_t retired = 0;
     uint64_t skew = 0;
+    uint32_t resetFence = 0;
 
-    void observeTable(uint32_t fence) {
+    void observeTable(uint32_t fence, uint32_t marker = 0) {
         if (fence > table) table = fence;
         if (fence <= done && fence > retired) retired = fence;
+        if (fence == marker) resetFence = fence;
+    }
+    // The CP can have finished the next table prologue while its IB is
+    // still running. Only accept a known switch on this single FIFO.
+    bool confirmsReset(uint32_t marker) const {
+        return marker == resetFence && marker >= retired &&
+               (marker <= done || marker - done == 1);
     }
 };
 } // namespace gaokun::telemetry
@@ -27,9 +35,9 @@ struct Decision { unsigned level; Reason reason; };
 
 struct Reading { telemetry::Counters c; uint64_t us; };
 
-// Gen6 CP_SMMU_TABLE_UPDATE reinitializes CP counter SRAM. The GMU busy
-// and XO counters are independent. Require a completed table submission
-// between DMA timestamps before accepting a discontinuous CP sample.
+// The Gen6 table prologue resets CP counter SRAM before the user IB.
+// GMU busy and XO run independently. Count a proven reset once, even if
+// its render timestamp does not arrive until the next sample.
 inline bool loadPct(const Reading &a,const Reading &b,unsigned &pct,bool checkCp=true) {
     if(!a.us || b.us<=a.us || b.c.xo<=a.c.xo || b.c.busy<a.c.busy ||
        b.c.done<a.c.done || b.c.table<a.c.table)return false;
@@ -44,11 +52,13 @@ inline bool loadPct(const Reading &a,const Reading &b,unsigned &pct,bool checkCp
         pct=active>=ticks ? 100 : unsigned(active*100/ticks);
         return true;
     }
+    if(b.c.resetFence<a.c.resetFence)return false;
+    const auto previous=a.c.resetFence>a.c.done ? a.c.resetFence : a.c.done;
     const auto retired=[&](uint32_t table) {
-        return table>a.c.done && table<=b.c.done;
+        return table>previous && table<=b.c.done;
     };
     const uint64_t maxCycles=ticks*696900/19200;
-    if(retired(a.c.table) || retired(b.c.table) || retired(b.c.retired)) {
+    if(b.c.resetFence>previous || retired(a.c.table) || retired(b.c.table) || retired(b.c.retired)) {
         // The new value is only the post-reset tail, never a cycle delta.
         if(!b.c.cp || b.c.cp>maxCycles)return false;
     } else if(b.c.cp<a.c.cp || (active && b.c.cp==a.c.cp) ||
