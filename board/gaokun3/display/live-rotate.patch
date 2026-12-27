@@ -118,15 +118,15 @@
 -        // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
 -        // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
 -        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
-+        // Explicit copyback can rewrite the named memory entry's cache mode.
-+        // Preserve the source mode only for a fence-checked packed flip.
-+        // gkh=6 includes seed views. Mapping never authorizes a cache skip.
++        // gpuWrote already confirmed retirement. A slow fence must not turn a
++        // reusable write-combined surface into a copyback mapping.
 +        const bool keepMode=landscapeGop(video) && half && format==0x52476841u &&
 +            !planes && ratio==1 && width==2560 && height==1600 && producerChecked &&
-+            !fenceSlow && sourceStride==2560u*8 && allocation==2560u*1600*8 &&
++            sourceStride==2560u*8 && allocation==2560u*1600*8 &&
 +            memory->getLength()==allocation && gaokun_native_view();
 +        const IOOptionBits access=kIOMapAnywhere|kIOMapReadOnly;
 +        IOMemoryMap *source=memory->map(keepMode?access:(access|kIOMapCopybackCache));
++        const bool nativeSource=keepMode && source;
 +        if(keepMode && !source)source=memory->map(access|kIOMapCopybackCache);
          if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
              OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
@@ -149,7 +149,7 @@
 +            memory->getLength()==allocation && srcSize==allocation && gaokun_bgra_source();
 +        const bool liveFrame=landscapeGop(video) && (packed8 || (half && format==0x52476841u)) &&
 +            !planes && ratio==1 && width==2560 && height==1600 && producerChecked &&
-+            !fenceSlow;
++            (!fenceSlow || (nativeSource && gateTarget && srcSize==allocation && !(srcBase&0x3fff)));
 +        const bool deferFlush=liveFrame && gaokun_defer_surface_flush();
 +        const bool view=liveFrame && !deferFlush && gaokun_descriptor_source() &&
 +            (packed8 || (sourceStride==2560u*8 && allocation==2560u*1600*8)) &&
