@@ -1,17 +1,20 @@
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
-@@ -145,6 +145,14 @@
+@@ -145,6 +145,17 @@
      uint32_t input_bits=0,output_bits=0;
      uint32_t opened=0,closed=0;
  } g;
 +}
++extern "C" unsigned gaokun_ttbr_mode(void);
 +
-+// The physical A690 has a single address space. No narrowing when a
-+// second connection can own mappings in this VM. Called under g.lock.
-+bool gkcache::singleClient() {
++// Only process VMs are private. WindowServer connections share g.vm
++// even when TTBR switching is enabled. Recheck under g.lock at retirement.
++bool gkcache::singleClient(const NativeAdrenoVm *vm) {
++    if(!vm || !g.vm || g.kernel_client)return false;
++    if(vm!=g.vm)return gaokun_ttbr_mode()!=0u;
 +    unsigned clients=0;
 +    for(bool active:g.slots)clients+=active;
-+    return !g.kernel_client && clients==1;
++    return clients==1;
  }
  
  class NativeAdrenoGpuPublished : public IOService {
@@ -105,7 +108,7 @@
 +            return true;
 +        };
 +        auto cause=(importedIb || access->sequence<=lastManifestSequence_)?gkcache::Invalid:
-+            !gkcache::singleClient()?gkcache::Shared:
++            !gkcache::singleClient(vm_)?gkcache::Shared:
 +            !vm_->cacheIsolated()?gkcache::Alias:resolved_.resolve(*access,resolve);
 +        if(cause==gkcache::Complete)plan=&resolved_;
 +        else gkcache::stats.reject(cause);
@@ -181,7 +184,7 @@
 -    if(vm_->acquireImported())return poison();
 +    // g.lock keeps mappings live until this returns. A new alias or client
 +    // since submission invalidates the optimization, never the full pass.
-+    const bool scoped=job.scoped && vm_->cacheIsolated() && gkcache::singleClient();
++    const bool scoped=job.scoped && vm_->cacheIsolated() && gkcache::singleClient(vm_);
 +    if(vm_->acquireImported(scoped?job.handles:nullptr,job.count))return poison();
      job={};return kIOReturnSuccess;
  }

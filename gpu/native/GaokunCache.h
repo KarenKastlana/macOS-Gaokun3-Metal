@@ -9,6 +9,8 @@
 extern "C" bool gaokun_defer_surface_flush(void);
 extern "C" void gaokun_revoke_coherence(void);
 
+class NativeAdrenoVm;
+
 namespace gkcache {
 constexpr uint32_t capability=8, method=19, limit=60;
 constexpr uint32_t flexCapability=64, flexMethod=21, flexBuffers=32;
@@ -263,7 +265,7 @@ void retireAliases(uint32_t *blockers, unsigned &count, size_t retired,
     }
 }
 
-bool singleClient(); // caller holds the NativeAdreno publication lock
+bool singleClient(const NativeAdrenoVm *vm); // caller holds the NativeAdreno publication lock
 // Only an explicitly validated, non-empty selection may omit an import.
 inline bool absent(const uint64_t *set,size_t count,uint64_t handle) {
     if(!set || !count || !handle)return false;
