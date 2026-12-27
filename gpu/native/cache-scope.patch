@@ -7,14 +7,14 @@
 +}
 +extern "C" unsigned gaokun_ttbr_mode(void);
 +
-+// In legacy shared-VM mode, no narrowing when a second connection can own
-+// mappings in this VM. Under per-process pagetables (gpu-ttbr=1/2), each
-+// connection owns a private NativeAdrenoVm exclusively. Called under g.lock.
-+bool gkcache::singleClient() {
-+    if(gaokun_ttbr_mode()!=0u)return !g.kernel_client;
++// Only process VMs are private. WindowServer connections share g.vm
++// even when TTBR switching is enabled. Recheck under g.lock at retirement.
++bool gkcache::singleClient(const NativeAdrenoVm *vm) {
++    if(!vm || !g.vm || g.kernel_client)return false;
++    if(vm!=g.vm)return gaokun_ttbr_mode()!=0u;
 +    unsigned clients=0;
 +    for(bool active:g.slots)clients+=active;
-+    return !g.kernel_client && clients==1;
++    return clients==1;
  }
  
  class NativeAdrenoGpuPublished : public IOService {
@@ -108,7 +108,7 @@
 +            return true;
 +        };
 +        auto cause=(importedIb || access->sequence<=lastManifestSequence_)?gkcache::Invalid:
-+            !gkcache::singleClient()?gkcache::Shared:
++            !gkcache::singleClient(vm_)?gkcache::Shared:
 +            !vm_->cacheIsolated()?gkcache::Alias:resolved_.resolve(*access,resolve);
 +        if(cause==gkcache::Complete)plan=&resolved_;
 +        else gkcache::stats.reject(cause);
@@ -184,7 +184,7 @@
 -    if(vm_->acquireImported())return poison();
 +    // g.lock keeps mappings live until this returns. A new alias or client
 +    // since submission invalidates the optimization, never the full pass.
-+    const bool scoped=job.scoped && vm_->cacheIsolated() && gkcache::singleClient();
++    const bool scoped=job.scoped && vm_->cacheIsolated() && gkcache::singleClient(vm_);
 +    if(vm_->acquireImported(scoped?job.handles:nullptr,job.count))return poison();
      job={};return kIOReturnSuccess;
  }

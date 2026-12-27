@@ -691,7 +691,7 @@ extern "C" bool gaokun_native_view(void) {
 extern "C" bool gaokun_descriptor_isolated(void) {
     // Caller holds the publication lock. Never accept a shared VM alias.
     auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
-    return s && s->vm.cacheIsolated() && gkcache::singleClient();
+    return s && s->vm.cacheIsolated() && gkcache::singleClient(&s->vm);
 }
 namespace gkcache {
 // The publication lock serializes this check with waitOutside() and finish().
