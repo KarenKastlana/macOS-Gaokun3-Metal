@@ -107,16 +107,18 @@ constexpr uint32_t kQseed4RotRgbPreloadReg =
     (kQseed4RotRgbPreloadH << 0)  | (kQseed4RotRgbPreloadV << 8) |
     (kQseed4RotRgbPreloadH << 16) | (kQseed4RotRgbPreloadV << 24); // 0x03050305U
 
-// QSEED3_OP_MODE: EN(BIT(0)) | NON_DX(BIT(14)) | Y_RGB_BIL(1<<16) | BLEND_CFG(BIT(31))
+// Linux dpu_hw_filter_yuv encodes DPU_SCALE_BIL as 3 in Y/RGB[17:16].
+// Value 1 selects the circular filter, which needs a coefficient table.
+// QSEED3_OP_MODE: EN(BIT(0)) | NON_DX(BIT(14)) | Y_RGB_BIL(3<<16) | BLEND_CFG(BIT(31))
 // [+ ALPHA_EN(BIT(10)) | ALPHA_BIL_V3(1<<29) when alphaEnable is true].
 constexpr uint32_t qseed4RotRgbOpMode(bool alphaEnable) {
-    return (1U << 0) | (1U << 14) | (1U << 16) | (1U << 31) |
+    return (1U << 0) | (1U << 14) | (3U << 16) | (1U << 31) |
            (alphaEnable ? ((1U << 10) | (1U << 29)) : 0U);
 }
-static_assert(qseed4RotRgbOpMode(false) == 0x80014001U, "XBGR8888 QSEED4 OP_MODE");
-static_assert(qseed4RotRgbOpMode(true)  == 0xa0014401U, "ABGR8888 QSEED4 OP_MODE");
+static_assert(qseed4RotRgbOpMode(false) == 0x80034001U, "XBGR8888 QSEED4 OP_MODE");
+static_assert(qseed4RotRgbOpMode(true)  == 0xa0034401U, "ABGR8888 QSEED4 OP_MODE");
 // #90948, VIG0. The value written remains the Linux setting, including BLEND_CFG.
-constexpr uint32_t kTrialQseedReadback = 0x00014001U;
+constexpr uint32_t kTrialQseedReadback = 0x00034001U;
 static_assert((qseed4RotRgbOpMode(false) ^ kTrialQseedReadback) == (1U << 31));
 
 // Encode MDSS_UBWC_STATIC (0x144) per msm_mdss_6x_setup_ubwc (msm_mdss.c:214-239, mdss.xml:24-33):
@@ -257,33 +259,29 @@ constexpr SurfaceDesc trialSurface(unsigned slot) {
 // Exactly the SSPP and scaler registers saved by readPipe(). Neither MDSS,
 // IRQ/error status, timing, nor any other pipe is writable from the trial.
 // Full-screen 2560x1600 32-bit UBWC 4.0 double-buffer carveout slots (0xc6200000..0xc8168000 < 0xc8600000).
-constexpr auto kGaokunPortraitLayout = ubwc4::computeRgb32Layout(1600U, 2560U);
-static_assert(kGaokunPortraitLayout.valid && kGaokunPortraitLayout.pixelOffset == 0x14000U &&
-              kGaokunPortraitLayout.pixelPitch == 6400U && kGaokunPortraitLayout.flagPitch == 128U &&
-              kGaokunPortraitLayout.totalBytes16K == 0xfb4000U,
-              "1600x2560 portrait UBWC4 layout must match 0xfb4000 carveout slot");
+using ubwc4::kGaokunPortraitLayout;
 constexpr uint32_t fullUbwcBase(unsigned slot) {
     return GaokunDsiProbe::kCarveoutBase + slot * 0x01000000U;
 }
 constexpr uint64_t fullUbwcGpuVa(unsigned slot) {
     return 0x90000000ULL + uint64_t(slot) * 0x01000000ULL;
 }
-constexpr SurfaceDesc fullUbwcSurface(unsigned slot) {
+constexpr SurfaceDesc fullUbwcSurface(unsigned slot, bool rotateInDpu = false) {
     const uint32_t base = fullUbwcBase(slot);
+    const auto &layout = ubwc4::scanoutLayout(rotateInDpu);
     return {
         base,
-        base + kGaokunPortraitLayout.pixelOffset,
-        kGaokunPortraitLayout.totalBytes4K,
-        1600U, 2560U,
-        kGaokunPortraitLayout.pixelPitch,
-        kGaokunPortraitLayout.flagPitch,
+        base + layout.pixelOffset,
+        layout.totalBytes4K,
+        uint16_t(layout.width), uint16_t(layout.height),
+        uint16_t(layout.pixelPitch), uint16_t(layout.flagPitch),
         16U, false
     };
 }
 static_assert(fullUbwcBase(1) + ubwc4::kGaokunLandscapeLayout.totalBytes16K <= GaokunDsiProbe::kCarveoutEnd,
               "dual full-screen 32-bit UBWC4 buffers must fit inside 36 MiB carveout");
 
-constexpr bool fullUbwcWriteAllowed(unsigned off, unsigned value) {
+constexpr bool fullUbwcWriteAllowed(unsigned off, unsigned value, bool rotateInDpu = false) {
     if(off==kCtlBase+kCtlFlushRegOff)return value==3;
     if((off&3) || off<kVigBase || off>=kVigBase+2*kSsppStride)return false;
     const unsigned r=(off-kVigBase)%kSsppStride;
@@ -291,7 +289,7 @@ constexpr bool fullUbwcWriteAllowed(unsigned off, unsigned value) {
     if(r==kSsppCdpCntlOff || r==kSsppDangerLutOff || r==kSsppSafeLutOff ||
        r==kSsppQosCtrlOff || r==kSsppCreqLut0Off || r==kSsppCreqLut1Off)return true;
     if(r==kSsppSrc0AddrOff)return value==packed::boot || value==packed::plane(0) || value==packed::plane(1) ||
-        value==fullUbwcSurface(0).pixelIova || value==fullUbwcSurface(1).pixelIova;
+        value==fullUbwcSurface(0,rotateInDpu).pixelIova || value==fullUbwcSurface(1,rotateInDpu).pixelIova;
     if(r==kSsppSrcSizeOff || r==kSsppSrcXyOff || r==kSsppOutSizeOff || r==kSsppOutXyOff ||
        r==kSsppSrc2AddrOff || r==kSsppYStride0Off || r==kSsppYStride1Off ||
        r==kSsppSrcFmtOff || r==kSsppUnpackOff || r==kSsppOpModeOff ||
@@ -583,18 +581,20 @@ class Scanout {
             dpu.write(b + GaokunDsiProbe::kSsppUbwcStaticOff, kUbwc4RgbStaticCtrl);
             dpu.write(b + kSsppSrcFmtOff,                     fmt);
             dpu.write(b + kSsppUnpackOff,                     kUbwcCanonicalUnpack);
-            if (portraitNoRot) {
-                dpu.write(b + kSsppOpModeOff, (savedPipes[i].opMode & ~kOpClearMask) | kOpBwcEn);
+            if constexpr (!Compact) {
                 dpu.write(b + kSsppDangerLutOff, kQosDangerMacrotile);
                 dpu.write(b + kSsppSafeLutOff,   kQosSafeMacrotile);
                 dpu.write(b + kSsppCreqLut0Off,  kQosCreq0Macrotile);
                 dpu.write(b + kSsppCreqLut1Off,  kQosCreq1Macrotile);
                 dpu.write(b + kSsppQosCtrlOff,   kQosCtrlDangerSafeEn);
                 dpu.write(b + kSsppCdpCntlOff,   kCdpUbwcEnable);
+            }
+            if (portraitNoRot) {
+                dpu.write(b + kSsppOpModeOff, (savedPipes[i].opMode & ~kOpClearMask) | kOpBwcEn);
                 dpu.write(b + GaokunDsiProbe::kSsppUbwcErrOff, kUbwcErrClearBit);
                 continue;
             }
-            // Inline rotation path (Compact trial only): PIX_EXT + QSEED4.
+            // Inline rotation uses pre-rotation PIX_EXT and post-rotation QSEED4.
             dpu.write(b + kSsppPixExtC0LrOff,  0U);
             dpu.write(b + kSsppPixExtC0TbOff,  0U);
             dpu.write(b + kSsppPixExtC0ReqOff, kSrcHalfSz);
@@ -891,7 +891,9 @@ public:
                 setError(Error::SlotConflict);
                 return false;
             }
-            if (surfaces[0].alphaEnable != surfaces[1].alphaEnable) {
+            // Fast flips change only addresses. Geometry must match.
+            if (surfaces[0].alphaEnable != surfaces[1].alphaEnable ||
+                surfaces[0].width != surfaces[1].width || surfaces[0].height != surfaces[1].height) {
                 setError(Error::InvalidArg);
                 return false;
             }

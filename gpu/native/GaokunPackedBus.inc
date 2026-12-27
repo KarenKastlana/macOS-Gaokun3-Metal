@@ -75,6 +75,7 @@ struct TrialBus {
 // Whitelisted adapter for full-screen 32-bit UBWC 4.0 double-buffered DPU scanout.
 struct FullUbwcBus {
     PackedBus &bus;
+    bool rotateInDpu=false;
     uint32_t oldMeta[2]{};
     bool metaSaved=false;
     explicit FullUbwcBus(PackedBus &b):bus(b) {}
@@ -92,7 +93,7 @@ struct FullUbwcBus {
     void write(unsigned off,uint32_t value) {
         using namespace GaokunDpuProbe;
         using namespace dpu_ubwc_rot;
-        if(!bus.window || !fullUbwcWriteAllowed(off,value))return;
+        if(!bus.window || !fullUbwcWriteAllowed(off,value,rotateInDpu))return;
         for(unsigned i=0;i<2;i++) {
             const unsigned base=kVigBase+i*kSsppStride;
             if(off==base+kSsppSrc2AddrOff && value!=oldMeta[i] &&

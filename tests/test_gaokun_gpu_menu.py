@@ -91,6 +91,21 @@ class TestGpuMenu(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package.options(flags.replace("gpu-ttbr=2", "gpu-ttbr=1"))
 
+    def test_dpu_rotation(self):
+        self.assertNotIn("gk-dpu-rot", self.arguments(UBWC))
+        flags = UBWC + " gk-dpu-rot=1"
+        self.assertEqual(self.arguments(flags)["gk-dpu-rot"], "1")
+        for invalid in (M9 + " gk-dpu-rot=1", flags.replace("gkh=8", "gkh=7"),
+                        UBWC + " gk-dpu-rot=2"):
+            with self.subTest(flags=invalid), self.assertRaises(ValueError):
+                package.options(invalid)
+        kernel = mock.Mock()
+        kernel.read_bytes.return_value = b"gk-ubwc-scan\0uflips=%u uerr=%u gpu-ttbr\0GKPT checkCpSwitch="
+        with self.assertRaises(ValueError):
+            package.validate_gpu_options(package.effective(flags), kernel)
+        kernel.read_bytes.return_value += b" gk-dpu-rot\0drot=%u"
+        package.validate_gpu_options(package.effective(flags), kernel)
+
     def test_invalid_combinations(self):
         for flags in ("gk-ubwc-scan=1", "gpu-ttbr=2", M8.replace("gkh=7", "gkh=6") + " gk-ubwc-scan=1",
                       M9 + " gk-ubwc-scan=2", M9 + " gpu-ttbr=3", UBWC + " gk-pt=1",

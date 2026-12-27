@@ -424,6 +424,9 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
                         flexRequest=(bo>=2 && bo<=5) && pair==4;
                         unsigned ubwcScan=0;
                         livePanel->ubwcScanRequested=PE_parse_boot_argn("gk-ubwc-scan",&ubwcScan,sizeof(ubwcScan)) && ubwcScan==1;
+                        unsigned rotate=0;
+                        livePanel->fullUbwcBus.rotateInDpu=livePanel->ubwcScanRequested && livePanel->orderedScan &&
+                            PE_parse_boot_argn("gk-dpu-rot",&rotate,sizeof(rotate)) && rotate==1;
                         livePanel->ubwcScan.intervals.enabled=livePanel->ubwcScanRequested;
                         if((rate!=60 && rate!=120) ||
                            !PackedBus::console())livePanel->scan.fail(1);
@@ -979,7 +982,7 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
     }
     if(n>0 && size_t(n)<capacity) {
         const int more=snprintf(text+n,capacity-size_t(n),
-            " catchup=%u swait=%u smiss=%u gpuUs=%u posts=%u drains=%u stallUs=%llu ubwc=%u uflips=%u uerr=%u ue=%x/%x md=%x ud=%x/%x/%x/%x",
+            " catchup=%u swait=%u smiss=%u gpuUs=%u posts=%u drains=%u stallUs=%llu ubwc=%u uflips=%u uerr=%u ue=%x/%x md=%x ud=%x/%x/%x/%x drot=%u",
             p->get(p->caughtUp),p->get(p->scanWaits),p->get(p->scanMisses),
             p->get(p->lastGpuUs),
             p->ubwcScan.active() ? p->ubwcScan.posts : p->get(p->scan.posts),
@@ -987,7 +990,8 @@ extern "C" int gaokun_pace_read(char *text,size_t capacity) {
             (unsigned long long)__atomic_load_n(&p->scan.stallUs,__ATOMIC_RELAXED),
             unsigned(p->ubwcScan.active()), p->ubwcScan.flips, unsigned(p->ubwcScan.lastError()),
             p->ubwcScan.lastVig0Err, p->ubwcScan.lastVig1Err, p->ubwcScan.liveMdss144,
-            p->ubwcDbg[0], p->ubwcDbg[1], p->ubwcDbg[2], p->ubwcDbg[3]);
+            p->ubwcDbg[0], p->ubwcDbg[1], p->ubwcDbg[2], p->ubwcDbg[3],
+            unsigned(p->ubwcScan.active() && p->fullUbwcBus.rotateInDpu));
         if(more<=0 || size_t(more)>=capacity-size_t(n))return 0;
         n+=more;
     }

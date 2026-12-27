@@ -23,6 +23,8 @@
 #include "../gpu/display/GaokunUbwc4Layout.h"
 #include "../board/gaokun3/display/GaokunDpuUbwcRot.h"
 #include "../gpu/native/GaokunUbwcTrial.h"
+#include "../gpu/native/GaokunA690Pm4.h"
+#include "../gpu/native/GaokunPanelBlit.h"
 #include "../board/gaokun3/display/GaokunPanelMode.h"
 
 namespace {
@@ -235,6 +237,7 @@ void simulateDpu8DualVigScanout(const MockMdssBus &mdss, const MockDpuBus &dpu,
         const uint32_t qOp = dpu.read(q + kQseedOpModeOff);
         const uint32_t qPre = dpu.read(q + kQseedPreloadOff);
         assert((qOp & 1U) == 1U); // Scaler MUST NOT be bypassed for rotated RGB!
+        assert(((qOp >> 16) & 3U) == 3U); // DPU_SCALE_BIL for RGB, even at 1:1.
         assert((qPre & 0x7fU) == 5U && ((qPre >> 8) & 0x7fU) == 3U);
         assert(dpu.read(q + kQseedSrcSizeYOff) == ((outH << 16) | outW));
         assert(dpu.read(q + kQseedDstSizeOff)  == ((outH << 16) | outW));
@@ -411,21 +414,62 @@ void verifyDpu8DualVigEndToEndAndFaults(const struct fd_dev_info &a690Info) {
     static_assert(!GaokunPanelMode::liveWithCover(1,true,6,5,true,false));
     static_assert(!GaokunPanelMode::liveWithCover(1,true,9,4,true,false));
     static_assert(!GaokunPanelMode::liveWithCover(1,true,9,5,false,false));
-    // PR #7 uses portrait A2D output and address-only flips. Start with the
-    // non-console slot, then drain the delayed post before a rate switch.
-    for (bool fault : {false, true}) {
+    // Match A2D's destination to the actual two-plane layout consumed by VIG.
+    for (bool rotate : {false, true}) for (unsigned slot : {0U, 1U}) {
+        uint32_t words[256]{};
+        const auto surface = fullUbwcSurface(slot, rotate);
+        const auto base = fullUbwcGpuVa(slot);
+        const auto stamp = nm::blit::marker(slot);
+        const auto n = nm::blit::encodeUbwc4(words, 256, gkproof::frameBase, base, stamp, 1, slot, rotate);
+        assert(n && n <= 256);
+        auto reg = [&](uint32_t offset, unsigned count = 1U) {
+            const auto *header = std::find(words, words+n, a690::pm4Type4Header(offset, count));
+            assert(size_t(words+n-header) > count);
+            if (count == 2) assert(header[2] == 0);
+            return header[1];
+        };
+        const auto corner = ((surface.height-1U) << 16) | (surface.width-1U);
+        assert(reg(0x8c00) == (rotate ? 0x00f03000U : 0x00f03001U));
+        assert(reg(0x8400) == reg(0x8c00));
+        assert(reg(0x8406) == corner && reg(0x840b) == corner);
+        assert(reg(0x8c20, 2) == base);
+        assert(reg(0x8c18, 2) == base + (surface.pixelIova - surface.flagIova));
+        assert((reg(0x8c1a) << 6) == surface.pixelPitch);
+        assert((reg(0x8c22) << 6) == surface.flagPitch);
+        assert(!nm::blit::encodeUbwc4(words, n-1, gkproof::frameBase, base, stamp, 1, slot, rotate));
+    }
+    // Both orientations use address-only flips. A pair of different
+    // orientations would retain the wrong pitch after the first flip.
+    {
+        MockMdssBus mdss;
+        MockDpuBus dpu;
+        dpu.initLinearDualVig(false);
+        Scanout<MockMdssBus,MockDpuBus> scan(mdss,dpu);
+        const SurfaceDesc mixed[]={fullUbwcSurface(1),fullUbwcSurface(0,true)};
+        assert(scan.preflight<true>(16U,true));
+        assert(!scan.enter(mixed,2) && scan.lastError()==Error::InvalidArg);
+        assert(!scan.held() && !scan.active());
+        assert(scan.restore(true));
+    }
+    for (bool rotate : {false, true}) for (bool fault : {false, true}) {
         using namespace GaokunDpuProbe;
         MockMdssBus mdss;
         MockDpuBus dpu;
         dpu.initLinearDualVig(false);
         Scanout<MockMdssBus,MockDpuBus> scan(mdss,dpu);
-        const SurfaceDesc slots[]={fullUbwcSurface(1),fullUbwcSurface(0)};
+        const SurfaceDesc slots[]={fullUbwcSurface(1,rotate),fullUbwcSurface(0,rotate)};
         assert(scan.preflight<true>(16U,true));
         assert(scan.enter(slots,2,Orientation::ClockwiseMac));
         assert(scan.readyForTiming() && scan.acquireFlagIova(1)==slots[1].flagIova);
         for(unsigned i=0;i<2;++i) {
             const auto b=kVigBase+i*kSsppStride;
-            assert(dpu.read(b+kSsppSrcFmtOff)==kSrcFmtXbgr8888UbwcNoRot);
+            assert(dpu.read(b+kSsppSrcFmtOff)==(rotate?kSrcFmtXbgr8888UbwcRot:kSrcFmtXbgr8888UbwcNoRot));
+            assert(dpu.read(b+kSsppYStride0Off)==(rotate?10240U:6400U));
+            assert(dpu.read(b+kSsppYStride1Off)==(rotate?192U:128U));
+            assert(dpu.read(b+kSsppCdpCntlOff)==kCdpUbwcEnable);
+            assert(dpu.read(b+kSsppQosCtrlOff)==kQosCtrlDangerSafeEn);
+            assert(fullUbwcWriteAllowed(b+kSsppSrc0AddrOff,slots[i].pixelIova,rotate));
+            assert(!fullUbwcWriteAllowed(b+kSsppSrc0AddrOff,fullUbwcSurface(1-i,!rotate).pixelIova,rotate));
             assert(dpu.read(b+kSsppSrc0AddrOff)==slots[0].pixelIova);
         }
         assert(scan.present(1,true,true));
@@ -464,7 +508,7 @@ void verifyDpu8DualVigEndToEndAndFaults(const struct fd_dev_info &a690Info) {
                         assert(read(q+kQseedPreloadOff)==(i ? 0x03070307U : 0x03050305U));
                         assert(read(q+kQseedPhaseStepYH)==(384U<<21)/800);
                         assert(read(q+kQseedSrcSizeYOff)==((2560U<<16)|386));
-                        assert(read(q+kQseedOpModeOff)==0x80014001U);
+                        assert(read(q+kQseedOpModeOff)==0x80034001U);
                     }
                 }
                 MockDpuBus::write(o,v);
@@ -479,10 +523,10 @@ void verifyDpu8DualVigEndToEndAndFaults(const struct fd_dev_info &a690Info) {
                 const unsigned drop=clockUs==1500 ? dropFirst : dropSecond;
                 for(unsigned i=0;i<2;++i)
                     wRaw(kVigBase+i*kSsppStride+kQseedBaseOff+kQseedOpModeOff,
-                         0x80014001U ^ (((drop>>i)&1U)<<31) ^ opXor);
+                         0x80034001U ^ (((drop>>i)&1U)<<31) ^ opXor);
                 if(stuckFlush)wRaw(kCtlBase+kCtlFlushRegOff,3);
                 if(wrongMode) {
-                    wRaw(kVigBase+kQseedBaseOff+kQseedOpModeOff,0x80004001);
+                    wRaw(kVigBase+kQseedBaseOff+kQseedOpModeOff,0x80014001);
                     wRaw(kVigBase+kSsppStride+GaokunDsiProbe::kSsppFetchCfgOff,0x87);
                 }
                 if(wrongAddr)wRaw(kVigBase+kSsppSrc2AddrOff,0);
@@ -558,7 +602,7 @@ void verifyDpu8DualVigEndToEndAndFaults(const struct fd_dev_info &a690Info) {
                 assert(err.rc==(k==5 ? 12u : 15u) && (f.wait&64));
                 assert(err.e1==(k==5 ? 0x10u : 0u));
                 if(k==4)assert(f.mask[0]==16u*2 && f.mask[1]==0 && !f.firstXor);
-                else assert(f.mask[0]==(1u<<15) && f.mask[1]==(1u<<12) && f.firstXor==0x10000u);
+                else assert(f.mask[0]==(1u<<15) && f.mask[1]==(1u<<12) && f.firstXor==0x20000u);
             }
         }
         ubwc_trial::Result maxRow{15,1,1,4,4,UINT32_MAX,UINT32_MAX,false,
