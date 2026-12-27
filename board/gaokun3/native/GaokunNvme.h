@@ -453,10 +453,17 @@ const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepare
                 r.nsid = data[0];
                 if (!r.nsid || r.nsid == UINT32_MAX) { result = "no-ns"; break; }
             } else {
-                const unsigned format = bytes[26] & 15U;
+                // NVMe 2.0 extends the LBAF index into FLBAS[6:5].
+                // Bit 4 describes metadata placement and is not an index bit.
+                const unsigned flbas = bytes[26];
+                const unsigned format = (flbas & 15U) | ((flbas & 0x60U) >> 1);
+                if ((flbas & 0x80U) || bytes[25] > 63 || format > bytes[25]) {
+                    result = "bad-ns";
+                    break;
+                }
                 const unsigned shift = bytes[130 + 4 * format];
                 r.blocks = data[0] | (uint64_t(data[1]) << 32);
-                if (format > bytes[25] || shift < 9 || shift > 31 || !r.blocks ||
+                if (shift < 9 || shift > 31 || !r.blocks ||
                     r.blocks > (UINT64_MAX >> shift)) { result = "bad-ns"; break; }
                 r.sector = 1U << shift;
                 result = "identified";
@@ -495,8 +502,10 @@ const char *readController(Bus &bus, Report &r) {
     if (bus.read(0x14) != r.cc || bus.read(0x1c) != r.csts) return "changed";
     r.admin = queueLayout(r);
     if (r.identify) {
+        // The second Identify command requires CNS=2, available since 1.1.
+        // Reject 1.0 before taking ownership of the firmware queues.
         if (!r.temporary || r.mapped != 0x3de00000 || r.command != 6 ||
-            r.cc != 0x460001 || r.csts != 1 || r.version != 0x10300 ||
+            r.cc != 0x460001 || r.csts != 1 || r.version < 0x10100U ||
             (r.capHi & 0xf002fU) != 0x20 || (r.capLo & 0xffff) < 15 ||
             strcmp(r.admin, "configured") || r.aqa != 0x10001) return "profile";
         return bus.runIdentify(r);
@@ -593,9 +602,10 @@ const char *probe(Bus &bus, Report &r, Bus *dbi = nullptr) {
     if (!cfg) return "cfg-atu";
     if (!bus.map(kCfg, 4096)) return "cfg";
     r.id = bus.read(0);
-    if (!(r.id & 0xffffU) || (r.id & 0xffffU) == 0xffffU) return "absent";
+    const uint32_t vid = r.id & 0xffffU;
+    if (!vid || vid == 0xffffU || (r.id >> 16) == 0xffffU) return "absent";
     r.classCode = bus.read(8) >> 8;
-    if (r.id!=0x1001126f || r.classCode != 0x010802) return "class";
+    if (r.classCode != 0x010802U) return "class";
     r.bar = bus.read(0x10);
     const uint32_t kind = r.bar & 7U;
     if ((kind != 0 && kind != 4) || (kind == 4 && bus.read(0x14))) return "bar-type";
