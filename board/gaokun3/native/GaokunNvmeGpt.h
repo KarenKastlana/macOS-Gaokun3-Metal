@@ -41,11 +41,10 @@ inline bool isMacosDataName(const uint8_t *entryBytes) {
     return nul == 0;
 }
 
-template <typename Bus>
-const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
+template <typename QueueT>
+const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLogEsp = true) {
     auto *data = pages + 2048;
     auto *bytes = reinterpret_cast<uint8_t *>(data);
-    Queue<Bus> q{bus, r, pages};
     const char *err;
     if ((err = q.read(0))) return err;
     if (bytes[510] == 0x55 && bytes[511] == 0xaa) {
@@ -75,6 +74,7 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
 
     uint64_t rwLo = 0, rwBlocks = 0;
     uint32_t rwSlot = 0;
+    bool sawMacosApfs = false;
     r.rwMatches = 0;
     r.espStart = r.espSlot = r.logCluster = r.logFile = 0;
     r.espWritable = false;
@@ -109,7 +109,9 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
                 r.parts[r.partitions] = {lo, hi - lo + 1, slot, nullptr};
             ++r.partitions;
 #if GK3_SHARED_APFS
-            if (appleApfsType(data+j) && isMacosDataName(eb) && !memcmp(eb+16,GkImages::storeGuid,16)) {
+            const bool namedApfs = appleApfsType(data+j) && isMacosDataName(eb);
+            if (namedApfs) sawMacosApfs = true;
+            if (namedApfs && !memcmp(eb+16,GkImages::storeGuid,16)) {
 #else
             if (slot>=6 && slot<=8) {
                 const auto &im=GkImages::volumes[slot-6];
@@ -165,7 +167,8 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
     #if !GK3_SHARED_APFS
     if (r.systemMask != 7) return "layout-mismatch";
 #endif
-    if (r.partitions>kMaxParts || !r.logEsp ||
+    if (!rwSlot && r.rwMatches == 0 && !sawMacosApfs) return "no-shared-store";
+    if (r.partitions>kMaxParts || (requireLogEsp && !r.logEsp) ||
         !rwSlot || r.rwMatches!=1) return "layout-mismatch";
     for (unsigned i=0;i<r.partitions;++i) {
         const auto &a=r.parts[i];
@@ -212,5 +215,11 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
         }
     }
     return r.serve ? r.serve(r, pages) : "gpt-ok";
+}
+
+template <typename Bus>
+const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
+    Queue<Bus> q{bus, r, pages};
+    return probeGptQueue(q, r, pages, true);
 }
 } // namespace GaokunNvme

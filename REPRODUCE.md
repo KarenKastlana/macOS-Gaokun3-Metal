@@ -214,6 +214,7 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 - M9 插件也支持保留 `gkh=7` 的 SYSMEM 渲染和全分辨率 UBWC 双缓冲。120 Hz 下，后续提交最多为同步旋转等 6 ms。显式选择 `gkh=8` 后，兼容的任务可使用 GMEM，捕获的 UBWC 帧可在同一条 CP 队列预留一次旋转，等待上限为 32 ms。超时不会被当成 GPU 完成。
 - 若需要键盘盖与实时调频共用，在上述 8 核配置上使用 `gk-ubwc-scan=1 gpu-ttbr=2 gaokun-cover=1 gk-live-cover=1`。保留 `gaokun-wifi=5 gkp=1 gk-pair=9 gkl=1`，不要叠加 USB 或蓝牙探测。切换配置时只替换当前启动项。
 - **7 核回退**：`--boot-args gk8=0`（`menu()` 保留模板的 `cpus=7` 并生成不含 `gk8`/`gkfq` 的参数；手工编辑 `unixnu.toml` 时等价的设备端写法是 `gk8=0 cpus=7`）。
+- **外置 USB-C 试用启动（显式开启）**：在不改动内置 NVMe 分区的情况下，可在 `unixnu.toml` 启动参数追加 `gaokun-usb-store=1` 从外置 USB-C ExFAT 分区根目录 `/Shared.raw` 启动，详见 [docs/USB-TRIAL-BOOT.md](docs/USB-TRIAL-BOOT.md)。
 
 ### 作者环境专用的在线更新命令（仅历史发行版 / 维护者）
 
