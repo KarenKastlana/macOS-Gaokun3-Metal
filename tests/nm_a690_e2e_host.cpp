@@ -114,20 +114,20 @@ int32_t nm_v2_host_test_copy_last_frozen_batch(NmV2Device *dev, uint8_t *out_buf
 const char *nm_pm4_a740_last_error_detail(void);
 }
 
-void emit_frozen_to_ib(NmV2Device *dev, const std::string &ib_dir, const std::string &tag,
-                       uint64_t expected_scratch_va, uint32_t required_ev) {
+NmPm4SegmentedResult emit_frozen(NmV2Device *dev, const std::string &tag, uint32_t flags,
+                                 uint32_t capacity, size_t &flen) {
     std::vector<uint8_t> frozen(256u * 1024u, 0);
-    size_t flen = 0;
     uint64_t as_gen = 0;
     const int32_t frc = nm_v2_host_test_copy_last_frozen_batch(dev, frozen.data(), frozen.size(), &flen, &as_gen);
     assert(frc == NM_V2_OK && flen > 0u && as_gen > 0u);
 
     NmPm4EmitConfig cfg{};
-    cfg.max_dwords_per_ib = 16384u;
+    cfg.max_dwords_per_ib = capacity;
     cfg.max_bo_refs_per_ib = 256u;
     cfg.max_relocs_per_ib = 1024u;
     cfg.max_segments = 16u;
     cfg.chip_id = kChipIdA690;
+    cfg.flags = flags;
     NmPm4SegmentedResult res{};
     const NmEmitStatus est = nm_pm4_a740_emit_batch_inprocess(frozen.data(), flen, as_gen, &cfg, &res);
     if (est != NM_EMIT_OK) {
@@ -136,6 +136,13 @@ void emit_frozen_to_ib(NmV2Device *dev, const std::string &ib_dir, const std::st
         std::abort();
     }
     assert(res.segment_count >= 1u && res.word_count > 0u);
+    return res;
+}
+
+void emit_frozen_to_ib(NmV2Device *dev, const std::string &ib_dir, const std::string &tag,
+                       uint64_t expected_scratch_va, uint32_t required_ev, uint32_t flags = 0) {
+    size_t flen = 0;
+    auto res = emit_frozen(dev, tag, flags, 16384u, flen);
     assert(stream_has_reg(res.words, res.word_count, 0x8e07u));
     assert(stream_has_event_va(res.words, res.word_count, required_ev, expected_scratch_va));
     for (uint32_t s = 0; s < res.segment_count; ++s) {
@@ -228,9 +235,125 @@ void test_mip_store(NmV2Device *dev, const NmV2ResourceInfo &pool, NmV2RenderPip
     assert(false && "missing color-to-fragment barrier after aliased mip store");
 }
 
+void test_ubwc_fetch(NmV2Device *dev, NmV2RenderPipelineDesc pipeline,
+                     const std::string &ib_dir, uint64_t scratch_va) {
+    assert(setenv("NATIVE_METAL_FORCE_GMEM", "1", 1) == 0);
+    constexpr uint32_t w = 1280, h = 720;
+    constexpr auto format = NM_FMT_BGRA8_UNORM;
+    NmA740Ubwc4Layout layout{};
+    assert(nm_a740_compute_ubwc4_layout(w, h, format, 1, 1, 1, &layout) == NM_EMIT_OK);
+    NmV2ResourceInfo rt{};
+    assert(nm_v2_resource_alloc_with_layout(dev, NM_RES_TEXTURE_2D, layout.total_bo_bytes, 4096,
+                                            format, NM_LAYOUT_UBWC_4, w, h, layout.pixel_pitch, 0, &rt) == NM_V2_OK);
+    assert(nm_v2_resource_set_ubwc_explicit(dev, rt.token_id, rt.gpu_va + layout.pixel_offset,
+                                           rt.gpu_va, layout.flag_pitch, layout.flag_layer_size) == NM_V2_OK);
+    NmV2RenderPassDesc rp{};
+    rp.color_count = 1;
+    rp.render_width = w;
+    rp.render_height = h;
+    rp.sample_count = 1;
+    rp.render_mode = NM_RENDER_MODE_GMEM;
+    auto &color = rp.colors[0];
+    color.token_id = rt.token_id;
+    color.token_generation = rt.token_generation;
+    color.token_kind = rt.token_kind;
+    color.token_flags = rt.token_flags;
+    color.load_action = NM_LOAD_ACTION_LOAD;
+    color.store_action = NM_STORE_ACTION_STORE;
+    pipeline.blend_enable = 0;
+    pipeline.fs_flags = 1u << 8; // Fetch color[0].
+
+    NmV2ResourceInfo stamp{};
+    assert(nm_v2_resource_alloc(dev, NM_RES_BUFFER, 4096, 4096, NM_FMT_NONE, 0, 0, 0, 0, &stamp) == NM_V2_OK);
+    enum class Pattern { Fetch, Rebind, Timestamp };
+    auto record = [&](unsigned draws, Pattern pattern = Pattern::Fetch, unsigned skip = 0) {
+        NmV2CommandBatch *cb = nullptr;
+        assert(nm_v2_batch_create(dev, &cb) == NM_V2_OK);
+        assert(nm_v2_batch_begin_render_pass(cb, &rp) == NM_V2_OK);
+        for (unsigned i = 0; i < draws; ++i) {
+            if (i == 0 || pattern == Pattern::Rebind) {
+                pipeline.color_write_mask = (i & 1u) ? 0x7 : 0xf;
+                assert(nm_v2_batch_bind_render_pipeline(cb, &pipeline) == NM_V2_OK);
+            }
+            // Moving one barrier to the start preserves the count but breaks the chain.
+            if (i != skip) assert(nm_v2_batch_barrier(cb, 2, 1) == NM_V2_OK);
+            assert(nm_v2_batch_draw_primitives(cb, NM_PRIM_TRIANGLE_LIST, 0, 3, 1, 0) == NM_V2_OK);
+            if (pattern == Pattern::Timestamp && i == 3) {
+                assert(nm_v2_batch_write_timestamp(cb, stamp.token_id, stamp.token_generation,
+                                                    stamp.token_kind, stamp.token_flags, 0) == NM_V2_OK);
+            }
+        }
+        assert(nm_v2_batch_end_render_pass(cb) == NM_V2_OK);
+        uint64_t fence = 0;
+        assert(nm_v2_batch_commit(dev, cb, &fence) == NM_V2_OK);
+        nm_v2_batch_destroy(cb);
+    };
+    auto expect_gmem = [](bool gmem) {
+        NmPm4PassEmitStats stats{};
+        nm_pm4_a740_get_pass_emit_stats(&stats);
+        assert(stats.gmem_emitted == unsigned(gmem) && stats.sysmem_emitted == unsigned(!gmem));
+    };
+    auto check = [&](const char *tag, uint32_t flags, bool gmem) {
+        nm_pm4_a740_reset_pass_emit_stats();
+        emit_frozen_to_ib(dev, ib_dir, tag, scratch_va, 0x1du, flags);
+        expect_gmem(gmem);
+    };
+    constexpr uint32_t prefer = NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
+    record(7);
+    check("fetch_short", prefer, false);
+    record(97);
+    check("fetch_long", prefer, false);
+    record(8, Pattern::Fetch, 4);
+    check("fetch_misplaced_barrier", prefer, false);
+    record(8, Pattern::Fetch, 8);
+    check("fetch_extra_barrier", prefer, false);
+    rp.render_width = w - 13;
+    record(8);
+    check("fetch_subrect", prefer, false);
+    rp.render_width = w;
+    record(8);
+    check("fetch_chain", prefer, true);
+    check("fetch_default", 0, false);
+    record(8, Pattern::Timestamp);
+    check("fetch_timestamp", prefer, false);
+    check("fetch_timestamp_ib2", prefer | NM_PM4_EMIT_FLAG_GMEM_IB2, false);
+
+    // Alternate pipelines so each bind needs a complete nine-word inline load.
+    constexpr uint32_t flags = prefer | NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    constexpr unsigned draws = 96;
+    record(draws, Pattern::Rebind);
+    size_t bytes = 0;
+    nm_pm4_a740_reset_pass_emit_stats();
+    auto res = emit_frozen(dev, "fetch_ib2", flags, 32768, bytes);
+    expect_gmem(true);
+    uint32_t patches = 0, previous = 0, descriptor = 0;
+    for (uint32_t i = 0; i < res.ib2_patch_count; ++i) {
+        const auto &p = res.ib2_patches[i];
+        if (!(p.ib1_word_offset & 0x80000000u)) continue; // Only patches inside IB2.
+        const uint32_t dst = p.ib1_word_offset & 0x7fffffffu;
+        if (!patches) descriptor = p.ib2_word_offset;
+        assert(p.ib2_word_offset == descriptor && p.ib2_word_count == 16);
+        assert(descriptor + 16 <= res.ib2_word_count && dst + 1 < descriptor);
+        if (patches & 1u) assert(dst == previous + 3); // LOAD_STATE6 and TEXMEMOBJ_BASE.
+        previous = dst;
+        ++patches;
+    }
+    assert(patches == 2 * draws);
+    assert(res.ib2_words[descriptor + 4] == 0); // A690 GMEM color[0] starts at zero.
+    // Enough room for SYSMEM, inside the 5 words/bind missed by the old GMEM budget.
+    const uint32_t tight = res.word_count + res.ib2_word_count + 256;
+    nm_pm4_a740_result_free(&res);
+    nm_pm4_a740_reset_pass_emit_stats();
+    res = emit_frozen(dev, "fetch_tight", flags, tight, bytes);
+    expect_gmem(false);
+    nm_pm4_a740_result_free(&res);
+}
+
 int run_e2e(const std::string &ib_dir) {
     // Enable UBWC before the device creates its reusable command plans.
     assert(setenv("NATIVE_METAL_DISABLE_UBWC", "0", 1) == 0);
+    assert(setenv("NATIVE_METAL_PREFER_GMEM_1X", "0", 1) == 0);
+    assert(setenv("NATIVE_METAL_DISABLE_INLINE_FB_LOAD", "0", 1) == 0);
     NmV2Device *dev = nullptr;
     assert(nm_v2_device_create(0, &dev) == NM_V2_OK && dev != nullptr);
 
@@ -398,6 +521,8 @@ int run_e2e(const std::string &ib_dir) {
 
         test_mip_store(dev, pool0, pl, rt_color);
         emit_frozen_to_ib(dev, ib_dir, "e2e_03_mip_store", scratch_va, 0x1du);
+
+        test_ubwc_fetch(dev, pl, ib_dir, scratch_va);
     }
 
     nm_v2_device_destroy(dev);
