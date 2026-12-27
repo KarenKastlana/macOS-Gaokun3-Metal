@@ -334,14 +334,18 @@ def configure():
     )
 
 
-def build(kind="stable", *, iris_vt=False):
+def build(kind="stable", *, iris_vt=False, system_keychain=False):
+    require(not system_keychain or (kind == "stable" and rebuild.BUILD == "26C62"),
+            "system Keychain development requires stable 26C62")
+    os.environ.pop("GK3_SYSTEM_KEYCHAIN", None)
     require(not iris_vt or kind=="stable", "the optional decoder host requires the full board")
     os.environ["GK3_BUILD_KIND"] = kind
-    # Construct the clean board first, then pass only this invocation's
-    # explicit --iris-vt to the subordinate kernel compilation.
+    # Construct the clean board before forwarding explicit feature switches.
     os.environ.pop("GK3_IRIS_VT", None)
     os.umask(0o077)
     configure()
+    if system_keychain:
+        os.environ["GK3_SYSTEM_KEYCHAIN"] = "1"
     if iris_vt:
         os.environ["GK3_IRIS_VT"] = "1"
     rebuild.configure()
@@ -360,6 +364,11 @@ def build(kind="stable", *, iris_vt=False):
         rebuild.kernel(prepared=True)
         report = rebuild.inspect_kernel()
         syms = read(LLVM / "llvm-nm", "-C", "--defined-only", rebuild.KERNEL)
+        if system_keychain:
+            for hook in ("_native_aks_call_detail", "_native_aks_per_user_not_found",
+                         "_native_aks_soft_screen_lock"):
+                require(any(line.endswith(" " + hook) for line in syms.splitlines()),
+                        "missing AKS board hook " + hook)
         if kind == "stable":
             for prefix in ("_Iris", "_ArmSmmu4K"):
                 for op in ("CheckFaultedStreams", "AttachStreams", "ObserveStreams", "FaultStreams"):
@@ -465,6 +474,9 @@ def build(kind="stable", *, iris_vt=False):
     ]
     require(" - " + VARIANTS[kind] + " " in release, "build variant mismatch")
     marker = OUT / ("candidate" if kind == "stable" else "candidate-" + kind)
+    if system_keychain:
+        marker = OUT / "candidate-system-keychain"
+        print("Development package", root)
     tmp = marker.with_suffix(".new")
     tmp.write_text(dest.name + "\n")
     tmp.replace(marker)
@@ -474,5 +486,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", choices=VARIANTS, default="stable")
     parser.add_argument("--iris-vt", action="store_true")
-    args=parser.parse_args()
-    build(args.variant, iris_vt=args.iris_vt)
+    parser.add_argument("--system-keychain", action="store_true")
+    args = parser.parse_args()
+    build(args.variant, iris_vt=args.iris_vt, system_keychain=args.system_keychain)
