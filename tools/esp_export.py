@@ -132,6 +132,8 @@ def main() -> None:
             "use tools/build_efi.py --usb for external media and the regular loader for internal media")
     menu_path = Path(device_package.MENU)
     if trial:
+        require(b"darwinboot-memory-excluded\0" in darwinboot and
+                b"darwinboot-memory-outside\0" in darwinboot, "USB loader lacks memory span support")
         menu_path = menu_path.with_name(efi_pair.USB_MENU)
         require(not args.esp_partuuid, "USB trial EFI is read-only. Omit --esp-partuuid")
     if args.boot_args:
@@ -180,6 +182,11 @@ def main() -> None:
         adt_out = out / (device_package.D31 + ".adt")
         import device_install
         adt_out.write_bytes(device_install._expand_cpu8_adt(adt_out.read_bytes()))
+    if trial:
+        sys.path.insert(0, str(device_package.U / "scripts"))
+        from unixnu.devicetree import node
+        adt_out = out / (device_package.D31 + ".adt")
+        adt_out.write_bytes(device_package.usb_memory_adt(adt_out.read_bytes(), node))
     for rel, data in firmware.items():
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)

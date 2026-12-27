@@ -518,11 +518,44 @@ def validate_mp_update(selected):
         )
 
 
+def usb_memory_adt(original, node):
+    """Add the same loader tables as the Gaokun3 16 GiB daily boot tree.
+
+    DarwinBoot only reserves the image head when the excluded-range
+    table is present. XNU must keep the UEFI display carveout reserved
+    when it adopts RAM outside that window (GaokunDsiProbe.h).
+    """
+    chosen = "/device-tree/chosen"
+    before = props(original)
+    attrs = before[chosen]
+    tables = {
+        "darwinboot-memory-excluded": bytes(128 * 16),
+        "darwinboot-memory-outside": bytes(64 * 16),
+        "darwinboot-memory-outside-kept": struct.pack("<QQ", 0xc6200000, 0x02400000),
+    }
+    if tables.keys() & attrs.keys():
+        require(all(attrs.get(k) == v for k, v in tables.items()),
+                "inconsistent Gaokun3 loader memory tables")
+        return original
+    children = [b"" for path in before if path.rpartition("/")[0] == chosen]
+    pairs = [(k, v) for k, v in attrs.items() if k != "name"]
+    old = node("chosen", pairs, children)
+    require(original.count(old) == 1 and len(attrs.get("darwinboot-memory-size", b"")) == 8,
+            "unexpected Gaokun3 ADT memory header")
+    new = node("chosen", pairs + list(tables.items()), children)
+    result = original.replace(old, new, 1)
+    expected = {**before, chosen: {**attrs, **tables}}
+    require(props(result) == expected, "USB ADT changed unrelated properties")
+    return result
+
+
 def validate_usb_options(selected, kernel):
     if selected.get(USB_STORE, "0") != "0":
         image = kernel.read_bytes()
         require(b"gaokun-usb-store\0" in image and b"USB-only root" in image,
                 "selected image lacks explicit USB root selection")
+        require(b"darwinboot-memory-excluded\0" in image and b"darwinboot-memory-outside-kept\0" in image,
+                "selected image cannot honor the USB loader memory map")
 
 
 def validate_gpu_options(selected, kernel):

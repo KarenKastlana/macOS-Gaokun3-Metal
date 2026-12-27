@@ -56,6 +56,8 @@ cp -n .build/26C62/Shared.raw /Volumes/GK3DATA/Shared.raw
 安全弹出后接到平板。开机按 F12 进入一次性启动菜单，选择外置 UEFI 项。若通过 Visor 启动，选择 `Gaokun3 USB - macOS 27.3`。外置专用 UniXNU 菜单标有 `USB ONLY`，单项直接启动，无需再按回车。加载器按最多 256 KiB 分段读取文件并报告进度。若仍显示内置日用标题，请重新确认固件选盘。进桌面后检查 `sysctl -n kern.bootargs` 中的 `gaokun-usb-store=2`，并执行 `ioreg -r -n GaokunUsbSharedStore` 确认设备已发布。两边的镜像可能有相同 UUID，只看桌面无法判断来源。
 
 - 看不到启动项时，检查 GPT 类型、FAT32 卷标和可移动介质引导文件路径。重试前彻底关机。
+- 若反复回到菜单，先看 `returned` 后的状态。读完 `.vroot` 后显示 `COMPROMISED DATA` 时，先核对 DarwinBoot 的 GOP 日志。部分华为固件横屏模式的显存基址为零。USB 引导复用 [Gaokun3-UniXNU 的原生显示模式处理](https://github.com/grayawa/Gaokun3-UniXNU/blob/691328224104a897131ad26764e4edf09c563a2d/integration/DarwinBoot.patch)，仅在匹配原生 1600×2560 模式时使用显示保留区。
+- USB 设备树为 DarwinBoot 预留 128 条内存排除记录和 64 条窗口外记录，并保留位于 `0xc6200000` 的 36 MiB 显存区域。日志中的 `memory span 1` 表示可跨越内存空洞。上述步骤发生在内核接管 USB 之前，无需为此重新制作 APFS 镜像。
 - 停在 USB 探测时，检查接口供电、BOT 支持和缓存同步。两个 USB-C 口按 c0、c1 顺序尝试，失败的端口只有在控制器和映射安全回收后才可交给系统。
 - 找不到镜像时，检查 exFAT 是否干净、文件是否完整分配、根目录位置以及内核和布局是否同批。支持单 FAT、最多 64 个文件区段和连续的分配位图、大小写表。镜像仅允许写入通过 APFS 身份和原有可写范围检查的块。
 - 如果外置桌面没联网，先查只读 EFI 上的四个 Wi-Fi 固件。外置专用路径在无线设备静止时才初始化 PCIe 共享队列，只为 WCN6855 建立映射。仅看固件文件存在不能确认联网。

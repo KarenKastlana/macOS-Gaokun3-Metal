@@ -81,7 +81,8 @@ def main():
         archive(darwin, db["commit"], root / "drivers/DarwinBoot")
         if args.usb:
             usb = ROOT / "efi/usb"
-            shutil.copyfile(usb / "UsbRead.h", root / "drivers/DarwinBoot/DarwinBootPkg/Driver/UsbRead.h")
+            for name in ("UsbRead.h", "GaokunGop.h"):
+                shutil.copyfile(usb / name, root / "drivers/DarwinBoot/DarwinBootPkg/Driver" / name)
             sp.run(["git", "apply", str(usb / "loader.patch")], cwd=root, check=True)
         archive(edk, mu["commit"], base)
         for dep in DEPS:

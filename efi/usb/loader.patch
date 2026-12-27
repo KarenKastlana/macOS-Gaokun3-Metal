@@ -8,20 +8,30 @@
      if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
 --- a/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -136,4 +136,6 @@
- }
-
-+#include "UsbRead.h"
+@@ -18,4 +18,5 @@
+ #include "BootArgs.h"
+ #include "BootVideo.h"
++#include "GaokunGop.h"
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
+@@ -133,6 +134,8 @@
+   if (Status == EFI_NOT_FOUND) { return EFI_SUCCESS; }
+   if (EFI_ERROR (Status)) { return Status; }
+-  return DarwinBootVideoFromGop (Gop, Video);
+-}
++  return GaokunUsbBootVideo (Gop, Video);
++}
 +
++#include "UsbRead.h"
+
  STATIC
- EFI_STATUS
-@@ -150,5 +152,4 @@
+@@ -150,5 +153,4 @@
    EFI_FILE_INFO      *Info;
    UINTN              InfoSize;
 -  UINTN              Actual;
 
    *Data = NULL;
-@@ -170,9 +171,8 @@
+@@ -170,9 +172,8 @@
    }
    *Size = (UINTN)Info->FileSize;
 +  Print (L"[USB] Reading %s (%lu KiB)\n", Path, (UINT64)(*Size >> 10));
@@ -33,9 +43,17 @@
 +  Status = UsbReadFileBody (File, *Data, *Size);
  Done:
    if (Info != NULL) { FreePool (Info); }
-@@ -1208,4 +1208,5 @@
+@@ -1208,6 +1209,12 @@
      goto Fail;
    }
-+  Print (L"[USB] Payloads validated, preparing kernel memory\n");
++  Print (L"[USB] Payloads validated, checking GOP\n");
    Status = ReadBootVideo (Video);
-   if (EFI_ERROR (Status)) { goto Fail; }
+-  if (EFI_ERROR (Status)) { goto Fail; }
++  if (EFI_ERROR (Status)) {
++    Print (L"[USB] ReadBootVideo failed: %r\n", Status);
++    goto Fail;
++  }
++  Print (L"[USB] GOP %lux%lu stride %lu, memory span %u\n",
++         Video[3], Video[4], Video[2], (UINT32)(ExcludedOffset != MAX_UINTN));
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, SIZE_16KB);
+   if (ExcludedOffset == MAX_UINTN) {

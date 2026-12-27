@@ -65,7 +65,33 @@ class TestGpuMenu(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package.validate_usb_options({key: "2"}, kernel)
             kernel.write_bytes(kernel.read_bytes() + b"USB-only root")
+            with self.assertRaises(ValueError):
+                package.validate_usb_options({key: "2"}, kernel)
+            kernel.write_bytes(kernel.read_bytes() + b"darwinboot-memory-excluded\0darwinboot-memory-outside-kept\0")
             package.validate_usb_options({key: "2"}, kernel)
+
+    def test_usb_adt_only_adds_memory_tables(self):
+        import struct
+
+        def fixture(name, properties=(), children=()):
+            items = [("name", name.encode() + b"\0"), *properties]
+            raw = struct.pack("<II", len(items), len(children))
+            for key, value in items:
+                raw += struct.pack("<32sI", key.encode(), len(value)) + value + bytes(-len(value) % 4)
+            return raw + b"".join(children)
+
+        attrs = [("darwinboot-memory-size", struct.pack("<Q", 0x2e0000000)), ("unique-chip-id", bytes(8))]
+        leaf = fixture("chosen", attrs, [fixture("memory-map", [("GpuAddon", bytes(16))])])
+        old = fixture("device-tree", [], [leaf, fixture("cpus")])
+        new = package.usb_memory_adt(old, fixture)
+        self.assertEqual(package.usb_memory_adt(new, fixture), new)
+        added = package.props(new)["/device-tree/chosen"]
+        self.assertEqual(len(added["darwinboot-memory-excluded"]), 2048)
+        self.assertEqual(len(added["darwinboot-memory-outside"]), 1024)
+        self.assertEqual(struct.unpack("<QQ", added["darwinboot-memory-outside-kept"]),
+                         (0xc6200000, 0x02400000))
+        with self.assertRaises(ValueError):
+            package.usb_memory_adt(new.replace(b"darwinboot-memory-outside-kept", b"darwinboot-memory-outside-bad!"), fixture)
 
     def test_m9_retains_scanout_and_table_mode(self):
         for mode in ("1", "2"):
