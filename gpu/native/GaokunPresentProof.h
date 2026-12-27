@@ -233,7 +233,7 @@ template<class Take,class Wait>
 bool retake(uint32_t *word,Take take,Wait wait) {
     __atomic_store_n(word,1u,__ATOMIC_RELEASE);
     bool acquired=take();
-    if(!acquired && wait(word,1u,350u))acquired=take();
+    if(!acquired && wait(word,1u,1000u))acquired=take();
     __atomic_store_n(word,0u,__ATOMIC_RELEASE);
     return acquired;
 }

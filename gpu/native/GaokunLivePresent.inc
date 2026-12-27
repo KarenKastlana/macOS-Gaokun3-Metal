@@ -391,7 +391,7 @@ struct LivePanel {
         auto takeForScan=[&]() {
             if(gaokun_live_take())return true;
 #if GK3_MAIN
-            if(guardStream && !tried && segment && job.pack565 && job.scanTarget &&
+            if(guardStream && !tried && segment && (job.pack565 || useFullUbwc) && job.scanTarget &&
                !get(stopping) && !get(stop)) {
                 tried=true;
                 bump(retries);

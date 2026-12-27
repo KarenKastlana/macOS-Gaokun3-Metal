@@ -378,7 +378,20 @@ static bool appTask() {
             indent = " " * (12 if "waited" in following else 8)
             notify = "IOLockUnlock(g.lock);\n" + indent + "gaokun_display_gate_released();\n"
             code = code.replace(edge, notify + following)
-        pub.write_text('extern "C" void gaokun_display_gate_released(void);\n' + code)
+        yield_anchor = "    native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;\n"
+        require(code.count(yield_anchor) == 1, "A690 runCore entry changed")
+        code = code.replace(
+            yield_anchor,
+            yield_anchor
+            + "    if(method!=NativeAdrenoMethodWaitFence && __atomic_load_n(&connection->yieldHint_,__ATOMIC_ACQUIRE) && __atomic_load_n(&gaokun_scan_waiter,__ATOMIC_ACQUIRE))"
+            "(void)gaokun_wait_rotation(&gaokun_scan_waiter,1u,1000u);\n",
+            1,
+        )
+        pub.write_text(
+            'extern "C" void gaokun_display_gate_released(void);\n'
+            'extern "C" unsigned gaokun_scan_waiter;\n'
+            'extern "C" bool gaokun_wait_rotation(unsigned *,unsigned,unsigned);\n' + code
+        )
         run("git", "apply", "--no-index", GPU / "manifest-flex.patch", cwd=ring)
         run("git", "apply", "--no-index", GPU / "wc-frames.patch", cwd=ring)
         # --- Per-Process Pagetable (M1+M2: NativeAdrenoVm + NativeAdrenoSubmit + UserClient + Publish) ---
@@ -549,7 +562,8 @@ static bool appTask() {
             "    unsigned slot_=NativeAdrenoMaxClients;\n"
             "    void *procVm_=nullptr;\n"
             "    NativeAdrenoVm *procVmObj_=nullptr;\n"
-            "    bool perProc_=false;"
+            "    bool perProc_=false;\n"
+            "    bool yieldHint_=false;"
         ), 1)
 
         mnt_old = (
@@ -612,7 +626,7 @@ static bool appTask() {
             "        const IOReturn scoped=kernel?core->setScope(0,0,0):core->setScope(qBase,wStart,wBytes);\n"
             "        if(scoped==kIOReturnSuccess) {\n"
             "            if(!kernel && slot==0)__atomic_store_n(&gkproof::activeEnd,wStart+wBytes,__ATOMIC_RELEASE);\n"
-            "            core_=core;core=nullptr;slot_=slot;kernel_=kernel;perProc_=wantPerProc;procVm_=pHandle;procVmObj_=targetVm;live_=true;ok=true;\n"
+            "            core_=core;core=nullptr;slot_=slot;kernel_=kernel;perProc_=wantPerProc;__atomic_store_n(&yieldHint_,wantPerProc,__ATOMIC_RELEASE);procVm_=pHandle;procVmObj_=targetVm;live_=true;ok=true;\n"
             "            if(kernel)g.kernel_client=true;else if(!wantPerProc)g.slots[slot]=true;"
         )
         require(scope_old in pc, "Publish.cpp setScope block changed")
