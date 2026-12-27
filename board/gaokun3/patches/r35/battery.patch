@@ -48,7 +48,7 @@
    uint16_t percent = 0;
    uint16_t voltageMv = 0;
    uint16_t capMah = 0;
-@@ -358,6 +362,7 @@
+@@ -358,19 +362,19 @@
    uint16_t cycles = 0;
  };
 
@@ -56,7 +56,10 @@
  static EcI2c g_ec;
  static EcSnapshot g_snap;
  static volatile int g_ecStage = 0;
-@@ -367,10 +372,8 @@
++static volatile uint32_t g_usbOrientation[2] = {UINT32_MAX, UINT32_MAX};
+ static volatile uint32_t g_ecReads = 0;
+ static volatile uint32_t g_ecErrs = 0;
+ static volatile int g_ecLastErr = 0;
  static volatile uint32_t g_lidOpen = 1U;
  static volatile uint32_t g_lidEvents = 0U;
  static volatile uint8_t  g_lidRaw = 0U;
@@ -68,7 +71,7 @@
  }
 
  } // namespace
-@@ -378,6 +381,7 @@
+@@ -378,6 +382,7 @@
  class GaokunBattery : public IOPMPowerSource {
    OSDeclareDefaultStructors(GaokunBattery)
    bool published = false;
@@ -76,7 +79,7 @@
 
    void setNum(const char *key, int64_t val) {
      const OSSymbol *sym = OSSymbol::withCString(key);
-@@ -393,6 +397,29 @@
+@@ -393,6 +398,29 @@
    }
 
  public:
@@ -106,7 +109,7 @@
    void publishSnapshot(const EcSnapshot &s) {
      setBatteryInstalled(s.present);
      setExternalConnected(s.acOnline);
-@@ -405,7 +432,10 @@
+@@ -405,7 +433,10 @@
      setVoltage((unsigned)s.voltageMv);
      setAmperage((int)s.currentMa);
      if (s.cycles > 0) setCycleCount((unsigned)s.cycles);
@@ -118,7 +121,7 @@
      setFlag("FullyCharged", s.full);
      setNum("InstantAmperage", (int64_t)s.currentMa);
      if (s.capMah > 0) setNum("AppleRawCurrentCapacity", (int64_t)s.capMah);
-@@ -415,24 +445,8 @@
+@@ -415,24 +446,8 @@
      }
      if (s.designMah > 0) setNum("DesignCapacity", (int64_t)s.designMah);
 
@@ -145,7 +148,7 @@
      if (!published) {
        published = true;
        registerService();
-@@ -498,6 +512,7 @@
+@@ -498,6 +513,7 @@
    s.capMah    = rdLe16(st + 4);
    s.fullMah   = rdLe16(st + 6);
    s.currentMa = (int16_t)rdLe16(st + 10);
@@ -153,8 +156,53 @@
 
    // Bitwise decode matching huawei-gaokun-battery.c (discharging overrides stale charging bit)
    s.discharging = (bst & 1U) != 0;
-@@ -511,26 +526,12 @@
+@@ -509,28 +525,57 @@
+   return true;
+ }
 
++static void refreshUsbOrientation() {
++  uint8_t req[3] = {0x03, 0xd3, 0};
++  uint8_t resp[9] = {};
++  const int rc = g_ec.ecRequest(req, sizeof(req), resp, sizeof(resp));
++  static int lastError = 0;
++  static uint32_t seen = 0;
++  const unsigned pending = resp[3];
++  if (rc || resp[2] != 2 || (pending & ~3U)) {
++    for (unsigned port = 0; port < 2; ++port)
++      __atomic_store_n(&g_usbOrientation[port], UINT32_MAX, __ATOMIC_RELEASE);
++    seen = 0;
++    if (lastError != (rc ? rc : -1))
++      printf("GK3USBC-EC invalid rc=%d num=%u pending=%x\n", rc, unsigned(resp[2]), pending);
++    lastError = rc ? rc : -1;
++    return;
++  }
++
++  // Like ucsi_huawei_gaokun, consume one pending connector per read.
++  // A fresh read must precede the next ACK. A quiet snapshot can seed
++  // the cached orientation but must not undo a delivered disconnect.
++  const unsigned event = pending & (0U - pending);
++  for (unsigned port = 0; port < 2; ++port) {
++    const unsigned bit = 1U << port;
++    if (event ? event != bit : (seen & bit) != 0) continue;
++    const uint8_t dcc = resp[4 + 2 * port];
++    const unsigned cc = dcc & 3U, mux = (dcc >> 2) & 3U;
++    // Do not request a USB-only retrain for a DP alternate mode.
++    const uint32_t state = cc < 2 && mux < 2 ? (1U | (cc << 1)) : UINT32_MAX;
++    const uint32_t old = __atomic_exchange_n(&g_usbOrientation[port], state, __ATOMIC_ACQ_REL);
++    if (!(seen & bit) || old != state)
++      printf("GK3USBC-EC c%u cc=%u mux=%u pending=%x\n", port, cc, mux, pending);
++    seen |= bit;
++  }
++  if (event) {
++    // gaokun_ec_ucsi_pan_ack: acknowledge only the sampled pin assignment.
++    uint8_t ack[4] = {0x03, 0xd2, 1, uint8_t(event)};
++    uint8_t reply[2] = {};
++    const int err = g_ec.ecRequest(ack, sizeof(ack), reply, sizeof(reply));
++    if (err && err != lastError) printf("GK3USBC-EC ack=%x rc=%d\n", event, err);
++    lastError = err; // retry only on a subsequent pending read
++  } else lastError = 0;
++}
++
  static void ecBatteryThread(void *, wait_result_t) {
    thread_set_thread_name(current_thread(), "gaokun-ec-bat");
 -  // Let early IOKit platform settle before talking to EC
@@ -180,7 +228,7 @@
 
    // Register GaokunBattery metaclass late & attach to IOPlatformExpert
    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-@@ -555,141 +556,51 @@
+@@ -555,141 +600,64 @@
    }
    g_ecStage = 3;
 
@@ -211,13 +259,19 @@
 -        ++batLoop;
 -      }
 +  EcSnapshot info{};
++  unsigned ss=1,external=1;
++  PE_parse_boot_argn("gaokun-usbc-ss",&ss,sizeof(ss));
++  PE_parse_boot_argn("gaokun-usbc",&external,sizeof(external));
 +  bool gotInfo=readEcInfo(info), haveLid=false;
 +  unsigned failures=0;
 +  for(unsigned tick=0;;++tick) {
++    if(ss==1 && external==1)refreshUsbOrientation();
 +    uint8_t lid=0;
 +    if(g_ec.ecReadByte(EC_LID_STATE,&lid)) {
 +      g_ecErrs=g_ecErrs+1;
-+      if(++failures>=3){g_battery->clearEstimate();g_ecStage=-6;break;}
++      if(++failures>=3){g_battery->clearEstimate();g_ecStage=-6;
++          for(unsigned i=0;i<2;i++)__atomic_store_n(&g_usbOrientation[i],UINT32_MAX,__ATOMIC_RELEASE);
++          break;}
      } else {
 -      uint8_t lidByte = 0;
 -      if (g_ec.ecReadByte(EC_LID_STATE, &lidByte) == 0) {
@@ -365,5 +419,12 @@
 +void gaokun_ec_stats(char *s,size_t n) {
 +  snprintf(s,n,"EC stage=%d read=%u err=%u pct=%u ac=%u lid=%u edges=%u",
 +      g_ecStage,g_ecReads,g_ecErrs,g_snap.percent,unsigned(g_snap.acOnline),g_lidOpen,g_lidEvents);
++}
++int gaokun_ec_usb_orientation(unsigned port, unsigned *state) {
++  if (port > 1 || !state) return -1;
++  const uint32_t value = __atomic_load_n(&g_usbOrientation[port], __ATOMIC_ACQUIRE);
++  if (value == UINT32_MAX) return -2;
++  *state = value;
++  return 0;
 +}
 +}
