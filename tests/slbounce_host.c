@@ -97,100 +97,407 @@ static void map_test(void) {
     assert(!sl_snapshot(&map, &bs, &desc, sizeof(desc) - 1, sizeof(desc), 126));
 }
 
-static EFI_STATUS mock_var_status;
+#define MOCK_VOLATILE_ATTR   (EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
+#define MOCK_PERSISTENT_ATTR (EFI_VARIABLE_NON_VOLATILE | MOCK_VOLATILE_ATTR)
+#define MOCK_EFI_DEVICE_ERROR ((EFI_STATUS)(0x8000000000000000ULL | 7ULL))
+#define MOCK_EFI_ABORTED      ((EFI_STATUS)(0x8000000000000000ULL | 21ULL))
+
+static bool mock_var_present;
+static uint32_t mock_var_attr;
 static uint8_t mock_var_data[16];
 static UINTN mock_var_len;
-static unsigned mock_var_calls;
+static EFI_STATUS mock_set_var_status;
+static unsigned mock_get_var_calls;
+static unsigned mock_set_var_calls;
+
+static void mock_var_set(uint32_t attr, const uint8_t *data, UINTN len) {
+    assert(len <= sizeof(mock_var_data));
+    mock_var_present = true;
+    mock_var_attr = attr;
+    mock_var_len = len;
+    if (len) memcpy(mock_var_data, data, len);
+    mock_set_var_status = EFI_SUCCESS;
+}
+
+static void mock_var_reset(void) {
+    mock_var_present = false;
+    mock_var_attr = 0;
+    mock_var_len = 0;
+    mock_set_var_status = EFI_SUCCESS;
+}
 
 static EFI_STATUS EFIAPI mock_get_variable(
     const CHAR16 *name, const EFI_GUID *guid, uint32_t *attr, UINTN *sz, void *data
 ) {
     static const CHAR16 expected[] = u"GaokunSlDisable";
-    ++mock_var_calls;
-    assert(attr == NULL && name != NULL && guid != NULL && sz != NULL && data != NULL);
+    ++mock_get_var_calls;
+    assert(attr != NULL && name != NULL && guid != NULL && sz != NULL && data != NULL);
     assert(memcmp(name, expected, sizeof(expected)) == 0);
     assert(memcmp(guid, &kGaokunSlVarGuid, sizeof(EFI_GUID)) == 0);
-    if (EFI_ERROR(mock_var_status)) return mock_var_status;
+    if (!mock_var_present) return EFI_NOT_FOUND;
+    *attr = mock_var_attr;
     if (*sz < mock_var_len) {
         *sz = mock_var_len;
         return EFI_BUFFER_TOO_SMALL;
     }
     *sz = mock_var_len;
-    memcpy(data, mock_var_data, mock_var_len);
+    if (mock_var_len) memcpy(data, mock_var_data, mock_var_len);
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS EFIAPI stub_get_map(
-    UINTN *a, EFI_MEMORY_DESCRIPTOR *b, UINTN *c, UINTN *d, uint32_t *e
+static EFI_STATUS EFIAPI mock_set_variable(
+    const CHAR16 *name, const EFI_GUID *guid, uint32_t attr, UINTN sz, void *data
 ) {
-    (void)a; (void)b; (void)c; (void)d; (void)e;
+    static const CHAR16 expected[] = u"GaokunSlDisable";
+    ++mock_set_var_calls;
+    assert(name != NULL && guid != NULL);
+    assert(memcmp(name, expected, sizeof(expected)) == 0);
+    assert(memcmp(guid, &kGaokunSlVarGuid, sizeof(EFI_GUID)) == 0);
+    if (EFI_ERROR(mock_set_var_status)) return mock_set_var_status;
+    if (sz == 0) {
+        assert(attr == 0 && data == NULL);
+        if (!mock_var_present) return EFI_NOT_FOUND;
+        mock_var_present = false;
+        mock_var_attr = 0;
+        mock_var_len = 0;
+        return EFI_SUCCESS;
+    }
+    assert(data != NULL && sz <= sizeof(mock_var_data));
+    mock_var_set(attr, (const uint8_t *)data, sz);
     return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI stub_exit_bs(EFI_HANDLE a, UINTN b) {
-    (void)a; (void)b;
+
+typedef struct {
+    EFI_BOOT_SERVICES bs;
+    EFI_RUNTIME_SERVICES rt;
+    sl_bypass_state_t bypass;
+    EFI_MEMORY_DESCRIPTOR saved_desc;
+    sl_map_t map;
+    EFI_STATUS next_load_status;
+    UINTN next_map_key;
+    EFI_STATUS ebs_results[4];
+    unsigned ebs_idx;
+    unsigned orig_gmm_calls;
+    unsigned orig_ebs_calls;
+    unsigned el2_launches;
+    EFI_STATUS (*app_body)(void *ctx);
+} mock_fw_t;
+
+static mock_fw_t *g_fw;
+
+static EFI_STATUS EFIAPI fw_orig_load_image(
+    uint8_t boot_policy, EFI_HANDLE parent, void *dp, void *buf, UINTN sz, EFI_HANDLE *img
+) {
+    (void)boot_policy; (void)parent; (void)dp; (void)buf; (void)sz;
+    if (EFI_ERROR(g_fw->next_load_status)) {
+        *img = NULL;
+        return g_fw->next_load_status;
+    }
+    *img = (EFI_HANDLE)(uintptr_t)0x1234;
     return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI mock_crc_ok(const void *p, UINTN n, uint32_t *out) {
-    assert(p != NULL && n == sizeof(EFI_BOOT_SERVICES));
-    *out = 0x12345678U;
+
+static EFI_STATUS EFIAPI fw_orig_start_image(
+    EFI_HANDLE img, UINTN *exit_sz, CHAR16 **exit_data
+) {
+    (void)img; (void)exit_sz; (void)exit_data;
+    assert(g_fw->app_body != NULL);
+    return g_fw->app_body(g_fw);
+}
+
+static EFI_STATUS EFIAPI fw_orig_get_memory_map(
+    UINTN *sz, EFI_MEMORY_DESCRIPTOR *map, UINTN *key, UINTN *stride, uint32_t *ver
+) {
+    ++g_fw->orig_gmm_calls;
+    if (!sz) return EFI_INVALID_PARAMETER;
+    if (*sz < sizeof(EFI_MEMORY_DESCRIPTOR) || map == NULL) {
+        *sz = sizeof(EFI_MEMORY_DESCRIPTOR);
+        return EFI_BUFFER_TOO_SMALL;
+    }
+    *sz = sizeof(EFI_MEMORY_DESCRIPTOR);
+    memset(map, 0, sizeof(*map));
+    map->Type = EfiLoaderData;
+    map->PhysicalStart = 0x10000;
+    map->NumberOfPages = 4;
+    *key = ++g_fw->next_map_key;
+    *stride = sizeof(EFI_MEMORY_DESCRIPTOR);
+    *ver = 1;
     return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI mock_crc_fail(const void *p, UINTN n, uint32_t *out) {
-    (void)p; (void)n; (void)out;
-    return EFI_INVALID_PARAMETER;
+
+static EFI_STATUS EFIAPI fw_orig_exit_boot_services(EFI_HANDLE img, UINTN key) {
+    (void)img; (void)key;
+    ++g_fw->orig_ebs_calls;
+    assert(g_fw->ebs_idx < 4);
+    return g_fw->ebs_results[g_fw->ebs_idx++];
+}
+
+static EFI_STATUS fw_launch_el2(void *ctx, EFI_HANDLE img, UINTN key) {
+    mock_fw_t *fw = (mock_fw_t *)ctx;
+    EFI_STATUS st = fw_orig_exit_boot_services(img, key);
+    if (EFI_ERROR(st)) return st;
+    ++fw->el2_launches;
+    return EFI_SUCCESS;
+}
+
+static void fw_init(mock_fw_t *fw) {
+    memset(fw, 0, sizeof(*fw));
+    fw->bs.CopyMem = copy_mem;
+    fw->rt.GetVariable = mock_get_variable;
+    fw->rt.SetVariable = mock_set_variable;
+    fw->map.data = (uint8_t *)&fw->saved_desc;
+    fw->map.capacity = sizeof(fw->saved_desc);
+    fw->next_map_key = 100;
+    g_fw = fw;
+    mock_var_reset();
+}
+
+static EFI_STATUS fw_call_gmm(mock_fw_t *fw, EFI_MEMORY_DESCRIPTOR *out, UINTN *key) {
+    UINTN sz = out ? sizeof(*out) : 0;
+    UINTN stride = 0;
+    uint32_t ver = 0;
+    return sl_hook_get_memory_map(
+        &fw->bypass, &fw->bs, &fw->map, fw_orig_get_memory_map,
+        &sz, out, key, &stride, &ver
+    );
+}
+
+static EFI_STATUS fw_call_ebs(mock_fw_t *fw, UINTN key) {
+    return sl_hook_exit_boot_services(
+        &fw->bypass, &fw->map, fw_orig_exit_boot_services, fw_launch_el2, fw,
+        (EFI_HANDLE)(uintptr_t)0x1234, key
+    );
+}
+
+static EFI_STATUS app_query_map_and_return(void *ctx) {
+    mock_fw_t *fw = (mock_fw_t *)ctx;
+    assert(fw->bypass.bypass_depth == 1 && !mock_var_present);
+    UINTN key = 0;
+    EFI_MEMORY_DESCRIPTOR desc;
+    // First query size (EFI_BUFFER_TOO_SMALL), then read map, then return to menu.
+    assert(fw_call_gmm(fw, NULL, &key) == EFI_BUFFER_TOO_SMALL);
+    assert(fw_call_gmm(fw, &desc, &key) == EFI_SUCCESS);
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS app_ebs_retry_succeed(void *ctx) {
+    mock_fw_t *fw = (mock_fw_t *)ctx;
+    assert(fw->bypass.bypass_depth == 1 && !mock_var_present);
+    UINTN key1 = 0, key2 = 0;
+    EFI_MEMORY_DESCRIPTOR desc;
+    assert(fw_call_gmm(fw, &desc, &key1) == EFI_SUCCESS);
+    assert(fw_call_ebs(fw, key1) == EFI_INVALID_PARAMETER);
+    assert(fw->bypass.bypass_depth == 1 && fw->el2_launches == 0);
+    assert(fw_call_gmm(fw, &desc, &key2) == EFI_SUCCESS && key2 != key1);
+    assert(fw_call_ebs(fw, key2) == EFI_SUCCESS);
+    assert(fw->el2_launches == 0);
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS app_ebs_fail_and_return(void *ctx) {
+    mock_fw_t *fw = (mock_fw_t *)ctx;
+    assert(fw->bypass.bypass_depth == 1);
+    UINTN key = 0;
+    EFI_MEMORY_DESCRIPTOR desc;
+    assert(fw_call_gmm(fw, &desc, &key) == EFI_SUCCESS);
+    assert(fw_call_ebs(fw, key) == EFI_INVALID_PARAMETER);
+    assert(fw->el2_launches == 0);
+    return MOCK_EFI_ABORTED;
+}
+
+static EFI_STATUS app_nested_winload(void *ctx) {
+    mock_fw_t *fw = (mock_fw_t *)ctx;
+    assert(fw->bypass.bypass_depth == 1);
+    return MOCK_EFI_ABORTED;
+}
+
+static EFI_STATUS app_bootmgfw_nested(void *ctx) {
+    mock_fw_t *fw = (mock_fw_t *)ctx;
+    assert(fw->bypass.bypass_depth == 1 && !mock_var_present);
+    // Optional missing file inside bootmgfw.efi must not disturb active bypass.
+    EFI_HANDLE h = NULL;
+    fw->next_load_status = EFI_NOT_FOUND;
+    assert(sl_hook_load_image(&fw->bypass, &fw->rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &h) == EFI_NOT_FOUND);
+    assert(fw->bypass.bypass_depth == 1);
+    // Nested StartImage (winload.efi) returns without dropping outer bypass_depth.
+    fw->app_body = app_nested_winload;
+    assert(sl_hook_start_image(&fw->bypass, &fw->rt, fw_orig_start_image,
+                               (EFI_HANDLE)(uintptr_t)0x5678, NULL, NULL) == MOCK_EFI_ABORTED);
+    assert(fw->bypass.bypass_depth == 1);
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS app_el2_efi_boot(void *ctx) {
+    mock_fw_t *fw = (mock_fw_t *)ctx;
+    assert(fw->bypass.bypass_depth == 0);
+    UINTN key = 0;
+    EFI_MEMORY_DESCRIPTOR desc;
+    assert(fw_call_gmm(fw, &desc, &key) == EFI_SUCCESS);
+    assert(fw_call_ebs(fw, key) == EFI_SUCCESS);
+    return EFI_SUCCESS;
 }
 
 static void bypass_test(void) {
-    EFI_RUNTIME_SERVICES rt = {.GetVariable = mock_get_variable};
-    assert(!sl_bypass_requested(NULL));
+    const uint8_t one[1] = {1};
+    const uint8_t zero[1] = {0};
+    const uint8_t two[2] = {'0', '1'};
+    const uint8_t nine[9] = {1, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    // 1. Variable validation: volatile accepted, persistent (NON_VOLATILE) rejected.
+    EFI_RUNTIME_SERVICES rt = {.GetVariable = mock_get_variable, .SetVariable = mock_set_variable};
     EFI_RUNTIME_SERVICES rt_null = {0};
+    assert(!sl_bypass_requested(NULL));
     assert(!sl_bypass_requested(&rt_null));
 
-    mock_var_status = EFI_NOT_FOUND;
+    mock_var_reset();
     assert(!sl_bypass_requested(&rt));
 
-    mock_var_status = EFI_SUCCESS;
-    mock_var_len = 1;
-    mock_var_data[0] = 0;
+    mock_var_set(MOCK_VOLATILE_ATTR, zero, 1);
     assert(!sl_bypass_requested(&rt));
 
-    mock_var_data[0] = 1;
+    // Same value {1}: volatile is accepted, persistent (EFI_VARIABLE_NON_VOLATILE) is refused.
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
     assert(sl_bypass_requested(&rt));
 
-    // Multi-byte values up to 8 bytes (e.g. u32 or ASCII "01") must not fail
-    // with EFI_BUFFER_TOO_SMALL.
-    mock_var_len = 2;
-    mock_var_data[0] = '0';
-    mock_var_data[1] = '1';
+    mock_var_set(MOCK_PERSISTENT_ATTR, one, 1);
+    assert(!sl_bypass_requested(&rt));
+    assert(!sl_consume_bypass(&rt));
+    sl_clear_bypass(&rt);
+    assert(mock_var_present); // Persistent NVRAM variable is never mutated.
+
+    // Missing BOOTSERVICE_ACCESS attribute is also refused.
+    mock_var_set(EFI_VARIABLE_RUNTIME_ACCESS, one, 1);
+    assert(!sl_bypass_requested(&rt));
+
+    // Multi-byte volatile values up to 8 bytes succeed; 0 or >8 bytes are refused.
+    mock_var_set(MOCK_VOLATILE_ATTR, two, 2);
     assert(sl_bypass_requested(&rt));
-
-    mock_var_len = 0;
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 0);
+    assert(!sl_bypass_requested(&rt));
+    mock_var_set(MOCK_VOLATILE_ATTR, nine, 9);
     assert(!sl_bypass_requested(&rt));
 
-    mock_var_len = 9;
-    mock_var_data[0] = 1;
-    assert(!sl_bypass_requested(&rt));
+    // If SetVariable deletion fails during consume, refuse bypass so one write
+    // cannot disable two boot attempts.
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    mock_set_var_status = MOCK_EFI_DEVICE_ERROR;
+    assert(!sl_consume_bypass(&rt));
+    assert(mock_var_present);
 
-    EFI_BOOT_SERVICES bs = {0};
-    bs.Hdr.HeaderSize = sizeof(bs);
-    bs.Hdr.CRC32 = 0xdeadbeefU;
-    bs.CalculateCrc32 = mock_crc_ok;
-    sl_unhook_boot_services(&bs, stub_get_map, stub_exit_bs, 0xabcdef01U);
-    assert(bs.GetMemoryMap == stub_get_map && bs.ExitBootServices == stub_exit_bs);
-    assert(bs.Hdr.CRC32 == 0x12345678U);
+    // 2. Scenario A: missing Windows EFI file -> return to menu -> macOS AND EL2 EFI app.
+    mock_fw_t fw;
+    fw_init(&fw);
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    fw.next_load_status = EFI_NOT_FOUND;
+    EFI_HANDLE img = NULL;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_NOT_FOUND);
+    assert(!mock_var_present && fw.bypass.bypass_depth == 0);
+    // macOS (DarwinBoot, no StartImage) gets full EL2 bounce.
+    fw.ebs_results[0] = EFI_SUCCESS;
+    UINTN key = 0;
+    EFI_MEMORY_DESCRIPTOR desc;
+    assert(fw_call_gmm(&fw, &desc, &key) == EFI_SUCCESS);
+    assert(fw_call_ebs(&fw, key) == EFI_SUCCESS && fw.el2_launches == 1);
 
-    bs.CalculateCrc32 = mock_crc_fail;
-    bs.GetMemoryMap = NULL;
-    bs.ExitBootServices = NULL;
-    sl_unhook_boot_services(&bs, stub_get_map, stub_exit_bs, 0xabcdef01U);
-    assert(bs.GetMemoryMap == stub_get_map && bs.ExitBootServices == stub_exit_bs);
-    assert(bs.Hdr.CRC32 == 0xabcdef01U);
-    assert(mock_var_calls == 6);
+    // Subsequent EL2 EFI entry also sees cleared variable and bounces to EL2.
+    fw_init(&fw);
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    fw.next_load_status = EFI_NOT_FOUND;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_NOT_FOUND);
+    assert(!mock_var_present);
+    fw.next_load_status = EFI_SUCCESS;
+    fw.ebs_results[0] = EFI_SUCCESS;
+    fw.app_body = app_el2_efi_boot;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.el2_launches == 1);
+
+    // Even if LoadImage was never reached (stale volatile variable still present),
+    // macOS (no StartImage) still bounces to EL2.
+    fw_init(&fw);
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    fw.ebs_results[0] = EFI_SUCCESS;
+    assert(fw_call_gmm(&fw, &desc, &key) == EFI_SUCCESS);
+    assert(fw_call_ebs(&fw, key) == EFI_SUCCESS && fw.el2_launches == 1);
+
+    // Persistent GaokunSlDisable=1 must NOT bypass even a StartImage EFI entry.
+    fw_init(&fw);
+    mock_var_set(MOCK_PERSISTENT_ATTR, one, 1);
+    fw.next_load_status = EFI_SUCCESS;
+    fw.ebs_results[0] = EFI_SUCCESS;
+    fw.app_body = app_el2_efi_boot;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.el2_launches == 1 && mock_var_present);
+
+    // 3. Scenario B: EFI test app queries GetMemoryMap and returns -> macOS still bounces.
+    fw_init(&fw);
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    fw.next_load_status = EFI_SUCCESS;
+    fw.app_body = app_query_map_and_return;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.bypass.bypass_depth == 0 && !mock_var_present && fw.el2_launches == 0);
+    // Back in menu, select macOS -> hooks and map buffer are still intact -> EL2 launch runs.
+    fw.ebs_results[0] = EFI_SUCCESS;
+    assert(fw_call_gmm(&fw, &desc, &key) == EFI_SUCCESS);
+    assert(fw_call_ebs(&fw, key) == EFI_SUCCESS && fw.el2_launches == 1);
+
+    // 4. Scenario C1: Bypassed Windows ExitBootServices fails, refreshes map, retries and succeeds in EL1.
+    fw_init(&fw);
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    fw.next_load_status = EFI_SUCCESS;
+    fw.ebs_results[0] = EFI_INVALID_PARAMETER;
+    fw.ebs_results[1] = EFI_SUCCESS;
+    fw.app_body = app_ebs_retry_succeed;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.orig_ebs_calls == 2 && fw.el2_launches == 0 && fw.bypass.bypass_depth == 0);
+
+    // 5. Scenario C2: Bypassed app fails ExitBootServices and returns to menu ->
+    //    macOS fails first ExitBootServices, refreshes map, retries and bounces to EL2.
+    fw_init(&fw);
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    fw.next_load_status = EFI_SUCCESS;
+    fw.ebs_results[0] = EFI_INVALID_PARAMETER; // Bypassed app attempt
+    fw.ebs_results[1] = EFI_INVALID_PARAMETER; // macOS first attempt (stale map)
+    fw.ebs_results[2] = EFI_SUCCESS;           // macOS retry after fresh map
+    fw.app_body = app_ebs_fail_and_return;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.rt, fw_orig_start_image, img, NULL, NULL) == MOCK_EFI_ABORTED);
+    assert(fw.bypass.bypass_depth == 0 && fw.el2_launches == 0);
+    // macOS attempt 1: fails ExitBootServices without launching EL2.
+    UINTN key1 = 0, key2 = 0;
+    assert(fw_call_gmm(&fw, &desc, &key1) == EFI_SUCCESS);
+    assert(fw_call_ebs(&fw, key1) == EFI_INVALID_PARAMETER && fw.el2_launches == 0);
+    // Wrong key rejected before firmware ExitBootServices.
+    assert(fw_call_ebs(&fw, key1 + 99) == EFI_INVALID_PARAMETER && fw.orig_ebs_calls == 2);
+    // macOS attempt 2: fresh map + retry succeeds and bounces to EL2.
+    assert(fw_call_gmm(&fw, &desc, &key2) == EFI_SUCCESS && key2 != key1);
+    assert(fw_call_ebs(&fw, key2) == EFI_SUCCESS && fw.el2_launches == 1);
+
+    // 6. Scenario D: Nested StartImage / failed LoadImage inside bootmgfw.efi preserves outer bypass.
+    fw_init(&fw);
+    mock_var_set(MOCK_VOLATILE_ATTR, one, 1);
+    fw.next_load_status = EFI_SUCCESS;
+    fw.app_body = app_bootmgfw_nested;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.bypass.bypass_depth == 0 && !mock_var_present);
 }
 
 int main(void) {
     image_test();
     map_test();
     bypass_test();
-    puts("PASS slbounce PE ranges, certificates, map snapshots, live stack frames and dual-boot bypass");
+    puts("PASS slbounce PE ranges, certificates, map snapshots, live stack frames and scoped dual-boot bypass");
 }

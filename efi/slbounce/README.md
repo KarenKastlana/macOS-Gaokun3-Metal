@@ -29,7 +29,7 @@ The driver looks for the launch file in `\EFI\UniXNU\Drivers`, then `\EFI\UniXNU
 
 ## Dual-boot bypass (Windows 11 / EL1 OS chainload)
 
-When `Gaokun3SlBounce.efi` is loaded globally by `UniXNU`, a non-macOS `type = "efi"` entry (such as Windows 11 `bootmgfw.efi`) can opt out of the EL1→EL2 bounce by setting the volatile UEFI variable `GaokunSlDisable` (`6a0c8280-2730-4c62-9a69-474b33534c01`) to a non-zero `u8` value:
+When `Gaokun3SlBounce.efi` is loaded globally by `UniXNU`, a non-macOS `type = "efi"` entry (such as Windows 11 `bootmgfw.efi`) can opt out of the EL1→EL2 bounce for that single boot attempt by setting the **volatile** UEFI variable `GaokunSlDisable` (`6a0c8280-2730-4c62-9a69-474b33534c01`) to a non-zero `u8` value:
 
 ```toml
 [[entry]]
@@ -46,4 +46,8 @@ value = 1
 volatile = true
 ```
 
-On the next `GetMemoryMap()` call, `Gaokun3SlBounce.efi` restores the original `GetMemoryMap` and `ExitBootServices` pointers, recalculates `BootServices->Hdr.CRC32`, frees its preallocated Secure Launch and memory-map buffers, and hands execution cleanly to the original firmware services in EL1.
+Bypass scoping and safety invariants:
+
+- **Volatile only**: `GaokunSlDisable` is validated via `GetVariable()` attributes; persistent variables (`EFI_VARIABLE_NON_VOLATILE`) are rejected and never deleted, so stale NVRAM state cannot disable SlBounce on later cold boots.
+- **Scoped to one `StartImage()` attempt**: `Gaokun3SlBounce.efi` consumes and deletes the volatile variable at `StartImage()` entry (or clears it if top-level `LoadImage()` fails, e.g. missing `bootmgfw.efi`), keeping the bypass active across `ExitBootServices()` retries inside that started image and clearing it automatically if the image exits back to the UniXNU menu. Hooks and preallocated Secure Launch buffers stay intact throughout so a subsequent macOS selection in the same menu still bounces cleanly into EL2.
+- **Tested loader revision**: Real-hardware dual-ESP Windows 11 + macOS 27.3 chainloading on Huawei MateBook E Go (`gaokun3`, BIOS 2.15) was verified with `UniXNU/UniXNU` `733ec93` plus the two boot-manager fixes proposed in [UniXNU/UniXNU#454](https://github.com/UniXNU/UniXNU/pull/454) (commit `908ce38`: deferring `UniXNUConnectAll()` on BDS application boots and cross-volume EFI path resolution). Note that the current `make efi-pair` pin (`733ec93` in `pins/sources.lock.toml`) still calls `UniXNUConnectAll()` before loading the menu and resolves `type = "efi"` paths only on the entry volume, so reproducing dual-ESP Windows 11 chainloading requires a loader build including UniXNU/UniXNU#454.

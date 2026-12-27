@@ -87,12 +87,31 @@ struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {
     EFI_STATUS (EFIAPI *OutputString)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, const CHAR16 *String);
 };
 
+#define EFI_VARIABLE_NON_VOLATILE        0x00000001U
+#define EFI_VARIABLE_BOOTSERVICE_ACCESS  0x00000002U
+#define EFI_VARIABLE_RUNTIME_ACCESS      0x00000004U
+
 typedef EFI_STATUS (EFIAPI *EFI_GET_MEMORY_MAP)(
     UINTN *MemoryMapSize,
     EFI_MEMORY_DESCRIPTOR *MemoryMap,
     UINTN *MapKey,
     UINTN *DescriptorSize,
     uint32_t *DescriptorVersion
+);
+
+typedef EFI_STATUS (EFIAPI *EFI_IMAGE_LOAD)(
+    uint8_t BootPolicy,
+    EFI_HANDLE ParentImageHandle,
+    void *DevicePath,
+    void *SourceBuffer,
+    UINTN SourceSize,
+    EFI_HANDLE *ImageHandle
+);
+
+typedef EFI_STATUS (EFIAPI *EFI_IMAGE_START)(
+    EFI_HANDLE ImageHandle,
+    UINTN *ExitDataSize,
+    CHAR16 **ExitData
 );
 
 typedef EFI_STATUS (EFIAPI *EFI_EXIT_BOOT_SERVICES)(
@@ -139,8 +158,8 @@ typedef struct {
     void *InstallConfigurationTable;
 
     // Image Services
-    void *LoadImage;
-    void *StartImage;
+    EFI_IMAGE_LOAD LoadImage;
+    EFI_IMAGE_START StartImage;
     void *Exit;
     void *UnloadImage;
     EFI_EXIT_BOOT_SERVICES ExitBootServices;
@@ -175,6 +194,15 @@ typedef struct {
     void *CreateEventEx;
 } EFI_BOOT_SERVICES;
 
+_Static_assert(__builtin_offsetof(EFI_BOOT_SERVICES, GetMemoryMap) == 0x38,
+               "EFI_BOOT_SERVICES.GetMemoryMap offset mismatch");
+_Static_assert(__builtin_offsetof(EFI_BOOT_SERVICES, LoadImage) == 0xC8,
+               "EFI_BOOT_SERVICES.LoadImage offset mismatch");
+_Static_assert(__builtin_offsetof(EFI_BOOT_SERVICES, StartImage) == 0xD0,
+               "EFI_BOOT_SERVICES.StartImage offset mismatch");
+_Static_assert(__builtin_offsetof(EFI_BOOT_SERVICES, ExitBootServices) == 0xE8,
+               "EFI_BOOT_SERVICES.ExitBootServices offset mismatch");
+
 typedef struct {
     EFI_TABLE_HEADER Hdr;
 
@@ -197,11 +225,19 @@ typedef struct {
         void *Data
     );
     void *GetNextVariableName;
-    void *SetVariable;
+    EFI_STATUS (EFIAPI *SetVariable)(
+        const CHAR16 *VariableName,
+        const EFI_GUID *VendorGuid,
+        uint32_t Attributes,
+        UINTN DataSize,
+        void *Data
+    );
 } EFI_RUNTIME_SERVICES;
 
 _Static_assert(__builtin_offsetof(EFI_RUNTIME_SERVICES, GetVariable) == 0x48,
                "EFI_RUNTIME_SERVICES.GetVariable offset mismatch");
+_Static_assert(__builtin_offsetof(EFI_RUNTIME_SERVICES, SetVariable) == 0x58,
+               "EFI_RUNTIME_SERVICES.SetVariable offset mismatch");
 
 typedef struct {
     EFI_TABLE_HEADER                 Hdr;
