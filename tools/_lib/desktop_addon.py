@@ -109,20 +109,45 @@ def _keep_nm_release(addon, plugin):
         stage.rename(dest)
 
 
+def _addon_entries(data):
+    require(len(data) >= 24, "GPU header")
+    magic, count, reserved, total = struct.unpack_from("<8sIIQ", data)
+    require((magic, reserved, total) == (b"NGPUADD2", 0, len(data)) and count in (6, 7),
+            "GPU header")
+    entries = []
+    at = 24
+    for _ in range(count):
+        require(at + 24 <= total, "addon entry header")
+        n, mode, size, packed = struct.unpack_from("<IIQQ", data, at)
+        at += 24
+        require(1 < n <= 160 and at + n <= total and data[at + n - 1] == 0, "invalid addon name")
+        key = data[at : at + n - 1].decode()
+        require("\0" not in key, "invalid addon name")
+        at += (n + 7) & ~7
+        require(at + packed <= total, "addon payload")
+        entries.append((key, mode, size, memoryview(data)[at : at + packed]))
+        at += (packed + 7) & ~7
+    require(at == total, "addon extent")
+    return entries
+
+
 def validate(addon, trust, base, *, require_shim=False):
     data = addon.read_bytes()
-    magic, count, reserved, total = struct.unpack_from("<8sIIQ", data)
-    # Detect NativeMetal A690 6-entry shared addon (5 GPU files + 1 APFS bootshim, no Turnip dylib)
-    # vs signed Turnip 7-entry shared addon (6 GPU files + 1 APFS bootshim) or legacy 6-entry beta addon.
-    nm_a690 = base.name == "Release.trustcache" and count == 6 and digest(addon) != GPU_ONLY
-    shared = base.name == "Release.trustcache" and (count == 7 or nm_a690)
-    expected_count = 6 if (nm_a690 or not shared) else 7
-    require((magic, count, reserved, total) == (b"NGPUADD2", expected_count, 0, len(data)),
-            "GPU header")
+    entries = _addon_entries(data)
+    count = len(entries)
+    prefix = f"GPUBundles/{NAME}/Contents/"
+    seed = "Resources/air-cache.nmpack"
+    # Seven entries can mean either Turnip or A690 with a seed pack. Use
+    # the archived name, even if the local bundle has since been rebuilt.
+    release = base.name == "Release.trustcache"
+    seeded = release and count == 7 and any(key == prefix + seed for key, *_ in entries)
+    addon_sha = hashlib.sha256(data).hexdigest()
+    nm_a690 = release and (count == 6 or seeded) and addon_sha != GPU_ONLY
+    shared = release and (count == 7 or nm_a690)
     # Allow exact six-entry artifacts for rollback/verification of older boots.
-    require(shared or (not require_shim and digest(addon) == GPU_ONLY), "missing APFS helper or GPU drift")
+    require(shared or (not require_shim and addon_sha == GPU_ONLY), "missing APFS helper or GPU drift")
     if nm_a690:
-        active_plugin = NM_RELEASES / digest(addon)
+        active_plugin = NM_RELEASES / addon_sha
         if not active_plugin.is_dir():
             active_plugin = NM_A690_PLUGIN  # first M4, predating per-addon snapshots
         receipt = _nm_a690_receipt(active_plugin)
@@ -137,19 +162,15 @@ def validate(addon, trust, base, *, require_shim=False):
         "Resources/gpu-build.json",
         *("MacOS/" + name for name in active_cdhash),
     }
+    if seeded:
+        names.add(seed)
     boot_cd = BOOT_CD
     published = False
-    at = 24
-    for i in range(count):
-        n, mode, size, packed = struct.unpack_from("<IIQQ", data, at)
-        at += 24
-        prefix = f"GPUBundles/{NAME}/Contents/"
-        key = data[at : at + n - 1].decode()
+    for i, (key, mode, size, packed) in enumerate(entries):
         file = key.removeprefix(prefix)
-        require(data[at + n - 1] == 0, "unterminated addon name")
-        at += (n + 7) & ~7
-        payload = zlib.decompress(data[at : at + packed])
+        payload = zlib.decompress(packed)
         if shared and i == count - 1:
+            require(key == BOOT_NAME and mode == 0o755 and len(payload) == size, "APFS helper mismatch")
             helper = hashlib.sha256(payload).hexdigest()
             if not require_shim and helper == LEGACY_BOOT_SHA:
                 boot_cd = LEGACY_BOOT_CD
@@ -163,7 +184,6 @@ def validate(addon, trust, base, *, require_shim=False):
                     boot_cd = _extract_boot_cd(tmp_exe)
                 finally:
                     tmp_exe.unlink(missing_ok=True)
-            require(key == BOOT_NAME and mode == 0o755 and len(payload) == size, "APFS helper mismatch")
         elif key == "GPUBundles/NativeAdrenoMetal.publish":
             require(
                 not published and (payload, size, mode) == (b"1\n", 2, 0o644),
@@ -179,8 +199,7 @@ def validate(addon, trust, base, *, require_shim=False):
                 and mode == (0o755 if file.startswith("MacOS/") else 0o644),
                 "addon roundtrip",
             )
-        at += (packed + 7) & ~7
-    require(at == total and published and not names, "addon extent")
+    require(published and not names, "addon extent")
     old, new = modules(base.read_bytes()), modules(trust.read_bytes())
     require(
         (digest(base) == HASH[KERNEL + ".trustcache"] if base.name != "Release.trustcache"
