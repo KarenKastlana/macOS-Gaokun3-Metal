@@ -1067,7 +1067,8 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         em,
         "        uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;",
         "        uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;\n"
-        "        uint32_t fb_draws, draws_before_fb, draws_at_fb_barrier;",
+        "        uint32_t fb_draws, draws_before_fb, draws_at_fb_barrier;\n"
+        "        bool broken_fb_chain;",
         "emitter.cpp count draws that actually read the framebuffer",
     )
     em = must_replace(
@@ -1082,12 +1083,25 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     em = must_replace(
         em,
         "                    if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;",
-        """                    if (pipe_fb) {
+        """                    // After the first draw, every draw in a fetch chain must read
+                    // the result of its predecessor through a fresh fetch-only barrier.
+                    if (f.draws && (!pipe_fb || f.draws_at_fb_barrier != f.draws))
+                        f.broken_fb_chain = true;
+                    if (pipe_fb) {
                         ++f.fb_draws;
                         f.draws_before_fb = f.draws;
                         if (!f.fb_barriers) f.fb_before_barrier = true;
                     }""",
         "emitter.cpp distinguish sparse feedback from a full feedback loop",
+    )
+    em = must_replace(
+        em,
+        "                case NM_CMD_WRITE_TIMESTAMP: break;",
+        """                case NM_CMD_WRITE_TIMESTAMP:
+                    // A timestamp must be emitted once, outside the per-tile body.
+                    f.broken_fb_chain = true;
+                    break;""",
+        "emitter.cpp keep timestamp writes out of UBWC fetch replay",
     )
     # Keep SYSMEM-first by default on A690; when NM_PM4_EMIT_FLAG_PREFER_GMEM_1X or
     # NATIVE_METAL_PREFER_GMEM_1X=1 is explicitly enabled (M9 opt-in), keep A690-safe
@@ -1100,25 +1114,34 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "                    const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;\n"
         "                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false);\n"
         "                    const bool feedback = raster_order_feedback || facts.fb_mask || facts.fb_barriers;\n"
-        """                    // A single late color fetch on a large blended surface otherwise
-                    // sends every preceding draw through the linear system-memory path.
-                    const uint64_t pixels = uint64_t(rp.render_width) * rp.render_height;
-                    const bool a690_linear_fb =
+        """                    const uint64_t pixels = uint64_t(rp.render_width) * rp.render_height;
+                    const bool a690_fb_target =
                         limits.chip_id == nm::pm4::a690::kChipIdA690 && preferGmem1x &&
-                        facts.fb_mask == 1u && facts.fb_draws == 1u && facts.fb_barriers == 1u &&
-                        facts.draws_at_fb_barrier == facts.draws_before_fb &&
-                        !facts.fb_before_barrier && !facts.general_barrier && !facts.indirect &&
+                        facts.fb_mask == 1u && !facts.general_barrier && !facts.indirect &&
                         !raster_order_feedback && !pass_has_uav_writes && !resolve_mask &&
                         !oq_vis_va && !oq_vis_bytes && cur_pass_oq.slots.empty() &&
-                        facts.draws_before_fb >= 12u && facts.draws <= 32u &&
-                        pixels >= 2000000u && pixels <= 4194304u &&
-                        rp.color_count == 1u && !rp.has_depth_stencil &&
+                        pixels <= 4194304u && rp.color_count == 1u && !rp.has_depth_stencil &&
                         rp.sample_count <= 1u && rp.reserved <= 1u && rp.colors[0].va &&
-                        rp.colors[0].layout == NM_LAYOUT_LINEAR &&
-                        rp.colors[0].pixel_format == NM_FMT_RGBA16_FLOAT &&
                         rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
                         rp.colors[0].store_action == NM_STORE_ACTION_STORE;
-                    if ((!preferGmem1x || (feedback && !a690_linear_fb)) &&
+                    // A single late color fetch on a large blended FP16 surface.
+                    const bool a690_linear_fb = a690_fb_target && pixels >= 2000000u &&
+                        facts.fb_draws == 1u && facts.fb_barriers == 1u && !facts.fb_before_barrier &&
+                        facts.draws_at_fb_barrier == facts.draws_before_fb &&
+                        facts.draws_before_fb >= 12u && facts.draws <= 32u &&
+                        rp.colors[0].layout == NM_LAYOUT_LINEAR &&
+                        rp.colors[0].pixel_format == NM_FMT_RGBA16_FLOAT;
+                    // Load a full-size UBWC target once per tile for a chain of blends.
+                    // Draw zero may either seed the tile or fetch its loaded contents.
+                    const bool a690_ubwc_fb = a690_fb_target && pixels >= 262144u &&
+                        facts.fb_draws >= 8u && facts.draws <= 96u && !facts.broken_fb_chain &&
+                        facts.fb_barriers + 1u == facts.draws &&
+                        rp.colors[0].layout == NM_LAYOUT_UBWC_4 &&
+                        rp.colors[0].width == rp.render_width && rp.colors[0].height == rp.render_height &&
+                        (rp.colors[0].pixel_format == NM_FMT_BGRA8_UNORM ||
+                         rp.colors[0].pixel_format == NM_FMT_RGBA8_UNORM);
+                    const bool a690_gmem_fb = a690_linear_fb || a690_ubwc_fb;
+                    if ((!preferGmem1x || (feedback && !a690_gmem_fb)) &&
                         rp.render_mode == NM_RENDER_MODE_GMEM &&
 """
         "                        can_fallback_to_sysmem(rp)) {\n"
@@ -1183,19 +1206,72 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
                         const bool large_prefix = scissor_clip.large_input && scissor_clip.implicit_draws >= 8u;
                         const uint64_t min_pixels = large_prefix
                             ? pixels / 4u : pixels + pixels / 2u;
-                        const bool keep_a690_fb = a690_linear_fb && fused_spans.size() == 1u &&
-                            gmem_active_tiles >= 2u && plan.total_tiles <= 16u &&
+                        const bool keep_linear_fb = a690_linear_fb && gmem_active_tiles >= 2u &&
                             scissor_clip.active && scissor_clip.draw_pixels >= min_pixels;
+                        const bool keep_ubwc_fb = a690_ubwc_fb && gmem_active_tiles > 0u &&
+                            (!facts.scissor || (scissor_clip.active && scissor_clip.draw_pixels >= pixels));
+                        const bool keep_a690_fb = fused_spans.size() == 1u && plan.total_tiles <= 16u &&
+                            (keep_linear_fb || keep_ubwc_fb);
                         bool fb_fetch_pre_vsc_demote = false;""",
         "emitter.cpp bound A690 full-surface feedback replay",
     )
     em = must_replace(
         em,
         "                            if (!pre_vsc_fb_guard_disabled() &&",
-        """                            if (a690_linear_fb) {
+        """                            if (a690_gmem_fb) {
                                 fb_fetch_pre_vsc_demote = !keep_a690_fb;
                             } else if (!pre_vsc_fb_guard_disabled() &&""",
-        "emitter.cpp keep dense linear feedback in GMEM",
+        "emitter.cpp keep dense A690 feedback in GMEM",
+    )
+    # Each fetch rebind inserts LOAD_STATE6_FRAG (4 words), TEXMEMOBJ_BASE
+    # (3), and TSIZE (2). Recompute after SDS can replace the recorded body.
+    em = must_replace(
+        em,
+        "                        auto add_gmem_fb_fetch_budget = [&](GmemBudget &b, uint64_t fb_desc_dw) {",
+        """                        constexpr uint32_t kInlineFbLoadWords = 9u;
+                        auto inline_fb_body_words = [&](const GmemBudget &b) -> uint64_t {
+                            if (sDisableInlineIb2FbLoad || !b.use_ib2 || body_fb_load_offsets.empty()) return 0;
+                            const uint64_t words = uint64_t(body_batch.words.size()) +
+                                uint64_t(body_fb_load_offsets.size()) * kInlineFbLoadWords;
+                            return words <= 0xFFFFFu ? words : 0;
+                        };
+                        auto add_gmem_fb_fetch_budget = [&](GmemBudget &b, uint64_t fb_desc_dw) {""",
+        "emitter.cpp size inline framebuffer loads with both descriptor addresses",
+    )
+    em = must_replace(
+        em,
+        """                            } else if (!sDisableInlineIb2FbLoad && b.use_ib2 &&
+                                       static_cast<uint64_t>(body_batch.words.size()) +
+                                           static_cast<uint64_t>(body_fb_load_offsets.size()) * 4ULL <= 0xFFFFFu) {
+                                // Zero-split inline IB2 FB-load: splice 4-dw CP_LOAD_STATE6_FRAG(SB6_FS_TEX)
+                                // directly into the single body IB2 block (1 IB2 call/tile instead of N+1).
+                                const uint64_t merged_dw =
+                                    static_cast<uint64_t>(body_batch.words.size()) +
+                                    static_cast<uint64_t>(body_fb_load_offsets.size()) * 4ULL;""",
+        "                            } else if (const uint64_t merged_dw = inline_fb_body_words(b)) {",
+        "emitter.cpp budget the complete inline IB2 body",
+    )
+    em = must_replace(
+        em,
+        """                            const bool inline_ib2_fb_load =
+                                !sDisableInlineIb2FbLoad &&
+                                has_body_fb_loads &&
+                                gmem_budget.use_ib2 &&
+                                (static_cast<uint64_t>(body_batch.words.size()) +
+                                     static_cast<uint64_t>(body_fb_load_offsets.size()) * 9ULL <= 0xFFFFFu);""",
+        """                            const uint64_t inline_fb_dw = has_body_fb_loads ? inline_fb_body_words(gmem_budget) : 0;
+                            const bool inline_ib2_fb_load = inline_fb_dw != 0;""",
+        "emitter.cpp use the same IB2 size limit at emission",
+    )
+    em = must_replace(
+        em,
+        "merged_body.reserve(body_word_count + body_fb_load_offsets.size() * 9u);",
+        "merged_body.reserve(inline_fb_dw);",
+        "emitter.cpp reserve the budgeted IB2 body",
+    )
+    em = must_replace(
+        em, "shift += 9u;", "shift += kInlineFbLoadWords;",
+        "emitter.cpp shift patches by the inline load size",
     )
     em = must_replace(
         em,
@@ -1206,7 +1282,7 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     em = must_replace(
         em,
         "gmem_fb_desc_words, gmem_fb_tex_count)) {",
-        "gmem_fb_desc_words, gmem_fb_tex_count, a690_linear_fb)) {",
+        "gmem_fb_desc_words, gmem_fb_tex_count, a690_gmem_fb)) {",
         "emitter.cpp pass the A690 layout to both GMEM pack sites",
         count=2,
     )
