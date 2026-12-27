@@ -1063,6 +1063,32 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "std::atomic<int> g_a740_prefer_sysmem_1x_override{1};\n",
         "emitter.cpp SYSMEM-first overrides",
     )
+    em = must_replace(
+        em,
+        "        uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;",
+        "        uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;\n"
+        "        uint32_t fb_draws, draws_before_fb, draws_at_fb_barrier;",
+        "emitter.cpp count draws that actually read the framebuffer",
+    )
+    em = must_replace(
+        em,
+        "                    if (c.inline_args[0] == 1 && !c.inline_args[1]) ++f.fb_barriers;",
+        """                    if (c.inline_args[0] == 1 && !c.inline_args[1]) {
+                        ++f.fb_barriers;
+                        f.draws_at_fb_barrier = f.draws;
+                    }""",
+        "emitter.cpp record where framebuffer feedback is synchronized",
+    )
+    em = must_replace(
+        em,
+        "                    if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;",
+        """                    if (pipe_fb) {
+                        ++f.fb_draws;
+                        f.draws_before_fb = f.draws;
+                        if (!f.fb_barriers) f.fb_before_barrier = true;
+                    }""",
+        "emitter.cpp distinguish sparse feedback from a full feedback loop",
+    )
     # Keep SYSMEM-first by default on A690; when NM_PM4_EMIT_FLAG_PREFER_GMEM_1X or
     # NATIVE_METAL_PREFER_GMEM_1X=1 is explicitly enabled (M9 opt-in), keep A690-safe
     # high-value passes in 4 MiB on-chip GMEM (1x, no depth/stencil, no indirect, no cp_blit
@@ -1074,11 +1100,144 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "                    const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;\n"
         "                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false);\n"
         "                    const bool feedback = raster_order_feedback || facts.fb_mask || facts.fb_barriers;\n"
-        "                    if ((!preferGmem1x || feedback) && rp.render_mode == NM_RENDER_MODE_GMEM &&\n"
+        """                    // A single late color fetch on a large blended surface otherwise
+                    // sends every preceding draw through the linear system-memory path.
+                    const uint64_t pixels = uint64_t(rp.render_width) * rp.render_height;
+                    const bool a690_linear_fb =
+                        limits.chip_id == nm::pm4::a690::kChipIdA690 && preferGmem1x &&
+                        facts.fb_mask == 1u && facts.fb_draws == 1u && facts.fb_barriers == 1u &&
+                        facts.draws_at_fb_barrier == facts.draws_before_fb &&
+                        !facts.fb_before_barrier && !facts.general_barrier && !facts.indirect &&
+                        !raster_order_feedback && !pass_has_uav_writes && !resolve_mask &&
+                        !oq_vis_va && !oq_vis_bytes && cur_pass_oq.slots.empty() &&
+                        facts.draws_before_fb >= 12u && facts.draws <= 32u &&
+                        pixels >= 2000000u && pixels <= 4194304u &&
+                        rp.color_count == 1u && !rp.has_depth_stencil &&
+                        rp.sample_count <= 1u && rp.reserved <= 1u && rp.colors[0].va &&
+                        rp.colors[0].layout == NM_LAYOUT_LINEAR &&
+                        rp.colors[0].pixel_format == NM_FMT_RGBA16_FLOAT &&
+                        rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
+                        rp.colors[0].store_action == NM_STORE_ACTION_STORE;
+                    if ((!preferGmem1x || (feedback && !a690_linear_fb)) &&
+                        rp.render_mode == NM_RENDER_MODE_GMEM &&
+"""
         "                        can_fallback_to_sysmem(rp)) {\n"
         "                        rp.render_mode = NM_RENDER_MODE_SYSMEM;\n"
         "                    }\n",
         "emitter.cpp SYSMEM-first unless opt-in A690 GMEM",
+    )
+    em = must_replace(
+        em,
+        """                                        case NM_CMD_SET_GRAPHICS_BINDLESS:
+                                        case NM_CMD_SET_SHADER_UBO:
+                                        case NM_CMD_SET_FS_PREFETCH:
+                                        case NM_CMD_WAIT_FENCE:
+                                        case NM_CMD_SIGNAL_FENCE:
+                                        case NM_CMD_BARRIER:
+                                            break;""",
+        """                                        case NM_CMD_SET_SHADER_UBO:
+                                        case NM_CMD_SET_FS_PREFETCH:
+                                        case NM_CMD_WAIT_FENCE:
+                                        case NM_CMD_SIGNAL_FENCE:
+                                        case NM_CMD_BARRIER:
+                                            break;
+                                        case NM_CMD_SET_GRAPHICS_BINDLESS:
+                                            // An implicit scissor alone says little about coverage.
+                                            // Check the first draw's fragment inputs for a large layer.
+                                            if (a690_linear_fb && !sc_valid && !out.implicit_draws &&
+                                                c.inline_args[0] == 1u) {
+                                                out.large_input = false;
+                                                for (const auto &rel : relocs_by_cmd[j]) {
+                                                    if (rel.resource_index >= hdr.resource_count) return out;
+                                                    const auto &src = resources[rel.resource_index];
+                                                    if (src.token.kind == NM_RES_TEXTURE_2D &&
+                                                        src.pixel_format == NM_FMT_RGBA16_FLOAT &&
+                                                        uint64_t(src.width) * src.height >= pixels / 2u) {
+                                                        out.large_input = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            break;""",
+        "emitter.cpp require a large initial source for the implicit feedback path",
+    )
+    em = must_replace(
+        em,
+        "                                            if (!sc_valid) return out;",
+        """                                            if (!sc_valid) {
+                                                if (!a690_linear_fb) return out;
+                                                // Keep the full tile extent, but only count explicit
+                                                // scissors when estimating useful drawing work.
+                                                ++out.implicit_draws;
+                                                ux0 = uy0 = 0u;
+                                                ux1 = rp.render_width;
+                                                uy1 = rp.render_height;
+                                                break;
+                                            }""",
+        "emitter.cpp keep implicit draws outside the covered-area estimate",
+    )
+    em = must_replace(
+        em,
+        "                        bool fb_fetch_pre_vsc_demote = false;",
+        """                        // Avoid a full tile load/store for a few small rectangles.
+                        const bool large_prefix = scissor_clip.large_input && scissor_clip.implicit_draws >= 8u;
+                        const uint64_t min_pixels = large_prefix
+                            ? pixels / 4u : pixels + pixels / 2u;
+                        const bool keep_a690_fb = a690_linear_fb && fused_spans.size() == 1u &&
+                            gmem_active_tiles >= 2u && plan.total_tiles <= 16u &&
+                            scissor_clip.active && scissor_clip.draw_pixels >= min_pixels;
+                        bool fb_fetch_pre_vsc_demote = false;""",
+        "emitter.cpp bound A690 full-surface feedback replay",
+    )
+    em = must_replace(
+        em,
+        "                            if (!pre_vsc_fb_guard_disabled() &&",
+        """                            if (a690_linear_fb) {
+                                fb_fetch_pre_vsc_demote = !keep_a690_fb;
+                            } else if (!pre_vsc_fb_guard_disabled() &&""",
+        "emitter.cpp keep dense linear feedback in GMEM",
+    )
+    em = must_replace(
+        em,
+        "                               uint32_t &out_num_tex) {",
+        "                               uint32_t &out_num_tex, bool a690_gmem = false) {",
+        "emitter.cpp identify A690 GMEM fetch descriptors",
+    )
+    em = must_replace(
+        em,
+        "gmem_fb_desc_words, gmem_fb_tex_count)) {",
+        "gmem_fb_desc_words, gmem_fb_tex_count, a690_linear_fb)) {",
+        "emitter.cpp pass the A690 layout to both GMEM pack sites",
+        count=2,
+    )
+    em = must_replace(
+        em,
+        "            dst[3] = 0u;\n        }\n    }\n    out_num_tex = num_tex;",
+        """            dst[3] = 0u;
+            if (a690_gmem) {
+                // A690 GMEM starts at zero, an invalid VA for the linear texture
+                // packer above. Replace just the address, preserving DW5 depth.
+                const uint64_t address = nm::pm4::a690::kA690GmemBase + gmem_plan->color_gmem_offset[i];
+                dst[4] = uint32_t(address);
+                dst[5] = (dst[5] & ~A6XX_TEX_MEMOBJ_5_BASE_HI__MASK) |
+                         A6XX_TEX_MEMOBJ_5_BASE_HI(uint32_t(address >> 32));
+            }
+        }
+    }
+    out_num_tex = num_tex;""",
+        "emitter.cpp use the correct A690 tile address",
+    )
+    em = must_replace(
+        em,
+        "                            const bool gmem_fb_order = raster_order_feedback;",
+        "                            const bool gmem_fb_order = raster_order_feedback || keep_a690_fb;",
+        "emitter.cpp preserve primitive order within the fetch draw",
+    )
+    em = must_replace(
+        em,
+        "                                !sDisableDeferFbTileSync &&",
+        "                                !keep_a690_fb && !sDisableDeferFbTileSync &&",
+        "emitter.cpp complete tile loads before A690 feedback",
     )
     em = must_replace(
         em,
@@ -1133,12 +1292,14 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "emitter.cpp A690 selective 4MiB GMEM policy",
     )
     # Count actual scissor area per draw while the emitter builds the aligned
-    # bounding box. A draw without a validated scissor disables this estimate.
+    # bounding box. Implicit draws do not contribute to the area estimate.
     em = must_replace(
         em,
         "                            NmA740GmemClipRect rect{};\n",
         "                            NmA740GmemClipRect rect{};\n"
         "                            uint64_t draw_pixels = 0;\n"
+        "                            uint32_t implicit_draws = 0u;\n"
+        "                            bool large_input = false;\n"
         "                            bool has_simple_draw = false;\n"
         "                            bool instanced = false;\n",
         "emitter.cpp track scissored draw area",
