@@ -16,6 +16,9 @@ def hosts(work):
     )
     flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
              "-fno-sanitize-recover=all", "-I", ROOT / "board/gaokun3/native"]
+    sp.run(["clang", "-std=c11", *flags, "-I", ROOT / "efi/usb",
+            ROOT / "tests/gaokun_usb_efi_host.c", "-o", work / "usb_efi"], check=True)
+    sp.run([work / "usb_efi"], check=True)
     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
                  "dcvs_host", "gaokun_dcvs_host", "gaokun_scan_fence_host",
                  "gaokun_wc_frame_host", "gaokun_nvme_probe_host", "slbounce_host"):

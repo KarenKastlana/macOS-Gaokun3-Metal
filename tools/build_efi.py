@@ -3,6 +3,7 @@
 """Build an opt-in, matched Gaokun3 runtime driver and UniXNU loader set."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,10 @@ def archive(src, rev, dst, *parts):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--usb", action="store_true",
+                    help="build a separate pair that reads only the USB menu filename")
+    args = ap.parse_args()
     os.umask(0o077)
     pins = efi_pair.pins()
     ux, db, mu = (pins[k] for k in ("UniXNU/UniXNU", "LordCasser/DarwinBoot", "microsoft/mu_basecore"))
@@ -65,7 +70,19 @@ def main():
         root = Path(work)
         base = root / "package/Mu_Basecore"
         archive(unixnu, ux["commit"], root, "package", "scripts")
+        if args.usb:
+            # Override the upstream PCD in the disposable source tree only.
+            dec = root / "package/UniXNUPkg/UniXNUPkg.dec"
+            text = dec.read_text()
+            old = r'PcdUniXNUConfigPath|L"\\EFI\\UniXNU\\unixnu.toml"'
+            if text.count(old) != 1:
+                raise RuntimeError("unexpected UniXNU config path")
+            dec.write_text(text.replace(old, old.replace("unixnu.toml", efi_pair.USB_MENU)))
         archive(darwin, db["commit"], root / "drivers/DarwinBoot")
+        if args.usb:
+            usb = ROOT / "efi/usb"
+            shutil.copyfile(usb / "UsbRead.h", root / "drivers/DarwinBoot/DarwinBootPkg/Driver/UsbRead.h")
+            sp.run(["git", "apply", str(usb / "loader.patch")], cwd=root, check=True)
         archive(edk, mu["commit"], base)
         for dep in DEPS:
             rev = sp.check_output(git(edk, "rev-parse", mu["commit"] + ":" + dep), text=True).strip()
@@ -80,7 +97,9 @@ def main():
                    root / "build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi",
                    root / "sl/Gaokun3SlBounce.efi")
         receipt = efi_pair.receipt(tuple(p.read_bytes() for p in outputs))
-        out = EFI / "pair"
+        if efi_pair.usb_loader(outputs[0].read_bytes()) != args.usb:
+            raise RuntimeError("UniXNU config path does not match the selected target")
+        out = EFI / ("usb-pair" if args.usb else "pair")
         out.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EFI) as tmp:
             stage = Path(tmp)

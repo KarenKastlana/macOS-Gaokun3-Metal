@@ -1,0 +1,41 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -155,4 +155,5 @@
+     }
+
++    UniXNUUiDrawStatus (&Ui, 1, L"USB   Starting DarwinBoot");
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+--- a/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -136,4 +136,6 @@
+ }
+
++#include "UsbRead.h"
++
+ STATIC
+ EFI_STATUS
+@@ -150,5 +152,4 @@
+   EFI_FILE_INFO      *Info;
+   UINTN              InfoSize;
+-  UINTN              Actual;
+
+   *Data = NULL;
+@@ -170,9 +171,8 @@
+   }
+   *Size = (UINTN)Info->FileSize;
++  Print (L"[USB] Reading %s (%lu KiB)\n", Path, (UINT64)(*Size >> 10));
+   *Data = AllocatePool (*Size);
+   if (*Data == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
+-  Actual = *Size;
+-  Status = File->Read (File, &Actual, *Data);
+-  if (!EFI_ERROR (Status) && (Actual != *Size)) { Status = EFI_DEVICE_ERROR; }
++  Status = UsbReadFileBody (File, *Data, *Size);
+ Done:
+   if (Info != NULL) { FreePool (Info); }
+@@ -1208,4 +1208,5 @@
+     goto Fail;
+   }
++  Print (L"[USB] Payloads validated, preparing kernel memory\n");
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }

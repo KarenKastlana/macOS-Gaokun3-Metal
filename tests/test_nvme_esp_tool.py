@@ -127,6 +127,26 @@ def _build_synthetic_nvme(
         f.write(backup_hdr)
 
 
+class TestUsbMenu(unittest.TestCase):
+    def test_external_loader_and_labels(self):
+        import tomllib
+        paths = [r"\EFI\UniXNU\unixnu.toml", r"\EFI\UniXNU\GK3USB.CFG"]
+        markers = [(x + "\0").encode("utf-16le") for x in paths]
+        self.assertFalse(esp_export.efi_pair.usb_loader(markers[0]))
+        self.assertTrue(esp_export.efi_pair.usb_loader(markers[1]))
+        self.assertNotEqual(esp_export.USB_BLS_ENTRY, esp_export.BLS_ENTRY)
+        for mode, label in (("1", "NVMe + USB FALLBACK"), ("2", "USB ONLY")):
+            body = (f'[boot]\ntimeout = 5\n[ui]\ntitle = "UniXNU"\n[[entry]]\ntitle = "macOS 27.3 - D39"\n'
+                    f'args = "gaokun-usb-store={mode}"\npath = "Payloads/kernel-d31.macho"\n')
+            cfg = tomllib.loads(esp_export.trial_menu(body.encode(), mode).decode())
+            self.assertIn(label, cfg["ui"]["title"])
+            self.assertEqual(cfg["boot"]["timeout"], 0)
+            entry, = cfg["entry"]
+            self.assertIn(label, entry["title"])
+            self.assertEqual(entry["args"], f"gaokun-usb-store={mode}")
+            self.assertEqual(entry["path"], "Payloads/kernel-d31.macho")
+
+
 class TestEspExportTrustcache(unittest.TestCase):
     def test_boot_args_use_candidate_service_trust(self) -> None:
         # No layout, firmware or prebuilt kernel is needed for this routing check.

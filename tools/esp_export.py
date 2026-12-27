@@ -27,6 +27,8 @@ import efi_pair  # noqa: E402
 
 BLS_ENTRY = "loader/entries/gaokun3-unixnu.conf"
 BLS_DATA = b"title macOS 27.3 - UniXNU\nversion 26C62\nefi /EFI/BOOT/BOOTAA64.EFI\n"
+USB_BLS_ENTRY = "loader/entries/gaokun3-usb.conf"
+USB_BLS_DATA = b"title Gaokun3 USB - macOS 27.3\nversion 26C62\nefi /EFI/BOOT/BOOTAA64.EFI\n"
 LOG_BYTES = 4 * 1024 * 1024
 
 
@@ -64,6 +66,26 @@ def wifi_firmware(flags: list[str], source: Path | None) -> dict[str, bytes]:
     return images
 
 
+def trial_menu(body: bytes, mode: str) -> bytes:
+    """Keep the same payload and flags, but show which device was selected."""
+    text = body.decode()
+    cfg = tomllib.loads(text)
+    name = "USB ONLY" if mode == "2" else "NVMe + USB FALLBACK"
+    for old, new in ((cfg["ui"]["title"], "Gaokun3 - " + name),
+                     (cfg["entry"][0]["title"], "macOS 27.3 - " + name)):
+        token = f'title = "{old}"'
+        require(text.count(token) == 1, "unexpected UniXNU title")
+        text = text.replace(token, f'title = "{new}"')
+    # F12 and arrow keys carried over from the firmware menu can cancel
+    # the countdown. Only the single-entry external menu boots immediately.
+    old_timeout = cfg["boot"]["timeout"]
+    text = text.replace(f"\ntimeout = {old_timeout}\n", "\ntimeout = 0\n")
+    result = tomllib.loads(text)
+    require(result["boot"]["timeout"] == 0, "unexpected USB menu timeout")
+    require(result["entry"][0]["args"] == cfg["entry"][0]["args"], "trial arguments changed")
+    return text.encode()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--output", required=True, type=Path, help="new/empty directory to receive the ESP tree")
@@ -74,7 +96,7 @@ def main() -> None:
     ap.add_argument("--slbounce", type=Path, help="matching Gaokun3SlBounce.efi")
     ap.add_argument("--wifi-fw", type=Path, help="WCN6855 binary directory (default: firmware/wcn6855)")
     ap.add_argument("--tcblaunch", required=True, type=Path, help="legacy signed tcblaunch.exe (user supplied)")
-    ap.add_argument("--boot-args", default="", help="board flags for unixnu.toml, e.g. --boot-args \"$(cat board/gaokun3/configs/rework-daily.args)\" for the 8-core Wi-Fi + cover desktop without the login keyboard")
+    ap.add_argument("--boot-args", default="", help="board flags for the exported menu, e.g. --boot-args \"$(cat board/gaokun3/configs/rework-daily.args)\" for the 8-core Wi-Fi + cover desktop without the login keyboard")
     ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for the optional GK3LOG.BIN header)")
     args = ap.parse_args()
 
@@ -106,7 +128,11 @@ def main() -> None:
     # flags passed to menu() belong in its validator. Apply profile defaults.
     opts = device_package.effective(args.boot_args)
     trial = opts.get(device_package.USB_STORE, "0") != "0"
+    require(efi_pair.usb_loader(loader) == trial,
+            "use tools/build_efi.py --usb for external media and the regular loader for internal media")
+    menu_path = Path(device_package.MENU)
     if trial:
+        menu_path = menu_path.with_name(efi_pair.USB_MENU)
         require(not args.esp_partuuid, "USB trial EFI is read-only. Omit --esp-partuuid")
     if args.boot_args:
         device_package.validate_usb_options(opts, root / device_package.D31)
@@ -114,6 +140,8 @@ def main() -> None:
         if opts.get(device_package.HANDOFF_RETRY) == "8":
             require(opts.get(device_package.LIVE_WAKE) == "1", "gkh=8 requires gkl=1 (M9 GMEM plugin)")
         body = device_package.menu(release, single=True, flags=args.boot_args)
+        if trial:
+            body = trial_menu(body, opts[device_package.USB_STORE])
         cfg = tomllib.loads(body.decode())
     require(len(cfg["entry"]) == 1, "unixnu.toml must contain exactly one boot entry")
     entry = cfg["entry"][0]
@@ -137,13 +165,15 @@ def main() -> None:
     # 1. Validated kernel payloads and menu from make kernel / make package.
     for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "sha256.json"):
         rel = path.relative_to(root)
+        if trial and rel == Path(device_package.MENU):
+            continue
         if rel.parts[0].casefold() == "wifi_fw":
             continue  # Never propagate a saved join profile or a stale firmware directory.
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dst)
     if args.boot_args:
-        (out / device_package.MENU).write_bytes(body)
+        (out / menu_path).write_bytes(body)
     if trust is not None:
         copy_file(trust, out / (device_package.D31 + ".trustcache"))
     if "gk8=2" in flags:
@@ -163,9 +193,9 @@ def main() -> None:
     (out / "EFI/BOOT/BOOTAA64.EFI").write_bytes(loader)
     # 3. EL2 trampoline and the Visor menu entry that points at the same volume loader.
     copy_file(args.tcblaunch, out / "tcblaunch.exe")
-    bls = out / BLS_ENTRY
+    bls = out / (USB_BLS_ENTRY if trial else BLS_ENTRY)
     bls.parent.mkdir(parents=True, exist_ok=True)
-    bls.write_bytes(BLS_DATA)
+    bls.write_bytes(USB_BLS_DATA if trial else BLS_DATA)
     # 4. Optional persistent plugin log, bound to the target ESP PARTUUID.
     if part is not None:
         header = b"GK3LOG01" + struct.pack("<II", 4096, 1024) + part.bytes_le
@@ -179,7 +209,7 @@ def main() -> None:
         h = digest(path)
         lines.append(f"{h}  {rel}")
     (out / "SHA256SUMS").write_text("\n".join(lines) + "\n")
-    require(all((out / rel).is_file() for rel in (device_package.D31, device_package.MENU)), "package copy incomplete")
+    require(all((out / rel).is_file() for rel in (device_package.D31, menu_path)), "package copy incomplete")
     total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     print(f"[esp_export] wrote {out} ({len(lines)} files, {total} bytes)")
     if trial:

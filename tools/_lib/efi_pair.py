@@ -10,6 +10,15 @@ import tomllib
 
 from paths import SOURCES_LOCK
 
+# Unique 8.3 filename so the loader's fallback filesystem scan cannot
+# mistake the internal daily menu for a removable trial configuration.
+USB_MENU = "GK3USB.CFG"
+
+
+def usb_loader(data: bytes) -> bool:
+    return ("\\EFI\\UniXNU\\" + USB_MENU + "\0").encode("utf-16le") in data
+
+
 NAMES = ("UniXNU.efi", "DarwinBoot.efi", "Gaokun3SlBounce.efi")
 RECEIPT = "efi-pair.json"
 DRIVER_TAG = "GAOKUN3-SLBOUNCE:".encode("utf-16le")

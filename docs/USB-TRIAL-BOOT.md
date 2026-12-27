@@ -13,13 +13,14 @@
 ## 准备镜像和 EFI
 
 1. 按 [复现指南](../REPRODUCE.md) 准备源码、固件和 IPSW。已有一套匹配的镜像、布局和内核时可以直接导出 EFI。需要新镜像时，先在仓库根目录执行 `python3 tools/make_shared_apfs.py --gib 64`，把 64 改成所需整数 GiB。内核要用同一份 `.build/26C62/layout.json` 重新构建。外置盘的 exFAT 分区 GUID 不需要填入镜像的 `store_guid`。
-2. 按复现指南完成 `make efi-pair` 和内核构建。下面使用仓库日用图形配置。若使用 M9 插件，将日用参数中的 `gkh=7` 改为 `gkh=8`，需要双 VIG 旋转时再追加 `gk-dpu-rot=1`。将 `TCBLAUNCH` 设为已验证的配套文件路径，输出目录须为空。
+2. 按复现指南完成内核构建。外置引导器使用上游 UniXNU 的 `PcdUniXNUConfigPath` 单独指定 `EFI/UniXNU/GK3USB.CFG`，避免固件回退扫描时读入内置的 `unixnu.toml`。下面使用仓库日用图形配置。若使用 M9 插件，将日用参数中的 `gkh=7` 改为 `gkh=8`，需要双 VIG 旋转时再追加 `gk-dpu-rot=1`。将 `TCBLAUNCH` 设为已验证的配套文件路径，输出目录须为空。
 
 ```sh
 make check-candidates
+python3 tools/build_efi.py --usb
 flags="$(cat board/gaokun3/configs/rework-daily.args)"
 python3 tools/esp_export.py --output .build/usb-esp \
-  --efi-dir .build/efi/pair --tcblaunch "$TCBLAUNCH" \
+  --efi-dir .build/efi/usb-pair --tcblaunch "$TCBLAUNCH" \
   --boot-args "$flags gaokun-usb-store=2"
 ```
 
@@ -52,7 +53,7 @@ cp -n .build/26C62/Shared.raw /Volumes/GK3DATA/Shared.raw
 
 ## 启动和排查
 
-安全弹出后接到平板。开机按 F12 进入一次性启动菜单，选择外置 UEFI 项。进桌面后检查 `sysctl -n kern.bootargs` 中的 `gaokun-usb-store=2`，并执行 `ioreg -r -n GaokunUsbSharedStore` 确认设备已发布。两边的镜像可能有相同 UUID，只看桌面无法判断来源。
+安全弹出后接到平板。开机按 F12 进入一次性启动菜单，选择外置 UEFI 项。若通过 Visor 启动，选择 `Gaokun3 USB - macOS 27.3`。外置专用 UniXNU 菜单标有 `USB ONLY`，单项直接启动，无需再按回车。加载器按最多 256 KiB 分段读取文件并报告进度。若仍显示内置日用标题，请重新确认固件选盘。进桌面后检查 `sysctl -n kern.bootargs` 中的 `gaokun-usb-store=2`，并执行 `ioreg -r -n GaokunUsbSharedStore` 确认设备已发布。两边的镜像可能有相同 UUID，只看桌面无法判断来源。
 
 - 看不到启动项时，检查 GPT 类型、FAT32 卷标和可移动介质引导文件路径。重试前彻底关机。
 - 停在 USB 探测时，检查接口供电、BOT 支持和缓存同步。两个 USB-C 口按 c0、c1 顺序尝试，失败的端口只有在控制器和映射安全回收后才可交给系统。
