@@ -131,7 +131,7 @@ static EFI_STATUS EFIAPI hooked_start_image(
     CHAR16 **ExitData
 ) {
     return sl_hook_start_image(
-        &gBypass, gRT, gOrigStartImage, ImageHandle, ExitDataSize, ExitData
+        &gBypass, gBS, gRT, gOrigStartImage, ImageHandle, ExitDataSize, ExitData
     );
 }
 
