@@ -210,6 +210,7 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 
 - **M9（`gkh=8`）**：使用同一行但把 `gkh=7` 替换为 `gkh=8`（`gkl=1` 必须保留）；且打包内核时必须通过 `GK3_NM_BUNDLE_DIR` 指向按上节构建的 M9 插件。
 - **M9 全分辨率 UBWC 扫描输出**：在上面的 M9 参数末尾追加 `gk-ubwc-scan=1 gpu-ttbr=2`。前者让 A690 将 2560×1600 的半浮点合成结果旋转到 1600×2560 的 UBWC4 双缓冲，后者启用进程独立页表和硬件页表切换。启动后用 `sysctl kern.gaokun_pace kern.gaokun_cadence kern.gaokun_hz hw.unixnu_panel_hz` 检查。动画期间 `ubwc=1`、`uflips` 持续增加、`uerr=0` 表示双路显示控制器正在确认翻页。实际帧率取两次 `uflips` 之差除以采样秒数。
+- **可选的 DPU 旋转**。在上述 `gkh=8 gkl=1 gk-ubwc-scan=1 gpu-ttbr=2` 配置末尾追加 `gk-dpu-rot=1`，重新打包并启动。A690 将半浮点画面直接转换为横向 2560×1600 的 XBGR8888 UBWC4，两路 VIG 各读取 2560×800 并顺时针旋转。检查 `kern.gaokun_pace` 中的 `ubwc=1 drot=1`、`uerr=0` 和持续增加的 `uflips`。在 60 Hz 和 120 Hz 下分别查看实屏，确认字形方向正确、画面中线两侧连续。去掉 `gk-dpu-rot=1` 并重启即可使用原来的 A690 旋转路径（`drot=0`）。
 - M9 插件也支持保留 `gkh=7` 的 SYSMEM 渲染和全分辨率 UBWC 双缓冲。120 Hz 下，后续提交最多为同步旋转等 6 ms。显式选择 `gkh=8` 后，兼容的任务可使用 GMEM，捕获的 UBWC 帧可在同一条 CP 队列预留一次旋转，等待上限为 32 ms。超时不会被当成 GPU 完成。
 - 若需要键盘盖与实时调频共用，在上述 8 核配置上使用 `gk-ubwc-scan=1 gpu-ttbr=2 gaokun-cover=1 gk-live-cover=1`。保留 `gaokun-wifi=5 gkp=1 gk-pair=9 gkl=1`，不要叠加 USB 或蓝牙探测。切换配置时只替换当前启动项。
 - **7 核回退**：`--boot-args gk8=0`（`menu()` 保留模板的 `cpus=7` 并生成不含 `gk8`/`gkfq` 的参数；手工编辑 `unixnu.toml` 时等价的设备端写法是 `gk8=0 cpus=7`）。

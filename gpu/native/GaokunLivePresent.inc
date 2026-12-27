@@ -112,7 +112,8 @@ struct LivePanel {
     void sampleUbwcBuf(unsigned physSlot) {
         if(physSlot>1)return;
         const uint32_t addr=dpu_ubwc_rot::fullUbwcBase(physSlot);
-        const uint32_t bytes=dpu_ubwc_rot::kGaokunPortraitLayout.pixelOffset + 0x10000U;
+        const auto offset=ubwc4::scanoutLayout(fullUbwcBus.rotateInDpu).pixelOffset;
+        const uint32_t bytes=offset + 0x10000U;
         IODeviceMemory *mem=IODeviceMemory::withRange(addr,bytes);
         IOMemoryMap *m=mem?mem->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
         if(mem)mem->release();
@@ -120,14 +121,14 @@ struct LivePanel {
         auto *w=reinterpret_cast<volatile const uint32_t *>(m->getVirtualAddress());
         ubwcDbg[0]=w[0];
         ubwcDbg[1]=w[0x8000/4];
-        ubwcDbg[2]=w[dpu_ubwc_rot::kGaokunPortraitLayout.pixelOffset/4];
-        ubwcDbg[3]=w[(dpu_ubwc_rot::kGaokunPortraitLayout.pixelOffset+0x8000)/4];
+        ubwcDbg[2]=w[offset/4];
+        ubwcDbg[3]=w[(offset+0x8000)/4];
         m->release();
     }
     bool initUbwcFlags(unsigned physSlot) {
         if(physSlot>1)return false;
         const uint32_t addr=dpu_ubwc_rot::fullUbwcBase(physSlot);
-        const uint32_t bytes=dpu_ubwc_rot::kGaokunPortraitLayout.flagBytes;
+        const uint32_t bytes=ubwc4::scanoutLayout(fullUbwcBus.rotateInDpu).flagBytes;
         IODeviceMemory *mem=IODeviceMemory::withRange(addr,bytes);
         IOMemoryMap *m=mem?mem->map(kIOMapAnywhere|kIOMapWriteCombineCache):nullptr;
         if(mem)mem->release();
@@ -582,7 +583,7 @@ struct LivePanel {
                     result=job.issueWith(s.vm,*s.ring,fence,va,h,[&] {
                         const auto words=nm::blit::encodeUbwc4(
                             trialCmd.ib,256U,va,dpu_ubwc_rot::fullUbwcGpuVa(ubwcPhysSlot),
-                            job.targetAt(job.slot),fence+1,job.slot);
+                            job.targetAt(job.slot),fence+1,job.slot,fullUbwcBus.rotateInDpu);
                         if(words)__builtin_memcpy(job.ro.mapping(),trialCmd.ib,words*4U);
                         return words;
                     });
@@ -688,8 +689,8 @@ struct LivePanel {
             if(!ubwcScan.active()) {
                 sampleUbwcBuf(ubwcPhysSlot);
                 const dpu_ubwc_rot::SurfaceDesc surfs[2]={
-                    dpu_ubwc_rot::fullUbwcSurface(1U),
-                    dpu_ubwc_rot::fullUbwcSurface(0U),
+                    dpu_ubwc_rot::fullUbwcSurface(1U,fullUbwcBus.rotateInDpu),
+                    dpu_ubwc_rot::fullUbwcSurface(0U,fullUbwcBus.rotateInDpu),
                 };
                 if(!ubwcScan.template preflight<true>(16U,true) ||
                    !ubwcScan.enter(surfs,2U,dpu_ubwc_rot::Orientation::ClockwiseMac)) {

@@ -116,6 +116,17 @@ constexpr SurfaceLayout computeRgb32Layout(uint32_t width, uint32_t height) {
 
 // Gaokun3 native landscape 2560x1600 32-bit UBWC4 surface constants.
 constexpr SurfaceLayout kGaokunLandscapeLayout = computeRgb32Layout(2560U, 1600U);
+constexpr SurfaceLayout kGaokunPortraitLayout = computeRgb32Layout(1600U, 2560U);
+static_assert(kGaokunPortraitLayout.valid && kGaokunPortraitLayout.pixelOffset == 0x14000U &&
+              kGaokunPortraitLayout.pixelPitch == 6400U && kGaokunPortraitLayout.flagPitch == 128U);
+static_assert(kGaokunLandscapeLayout.totalBytes16K == kGaokunPortraitLayout.totalBytes16K);
+
+// The producer and both display pipes must agree on the orientation and
+// flag-plane size for the entire lifetime of the scanout pair.
+constexpr const SurfaceLayout &scanoutLayout(bool rotateInDpu) {
+    return rotateInDpu ? kGaokunLandscapeLayout : kGaokunPortraitLayout;
+}
+
 static_assert(kGaokunLandscapeLayout.valid, "2560x1600 UBWC4 layout must be valid");
 static_assert(kGaokunLandscapeLayout.flagPitch == 192U, "meta pitch must be 192 B");
 static_assert(kGaokunLandscapeLayout.flagHeightAligned == 400U, "meta height must be 400");

@@ -157,9 +157,10 @@ WIFI_EARLY = "gw"
 # gk-pt=1: diagnostic, make the first framed submission switch the CP to the kernel table (M0).
 GK_PT = "gk-pt"
 UBWC_SCAN = "gk-ubwc-scan"
+DPU_ROTATE = "gk-dpu-rot"
 GPU_TTBR = "gpu-ttbr"
 LIVE_COVER = "gk-live-cover"
-EXPERIMENTS = (LIVE_COVER, UBWC_SCAN, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+EXPERIMENTS = (LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -264,6 +265,9 @@ def options(raw):
         require(values.get(DPU_PAIR) == "9" and values.get(HANDOFF_RETRY) in ("7", "8")
                 and values.get(LIVE_WAKE) == "1" and values.get(CA_8BIT, "0") == "0",
                 "UBWC scanout requires a half-float desktop with live timing and gkh=7 or 8")
+    if values.get(DPU_ROTATE) == "1":
+        require(values.get(UBWC_SCAN) == "1" and values.get(HANDOFF_RETRY) == "8",
+                "DPU rotation requires M9 UBWC scanout")
     if APP_METAL in values:
         require(values.get(NM_PROBE) == "6" and values.get(DPU_PAIR) == "9",
                 "app Metal requires the NativeMetal M7/M8 desktop")
@@ -516,6 +520,9 @@ def validate_gpu_options(selected, kernel):
     if scan:
         require(b"gk-ubwc-scan\0" in image and b"uflips=%u uerr=%u" in image,
                 "selected image lacks UBWC scanout")
+    if selected.get(DPU_ROTATE) == "1":
+        require(b"gk-dpu-rot\0" in image and b"drot=%u" in image,
+                "selected image lacks inline DPU rotation")
     if ttbr != "0":
         marker = b"GKPT checkCpSwitch=" if ttbr == "2" else b"GKPT mode=1"
         require(b"gpu-ttbr\0" in image and marker in image,
