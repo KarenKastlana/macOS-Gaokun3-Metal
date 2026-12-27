@@ -506,17 +506,8 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
         "            xnu_batch_flags_for_chip(d.chip_id),\n",
         "CommandPlan::empty_for_retired A690 batch flags",
     )
-    ffi_txt = must_replace(
-        ffi_txt,
-        "            let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {\n"
-        "                std::env::var(\"NM_V2_DISABLE_GMEM_IB2\").as_deref() != Ok(\"1\")\n"
-        "            });\n",
-        "            let enable_ib2 = (d.chip_id != native_metal_schema::ADRENO690_CHIP_ID)\n"
-        "                && *GMEM_IB2_ENABLED.get_or_init(|| {\n"
-        "                    std::env::var(\"NM_V2_DISABLE_GMEM_IB2\").as_deref() != Ok(\"1\")\n"
-        "                });\n",
-        "nm_v2_batch_commit disable GMEM IB2 on A690",
-    )
+    # A690 supports CP_INDIRECT_BUFFER (IB2) per-tile GMEM replay; keep upstream
+    # NM_V2_DISABLE_GMEM_IB2=1 kill switch without disabling IB2 on A690.
 
     # Append `constant_fill_width` and `nm_v2_a690_ensure_event_scratch_va` C ABI helper.
     width_rs = (gen6_dir / "fill_width.rs").read_text(encoding="utf-8").removeprefix("#![no_std]\n")
@@ -1361,7 +1352,7 @@ def stage_ws_gmem(src: Path) -> None:
     mm_txt = must_replace(
         mm_txt,
         '__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {\n    if (!nm_v2_is_compositor_name(getprogname())) return;\n',
-        '__attribute__((constructor)) static void nm_v2_init_a690_3p_gmem_from_bootargs(void) {\n    if (nm_v2_is_compositor_name(getprogname())) return;\n    if (nm_v2_bootarg_set("gkh=8") && nm_v2_bootarg_set("gkl=1")) {\n        const char *fsys = getenv("NATIVE_METAL_FORCE_SYSMEM");\n        if (!(fsys && fsys[0] == \'1\')) {\n            gGkM9Flags.store(1u, std::memory_order_release);\n            nm_v2_a690_set_m9_flags(1u);\n        }\n    }\n}\n__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {\n    if (!nm_v2_is_compositor_name(getprogname())) return;\n    if (nm_v2_bootarg_set("gkh=8") && nm_v2_bootarg_set("gkl=1")) {\n        const char *fsys = getenv("NATIVE_METAL_FORCE_SYSMEM");\n        const char *dubw = getenv("NATIVE_METAL_DISABLE_UBWC");\n        uint32_t m9 = 0u;\n        if (!(fsys && fsys[0] == \'1\')) m9 |= 1u; // A690 4 MiB GMEM binning\n        if (!(dubw && dubw[0] == \'1\')) m9 |= 2u; // A690 private 2D color UBWC 4.0\n        gGkM9Flags.store(m9, std::memory_order_release);\n        nm_v2_a690_set_m9_flags(m9);\n    }\n',
+        '__attribute__((constructor)) static void nm_v2_init_a690_3p_gmem_from_bootargs(void) {\n    if (nm_v2_is_compositor_name(getprogname())) return;\n    if (nm_v2_bootarg_set("gkh=8") && nm_v2_bootarg_set("gkl=1")) {\n        const char *fsys = getenv("NATIVE_METAL_FORCE_SYSMEM");\n        const char *dubw = getenv("NATIVE_METAL_DISABLE_UBWC");\n        uint32_t m9 = 0u;\n        if (!(fsys && fsys[0] == \'1\')) m9 |= 1u; // A690 4 MiB GMEM binning\n        if (!(dubw && dubw[0] == \'1\')) m9 |= 2u; // A690 safe private 2D color UBWC 4.0\n        gGkM9Flags.store(m9, std::memory_order_release);\n        nm_v2_a690_set_m9_flags(m9);\n    }\n}\n__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {\n    if (!nm_v2_is_compositor_name(getprogname())) return;\n    if (nm_v2_bootarg_set("gkh=8") && nm_v2_bootarg_set("gkl=1")) {\n        const char *fsys = getenv("NATIVE_METAL_FORCE_SYSMEM");\n        const char *dubw = getenv("NATIVE_METAL_DISABLE_UBWC");\n        uint32_t m9 = 0u;\n        if (!(fsys && fsys[0] == \'1\')) m9 |= 1u; // A690 4 MiB GMEM binning\n        if (!(dubw && dubw[0] == \'1\')) m9 |= 2u; // A690 private 2D color UBWC 4.0\n        gGkM9Flags.store(m9, std::memory_order_release);\n        nm_v2_a690_set_m9_flags(m9);\n    }\n',
         'M9 NativeAdrenoMetalV2.mm constructor arm gkh=8',
     )
     mm_txt = must_replace(
