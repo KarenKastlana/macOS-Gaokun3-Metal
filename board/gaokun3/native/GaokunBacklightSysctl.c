@@ -3,6 +3,7 @@
 // Adapted from UniXNU-gts8wifi 61fc580 package/Gts8BacklightSysctl.c.
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
 #include <sys/errno.h>
 
 extern int gaokun_backlight_get_percent(void);
@@ -135,4 +136,59 @@ static int gaokun_panel_hz_read SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_panel_hz_read, "I",
             "Last applied refresh rate in Hz for NativeMetal, 0 if unavailable");
+
+extern int gaokun_video_info_read(char *, size_t, int);
+extern int gaokun_video_probe_now(unsigned);
+static int gaokun_video_info_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char text[1824];
+    int n = gaokun_video_info_read(text, sizeof(text), kauth_cred_getuid(kauth_cred_get()) == 0);
+    return gaokun_snapshot_out(req, text, sizeof(text), n);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_video_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_video_info_sysctl, "A",
+            "SC8280XP Iris/VPU2 V1 read-only clock/GDSC/SMMU probe snapshot");
+
+static int gaokun_video_probe_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = 0, changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof value, &value, &changed);
+    if (error || !changed) return error;
+    if (value != 1) return EINVAL;
+    return gaokun_video_probe_now((unsigned)value) == 0 ? 0 : EIO;
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_video_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_video_probe_sysctl, "I",
+            "Write 1 to run strictly read-only SC8280XP VPU2 V1 hardware snapshot");
+
+extern int gaokun_video_power_now(unsigned);
+static int gaokun_video_power_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = 0, changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+#if GK3_IRIS_VT
+    if (value < 2 || value > 16) return EINVAL;
+#else
+    if (value < 2 || value > 15) return EINVAL;
 #endif
+    return gaokun_video_power_now((unsigned)value) == 0 ? 0 : EIO;
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_video_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_video_power_sysctl, "I",
+            "Root-only Iris test. 2 VIDEOCC, 3 VPU2, 4 UC mapping, 5 boot, 6 decoder sessions, 7-9 single and 10-12 four frames, 13-15 warm reopen H.264, HEVC, Main10.");
+
+#if GK3_IRIS_VT
+extern int gaokun_vt_info_read(char *,size_t);
+static int gaokun_vt_info_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char text[512];
+    const int n=gaokun_vt_info_read(text,sizeof(text));
+    return gaokun_snapshot_out(req,text,sizeof(text),n);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_vt_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_vt_info_sysctl, "A", "Aggregate counters of the optional decoder host.");
+#endif
+#endif // GK3_MAIN

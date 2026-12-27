@@ -103,6 +103,7 @@ unsigned gaokun_idle_frames_sample(char (*)[96],bool,bool);
 unsigned gaokun_gpu_telemetry(char (*)[96],bool);
 bool gaokun_rotation_active(void);
 void gaokun_wifi_w1_probe(void);
+void gaokun_video_probe(void);
 unsigned gaokun_wifi_w1_rows(char (*)[96]);
 void gaokun_frame_trace_enable(void);
 unsigned gaokun_frame_trace_sample(char (*)[96]);
@@ -941,6 +942,7 @@ void run(void *,wait_result_t) {
             gaokun_parallel_start();
             gaokun_backlight_probe();
             gaokun_ec_battery_probe();
+            gaokun_video_probe();
         }
 #endif
 #if GK3_MAIN

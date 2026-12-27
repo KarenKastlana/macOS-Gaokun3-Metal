@@ -129,6 +129,33 @@ def modules(tree, out, cc):
         import cover_abi
 
         board_drivers.prepare(out)
+        import iris
+        from platform_a690 import QCOM
+        includes.append(f"-I{QCOM}")
+        extra.append(compile_obj(iris.clocks(out)))
+        iris.sheng_memory(out)
+        # VT headers include IrisQueues.h even on the very first build.
+        transport = iris.common(out)
+        enable_vt = os.environ.get("GK3_IRIS_VT") == "1"
+        if enable_vt:
+            includes.append("-DGK3_IRIS_VT=1")
+        extra.append(compile_obj(iris.gen1(out)))
+        import iris_decode
+        extra.extend(compile_obj(src) for src in iris_decode.stage(out))
+        iris_decode.probes(out)
+        extra.append(compile_obj(SOURCE / "GaokunVideoPackets.c"))
+        if enable_vt:
+            import iris_vt
+            vt = iris_vt.stage(out)
+            includes.extend([f"-I{vt}", f"-I{SOURCE}/iris", "-DQCOM_IRIS_HEAP_TABLES=1"])
+            for unit in (vt/"IrisSessionBase.c", SOURCE/"iris/GaokunIrisSession.cpp",
+                         SOURCE/"iris/GaokunIrisRuntime.cpp", vt/"IrisMedia.cpp", vt/"VtHost.cpp"):
+                extra.append(compile_obj(unit))
+            extra.append(compile_obj(vt/"VtParavirt.cpp",True))
+        # Share ArmSmmu4KLive. Use original stream handling for apps_smmu
+        # and keep the A690-specific SID policy confined to the GPU.
+        extra.append(compile_obj(SOURCE / "IrisStreams.c"))
+        extra.extend(compile_obj(path) for path in transport)
         compile_readiness(tree, out, cc, includes)
         # W2 must type-check against this kernel, without publishing a
         # streaming DMA endpoint or supplying a second owner of the CMDQ.
@@ -150,6 +177,9 @@ def modules(tree, out, cc):
                 compile_obj(SOURCE / "GaokunMpCheck.cpp"),
                 compile_obj(SOURCE / "GaokunParallel.cpp"),
                 compile_obj(SOURCE / "GaokunWifiProbe.cpp"),
+                compile_obj(SOURCE / "GaokunVideo.cpp"),
+                compile_obj(SOURCE / "GaokunVideoDma.cpp"),
+                compile_obj(SOURCE / "GaokunVideoBoot.cpp"),
             ]
         )
         board_hid = compile_obj(SOURCE / "GaokunBoardHid.cpp", True)
@@ -293,10 +323,16 @@ def configure():
     )
 
 
-def build(kind="stable"):
+def build(kind="stable", *, iris_vt=False):
+    require(not iris_vt or kind=="stable", "the optional decoder host requires the full board")
     os.environ["GK3_BUILD_KIND"] = kind
+    # Construct the clean board first, then pass only this invocation's
+    # explicit --iris-vt to the subordinate kernel compilation.
+    os.environ.pop("GK3_IRIS_VT", None)
     os.umask(0o077)
     configure()
+    if iris_vt:
+        os.environ["GK3_IRIS_VT"] = "1"
     rebuild.configure()
     native_volumes.build()
     desktop_addon.stage(OUT)
@@ -313,6 +349,10 @@ def build(kind="stable"):
         rebuild.kernel(prepared=True)
         report = rebuild.inspect_kernel()
         syms = read(LLVM / "llvm-nm", "-C", "--defined-only", rebuild.KERNEL)
+        if kind == "stable":
+            for prefix in ("_Iris", "_ArmSmmu4K"):
+                for op in ("CheckFaultedStreams", "AttachStreams", "ObserveStreams", "FaultStreams"):
+                    require(prefix+op in syms, f"missing separate SMMU implementation {prefix}{op}")
         for name in (
             "_gaokun_ath_report", "_nw_wifi_start", "_sheng_wifi_net_start",
             "_gaokun_wifi_w1_probe",
@@ -322,6 +362,9 @@ def build(kind="stable"):
             "_gaokun_wifi_smmu_status",
         ):
             require((name in syms) == (kind == "stable"), "unexpected Wi-Fi linkage " + name)
+        require("_qcom_iris_encoder_" not in syms, "unexpected Iris encoder linkage")
+        for name in ("_gaokun_vt_info_read", "_vt_paravirt_attach", "_gk_iris_reply"):
+            require((name in syms)==iris_vt, "mismatched opt-in Iris host " + name)
         for op in ("attachWifi", "detachWifi"):
             require(("GaokunWifi::Smmu::" + op in syms) == (kind == "stable"),
                     "unexpected W2 SMMU linkage " + op)
@@ -419,4 +462,6 @@ def build(kind="stable"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", choices=VARIANTS, default="stable")
-    build(parser.parse_args().variant)
+    parser.add_argument("--iris-vt", action="store_true")
+    args=parser.parse_args()
+    build(args.variant, iris_vt=args.iris_vt)

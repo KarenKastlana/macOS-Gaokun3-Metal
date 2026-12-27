@@ -38,6 +38,7 @@ struct Rsc {
 #if GK3_MAIN
 bool dcvsBudget(const Rsc &, const Device &, unsigned);
 int voteCoverRails(const Rsc &,const Image &);
+int voteVideoRails(const Rsc &,const Image &);
 #endif
 int voteRsc(Rsc &, Vote, const Power &, Grant &);
 } // namespace gaokun

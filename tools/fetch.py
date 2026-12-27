@@ -71,9 +71,25 @@ def fetch_repo(dest: Path, url: str, commit: str | None, *, history: bool = Fals
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="list pinned repositories without cloning")
+    ap.add_argument("--video-planes", action="store_true",
+                    help="fetch only the optional TB710FU video-plane source")
     args = ap.parse_args()
 
     data = tomllib.loads(SOURCES_LOCK.read_text(encoding="utf-8"))
+    if args.video_planes:
+        pin = data["video_planes"]
+        dest = ROOT / ".build/refs/UniXNU-tb710fu"
+        if args.dry_run:
+            print(pin["url"], pin["commit"], "->", dest)
+        elif dest.exists():
+            # A developer's reference checkout may be on another revision.
+            # Fetch just the object without detaching it or editing its files.
+            if subprocess.run([*GIT, "-C", dest, "cat-file", "-e", pin["commit"]+"^{commit}"],
+                              stderr=subprocess.DEVNULL).returncode:
+                subprocess.run([*GIT, "-C", dest, "fetch", "--no-tags", pin["url"], pin["commit"]], check=True)
+        else:
+            fetch_repo(dest, pin["url"], pin["commit"])
+        return
     base = upstream_root()
     src_base = ROOT / ".build/src"
     if args.dry_run:

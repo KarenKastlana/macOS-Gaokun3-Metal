@@ -47,6 +47,23 @@ class TestGpuMenu(unittest.TestCase):
                 self.assertNotIn("gk-ubwc-scan", values)
                 self.assertNotIn("gpu-ttbr", values)
 
+    def test_iris_firmware_requires_explicit_flag_and_capable_kernel(self):
+        key = package.VIDEO_FW
+        for flags in ("", UBWC + " gk-dpu-rot=1"):
+            self.assertNotIn(key, self.arguments(flags))
+            self.assertEqual(self.arguments((flags + " gk-vfw=1").strip())[key], "1")
+        for bad in ("gk-vfw=2", "gk-vfw=1 gk-vfw=0"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+        with tempfile.TemporaryDirectory() as work:
+            kernel = Path(work) / "kernel"
+            package.validate_video_options({}, kernel)
+            kernel.write_bytes(b"gk-vfw\0")
+            with self.assertRaises(ValueError):
+                package.validate_video_options({key:"1"}, kernel)
+            kernel.write_bytes(b"gk-vfw\0gaokun_video_power\0gaokun_video_probe\0")
+            package.validate_video_options({key:"1"}, kernel)
+
     def test_usb_is_explicit_and_requires_a_capable_kernel(self):
         key = package.USB_STORE
         for flags in ("", UBWC + " gk-dpu-rot=1"):

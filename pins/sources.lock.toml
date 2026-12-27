@@ -73,6 +73,14 @@ commit = "d573282f5314186a851854a41bdc681a821837d5"
 url = "https://github.com/TravMurav/slbounce.git"
 note = "Open-source Qualcomm Secure Launch EL1->EL2 trampoline reference used for efi/slbounce"
 
+[upstream."UniXNU/QcomIris"]
+url = "https://github.com/UniXNU/QcomIris.git"
+commit = "3944d594347d39c4723e6fb41ac37018483e13e5"
+
+[upstream."UniXNU/UniXNU-sm8550-common"]
+url = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "e595ea04228e89752c1081a75bdcdbc513c473d9"
+
 [upstream."gaokun3/linux"]
 # A690 register protection catalog (drivers/gpu/drm/msm/adreno/a6xx_catalog.c).
 url = "https://github.com/gaokun3/linux.git"
@@ -145,3 +153,10 @@ commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
 "board-2.bin" = "7a82a297f446dde75c73df47443aa49970ec61b52b31cdc212cb7c39d196b1ff"
 "m3.bin" = "0c590881870d0e6e98fc7d393ce05690e09287933b1b535e935bf5d98b77713f"
 "regdb.bin" = "e1b774b1feda4cab01f5a26089124059539fc31544ac34129dce45c8ff26d645"
+
+# Optional M9 external video surface refresh. Fetched only on request.
+[video_planes]
+url = "https://github.com/limingerf/UniXNU-tb710fu.git"
+commit = "4c507c15b5932aa0f6319bbe3704688d684a1dbd"
+patch = "patches/native-metal/0008-refresh-recycled-video-surfaces.patch"
+sha256 = "c00b448951b42335f6af9c3550b52199c83dd7ef6242c7581e35b0701c0b1bd9"

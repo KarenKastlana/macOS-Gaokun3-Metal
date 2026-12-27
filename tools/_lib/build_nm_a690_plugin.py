@@ -36,7 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/_lib"))
 
-from paths import upstream_root
+from paths import SOURCES_LOCK, upstream_root
 import build_pm4_a690 as pm4_a690
 import nm_air_a690 as air_a690
 
@@ -1062,6 +1062,38 @@ def stage_ws_post_submit(src: Path) -> None:
 NM_95 = "f99ddcd97ed79c839f8fc0fdd13e231c379d2d00"
 
 
+def stage_recycled_video_planes(src: Path) -> None:
+    """TB710FU 0008: IOSurface seeds can stay constant over external plane writes."""
+    import tomllib
+    pin = tomllib.loads(SOURCES_LOCK.read_text())["video_planes"]
+    repo = BUILD / "refs/UniXNU-tb710fu"
+    if not repo.is_dir():
+        raise FileNotFoundError("Run python3 tools/fetch.py --video-planes first")
+    patch = subprocess.check_output(["git", "-C", repo, "show", pin["commit"]+":"+pin["patch"]])
+    if hashlib.sha256(patch).hexdigest() != pin["sha256"]:
+        raise ValueError("unexpected TB710FU video plane patch")
+    subprocess.run(["git", "apply", "--no-index", "--whitespace=error", "-"],
+                   input=patch, cwd=src, check=True)
+    text=(src/"objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text()
+    if text.count("const BOOL videoPool = (activeHit || idleHit)") != 1 or "videoPool || curSeed" not in text:
+        raise ValueError("review active and idle two-plane import handling")
+
+
+def test_recycled_planes(work: Path, src: Path) -> None:
+    text = (src/"objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text()
+    i = text.index("        const BOOL videoPool = (activeHit || idleHit)")
+    j = text.index("        if (needPurgeQueryForIdle)", i)
+    (work/"ReuseActive.inc").write_text(text[i:j])
+    i = text.index("            const BOOL isNonCoherent = (idleHit->_res.", j)
+    (work/"ReuseIdle.inc").write_text(text[i:text.index("            idleHit->_idleSinceNs", i)])
+    test = work/"video-import-host"
+    subprocess.run(["xcrun","clang++","-std=c++17","-fobjc-arc","-O1","-g","-Wall","-Wextra","-Werror",
+                    "-fsanitize=address,undefined","-fno-sanitize-recover=all","-I",work,
+                    ROOT/"tests/nm_video_reuse.mm","-framework","Foundation","-framework","CoreVideo",
+                    "-framework","IOSurface","-o",test],check=True)
+    subprocess.run([test],check=True)
+
+
 def stage_iosurface_views(src: Path) -> None:
     """Keep the IOSurface root kind on sRGB, plane and nested texture views."""
     path = "rust/native-metal-v2-ffi/src/lib.rs"
@@ -1417,11 +1449,15 @@ def main() -> None:
     profile.add_argument("--ws-adaptive", action="store_true", help="A690 M7 live panel clock on top of M6")
     profile.add_argument("--ws-tiles", action="store_true", help="M8 private compositor color targets with gkh=7")
     profile.add_argument("--ws-gmem", action="store_true", help="M9 A690 4 MiB GMEM binning + private color UBWC4 with gkh=8")
+    ap.add_argument("--sync-video-planes", action="store_true",
+                    help="M9: refresh reused non-coherent NV12/P010 IOSurface imports")
     ap.add_argument("--ws-compute-blur", action="store_true",
                     help="use NativeMetal's WindowServer-only Apple4 compute blur on the M9 build")
     ap.add_argument("--ws-capture-fix", action="store_true",
                     help="add NativeMetal 7b8620c compositor capture-sync exemption (with --ws-tiles or --ws-gmem)")
     args = ap.parse_args()
+    if args.sync_video_planes and not args.ws_gmem:
+        ap.error("--sync-video-planes applies to the separate M9 candidate")
     if args.ws_compute_blur and not (args.ws_gmem and args.ws_capture_fix):
         ap.error("--ws-compute-blur requires --ws-gmem and --ws-capture-fix")
     if args.ws_capture_fix and not (args.ws_tiles or args.ws_gmem):
@@ -1436,6 +1472,8 @@ def main() -> None:
         ap.error("WS trials require a new, separate --work-dir")
     work_root.mkdir(parents=True, exist_ok=True)
     src, _ = stage_full_a690_tree(work_root, ws_compute_blur=args.ws_compute_blur)
+    if args.sync_video_planes:
+        stage_recycled_video_planes(src)
     if args.ws_scanout:
         stage_ws_scanout(src)
     if args.ws_post_submit or args.ws_adaptive or args.ws_tiles or args.ws_gmem:
@@ -1456,6 +1494,8 @@ def main() -> None:
         report_ws_compute_blur(src)
 
     if not args.skip_tier_a:
+        if args.sync_video_planes:
+            test_recycled_planes(work_root, src)
         test_private_memory(work_root, src)
         run_tier_a_host_e2e(work_root, src)
         if args.ws_tiles or args.ws_gmem:

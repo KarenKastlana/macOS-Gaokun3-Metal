@@ -172,13 +172,70 @@ bool dcvsBudget(const Rsc &r, const Device &d, unsigned level) {
            corner(mx,secondary) >= gpu_level[level];
 }
 
-// Same DRV2 lease as the board GPU. The one-shot MP vote runs only after
-// publication, when all cold-start messages have retired. Resolve the entire
-// rail list before programming a TCS. Never use an address from a boot arg.
+// Share the post-boot DRV2 lease. Do not overlap the MP and video clients
+// or reuse an active slot whose completion is unknown.
+struct RscBatch {
+    uint32_t address[3], value[3];
+};
+static int applyVotes(const Rsc &owner,const RscBatch *requests,unsigned count) {
+    static unsigned locked;
+    if(__atomic_exchange_n(&locked,1u,__ATOMIC_ACQUIRE))return -62;
+    Rsc batch=owner;
+    const auto layout=qcom_rsc_layout(owner.drvId);
+    const size_t slot=tcsBase+owner.lease.tcs*layout.tcs_stride;
+    auto read=[&](size_t off,uint32_t &out) {
+        return !owner.healthy(owner.cookie) && !owner.io.read32(owner.io.cookie,off,&out) &&
+               !owner.io.barrier(owner.io.cookie) && out!=UINT32_MAX;
+    };
+    uint32_t saved=0,seen=0;
+    if(!read(tcsBase,saved) || !read(slot+layout.wait_for_cmpl,seen) || seen)return -60;
+    for(unsigned i=0;i<count;++i)
+        if(int rc=send(batch,requests[i].address,requests[i].value))return rc;
+    if(!read(tcsBase,seen) || seen!=saved ||
+       !read(slot+layout.wait_for_cmpl,seen) || seen ||
+       !read(slot+layout.cmd_enable,seen) || seen ||
+       !read(slot+layout.control,seen) || seen ||
+       !read(slot+layout.status,seen) || !(seen&1u) ||
+       batch.confirmed-owner.confirmed!=3*count)return -61;
+    __atomic_store_n(&locked,0u,__ATOMIC_RELEASE);
+    return 0;
+}
+
+static bool activeLease(const Rsc &owner,const Image &db) {
+    return owner.stage==Rsc::Ready && owner.lease.exclusive && owner.lease.known &&
+           owner.lease.tcs<=1 && owner.drvId==0x20400 && !owner.error &&
+           owner.confirmed==9 && !owner.healthy(owner.cookie) && verifyCmdDb(db.data,db.bytes);
+}
+
+// SC8280XP iris_opp_table and interconnect/qcom/sc8280xp.c. MX, MC0,
+// SH0 and ACV are already held by the GPU owner. Unlike SM8550, MM1 is
+// a bandwidth resource here. CN1 includes the Venus configuration slave.
+int voteVideoRails(const Rsc &owner,const Image &db) {
+    if(!activeLease(owner,db) || owner.lease.mx!=mxCount-1)return -1;
+    QcomRpmhResource mmcx{};
+    uint32_t corner=0;
+    if(qcom_cmd_db_find(db.data,db.bytes,"mmcx.lvl",&mmcx) ||
+       qcom_rpmh_level_index(&mmcx,UINT32_MAX,&corner) || !corner ||
+       mmcx.levels[corner]<256 || mmcx.levels[corner]>512)return -2;
+    RscBatch request{};
+    const char *names[]={"mmcx.lvl","CN1","MM1"};
+    for(unsigned i=0;i<3;++i) {
+        gpb_cmd_db_entry v{};
+        if(gpb_cmd_db_find(db.data,db.bytes,names[i],&v) || v.slave!=(i?5u:3u) ||
+           (v.address>>16)!=v.slave || (v.address&3) || (i && v.aux_bytes!=8) ||
+           (!i && v.address!=mmcx.address))return -10-int(i);
+        constexpr uint32_t reserved[]={MC0,SH0,ACV,SN0,SN4,CE0,CN0,gfxAddress,cxAddress,mxAddress};
+        for(auto address:reserved)if(address==v.address)return -20-int(i);
+        for(unsigned j=0;j<i;++j)if(request.address[j]==v.address)return -30-int(i);
+        request.address[i]=v.address;
+        // Match the boot-time shared HLOS envelope. Do not lower display votes.
+        request.value[i]=i?0x6fffffffu:corner;
+    }
+    return applyVotes(owner,&request,1);
+}
+
 int voteCoverRails(const Rsc &owner,const Image &db) {
-    if(owner.stage!=Rsc::Ready || !owner.lease.exclusive || !owner.lease.known ||
-       owner.lease.tcs>1 || owner.drvId!=0x20400 || owner.healthy(owner.cookie) ||
-       !verifyCmdDb(db.data,db.bytes))return -1;
+    if(!activeLease(owner,db))return -1;
     constexpr struct {const char *name; uint32_t mv;} rails[]={
         {"ldod10",912},{"ldoc8",1800},{"ldod2",3072},
         {"ldob1",912},{"ldod8",912},{"ldoc1",1800},{"ldod7",3072}
@@ -197,28 +254,10 @@ int voteCoverRails(const Rsc &owner,const Image &db) {
             if(base[j]<=v.address+8 && v.address<=base[j]+8)return -20-int(i);
         base[i]=v.address;
     }
-    Rsc batch=owner;
-    // The AMC slot is a transport. Its command data does not measure DDR.
-    const auto layout=qcom_rsc_layout(owner.drvId);
-    const size_t slot=tcsBase+owner.lease.tcs*layout.tcs_stride;
-    auto read=[&](size_t off,uint32_t &out) {
-        return !owner.healthy(owner.cookie) && !owner.io.read32(owner.io.cookie,off,&out) &&
-               !owner.io.barrier(owner.io.cookie) && out!=UINT32_MAX;
-    };
-    uint32_t saved=0,seen=0;
-    if(!read(tcsBase,saved) || !read(slot+layout.wait_for_cmpl,seen) || seen)return -60;
-    for(unsigned i=0;i<7;++i) {
-        const uint32_t addr[3]={base[i],base[i]+8,base[i]+4};
-        const uint32_t data[3]={rails[i].mv,7,1};
-        if(int rc=send(batch,addr,data))return rc;
-    }
-    if(!read(tcsBase,seen) || seen!=saved ||
-       !read(slot+layout.wait_for_cmpl,seen) || seen ||
-       !read(slot+layout.cmd_enable,seen) || seen ||
-       !read(slot+layout.control,seen) || seen ||
-       !read(slot+layout.status,seen) || !(seen&1u) ||
-       batch.confirmed-owner.confirmed!=21)return -61;
-    return 0;
+    RscBatch requests[7]{};
+    for(unsigned i=0;i<7;++i)
+        requests[i]={{base[i],base[i]+8,base[i]+4},{rails[i].mv,7,1}};
+    return applyVotes(owner,requests,7);
 }
 }
 #endif

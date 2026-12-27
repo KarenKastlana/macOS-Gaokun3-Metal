@@ -222,6 +222,11 @@ def entry(tree):
     if physical:
         import device
 
+        # The boot collection has less than 2 MiB for the entire board
+        # extension. Load the signed 2 MiB video MDT via XNU VFS like sheng.
+        import iris
+        iris.firmware_policy(out)
+
         extras = device.modules(tree, out, kernel_cpp)
     obj = out / "GaokunEntry.o"
     kernel_cpp(

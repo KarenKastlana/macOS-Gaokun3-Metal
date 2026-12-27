@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Test the real VT host and Gen1 driver against QcomIris's stub guest/kernel."""
+import argparse
+import subprocess as sp
+import sys
+from pathlib import Path
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/"tools/_lib"))
+from iris_decode import kit, edit
+import iris
+import iris_decode
+import iris_vt
+
+
+def firmware_client():
+    """Keep the pinned guest and simulated IOKit. Replace only Gen2 device traffic."""
+    s = kit("tests/vthost_host.cpp")
+    s = s.replace('#include "QcomIrisHfi.h"', '#include "GaokunIrisLive.h"\n#include "iris_hfi_gen1_defines.h"')
+    s = s.replace("static uint32_t gNextIova = 0x20000000u;", "static uint32_t gNextIova = 0x26000000u;")
+    # Retain the test's H.264 and HEVC headers, heap-backed surface
+    # handling, asynchronous worker, transport and teardown checks.
+    s = (s[:s.index("static void fwDeliver(")] +
+         s[s.index("static const uint8_t kH264Sps"):s.index("static void fwProcessPending")] +
+         '#include "iris_vt_mock.inc"\n'+s[s.index("/* ---- Simulated guest"):])
+    s = edit(s, "static IOLock gDeviceLock;", "#define gDeviceLock (*QcomIrisDeviceLock())")
+    s = edit(s, "static struct qcom_iris_core gCore;", "#define gCore (*QcomIrisDeviceCore())")
+    s = (s[:s.index("/* ---- Direct iris-encoder")] +
+         s[s.index("/* ---- Full VtHost decode"):s.index("/* ---- Full VtHost encode")] +
+         s[s.index("int main(void)"):])
+    begin = s.index("/* Inspect firmware session invariants")
+    s = s[:s.index('        if (codec == cc("av01")) {',begin)]+s[s.index("        IOLockUnlock(&gDeviceLock);",begin):]
+    s = s.replace("    testDirectIrisEncoder();", "")
+    i = s.index("    g.host = vt_host_client_open")
+    s = (s[:s.index("    CHECK(g.host != nullptr);",i)]+"    CHECK(g.host!=nullptr);\n" +
+         s[s.index("    /* 2c. H.264 Decode"):s.index("    /* 3a. H.264 Encode")] + """
+    vt_host_client_close(g.host);
+    const unsigned formats=offerHevc ? 3 : 1;
+    CHECK(reconfigured==formats && resizedPools==formats);
+    waitForRelease(formats);
+    CHECK(gIovaMap.empty() && gFwSessions.empty());
+    CHECK(vt_host_errors==0);
+    puts("PASS simulated device, Gen1 session, IrisMedia, VT host, IOSurface events and cleanup");
+}
+""")
+    s = s.replace("hvcC, HFI_PROP_TIER preserved", "hvcC").replace("static bool gNextLargeEnc = false;", "")
+    s = edit(s, '            if (h.type == cc("Epba")) {', '''            if (h.type == cc("Dpba") && reconfigured.load()>resizedPools.load()) {
+                self->poolWidth=1280;
+                self->poolHeight=720;
+                ++resizedPools;
+            }
+            if (h.type == cc("Epba")) {''')
+    begin = s.index("    /* 2c. H.264 Decode")
+    end = s.index("    vt_host_client_close(g.host);",begin)
+    s = (s[:begin] + "    for (changeSize=0;changeSize<=1;++changeSize) {\n" +
+         s[begin:end] + "    }\n" + s[end:])
+    s = edit(s, '    sendDfrm(2, frame2);',
+             '    resizeNext=changeSize;\n    sendDfrm(2, frame2);')
+    s = edit(s, '    /* 2d. HEVC Decode', '    if (!offerHevc) continue;\n    /* 2d. HEVC Decode')
+    s = edit(s, 'int main(void) {', '''int main(int argc,char **) {
+    using namespace gaokun::video::runtime;
+    gk_test_vt_lifecycle();
+    offerHevc=argc==1;
+    record(13,0,12);
+    if (offerHevc) {record(14,0,12);record(15,0,12);}
+    CHECK(!publish());''')
+    s = edit(s, "#include <atomic>", "#include <atomic>\n#include <thread>\n#include <chrono>")
+    return edit(s, "    CHECK(vt_host_available());", "    testCloseAndCapabilities();\n    CHECK(vt_host_available());")
+
+
+def run(work, *, tsan=False):
+    native = ROOT/"board/gaokun3/native"
+    vt = iris_vt.stage(work)
+    for name in ("kern/thread.h", "pexpert/pexpert.h", "libkern/c++/OSString.h", *(
+            "IOKit/"+h+".h" for h in ("IOBufferMemoryDescriptor","IOKitKeys","IOLib","IOLocks",
+                                        "IOMemoryDescriptor","IOService","IOUserClient"))):
+        p = vt/"stub"/name
+        p.parent.mkdir(exist_ok=True, parents=True)
+        stub = kit("tests/vt-stub/"+name)
+        if name == "IOKit/IOLocks.h":
+            stub = edit(stub, 'static inline int IOLockSleep(IOLock *l, void *, int) {',
+                        'extern "C" void observeIrisSleep();\nstatic inline int IOLockSleep(IOLock *l, void *, int) {\n    observeIrisSleep();')
+        if name == "IOKit/IOMemoryDescriptor.h":
+            stub = edit(stub, "IOReturn prepare() { return kIOReturnSuccess; }",
+                        "unsigned prepared=0; IOReturn prepare(unsigned=0) { ++prepared; return kIOReturnSuccess; }")
+            stub = edit(stub, "IOReturn complete() { return kIOReturnSuccess; }",
+                        "IOReturn complete(unsigned=0) { if (!prepared) abort(); --prepared; return kIOReturnSuccess; }")
+        p.write_text(stub)
+    for name in ("kern/clock.h", "mach/mach_time.h","kern/task.h"):
+        p = vt/"stub"/name
+        p.parent.mkdir(exist_ok=True, parents=True)
+        p.write_text("#include <IOKit/IOLib.h>\n")
+    (vt/"stub/GaokunPinnedDma.h").write_text("""
+#pragma once
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#define IOMallocType(T) static_cast<T *>(calloc(1,sizeof(T)))
+#define IOFreeType(ptr,T) free(ptr)
+#define kIOMapWriteCombineCache 0x1000
+#define kIOMemoryMapperNone 0x2000
+#define thread_set_thread_name(t,n) ((void)0)
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 16384
+#endif
+namespace gaokun {
+struct PinnedDma {
+    static bool verifyPages(IOBufferMemoryDescriptor *m,uint64_t n,unsigned,bool wc,unsigned &,unsigned &) {
+        return m && m->prepared && m->getLength()>=n && wc;
+    }
+};
+}
+""")
+    with (vt/"VtHost.cpp").open("a") as host:
+        host.write('\n#include "iris_vt_lifecycle.inc"\n')
+    (vt/"client.cpp").write_text('extern "C" void gk_test_vt_lifecycle();\n'+firmware_client())
+    iris.common(work)
+    iris.gen1(work)
+    sources = iris_decode.stage(work)+[native/"GaokunVideoPackets.c", work/"IrisQueues.c",
+                                        work/"IrisVpu.c", vt/"IrisSessionBase.c",
+                                        native/"iris/GaokunIrisSession.cpp"]
+    sanitizer = "thread" if tsan else "address,undefined"
+    flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+             "-Wno-unused-function", f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all",
+             "-DQCOM_IRIS_HEAP_TABLES=1", "-I", vt/"stub", "-I", vt, "-I", native/"iris",
+             "-I", work, "-I", native, "-I", ROOT/"tests"]
+    objs = []
+    for src in sources:
+        obj = vt/(src.stem+".o")
+        cc = ["clang","-std=gnu11"] if src.suffix==".c" else ["clang++","-std=gnu++20"]
+        sp.run(["xcrun", *cc,*flags,"-c",src,"-o",obj],check=True)
+        objs.append(obj)
+    for name, files in (("session",[ROOT/"tests/iris_session_host.cpp"]),
+                        ("runtime",[ROOT/"tests/iris_runtime_host.cpp"]),
+                        ("host",[vt/"IrisMedia.cpp",vt/"VtHost.cpp",vt/"client.cpp",
+                                 native/"iris/GaokunIrisRuntime.cpp"])):
+        sp.run(["xcrun","clang++","-std=gnu++20",*flags,*files,*objs,"-pthread","-o",vt/name],check=True)
+        if name=="host":
+            sp.run([vt/name,"avc-only"],check=True,timeout=45)
+        sp.run([vt/name],check=True,timeout=45)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tsan", action="store_true", help="run a separate ThreadSanitizer pass")
+    opts = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=ROOT/".build") as tmp:
+        run(Path(tmp), tsan=opts.tsan)

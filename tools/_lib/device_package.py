@@ -158,10 +158,11 @@ WIFI_EARLY = "gw"
 GK_PT = "gk-pt"
 UBWC_SCAN = "gk-ubwc-scan"
 DPU_ROTATE = "gk-dpu-rot"
+VIDEO_FW = "gk-vfw"
 USB_STORE = "gaokun-usb-store"
 GPU_TTBR = "gpu-ttbr"
 LIVE_COVER = "gk-live-cover"
-EXPERIMENTS = (USB_STORE, LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+EXPERIMENTS = (VIDEO_FW, USB_STORE, LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -556,6 +557,15 @@ def validate_usb_options(selected, kernel):
                 "selected image lacks explicit USB root selection")
         require(b"darwinboot-memory-excluded\0" in image and b"darwinboot-memory-outside-kept\0" in image,
                 "selected image cannot honor the USB loader memory map")
+
+
+def validate_video_options(selected, kernel):
+    """The firmware domain is shared by the diagnostic and VT builds."""
+    if selected.get(VIDEO_FW) == "1":
+        image = kernel.read_bytes()
+        require(all(key in image for key in (b"gk-vfw\0", b"gaokun_video_power\0",
+                                             b"gaokun_video_probe\0")),
+                "selected image lacks the Iris firmware domain")
 
 
 def validate_gpu_options(selected, kernel):

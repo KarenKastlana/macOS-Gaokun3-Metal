@@ -34,7 +34,11 @@ def main() -> None:
     ap.add_argument("--skip-wifi", action="store_true", help="skip rebuilding the ath11k Wi-Fi core")
     ap.add_argument("--package-only", action="store_true", help="skip compiling and only validate/package the current candidate")
     ap.add_argument("--variant", default=None, help="optional kernel variant passed to _lib/device.py")
+    ap.add_argument("--iris-vt",action="store_true",
+                    help="compile the experimental decoder-only host, inactive until hardware qualification")
     args = ap.parse_args()
+    if args.iris_vt and (args.package_only or args.variant not in (None,"stable")):
+        ap.error("--iris-vt requires a full stable board build")
 
     if not args.package_only:
         if not args.skip_wifi:
@@ -42,6 +46,8 @@ def main() -> None:
                 _run_lib("wifi/ath11k.py", "--fetch")
             _run_lib("wifi/ath11k.py")
         dev_args = ["--variant", args.variant] if args.variant else []
+        if args.iris_vt:
+            dev_args.append("--iris-vt")
         _run_lib("device.py", *dev_args)
     _run_lib("device_package.py")
 

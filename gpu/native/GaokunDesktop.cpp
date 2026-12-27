@@ -652,6 +652,17 @@ extern "C" void gaokun_gpu_sample(char (*rows)[96]) {
 }
 
 #if GK3_MAIN
+extern "C" int gaokun_video_supply(void);
+extern "C" int gaokun_video_supply(void) {
+    static unsigned ready;
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || !s->platform || !s->device || s->device->poisoned ||
+       !gaokun::dcvsBudget(s->platform->rsc,*s->device,1))return -90;
+    if(__atomic_load_n(&ready,__ATOMIC_ACQUIRE))return 0;
+    const int rc=gaokun::voteVideoRails(s->platform->rsc,s->device->lease.cmdDb);
+    if(!rc)__atomic_store_n(&ready,1u,__ATOMIC_RELEASE);
+    return rc;
+}
 extern "C" int gaokun_cover_supply(void);
 extern "C" int gaokun_cover_supply(void) {
     static unsigned once;

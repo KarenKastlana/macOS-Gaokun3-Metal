@@ -20,6 +20,7 @@ from d30 import HASH, KERNEL, MENU, R, digest, require
 from device import OUT
 from device_package import (
     validate_gpu_options,
+    validate_video_options,
     BACKUP,
     CA_PACE, APP_METAL, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, WIFI_EARLY,
     D31,
@@ -1161,6 +1162,7 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
     require(effective(flags).get("gaokun-usb-store", "0") == "0",
             "export USB trial menus to removable media with esp_export.py")
     validate_gpu_options(effective(flags), root / D31)
+    validate_video_options(effective(flags), root / D31)
     keyboard = effective(flags).get(OSK)
     for key, marker in ((GPU_PREFLIGHT,b"PF take="), (SE6_PROBE,b"SPI6 end="),
                         (NM_PROBE,b"NM14 end="),
