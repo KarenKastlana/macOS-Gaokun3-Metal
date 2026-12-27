@@ -1132,6 +1132,60 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "                                            a740_3d_sysmem_1x)) {\n",
         "emitter.cpp A690 selective 4MiB GMEM policy",
     )
+    # Count actual scissor area per draw while the emitter builds the aligned
+    # bounding box. A draw without a validated scissor disables this estimate.
+    em = must_replace(
+        em,
+        "                            NmA740GmemClipRect rect{};\n",
+        "                            NmA740GmemClipRect rect{};\n"
+        "                            uint64_t draw_pixels = 0;\n"
+        "                            bool has_simple_draw = false;\n"
+        "                            bool instanced = false;\n",
+        "emitter.cpp track scissored draw area",
+    )
+    em = must_replace(
+        em,
+        "                                                ux0 = std::min(ux0, sx0);\n",
+        """                                                out.draw_pixels += uint64_t(sx1 - sx0) * (sy1 - sy0);
+                                                const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
+                                                const uint32_t vertices = indexed ? uint32_t(c.inline_args[2])
+                                                                                  : uint32_t(c.inline_args[1] >> 32);
+                                                const uint32_t instances = indexed ? uint32_t(c.inline_args[2] >> 32)
+                                                                                   : uint32_t(c.inline_args[2]);
+                                                out.has_simple_draw |= vertices <= 6u;
+                                                out.instanced |= instances != 1u;
+                                                ux0 = std::min(ux0, sx0);
+""",
+        "emitter.cpp sum clamped nonempty scissors",
+    )
+    em = must_replace(
+        em,
+        "                        const bool high_tile_pre_vsc_demote =\n",
+        """                        // A690 GMEM loads and stores the entire bounding box. Prefer
+                        // direct rendering for sparse linear FP16 passes with little overdraw.
+                        const auto &box = scissor_clip.rect;
+                        const uint64_t box_pixels = uint64_t(box.x1 - box.x0) * (box.y1 - box.y0);
+                        // Single triangles and quads can fill the entire scissor. Complex UI
+                        // meshes often shade only a thin border within each rectangle.
+                        const uint64_t sparse_limit = scissor_clip.has_simple_draw
+                            ? box_pixels / 2u : box_pixels + box_pixels / 4u;
+                        const bool a690_sparse_linear =
+                            limits.chip_id == nm::pm4::a690::kChipIdA690 && preferGmem1x &&
+                            scissor_clip.active && gmem_active_tiles >= 2u && plan.total_tiles <= 16u &&
+                            !scissor_clip.instanced && scissor_clip.draw_pixels <= sparse_limit &&
+                            fused_spans.size() == 1u && rp.color_count == 1u && !rp.has_depth_stencil &&
+                            rp.sample_count <= 1u && !pass_has_indirect_draw && !pass_has_uav_writes &&
+                            !feedback && !is_fb_fetch_pass && !has_general_midpass_barrier &&
+                            !oq_vis_va && !oq_vis_bytes && cur_pass_oq.slots.empty() &&
+                            rp.colors[0].layout == NM_LAYOUT_LINEAR &&
+                            rp.colors[0].pixel_format == NM_FMT_RGBA16_FLOAT &&
+                            rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
+                            rp.colors[0].store_action == NM_STORE_ACTION_STORE;
+                        const bool high_tile_pre_vsc_demote =
+                            a690_sparse_linear ||
+""",
+        "emitter.cpp A690 sparse linear load/store policy",
+    )
     # Propagate A690 UBWC4 FLAG_MRTS into GMEM body_scratch so per-draw PSO binds preserve it.
     em = must_replace(
         em,
