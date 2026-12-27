@@ -813,6 +813,9 @@ static bool extPortIdle(void *ctx) {
 
 static void publishExternalUsbC() {
     if(!gkusb::mpCoherentActive() || !option("gaokun-usbc",1)) return;
+    // On timeout leave the ports untouched. Storage may still be enumerating c1.
+    for (unsigned i=0; i<3000 && gaokun_ext_usb_waiting(); ++i) IOSleep(10);
+    if (gaokun_ext_usb_waiting()) return;
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOSCSIArchitectureModelFamily");
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOSCSIBlockCommandsDevice");
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBMassStorageDriver");
@@ -830,18 +833,35 @@ static void publishExternalUsbC() {
 
     for(unsigned idx=0;idx<2;++idx) {
         const gkusb::Port &pt=*ports[idx];
+        if(!gaokun_ext_usb_try_claim(idx,kGaokunExtUsbCover)) {
+            const uint32_t cur=gaokun_ext_usb_owner(idx);
+            const char *why=cur==kGaokunExtUsbStore ? "usb-store" :
+                            cur==kGaokunExtUsbQuarantined ? "quarantined" : "busy";
+            pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=%s ",pt.name,why));
+            continue;
+        }
+        bool claimed=true;
+        auto releaseClaim=[&]() {
+            if(claimed) {
+                (void)gaokun_ext_usb_release(idx,kGaokunExtUsbCover);
+                claimed=false;
+            }
+        };
         unsigned cmask=0;
         if(!clkView.clocked(pt,cmask)) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=off(%x) ",pt.name,cmask));
+            releaseClaim();
             continue;
         }
         gkusb::Window rw;
         if(!rw.open(pt.base,0xd000,false)) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=map ",pt.name));
+            releaseClaim();
             continue;
         }
         if(rw.read(0xc120)!=0x33313130u) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=id ",pt.name));
+            releaseClaim();
             continue;
         }
         // Ensure DWC3 Host mode & HS resume quirk, halt if running, then HCRST to clear any UEFI rings.
@@ -865,11 +885,13 @@ static void publishExternalUsbC() {
         }
         if(!extPortIdle(&rw)) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=busy(%x/%x) ",pt.name,rw.read(gkusb::cmd),rw.read(gkusb::sts)));
+            releaseClaim();
             continue;
         }
         const int rrc=gkusb::externalRoute(idx,extActive,true,extPortIdle,&rw);
         if(rrc!=0) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=smmu(%d) ",pt.name,rrc));
+            releaseClaim();
             continue;
         }
         extActive|=(1u<<idx);
@@ -914,7 +936,12 @@ static void publishExternalUsbC() {
             if(nub) nub->quiesce();
             if(hc) { hc->detach(nub); hc->release(); }
             if(nub) { nub->detach(IOService::getPlatform()); nub->release(); }
-            (void)gkusb::externalRoute(idx,extActive,false,extPortIdle,&rw);
+            if(gkusb::externalRoute(idx,extActive,false,extPortIdle,&rw)!=0) {
+                gaokun_ext_usb_quarantine(idx);
+                claimed=false;
+            } else {
+                releaseClaim();
+            }
             extActive&=~(1u<<idx);
             IOLog("GK3USBC-HOST %s start-failed(%s)\n",names[idx],failTag);
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=fail(%s) ",pt.name,failTag));

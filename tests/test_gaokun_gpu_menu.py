@@ -47,6 +47,26 @@ class TestGpuMenu(unittest.TestCase):
                 self.assertNotIn("gk-ubwc-scan", values)
                 self.assertNotIn("gpu-ttbr", values)
 
+    def test_usb_is_explicit_and_requires_a_capable_kernel(self):
+        key = package.USB_STORE
+        for flags in ("", UBWC + " gk-dpu-rot=1"):
+            self.assertNotIn(key, self.arguments(flags))
+            for mode in ("1", "2"):
+                args = self.arguments((flags + f" {key}={mode}").strip())
+                self.assertEqual(args[key], mode)
+                self.assertEqual(args.get("gaokun-esp-rw", "0"), "0")
+                self.assertEqual(args["gaokun-nvme"], "9")
+        for bad in (f"{key}=3", f"{key}=1 {key}=2", f"{key}=2 gaokun-esp-rw=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+        with tempfile.TemporaryDirectory() as work:
+            kernel = Path(work) / "kernel"
+            kernel.write_bytes(b"gaokun-usb-store\0")
+            with self.assertRaises(ValueError):
+                package.validate_usb_options({key: "2"}, kernel)
+            kernel.write_bytes(kernel.read_bytes() + b"USB-only root")
+            package.validate_usb_options({key: "2"}, kernel)
+
     def test_m9_retains_scanout_and_table_mode(self):
         for mode in ("1", "2"):
             flags = UBWC.replace("gpu-ttbr=2", "gpu-ttbr=" + mode)

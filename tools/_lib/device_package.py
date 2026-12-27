@@ -158,9 +158,10 @@ WIFI_EARLY = "gw"
 GK_PT = "gk-pt"
 UBWC_SCAN = "gk-ubwc-scan"
 DPU_ROTATE = "gk-dpu-rot"
+USB_STORE = "gaokun-usb-store"
 GPU_TTBR = "gpu-ttbr"
 LIVE_COVER = "gk-live-cover"
-EXPERIMENTS = (LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+EXPERIMENTS = (USB_STORE, LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -203,6 +204,7 @@ def options(raw):
                 or token == "gaokun-osk=2"
                 or token == CPU8 + "=2"
                 or (key == HANDOFF_RETRY and v in ("2", "3", "4", "5", "6", "7", "8"))
+                or token == USB_STORE + "=2"
                 or token == GPU_TTBR + "=2"
                 or token == GPU_CACHE + "=2"
                 or (key == LIVE_BO and v in FLEX_MODES)
@@ -241,6 +243,12 @@ def options(raw):
         del values[CPU8]  # regenerate the exact baseline, even at 1023 B
     if CPU8 in values:
         require(release_os.ACTIVE, "CPU8 requires 26C62")
+    if values.get(USB_STORE, "0") != "0":
+        if ESP_RW in implied:
+            implied.remove(ESP_RW)
+            values[ESP_RW] = "0"
+        require(release_os.ACTIVE and values.get(ESP_RW) != "1",
+                "USB trial boot requires shared 26C62 and a read-only ESP")
     if ESP_RW in values:
         require(release_os.ACTIVE, "p5 writes require shared 26C62 layout")
     if values.get(LIVE_BO) == "5":
@@ -510,6 +518,13 @@ def validate_mp_update(selected):
         )
 
 
+def validate_usb_options(selected, kernel):
+    if selected.get(USB_STORE, "0") != "0":
+        image = kernel.read_bytes()
+        require(b"gaokun-usb-store\0" in image and b"USB-only root" in image,
+                "selected image lacks explicit USB root selection")
+
+
 def validate_gpu_options(selected, kernel):
     """Check opt-in scanout and page-table support in the selected payload."""
     scan = selected.get(UBWC_SCAN) == "1"
@@ -663,6 +678,10 @@ def menu(release=STABLE, *, single=False, flags=""):
                 # on the IRQ trial so irq-off reproduces #39614 byte for byte.
                 del board["gaokun-wc-budget"]
             args.extend(f"{k}={v}" for k, v in board.items())
+            if selected.get(USB_STORE, "0") != "0":
+                require("gaokun-nvme=9" in args and
+                        ("gaokun-nvme-rw=1" in args or selected.get(PROFILE_KEY) == "1"),
+                        "USB trial boot requires the shared storage provider")
         if release == "D34.5":
             args.append("ca-triple-buffer=1")
         if release == "D34.4":

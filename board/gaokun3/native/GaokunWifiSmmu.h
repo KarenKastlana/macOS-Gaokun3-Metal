@@ -146,6 +146,7 @@ struct Buffer {
 
 struct State {
     bool attached;
+    bool wifiOnly;
     // An indeterminate publication requires retaining all pages. Do not
     // detach, retry, free or claim the queue was restored after a timeout.
     bool uncertain;
@@ -168,10 +169,12 @@ inline bool same16kPage(uint64_t a, uint64_t b) {
 inline bool validIsolation(const uint64_t *wifiPa,
                            const Buffer *buffers, unsigned count,
                            const uint64_t *nvmePa,
-                           const uint64_t *nvmeBuffers, unsigned nvmeCount, bool extended=false, bool ath=false) {
+                           const uint64_t *nvmeBuffers, unsigned nvmeCount, bool extended=false, bool ath=false,
+                           bool wifiOnly=false) {
     const unsigned tablePages=ath ? kAthTablePages : extended ? kQmiTablePages : kTablePages;
-    if (!wifiPa || !buffers || !nvmePa || !nvmeBuffers ||
-        !Nvme::validPages(nvmePa,nvmeBuffers,nvmeCount) ||
+    if (!wifiPa || !buffers || (wifiOnly ?
+        (nvmeCount || nvmeBuffers || !Nvme::validTablePages(nvmePa)) :
+        !Nvme::validPages(nvmePa,nvmeBuffers,nvmeCount)) ||
         count == 0U || (ath ? (extended || count!=kAthPages) :
                        extended ? !extendedCount(count) : count>kMaxBuffers)) return false;
     for (unsigned i = 0; i < tablePages; ++i) {
@@ -287,7 +290,7 @@ inline void populateWifi(WifiTables &wt, const uint64_t *wifiPa,
 // Match the exact table and queue layout in GaokunNvmeSmmu.h::start().
 // The future bus owner must hold the queue lease throughout the transaction.
 template <typename Bus>
-const char *checkOwner(Bus &bus, const Nvme::Tables &tables, const uint64_t *pa) {
+const char *checkOwner(Bus &bus, const Nvme::Tables &tables, const uint64_t *pa, bool wifiOnly=false) {
     if (!bus.exclusiveAndStopped()) return "wifi-not-quiescent";
     if (bus.read(Nvme::kControl) != kLiveCr0 || bus.read(Nvme::kAck) != kLiveCr0)
         return "smmu-not-live";
@@ -297,8 +300,11 @@ const char *checkOwner(Bus &bus, const Nvme::Tables &tables, const uint64_t *pa)
     if (bus.read(0x88) != ((1U << 16) | (8U << 6) | 19U) ||
         (bus.read64(0x80) & ~hint) != pa[0] ||
         (bus.read64(0x90) & ~hint) != ((pa[2]+0x1000ULL) | kCmdqLog2) ||
-        (bus.read64(0xa0) & ~hint) != ((pa[2]+0x2000ULL) | 6U) ||
-        tables.directory[kNvmeL1] != (pa[1] | 9ULL) ||
+        (bus.read64(0xa0) & ~hint) != ((pa[2]+0x2000ULL) | 6U)) return "smmu-owner";
+    if (wifiOnly) {
+        for (unsigned i=0; i<2048; ++i)
+            if (i != kWifiL1 && tables.directory[i]) return "smmu-unexpected-stream";
+    } else if (tables.directory[kNvmeL1] != (pa[1] | 9ULL) ||
         tables.streams[Nvme::kSid & 255U][0] != (pa[2] | 11ULL) ||
         tables.context[1] != pa[2]+0x3000ULL ||
         tables.l1[Nvme::kIova >> 30] != (pa[3] | 3ULL) ||
@@ -318,7 +324,7 @@ const char *checkOwner(Bus &bus, const Nvme::Tables &tables, const uint64_t *pa)
 template <typename Bus>
 const char *invalidateWifiStream(Bus &bus, Nvme::Tables &nvmeTables, State &st) {
     if (st.owner != &nvmeTables || !st.uncertain) return "smmu-owner";
-    if (auto err=checkOwner(bus,nvmeTables,st.nvmePages)) return err;
+    if (auto err=checkOwner(bus,nvmeTables,st.nvmePages,st.wifiOnly)) return err;
 
     const uint32_t prod = bus.read(Nvme::kCmdProd);
     const uint32_t cons = bus.read(Nvme::kCmdCons);
@@ -346,7 +352,7 @@ const char *invalidateWifiStream(Bus &bus, Nvme::Tables &nvmeTables, State &st) 
         const uint32_t gerr = bus.read(0x60);
         st.errors = gerr ^ bus.read(0x64);
         if (gerr == UINT32_MAX || st.errors || (st.consAfter & ~kCmdqMask)) return "smmu-cerr";
-        if (st.consAfter == nextProd) return checkOwner(bus,nvmeTables,st.nvmePages);
+        if (st.consAfter == nextProd) return checkOwner(bus,nvmeTables,st.nvmePages,st.wifiOnly);
         bus.spin();
     }
     return "smmu-sync";
@@ -364,15 +370,16 @@ const char *attachWifi(Bus &bus,
                        const uint64_t *wifiPa,
                        const Buffer *buffers, unsigned count,
                        uint64_t *iovaOut,
-                       State &st, QmiLeaves *extra=nullptr, AthLeaves *ath=nullptr) {
+                       State &st, QmiLeaves *extra=nullptr, AthLeaves *ath=nullptr,
+                       bool wifiOnly=false) {
     if (st.attached || st.uncertain) return "wifi-busy";
     st = {};
-    if (!validIsolation(wifiPa, buffers, count, nvmePa, nvmeBuffers, nvmeCount, extra!=nullptr, ath!=nullptr))
+    if (!validIsolation(wifiPa, buffers, count, nvmePa, nvmeBuffers, nvmeCount, extra!=nullptr, ath!=nullptr, wifiOnly))
         return "wifi-smmu-pages";
-    if (auto err=checkOwner(bus,nvmeTables,nvmePa)) return err;
+    if (auto err=checkOwner(bus,nvmeTables,nvmePa,wifiOnly)) return err;
     if (nvmeTables.directory[kWifiL1] != 0U) return "wifi-busy";
 
-    if (!matchesNvme(nvmeTables,nvmeBuffers,nvmeCount)) return "nvme-inventory";
+    if (!wifiOnly && !matchesNvme(nvmeTables,nvmeBuffers,nvmeCount)) return "nvme-inventory";
 
     const uint32_t id0 = bus.read(0);
     if (id0 == UINT32_MAX || !(id0 & 2U) || ((id0 >> 27) & 3U) != 1U ||
@@ -384,6 +391,7 @@ const char *attachWifi(Bus &bus,
     bus.cleanRange(&wifiTables, sizeof(wifiTables));
 
     // Publish L1STD[0x601] atomically (Span=9 -> 256 L2 STEs, 16 KiB).
+    st.wifiOnly=wifiOnly;
     st.owner=&nvmeTables;
     st.tables=&wifiTables;
     st.directoryEntry=wifiPa[0] | 9ULL;
@@ -411,7 +419,7 @@ const char *detachWifi(Bus &bus,
     if (!st.attached || st.uncertain || st.owner != &nvmeTables || st.tables != &wifiTables ||
         !st.directoryEntry || nvmeTables.directory[kWifiL1] != st.directoryEntry)
         return "wifi-not-attached";
-    if (auto err=checkOwner(bus,nvmeTables,st.nvmePages)) return err;
+    if (auto err=checkOwner(bus,nvmeTables,st.nvmePages,st.wifiOnly)) return err;
     st.uncertain=true;
     __atomic_store_n(&nvmeTables.directory[kWifiL1],0ULL,__ATOMIC_RELEASE);
     bus.cleanRange(&nvmeTables.directory[kWifiL1], sizeof(uint64_t));

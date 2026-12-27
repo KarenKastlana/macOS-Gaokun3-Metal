@@ -31,12 +31,17 @@ struct Trace {
     uint64_t address, firstPa;
 };
 
-inline bool validPages(const uint64_t *pa, const uint64_t *buffers, unsigned count) {
-    if (count == 0 || count > kMaxBuffers) return false;
+inline bool validTablePages(const uint64_t *pa) {
+    if (!pa) return false;
     for (unsigned i = 0; i < kTablePages; ++i) {
         if (pa[i] < 0x80000000 || pa[i] >= kLimit || pa[i] % kPage) return false;
         for (unsigned j = 0; j < i; ++j) if (pa[j] == pa[i]) return false;
     }
+    return true;
+}
+
+inline bool validPages(const uint64_t *pa, const uint64_t *buffers, unsigned count) {
+    if (!validTablePages(pa) || !buffers || !count || count > kMaxBuffers) return false;
     for (unsigned i = 0; i < count; ++i) {
         if (buffers[i] < 0x80000000 || buffers[i] >= kLimit || buffers[i] % 4096) return false;
         for (unsigned j = 0; j < kTablePages; ++j)
@@ -46,8 +51,7 @@ inline bool validPages(const uint64_t *pa, const uint64_t *buffers, unsigned cou
     return true;
 }
 
-inline void populate(Tables &t, const uint64_t *pa, const uint64_t *buffers, unsigned count, bool stalls) {
-    memset(&t, 0, sizeof(t));
+inline void populateNvme(Tables &t, const uint64_t *pa, const uint64_t *buffers, unsigned count, bool stalls) {
     // Two-level stream table, split 8, 19 stream ID bits. Invalid elsewhere.
     t.directory[kSid >> 8] = pa[1] | 9;
     uint64_t *ste = t.streams[kSid & 255];
@@ -66,6 +70,13 @@ inline void populate(Tables &t, const uint64_t *pa, const uint64_t *buffers, uns
     constexpr uint64_t leaf = (3ULL << 53) | (1 << 11) | (1 << 10) | (3 << 8) | (1 << 6) | 3;
     for (unsigned i = 0; i < count; ++i)
         t.l3[i] = buffers[i] | leaf | ((i == 0 || i == 3 || i == 13 || i == 15) ? 1U << 7 : 0);
+}
+
+inline void populate(Tables &t, const uint64_t *pa, const uint64_t *buffers, unsigned count, bool stalls) {
+    memset(&t, 0, sizeof(t));
+    // A verified external root may need PCIe for WCN6855 only. Keep every
+    // stream invalid until the quiescent radio supplies its own pinned pages.
+    if (count) populateNvme(t, pa, buffers, count, stalls);
     // Invalidate old configuration and translations before accepting DMA.
     // Use producer/consumer polling, no interrupts or MSI writes.
     t.commands[0] = 0x04; t.commands[1] = 31; // CFGI_ALL
@@ -163,9 +174,11 @@ void snapshot(Bus &bus, const Tables &t, Trace &trace) {
 }
 
 template <typename Bus>
-const char *start(Bus &bus, Tables &t, const uint64_t *pa, uint64_t *buffers, unsigned count, Trace &trace) {
-    if (!validPages(pa, buffers, count)) return "smmu-pages";
-    trace.firstPa = buffers[0];
+const char *start(Bus &bus, Tables &t, const uint64_t *pa, uint64_t *buffers, unsigned count, Trace &trace,
+                  bool wifiOnly = false) {
+    if (wifiOnly ? (count || buffers || !validTablePages(pa)) : !validPages(pa, buffers, count))
+        return "smmu-pages";
+    trace.firstPa = count ? buffers[0] : 0;
     const unsigned id0 = bus.read(0), id1 = bus.read(4), id5 = bus.read(0x14);
     trace.id0 = id0;
     trace.id1 = id1;

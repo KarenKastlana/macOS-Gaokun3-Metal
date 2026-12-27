@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Assemble a generic, bootable p5 ESP directory from built artifacts.
+"""Assemble a bootable internal or USB ESP directory from built artifacts.
 
 Unlike the historical device_install.py update controls (which assume a
 particular GPT partition layout and the original author's EFI binary hashes),
@@ -105,7 +105,11 @@ def main() -> None:
     # The menu also contains XNU-only arguments such as -v. Only the board
     # flags passed to menu() belong in its validator. Apply profile defaults.
     opts = device_package.effective(args.boot_args)
+    trial = opts.get(device_package.USB_STORE, "0") != "0"
+    if trial:
+        require(not args.esp_partuuid, "USB trial EFI is read-only. Omit --esp-partuuid")
     if args.boot_args:
+        device_package.validate_usb_options(opts, root / device_package.D31)
         device_package.validate_gpu_options(opts, root / device_package.D31)
         if opts.get(device_package.HANDOFF_RETRY) == "8":
             require(opts.get(device_package.LIVE_WAKE) == "1", "gkh=8 requires gkl=1 (M9 GMEM plugin)")
@@ -178,6 +182,9 @@ def main() -> None:
     require(all((out / rel).is_file() for rel in (device_package.D31, device_package.MENU)), "package copy incomplete")
     total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     print(f"[esp_export] wrote {out} ({len(lines)} files, {total} bytes)")
+    if trial:
+        print("[esp_export] USB trial menu. Copy to MAC27EFI on the external disk only.")
+        return
     print("[esp_export] copy the directory contents to the FAT32 ESP root (p5), then select the Visor entry \"macOS 27.3 - UniXNU\"")
     if not args.esp_partuuid:
         print("[esp_export] note: GK3LOG.BIN not generated (pass --esp-partuuid <your p5 PARTUUID> to create the 4 MiB log header)")

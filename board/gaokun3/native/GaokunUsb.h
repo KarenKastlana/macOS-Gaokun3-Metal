@@ -77,6 +77,21 @@ struct Controller {
     bool snapshot(const Port &port,Snapshot &s);
 };
 }
+// Cross-driver external USB-C port (index 0 = usb0-c0, index 1 = usb1-c1)
+// atomic ownership table defined in GaokunNvme.cpp. Both GaokunUsbStore and
+// GaokunCover::publishExternalUsbC() must claim a port via CAS before touching
+// its clocks, xHCI MMIO, or APPS_SMMU S2CR slot.
+enum GaokunExtUsbOwner : uint32_t {
+    kGaokunExtUsbFree = 0,
+    kGaokunExtUsbStore = 1,
+    kGaokunExtUsbCover = 2,
+    kGaokunExtUsbQuarantined = 3,
+};
+extern "C" bool gaokun_ext_usb_waiting(void);
+extern "C" bool gaokun_ext_usb_try_claim(uint32_t idx, uint32_t desiredOwner);
+extern "C" bool gaokun_ext_usb_release(uint32_t idx, uint32_t expectedOwner);
+extern "C" void gaokun_ext_usb_quarantine(uint32_t idx);
+extern "C" uint32_t gaokun_ext_usb_owner(uint32_t idx);
 #if GK3_USB_HOST
 namespace gkusb {
 int prepareCoverHost();

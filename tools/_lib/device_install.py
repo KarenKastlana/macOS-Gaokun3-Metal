@@ -1158,6 +1158,8 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
     if not installed:
         validate_mp_update(effective(flags))
     root, m = package(installed=installed, reference=reference)
+    require(effective(flags).get("gaokun-usb-store", "0") == "0",
+            "export USB trial menus to removable media with esp_export.py")
     validate_gpu_options(effective(flags), root / D31)
     keyboard = effective(flags).get(OSK)
     for key, marker in ((GPU_PREFLIGHT,b"PF take="), (SE6_PROBE,b"SPI6 end="),

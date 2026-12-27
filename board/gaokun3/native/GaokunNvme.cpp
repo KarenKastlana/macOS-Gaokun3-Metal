@@ -5,6 +5,8 @@
 #include "GaokunBootArgs.h"
 #include "GaokunNvme.h"
 #include "GaokunNvmeSmmu.h"
+#include "GaokunUsb.h"
+#include "GaokunUsbStoreCore.h"
 #if GK3_MAIN
 #include "GaokunWifiSmmu.h"
 #include "GaokunWifiPaging.h"
@@ -28,10 +30,33 @@
 #include <ptrauth.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#if GK3_SHARED_APFS
+#include "GaokunUsbStore.h"
+#endif
 
 OSDefineMetaClassAndStructors(GaokunNvmeBlock, IOBlockStorageDevice)
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" { uint32_t gk_storage_verified; }
+
+namespace {
+GaokunUsbStoreCore::ExternalPortTable gExtUsbPortTable;
+} // namespace
+
+extern "C" bool gaokun_ext_usb_try_claim(uint32_t idx, uint32_t owner) {
+    return gExtUsbPortTable.tryClaim(idx, static_cast<GaokunUsbStoreCore::ExternalPortOwner>(owner));
+}
+
+extern "C" bool gaokun_ext_usb_release(uint32_t idx, uint32_t expectedOwner) {
+    return gExtUsbPortTable.release(idx, static_cast<GaokunUsbStoreCore::ExternalPortOwner>(expectedOwner));
+}
+
+extern "C" void gaokun_ext_usb_quarantine(uint32_t idx) {
+    gExtUsbPortTable.quarantine(idx);
+}
+
+extern "C" uint32_t gaokun_ext_usb_owner(uint32_t idx) {
+    return static_cast<uint32_t>(gExtUsbPortTable.owner(idx));
+}
 #if GK3_SHARED_APFS
 bool GaokunNvme::sharedMutable(uint64_t base,uint64_t lba,uint64_t count) {
     if (!GkImages::gk_image_hashes) return false;
@@ -142,7 +167,7 @@ struct Bus {
     }
 };
 
-const char *prepareSmmu(GaokunNvme::Report &r) {
+const char *preparePcieTables(GaokunNvme::Report &r, bool wifiOnly) {
     Bus smmu = {};
     if (!smmu.map(Pcie::kBase, Pcie::kMapBytes)) return "smmu-map";
     // DMA structures stay pinned across all exits, including a failed enable.
@@ -157,7 +182,12 @@ const char *prepareSmmu(GaokunNvme::Report &r) {
         pa[i] = tableMemory->getPhysicalSegment(i * Pcie::kPage, &length, kIOMemoryMapperNone);
         if (length < Pcie::kPage) return "smmu-pa";
     }
-    return Pcie::start(smmu, *tables, pa, r.dma, GaokunNvme::pageCount(r), dmaTrace);
+    return Pcie::start(smmu, *tables, pa, wifiOnly ? nullptr : r.dma,
+                       wifiOnly ? 0U : GaokunNvme::pageCount(r), dmaTrace, wifiOnly);
+}
+
+const char *prepareSmmu(GaokunNvme::Report &r) {
+    return preparePcieTables(r, false);
 }
 
 namespace Log = GaokunNvme::Log;
@@ -492,17 +522,19 @@ const char *diagnose(GaokunNvme::Report &r, uint32_t *pages) {
     return GaokunNvme::probeGpt(*activeBus, r, pages);
 }
 
-const char *publish(GaokunNvme::Report &r, uint32_t *pages) {
-    GaokunNvme::Queue<Bus> queue{*activeBus, r, pages};
-    if (auto error=startLog(queue)) return error;
-    struct Lifetime {
-        ~Lifetime() {
-            __atomic_store_n(&publishedEspSlot, 0U, __ATOMIC_RELEASE);
-            __atomic_store_n(&logging, 0, __ATOMIC_RELEASE);
-            while (__atomic_test_and_set(&recording, __ATOMIC_ACQUIRE)) IOSleep(1);
-            __atomic_clear(&recording, __ATOMIC_RELEASE);
-        }
-    } lifetime;
+bool internalPublished = false;
+bool externalPublished = false;
+bool storageDecided = false;
+
+// Let storage finish choosing a port before the native host claims either.
+// Release as soon as a root is committed, not after its blocking serve loop.
+void storageReady() {
+    __atomic_store_n(&storageDecided, true, __ATOMIC_RELEASE);
+}
+
+template <typename QueueT>
+const char *publishVerifiedBlockDevice(QueueT &queue, GaokunNvme::Report &r,
+                                       const char *deviceName, bool isInternalNvme) {
     if (!GkImages::setup()) return "auth-memory";
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -520,28 +552,272 @@ const char *publish(GaokunNvme::Report &r, uint32_t *pages) {
         device->release();
         return "start";
     }
-    device->setName("GaokunNVMe");
-    __atomic_store_n(&GkImages::provider,static_cast<IOService *>(device),__ATOMIC_RELEASE);
-    __atomic_store_n(&gk_storage_verified,1u,__ATOMIC_RELEASE);
+    device->setName(deviceName);
+    if (isInternalNvme) __atomic_store_n(&internalPublished, true, __ATOMIC_RELEASE);
+    else __atomic_store_n(&externalPublished, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&GkImages::provider, static_cast<IOService *>(device), __ATOMIC_RELEASE);
+    if (r.espSlot != 0U) __atomic_store_n(&publishedEspSlot, r.espSlot, __ATOMIC_RELEASE);
+    __atomic_store_n(&gk_storage_verified, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&status, registered, __ATOMIC_RELEASE);
-    printf("[GAOKUN-NVME] registered model=\"%s\" pa=0x%x blocks=%llu(%uB) parts=%u rw=%u(p%u:%llu+%llu)\n",
-           r.model, r.mapped, (unsigned long long)r.blocks, r.sector, r.partitions,
+    const char *logTag = isInternalNvme ? "GAOKUN-NVME" : "GAOKUN-USB-STORE";
+    printf("[%s] registered model=\"%s\" pa=0x%x blocks=%llu(%uB) parts=%u rw=%u(p%u:%llu+%llu)\n",
+           logTag, r.model, r.mapped, (unsigned long long)r.blocks, r.sector, r.partitions,
            r.writeEnable ? 1U : 0U, r.writeSlot,
            (unsigned long long)r.writeStart, (unsigned long long)r.writeBlocks);
-    __atomic_store_n(&publishedEspSlot, r.espSlot, __ATOMIC_RELEASE);
+    storageReady();
     device->registerService(kIOServiceAsynchronous);
     const char *failure = device->serve(queue, requests, servedReadBytes, servedWriteBytes);
-    printf("[GAOKUN-NVME] serve exited: %s\n", failure ? failure : "ok");
+    printf("[%s] serve exited: %s\n", logTag, failure ? failure : "ok");
     __atomic_store_n(&status, failure ? failure : "stopped", __ATOMIC_RELEASE);
-    __atomic_store_n(&gk_storage_verified,0u,__ATOMIC_RELEASE);
-    __atomic_store_n(&GkImages::provider,(IOService *)nullptr,__ATOMIC_RELEASE);
+    __atomic_store_n(&publishedEspSlot, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&gk_storage_verified, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&GkImages::provider, (IOService *)nullptr, __ATOMIC_RELEASE);
     device->terminate();
     device->release();
     return failure;
 }
 
+const char *publish(GaokunNvme::Report &r, uint32_t *pages) {
+    GaokunNvme::Queue<Bus> queue{*activeBus, r, pages};
+    if (auto error=startLog(queue)) return error;
+    struct Lifetime {
+        ~Lifetime() {
+            __atomic_store_n(&publishedEspSlot, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&logging, 0, __ATOMIC_RELEASE);
+            while (__atomic_test_and_set(&recording, __ATOMIC_ACQUIRE)) IOSleep(1);
+            __atomic_clear(&recording, __ATOMIC_RELEASE);
+        }
+    } lifetime;
+    return publishVerifiedBlockDevice(queue, r, "GaokunNVMe", true);
+}
+
+#if GK3_SHARED_APFS
+const char *serveUsbSharedStore() {
+    report.logRequested = false;
+    namespace U = GaokunUsbStore;
+    namespace C = GaokunUsbStoreCore;
+    constexpr size_t kQueuePagesBytes = size_t(U::kUsbQueuePages) * 4096U;
+    auto *engine = static_cast<U::Engine *>(IOMalloc(sizeof(U::Engine)));
+    auto *cfgHeap = static_cast<uint8_t *>(IOMalloc(4096U));
+    auto *pages = static_cast<uint32_t *>(IOMalloc(kQueuePagesBytes));
+    auto *probeReport = static_cast<GaokunNvme::Report *>(IOMalloc(sizeof(GaokunNvme::Report)));
+    struct HeapGuard {
+        U::Engine *eng;
+        uint8_t *cfg;
+        uint32_t *pgs;
+        GaokunNvme::Report *rep;
+        ~HeapGuard() {
+            if (rep) IOFree(rep, sizeof(GaokunNvme::Report));
+            if (pgs) IOFree(pgs, kQueuePagesBytes);
+            if (cfg) IOFree(cfg, 4096U);
+            if (eng) IOFree(eng, sizeof(U::Engine));
+        }
+    } heapGuard{engine, cfgHeap, pages, probeReport};
+    if (!engine || !cfgHeap || !pages || !probeReport) return "usb-oom";
+    const char *lastFail = "usb-no-store";
+
+    for (uint32_t idx = 0; idx < C::kNumExternalPorts; ++idx) {
+        const auto &spec = U::kExternalPorts[idx];
+        if (!gaokun_ext_usb_try_claim(idx, kGaokunExtUsbStore)) {
+            printf("[GAOKUN-USB-STORE] port %s skipped (owner=%u)\n",
+                   spec.name, gaokun_ext_usb_owner(idx));
+            continue;
+        }
+        if (!U::ensureGccUsbClocked(spec)) {
+            printf("[GAOKUN-USB-STORE] port %s GCC not clocked\n", spec.name);
+            (void)gaokun_ext_usb_release(idx, kGaokunExtUsbStore);
+            continue;
+        }
+        IODeviceMemory *mmioMem = IODeviceMemory::withRange(spec.base, U::kDwc3MapBytes);
+        IOMemoryMap *mmioMap = mmioMem ? mmioMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (mmioMem) mmioMem->release();
+        if (!mmioMap || !mmioMap->getVirtualAddress()) {
+            if (mmioMap) mmioMap->release();
+            (void)gaokun_ext_usb_release(idx, kGaokunExtUsbStore);
+            continue;
+        }
+        const uintptr_t mmioVa = mmioMap->getVirtualAddress();
+
+        // Confirm xHCI is halted and reset before allocating or re-routing SMMU state.
+        if (!U::xhciQuiesceBeforeSmmuSwitch(mmioVa)) {
+            printf("[GAOKUN-USB-STORE] port %s pre-SMMU quiesce failed; quarantining port\n", spec.name);
+            mmioMap->release();
+            gaokun_ext_usb_quarantine(idx);
+            lastFail = "usb-quiesce-fail";
+            continue;
+        }
+
+        auto *dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous,
+            C::kDmaArenaBytes, 0x00000000FFFFF000ULL);
+        if (!dmaMem) {
+            dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous,
+                C::kDmaArenaBytes, 0x0000000FFFFFF000ULL);
+        }
+        if (!dmaMem || dmaMem->prepare() != kIOReturnSuccess) {
+            if (dmaMem) dmaMem->release();
+            mmioMap->release();
+            (void)gaokun_ext_usb_release(idx, kGaokunExtUsbStore);
+            lastFail = "usb-dma-alloc";
+            continue;
+        }
+        IOByteCount segLen = 0;
+        const uint64_t dmaPhys = dmaMem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        uint8_t *dmaVirt = static_cast<uint8_t *>(dmaMem->getBytesNoCopy());
+        if (!dmaPhys || segLen < C::kDmaArenaBytes || !dmaVirt) {
+            dmaMem->complete();
+            dmaMem->release();
+            mmioMap->release();
+            (void)gaokun_ext_usb_release(idx, kGaokunExtUsbStore);
+            lastFail = "usb-dma-seg";
+            continue;
+        }
+        // dmaMem is cacheable kernel RAM; always perform explicit cache maintenance.
+        U::setUsbArenaCacheable(true);
+        bzero(dmaVirt, C::kDmaArenaBytes);
+        U::dmaCleanRange(dmaVirt, C::kDmaArenaBytes);
+
+        bool smmuQuarantine = false;
+        U::SmmuGrant grant = {};
+        if (!U::ensureAppsSmmuUsbUnlocked(
+                spec, dmaPhys, C::kDmaArenaBytes, grant, smmuQuarantine)) {
+            printf("[GAOKUN-USB-STORE] port %s SMMU bank/table setup failed (quarantine=%u)\n",
+                   spec.name, unsigned(smmuQuarantine));
+            U::setUsbArenaCacheable(false);
+            if (!smmuQuarantine) {
+                dmaMem->complete();
+                dmaMem->release();
+            }
+            mmioMap->release();
+            if (smmuQuarantine) {
+                gaokun_ext_usb_quarantine(idx);
+            } else {
+                (void)gaokun_ext_usb_release(idx, kGaokunExtUsbStore);
+            }
+            lastFail = "usb-smmu-fail";
+            continue;
+        }
+
+        bool mscActive = false;
+        auto releasePort = [&]() {
+            if (mscActive) U::xhciStop(&engine->xhci);
+            const bool quiesced = U::xhciQuiesceBeforeSmmuSwitch(mmioVa);
+            bool smmuReleased = false;
+            if (C::shouldReleaseSmmu(quiesced, grant.active)) {
+                smmuReleased = U::releaseAppsSmmuUsb(grant);
+            }
+            const auto action = C::evaluateTeardown(quiesced, grant.active, smmuReleased);
+            U::setUsbArenaCacheable(false);
+            if (action.freeDma) {
+                dmaMem->complete();
+                dmaMem->release();
+            }
+            if (action.freePageTables && grant.ptMem) {
+                grant.ptMem->complete();
+                grant.ptMem->release();
+                grant.ptMem = nullptr;
+            }
+            if (!action.freeDma || !action.freePageTables) {
+                // Keep DMA arena and SMMU page tables pinned so an unhalted
+                // controller cannot DMA into pages reclaimed by XNU.
+                printf("[GAOKUN-USB-STORE] port %s unsafe teardown (quiesced=%u smmu=%u); quarantining port & pinning DMA\n",
+                       spec.name, unsigned(quiesced), unsigned(smmuReleased));
+            }
+            mmioMap->release();
+            if (action.quarantinePort) {
+                gaokun_ext_usb_quarantine(idx);
+            } else if (action.releasePort) {
+                (void)gaokun_ext_usb_release(idx, kGaokunExtUsbStore);
+            }
+        };
+
+        if (!U::mscStart(engine, mmioVa, dmaVirt, dmaPhys, C::kDmaArenaBytes, cfgHeap)) {
+            printf("[GAOKUN-USB-STORE] port %s no USB Mass Storage found\n", spec.name);
+            releasePort();
+            lastFail = "usb-no-msc";
+            continue;
+        }
+        mscActive = true;
+        if (!U::tryAttachExfatSharedFile(engine, *probeReport, pages)) {
+            printf("[GAOKUN-USB-STORE] port %s USB disk has no matching /Shared.raw\n", spec.name);
+            releasePort();
+            lastFail = "usb-no-shared-raw";
+            continue;
+        }
+
+        bzero(probeReport, sizeof(*probeReport));
+        probeReport->mapped = spec.base;
+        probeReport->sector = 512U;
+        probeReport->blocks = engine->vgptTotalBlocks;
+        probeReport->enableIo = report.enableIo;
+        probeReport->fast = report.fast;
+        probeReport->rwRequested = report.rwRequested;
+        snprintf(probeReport->model, sizeof(probeReport->model), "Gaokun3 USB ExFAT (%s)", spec.name);
+
+        bzero(pages, kQueuePagesBytes);
+        U::Queue probeQ{*engine, *probeReport, pages};
+        const char *gptRes = GaokunNvme::probeGptQueue(probeQ, *probeReport, pages, false);
+        if (!gptRes || strcmp(gptRes, "gpt-ok") != 0 ||
+            !probeReport->protective || !probeReport->writeEnable || probeReport->writeSlot != 1U ||
+            probeReport->systemMask != 7U || probeReport->writeStart != U::kVgptDataLba ||
+            probeReport->writeBlocks != GaokunNvme::kSharedImageSectors) {
+            printf("[GAOKUN-USB-STORE] port %s /Shared.raw rejected by GPT/NXSB check: %s\n",
+                   spec.name, gptRes ? gptRes : "null");
+            releasePort();
+            lastFail = gptRes && strcmp(gptRes, "gpt-ok") ? gptRes : "usb-layout";
+            continue;
+        }
+        if (!U::mscSync(engine)) {
+            printf("[GAOKUN-USB-STORE] port %s cache sync failed before publication\n",spec.name);
+            releasePort();
+            lastFail = "usb-flush-fail";
+            continue;
+        }
+
+        // Promote verified virtual-disk report into global report so
+        // GaokunNvmeBlock::reportSnapshot() and gaokun_data_provider() enforce
+        // the exact verified write bounds and UUID authentication.
+        report = *probeReport;
+        report.espSlot = engine->vgptHasEsp ? 2U : 0U;
+        report.espWritable = false;
+
+        printf("[GAOKUN-USB-STORE] verified /Shared.raw on %s (extents=%u vdisk=%llu raw=%llu esp=%u)\n",
+               spec.name, engine->fileExtentCount,
+               (unsigned long long)engine->vgptTotalBlocks,
+               (unsigned long long)GaokunNvme::kSharedImageSectors,
+               report.espSlot);
+        U::Queue liveQ{*engine, report, pages};
+        const char *serveFail = publishVerifiedBlockDevice(liveQ, report, "GaokunUsbSharedStore", false);
+        releasePort();
+        return serveFail;
+    }
+
+    return lastFail;
+}
+#endif
+
 void worker(void *mode, wait_result_t) {
     thread_set_thread_name(current_thread(), "gaokun-nvme");
+    struct End { ~End() { storageReady(); } } end;
+    unsigned usbMode = 0;
+    (void)PE_parse_boot_argn("gaokun-usb-store", &usbMode, sizeof(usbMode));
+    const bool writable = GK3_SHARED_APFS && mode && report.enableIo && report.rwRequested && report.serve;
+    namespace C = GaokunUsbStoreCore;
+    const auto path = C::rootPath(usbMode, writable);
+    if (path == C::RootPath::Reject) {
+        __atomic_store_n(&status, "usb-invalid-mode", __ATOMIC_RELEASE);
+        return;
+    }
+#if GK3_SHARED_APFS
+    if (path == C::RootPath::UsbOnly) {
+        printf("[GAOKUN-USB-STORE] USB-only root, skipping internal NVMe\n");
+        const char *res = serveUsbSharedStore();
+        printf("[GAOKUN-USB-STORE] USB-only end=%s\n",res ? res : "stopped");
+        __atomic_store_n(&status, res ? res : "usb-stopped", __ATOMIC_RELEASE);
+        return;
+    }
+#endif
     Bus bus = {}, dbi = {};
     activeBus = &bus;
     const char *result = GaokunNvme::probe(bus, report, mode ? &dbi : nullptr);
@@ -551,6 +827,15 @@ void worker(void *mode, wait_result_t) {
            result, report.power, report.halted, report.pins, report.link, report.debug,
            report.windows, report.id, report.classCode, report.command, report.bar,
            report.mapped, report.version, report.cc, report.csts, report.cid, report.completion);
+#if GK3_SHARED_APFS
+    if (C::shouldAttemptUsbFallback(usbMode, writable,
+            __atomic_load_n(&internalPublished, __ATOMIC_ACQUIRE), result)) {
+        printf("[GAOKUN-NVME] internal stage=%s with gaokun-usb-store=1; trying external USB-C /Shared.raw\n",
+               result ? result : "none");
+        const char *usbRes = serveUsbSharedStore();
+        if (usbRes) result = usbRes;
+    }
+#endif
     __atomic_store_n(&status, result, __ATOMIC_RELEASE);
 }
 } // namespace
@@ -809,14 +1094,20 @@ extern "C" const char *gaokun_wifi_smmu_attach_raw(bool epQuiescent,
     } guard;
 
     if (wifiLiveTableMem) return "already-attached";
-    if (!__atomic_load_n(&gk_storage_verified, __ATOMIC_ACQUIRE) ||
-        !pinned || !tableMemory || !dmaTrace.configured ||
+    if (!__atomic_load_n(&gk_storage_verified, __ATOMIC_ACQUIRE)) return "root-not-ready";
+    // Launch the shared command queues only once, after USB verification
+    // and radio quiescence. No NVMe controller registers, STE or buffers.
+    const bool wifiOnly = __atomic_load_n(&externalPublished, __ATOMIC_ACQUIRE) && !pinned;
+    if (wifiOnly && !tableMemory) {
+        if (auto err = preparePcieTables(report, true)) return err;
+    }
+    if ((!pinned && !wifiOnly) || !tableMemory || !dmaTrace.configured ||
         tableMemory->getLength() != sizeof(Pcie::Tables)) {
         return "nvme-not-ready";
     }
 
     auto *nvmeTables = static_cast<Pcie::Tables *>(tableMemory->getBytesNoCopy());
-    const unsigned nvmeCount = GaokunNvme::pageCount(report);
+    const unsigned nvmeCount = wifiOnly ? 0U : GaokunNvme::pageCount(report);
     uint64_t nvmePa[Pcie::kTablePages]{}, nvmeBufs[Pcie::kMaxBuffers]{};
     auto getSegments = [](IOBufferMemoryDescriptor *mem, unsigned num, unsigned step, uint64_t *out) {
         if (!mem || mem->getLength() != size_t(num) * step) return false;
@@ -829,7 +1120,7 @@ extern "C" const char *gaokun_wifi_smmu_attach_raw(bool epQuiescent,
     };
     if (!nvmeTables || nvmeCount > Pcie::kMaxBuffers ||
         !getSegments(tableMemory, Pcie::kTablePages, Pcie::kPage, nvmePa) ||
-        !getSegments(pinned, nvmeCount, 4096U, nvmeBufs)) {
+        (!wifiOnly && !getSegments(pinned, nvmeCount, 4096U, nvmeBufs))) {
         return "nvme-segs";
     }
 
@@ -876,9 +1167,10 @@ extern "C" const char *gaokun_wifi_smmu_attach_raw(bool epQuiescent,
     auto *extra=extended ?
         &static_cast<W::QmiTables *>(wifiTableMem->getBytesNoCopy())->extra : nullptr;
     W::State st{};
-    const char *attErr = W::attachWifi(bus, *nvmeTables, nvmePa, nvmeBufs, nvmeCount,
+    const char *attErr = W::attachWifi(bus, *nvmeTables, nvmePa, wifiOnly ? nullptr : nvmeBufs, nvmeCount,
                                        *wifiTables, wifiPa, bufs, pageCount, nullptr, st,extra,
-                                       ath ? &static_cast<W::AthTables *>(wifiTableMem->getBytesNoCopy())->extra : nullptr);
+                                       ath ? &static_cast<W::AthTables *>(wifiTableMem->getBytesNoCopy())->extra : nullptr,
+                                       wifiOnly);
     IOFreeData(bufs, bufsBytes);
     if (attErr) {
         if (errBuf && errSize) {
@@ -941,6 +1233,12 @@ extern "C" uint32_t gaokun_wifi_smmu_status(uint32_t *outEvtProd, uint32_t befor
 
 const GaokunNvme::Report &GaokunNvmeBlock::reportSnapshot() const {
     return report;
+}
+
+extern "C" bool gaokun_ext_usb_waiting(void) {
+    unsigned mode = 0U;
+    return PE_parse_boot_argn("gaokun-usb-store", &mode, sizeof(mode)) && mode != 0U &&
+           !__atomic_load_n(&storageDecided, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void gaokun_nvme_probe(void) {

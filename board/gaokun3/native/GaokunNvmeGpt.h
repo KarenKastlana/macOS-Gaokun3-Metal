@@ -41,17 +41,28 @@ inline bool isMacosDataName(const uint8_t *entryBytes) {
     return nul == 0;
 }
 
-template <typename Bus>
-const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
+// Physical USB media must pass the same primary/backup GPT checks as the
+// virtual APFS disk. Layout discovery never enables writes or calls serve().
+struct TrialLayout {
+    Partition esp{}, data{};
+};
+
+template <typename QueueT>
+const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLogEsp = true,
+                          TrialLayout *trial = nullptr) {
     auto *data = pages + 2048;
     auto *bytes = reinterpret_cast<uint8_t *>(data);
-    Queue<Bus> q{bus, r, pages};
     const char *err;
     if ((err = q.read(0))) return err;
     if (bytes[510] == 0x55 && bytes[511] == 0xaa) {
         for (unsigned i = 446; i < 510; i += 16)
             if (bytes[i + 4] == 0xee &&
                 bytes[i + 8] == 1 && !bytes[i + 9] && !bytes[i + 10] && !bytes[i + 11]) r.protective = true;
+    }
+    if (trial) {
+        if (r.sector != 512 || !r.protective || bytes[450] != 0xee ||
+            bytes[466] || bytes[482] || bytes[498]) return "usb-mbr";
+        *trial = {};
     }
     if ((err = q.read(1))) return err;
     if (memcmp(bytes, "EFI PART", 8)) return "no-gpt";
@@ -75,6 +86,7 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
 
     uint64_t rwLo = 0, rwBlocks = 0;
     uint32_t rwSlot = 0;
+    bool sawMacosApfs = false;
     r.rwMatches = 0;
     r.espStart = r.espSlot = r.logCluster = r.logFile = 0;
     r.espWritable = false;
@@ -96,8 +108,18 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
             if (lo < first || hi > last || lo > hi) return "entry-range";
             const unsigned slot = (i * r.sector + j * 4) / stride + 1;
             const uint8_t *eb = reinterpret_cast<const uint8_t *>(data + j);
-            if (wordPair(data + j) == 0x11d2f81fc12a7328ULL &&
-                wordPair(data + j + 2) == 0x3bc93ec9a0004bbaULL &&
+            const bool esp = wordPair(data + j) == 0x11d2f81fc12a7328ULL &&
+                             wordPair(data + j + 2) == 0x3bc93ec9a0004bbaULL;
+            if (trial) {
+                const bool basic = wordPair(data + j) == 0x4433b9e5ebd0a0a2ULL &&
+                                   wordPair(data + j + 2) == 0xc79926b7b668c087ULL;
+                if (!(wordPair(data+j+4) | wordPair(data+j+6))) return "usb-guid";
+                if (esp && !trial->esp.blocks) trial->esp = {lo, hi-lo+1, slot, nullptr};
+                else if (basic && !trial->data.blocks && !(wordPair(data+j+12) & (1ULL << 60)))
+                    trial->data = {lo, hi-lo+1, slot, nullptr};
+                else return "usb-partitions";
+            }
+            if (!trial && esp &&
                 wordPair(data + j + 4) == 0x422d031c2064b796ULL &&
                 wordPair(data + j + 6) == 0x5c2d83e531a3fcbaULL) {
                 if (r.logEsp || hi-lo+1!=Log::espSize) return "invalid-esp";
@@ -109,7 +131,9 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
                 r.parts[r.partitions] = {lo, hi - lo + 1, slot, nullptr};
             ++r.partitions;
 #if GK3_SHARED_APFS
-            if (appleApfsType(data+j) && isMacosDataName(eb) && !memcmp(eb+16,GkImages::storeGuid,16)) {
+            const bool namedApfs = appleApfsType(data+j) && isMacosDataName(eb);
+            if (namedApfs) sawMacosApfs = true;
+            if (namedApfs && !memcmp(eb+16,GkImages::storeGuid,16)) {
 #else
             if (slot>=6 && slot<=8) {
                 const auto &im=GkImages::volumes[slot-6];
@@ -162,11 +186,10 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
     }
     if (!r.protective) return "gpt-ok";
 
-    #if !GK3_SHARED_APFS
+#if !GK3_SHARED_APFS
     if (r.systemMask != 7) return "layout-mismatch";
 #endif
-    if (r.partitions>kMaxParts || !r.logEsp ||
-        !rwSlot || r.rwMatches!=1) return "layout-mismatch";
+    if (r.partitions>kMaxParts) return "layout-mismatch";
     for (unsigned i=0;i<r.partitions;++i) {
         const auto &a=r.parts[i];
         for (unsigned j=0;j<i;++j) {
@@ -174,6 +197,12 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
             if (a.start<b.start+b.blocks && b.start<a.start+a.blocks) return "overlap";
         }
     }
+    if (trial) {
+        return trial->esp.blocks >= 64 && trial->data.blocks > kSharedImageSectors
+            ? "usb-layout-ok" : "usb-partitions";
+    }
+    if (!rwSlot && r.rwMatches == 0 && !sawMacosApfs) return "no-shared-store";
+    if ((requireLogEsp && !r.logEsp) || !rwSlot || r.rwMatches != 1) return "layout-mismatch";
     // Enable writes ONLY on the unique, non-overlapping Apple_APFS "macOS-Data" container
     // when explicitly requested by gaokun-nvme-rw=1 and verified to hold NXSB superblock.
     if (!r.rwRequested) return "shared-store-disabled";
@@ -212,5 +241,11 @@ const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
         }
     }
     return r.serve ? r.serve(r, pages) : "gpt-ok";
+}
+
+template <typename Bus>
+const char *probeGpt(Bus &bus, Report &r, uint32_t *pages) {
+    Queue<Bus> q{bus, r, pages};
+    return probeGptQueue(q, r, pages, true);
 }
 } // namespace GaokunNvme
