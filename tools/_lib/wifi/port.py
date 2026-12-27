@@ -26,7 +26,8 @@ def adapt(src):
             '  return gaokun_ath_file(base, data, size);\n}\n' +
             part("// ---- configuration space", "// ---- the scan test") +
             part("// ---- the kernel control", "// gts8-wifi-oslog=") +
-            '}\nextern "C" void sheng_wifi_wake(void) { __atomic_store_n(&gWake, 1U, __ATOMIC_RELEASE); gaokun_wifi_wake_irq(); }\n'
+            '}\nextern "C" void sheng_wifi_wake(void) { gaokun_wifi_wake_irq(); }\n'
+            'extern "C" void gaokun_wifi_msi_quiesce(void) { msiQuiesce(); }\n'
             'extern "C" void native_wifi_logf(int, const char *, ...) {}\n' +
             part('extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size) {', "// Called on") +
             part("// Called on", "  uint32_t oslog") +
@@ -37,6 +38,9 @@ def adapt(src):
     require(code.count(sig) == 2, "Tab S8 window ABI drift")
     code = '#include <IOKit/IOPlatformExpert.h>\n#include "GaokunAthDma.h"\n' + code.replace(sig, "GaokunAthDma *window, uint64_t windowPa")
     for old, new in (
+        # TX and MSI use one sticky wait event. A second flag costs an extra
+        # empty pump after each wake and has no independent consumer here.
+        ("volatile uint32_t gWake;", ""),
         ("struct { uint8_t *va; uint64_t pa;", "struct { GaokunAthDma *va; uint64_t pa;"),
         ("bool memInit(uint8_t *va, uint64_t pa, uint32_t bytes) {",
          "bool memInit(GaokunAthDma *va, uint64_t pa, uint32_t bytes) {\n"
