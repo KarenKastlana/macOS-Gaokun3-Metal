@@ -49,7 +49,7 @@ Existing working loaders can stay in place. For the optional BIOS 9.01 path, rea
 
 ### 4. Deploy & Inspect Logs
 
-For a [USB-C trial boot](docs/USB-TRIAL-BOOT.md), connect the drive directly to either port. Both ports booted a 64 GiB image on 26C62. Wi-Fi connected during the right-port test. Use `python3 tools/build_efi.py --usb` and `gaokun-usb-store=2` on the external EFI only. Keep the internal boot menu unchanged.
+For a [USB-C trial boot](docs/USB-TRIAL-BOOT.md), connect the drive directly to either port. The 64 GiB image booted on both ports under 26C62, and Wi-Fi connected in both tests. Use `python3 tools/build_efi.py --usb` and `gaokun-usb-store=2` on the external EFI only. Keep the internal boot menu unchanged.
 
 For a new layout, follow the ESP export instructions in [section 4 of the guide](REPRODUCE.md). The online commands below require the original verified partition layout.
 

@@ -224,7 +224,7 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 - M9 插件也支持保留 `gkh=7` 的 SYSMEM 渲染和全分辨率 UBWC 双缓冲。120 Hz 下，后续提交最多为同步旋转等 6 ms。显式选择 `gkh=8` 后，兼容的任务可使用 GMEM，捕获的 UBWC 帧可在同一条 CP 队列预留一次旋转，等待上限为 32 ms。超时不会被当成 GPU 完成。
 - 若需要键盘盖与实时调频共用，在上述 8 核配置上使用 `gk-ubwc-scan=1 gpu-ttbr=2 gaokun-cover=1 gk-live-cover=1`。保留 `gaokun-wifi=5 gkp=1 gk-pair=9 gkl=1`，不要叠加 USB 或蓝牙探测。切换配置时只替换当前启动项。
 - **7 核回退**：`--boot-args gk8=0`（`menu()` 保留模板的 `cpus=7` 并生成不含 `gk8`/`gkfq` 的参数；手工编辑 `unixnu.toml` 时等价的设备端写法是 `gk8=0 cpus=7`）。
-- **外置 USB-C 试启动**已用同一份 64 GiB 镜像在左右两个接口分别启动成功，右侧测试还确认了 Wi-Fi 连接。用 `python3 tools/build_efi.py --usb` 构建外置引导器，把 `Shared.raw` 放在外置 exFAT 根目录。内外盘共存时仅在外置 EFI 使用 `gaokun-usb-store=2`，内置菜单保持原样。详见[制作及验证步骤](docs/USB-TRIAL-BOOT.md)。
+- **外置 USB-C 试启动**已用同一份 64 GiB 镜像从左右两个接口分别启动，两次都成功连接 Wi-Fi。用 `python3 tools/build_efi.py --usb` 构建外置引导器，把 `Shared.raw` 放在外置 exFAT 根目录。内外盘共存时仅在外置 EFI 使用 `gaokun-usb-store=2`，内置菜单保持原样。详见[制作及验证步骤](docs/USB-TRIAL-BOOT.md)。
 
 ### 作者环境专用的在线更新命令（仅历史发行版 / 维护者）
 
