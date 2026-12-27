@@ -160,3 +160,20 @@ url = "https://github.com/limingerf/UniXNU-tb710fu.git"
 commit = "4c507c15b5932aa0f6319bbe3704688d684a1dbd"
 patch = "patches/native-metal/0008-refresh-recycled-video-surfaces.patch"
 sha256 = "c00b448951b42335f6af9c3550b52199c83dd7ef6242c7581e35b0701c0b1bd9"
+
+# Optional, per-entry SC8280XP ADSP preload. Not part of the shared EFI set.
+[adsp."stephan-gh/qebspil"]
+url = "https://github.com/stephan-gh/qebspil.git"
+commit = "8e4d9e676a3b3afe136cda9b953a2139ff1a32d0"
+
+[adsp."ncroxon/gnu-efi"]
+url = "https://github.com/ncroxon/gnu-efi.git"
+commit = "1fee8ab566ce91b9cbab9f2c85db96566d79063b"
+
+[adsp.firmware]
+source = "https://github.com/gaokun3/firmware/blob/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/qcom/sc8280xp/HUAWEI/gaokun3/qcadsp8280.mbn"
+sha256 = "ab9c3d4e3b84813ffdc14540fc8d955e84bca6dcb3e6f2c3d175c471d2b2710a"
+
+[audio_hal]
+url = "https://github.com/DevEslam1/UniXNU-pipa-macos27.git"
+commit = "13ed0feb5ba402dc44a7750718da509a72aecbbe"

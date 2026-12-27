@@ -999,7 +999,6 @@ def macos_deploy(ssh_cmd, run_root, *, nm_test=None, controls=None, identity=Non
 
 def _macos_deploy(ssh_cmd, run_root, nm_test, controls, identity):
     """Switch via FSKit after validating the complete installed and proposed manifests."""
-    import tarfile
     saved = json.loads((OUT / "installed-options.json").read_text())
     require(identity in (None, "apply", "restore"), "unknown identity mode")
     identity_hash = None
@@ -1016,6 +1015,68 @@ def _macos_deploy(ssh_cmd, run_root, nm_test, controls, identity):
     if identity_hash is None:
         identity_hash = saved.get("identity_sha256")
     ref = new[newslot]
+    macos_write(ssh_cmd, run_root, old, new, paths, removed, added)
+    settings = dict(sha256=ref, flags=flags)
+    if identity_hash:
+        settings["identity_sha256"] = identity_hash
+    for path,value in ((OUT/"installed",ref),(SLOT,newslot),
+                       (OUT/"installed-options.json",json.dumps(settings))):
+        tmpfile=path.with_suffix(".new")
+        tmpfile.write_text(value+"\n")
+        tmpfile.replace(path)
+
+
+ADSP_TRIAL = "EFI/UniXNU/Payloads/AdspTrial.efi"
+
+
+def check_adsp_trial(image, old, new, paths, removed, added):
+    """One optional app beside the existing RW2 slot, never a shared driver."""
+    import efi_pair
+    installing = ADSP_TRIAL in added
+    require(not (removed if installing else added), "ADSP changes one direction only")
+    with_app, plain = (new, old) if installing else (old, new)
+    suffixes = ("", ".adt", ".vroot", ".gpuaddon", ".trustcache")
+    trial = {"EFI/UniXNU/Payloads/kernel-rw2.macho" + suffix for suffix in suffixes}
+    delta = set(added if installing else removed)
+    require(delta in ({ADSP_TRIAL}, trial | {ADSP_TRIAL}) and
+            with_app.keys() - plain.keys() == delta and plain.keys() <= with_app.keys()
+            and all(with_app[k] == plain[k] for k in plain if k != MENU), "ADSP payload drift")
+    require(trial <= with_app.keys() and digest(image) == with_app[ADSP_TRIAL]
+            and efi_pair.subsystem(image.read_bytes()) == 10, "expected complete RW2 and its ARM64 EFI app")
+    cfg = tomllib.loads(paths[MENU].read_text())
+    entries = cfg["entry"]
+    require(len(entries) == (2 if installing else 1) and cfg["boot"]["default"] == entries[0]["id"]
+            and entries[-1]["type"] == "xnu"
+            and re.fullmatch(r"Payloads/kernel-(?:d3[12]|rw[013-9])\.macho", entries[-1]["path"])
+            and all("EFI/UniXNU/"+entries[-1]["path"]+suffix in plain for suffix in suffixes),
+            "keep an intact independent XNU fallback")
+    if installing:
+        test = entries[0]
+        require(test["type"] == "efi" and test["path"] == "Payloads/AdspTrial.efi"
+                and set(test) == {"id", "title", "type", "path", "args"}
+                and not any(x in test["args"] for x in ("gk-adsp-pre", "gaokun-bt-", "gaokun-video=")),
+                "invalid ADSP trial menu")
+
+
+def macos_write(ssh_cmd, run_root, old, new, paths, removed, added, *, adsp_trial=None):
+    """Stage to user tmp. Check both FATs and re-mount before switching the menu."""
+    import tarfile
+    # Validate every interpolated path before starting SSH. In particular,
+    # an omitted loader or a typo in removed must never reach the rm loop.
+    macos_manifest(old)
+    macos_manifest(new)
+    require(MENU in old and MENU in new and new[MENU] != old[MENU], "missing menu switch")
+    if adsp_trial is not None:
+        check_adsp_trial(adsp_trial, old, new, paths, removed, added)
+    for group, expected in ((added, new.keys() - old.keys()), (removed, old.keys() - new.keys())):
+        require(len(group) == len(expected) and set(group) == expected, "slot manifest mismatch")
+        if group and adsp_trial is None:
+            stem = group[0].partition(".macho")[0] + ".macho"
+            require(re.fullmatch(r"EFI/UniXNU/Payloads/kernel-(?:d3[12]|rw[0-9])\.macho", stem)
+                    and expected == {stem+x for x in ("", ".adt", ".vroot", ".gpuaddon", ".trustcache")},
+                    "unsafe staged slot")
+    require(all(old[k] == new[k] for k in (old.keys() & new.keys()) - {MENU}), "live payload change")
+    require(all(k in paths and digest(paths[k]) == new[k] for k in added+[MENU]), "local file drift")
     stage = sp.check_output(ssh_cmd+["umask 077; mktemp -d /private/tmp/gk3-stage.XXXXXXXX"],
                             text=True, timeout=15).strip()
     require(re.fullmatch(r"/private/tmp/gk3-stage\.[A-Za-z0-9]{8}",stage),"stage")
@@ -1046,12 +1107,11 @@ def _macos_deploy(ssh_cmd, run_root, nm_test, controls, identity):
 {macos_manifest(staged)}GK3
 )
 '''
-        script += mount()+verify(old)
-        script += f'''test "$(df -k "$dir" | tail -1 | awk '{{print $4}}')" -gt {size//1024+1024}
-set -C
-'''
+        script += mount()+verify(old)+'set -C\n'
         for i,k in enumerate(added+[tmp]):
             script += f'test ! -e "$dir/{k}"\ntest -f "{stage}/{i}"\ntest ! -L "{stage}/{i}"\n'
+        script += f'''test "$(df -k "$dir" | tail -1 | awk '{{print $4}}')" -gt {size//1024+1024}
+'''
         for i,k in enumerate(added+[tmp]):
             script += f'cat "{stage}/{i}" > "$dir/{k}"\n'
         # Do not replace the old menu until both payload and incoming menu
@@ -1068,17 +1128,10 @@ set -C
                 script += f'rm "$dir/{k}"\n'
             script += 'sync\n'+close
         run_root(script)
-        run_root(MACOS_ESP_GUARD+mount(True)+verify(new)+close+'echo "9/9 FSKit p5 unmounted. No reboot."')
-        settings = dict(sha256=ref, flags=flags)
-        if identity_hash:
-            settings["identity_sha256"] = identity_hash
-        for path,value in ((OUT/"installed",ref),(SLOT,newslot),
-                           (OUT/"installed-options.json",json.dumps(settings))):
-            tmpfile=path.with_suffix(".new")
-            tmpfile.write_text(value+"\n")
-            tmpfile.replace(path)
+        run_root(MACOS_ESP_GUARD+mount(True)+verify(new)+close+
+                 f'echo "{len(new)}/{len(new)} FSKit p5 unmounted. No reboot."')
     finally:
-        sp.run(ssh_cmd+["cd "+stage+" && rm -f 0 1 2 3 4 5 && cd / && rmdir "+stage],
+        sp.run(ssh_cmd+["cd "+stage+" && rm -f 0 1 2 3 4 5 6 && cd / && rmdir "+stage],
                check=True,timeout=30)
 
 

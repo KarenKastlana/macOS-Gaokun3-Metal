@@ -3,6 +3,7 @@
 #include "GaokunVideoBoard.h"
 #include "GaokunVideoBoot.h"
 
+namespace gaokun {class MediaLease;}
 namespace gaokun::video {
 // SC8280XP ID1 0x6000007f. SMRs use the legacy valid bit.
 inline constexpr uint32_t kAperture = 1u << 20, kPage = 4096;
@@ -67,5 +68,5 @@ struct PowerStart {
     int (*start)(void *);
     int operator()() const {return start(ctx);}
 };
-int testDma(unsigned stage, const SmmuAudit &, DmaReport &, const VideoShutdown &, PowerStart);
+int testDma(MediaLease &,unsigned stage, const SmmuAudit &, DmaReport &, const VideoShutdown &, PowerStart);
 } // namespace gaokun::video

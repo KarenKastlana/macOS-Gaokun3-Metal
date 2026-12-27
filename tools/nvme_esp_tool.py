@@ -99,6 +99,11 @@ def _menu_paths(menu: bytes) -> list[str]:
         if not isinstance(name, str) or not name or name in ids or not isinstance(args, str):
             raise ValueError("Invalid or duplicate boot entry")
         ids.add(name)
+        if kernel == "Payloads/AdspTrial.efi" and entry.get("type") == "efi":
+            if "gk-spk=1" not in args.split() or any(f.startswith("gk-adsp-pre=") for f in args.split()):
+                raise ValueError("Invalid speaker firmware handoff")
+            paths["efi/unixnu/payloads/adsptrial.efi"] = "EFI/UniXNU/" + kernel
+            kernel = "Payloads/kernel-rw2.macho"
         if not isinstance(kernel, str) or not re.fullmatch(r"Payloads/kernel-[A-Za-z0-9_-]+\.macho", kernel):
             raise ValueError(f"Unexpected kernel path in {name}")
         flags = args.split()

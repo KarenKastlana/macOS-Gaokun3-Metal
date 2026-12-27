@@ -86,6 +86,26 @@ def trial_menu(body: bytes, mode: str) -> bytes:
     return text.encode()
 
 
+def speaker_menu(body: bytes) -> bytes:
+    """AdspTrial chains to the RW2 kernel on the same volume."""
+    text = body.decode()
+    (entry,) = tomllib.loads(text)["entry"]
+    flags = entry["args"]
+    require(entry["type"] == "xnu" and entry["path"] == "Payloads/kernel-d31.macho" and
+            not any(x.startswith(("gk-spk=", "gk-adsp-pre=", "gaokun-usb-store=")) for x in flags.split()),
+            "expected an internal XNU entry without ADSP handoff parameters")
+    require(len(flags.encode()) < 935, "no room for the ADSP handoff")
+    for old, new in (('type = "xnu"', 'type = "efi"'),
+                     ('path = "Payloads/kernel-d31.macho"', 'path = "Payloads/AdspTrial.efi"'),
+                     (f'args = "{flags}"', f'args = "{flags} gk-spk=1"')):
+        require(text.count(old) == 1, "unexpected speaker boot menu")
+        text = text.replace(old, new)
+    (result,) = tomllib.loads(text)["entry"]
+    require(result == dict(entry, type="efi", path="Payloads/AdspTrial.efi",
+                           args=flags+" gk-spk=1"), "speaker entry drift")
+    return text.encode()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--output", required=True, type=Path, help="new/empty directory to receive the ESP tree")
@@ -98,6 +118,8 @@ def main() -> None:
     ap.add_argument("--tcblaunch", required=True, type=Path, help="legacy signed tcblaunch.exe (user supplied)")
     ap.add_argument("--boot-args", default="", help="board flags for the exported menu, e.g. --boot-args \"$(cat board/gaokun3/configs/rework-daily.args)\" for the 8-core Wi-Fi + cover desktop without the login keyboard")
     ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for the optional GK3LOG.BIN header)")
+    ap.add_argument("--speaker-efi", type=Path,
+                    help="AdspTrial.efi from build_adsp_efi.py for an internal RW2 speaker boot")
     args = ap.parse_args()
 
     out: Path = args.output.expanduser().resolve()
@@ -164,6 +186,15 @@ def main() -> None:
         if part != MAC27EFI_PART_GUID:
             print("[esp_export] note: the dedicated MAC27EFI image and kernel logger require the board PARTUUID", file=sys.stderr)
 
+    speaker_app = None
+    if args.speaker_efi:
+        require(not trial and args.boot_args, "speaker boot needs internal --boot-args")
+        speaker_app = args.speaker_efi.read_bytes()
+        require(efi_pair.subsystem(speaker_app) == 10 and
+                "kernel-rw2.macho".encode("utf-16-le") in speaker_app and
+                "gk-adsp-pre=".encode("utf-16-le") in speaker_app, "unexpected ADSP EFI app")
+        require(b"gk-spk\0" in (root / device_package.D31).read_bytes(), "kernel lacks speaker startup")
+        body = speaker_menu(body)
     out.mkdir(parents=True, exist_ok=True)
     # 1. Validated kernel payloads and menu from make kernel / make package.
     for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "sha256.json"):
@@ -188,6 +219,14 @@ def main() -> None:
         from unixnu.devicetree import node
         adt_out = out / (device_package.D31 + ".adt")
         adt_out.write_bytes(device_package.usb_memory_adt(adt_out.read_bytes(), node))
+    installed = device_package.D31
+    if speaker_app:
+        installed = installed.replace("kernel-d31.macho", "kernel-rw2.macho")
+        for ext in ("", ".adt", ".vroot", ".trustcache", ".gpuaddon"):
+            src = out / (device_package.D31 + ext)
+            if ext != ".gpuaddon" or src.exists():
+                src.rename(out / (installed + ext))
+        (out / "EFI/UniXNU/Payloads/AdspTrial.efi").write_bytes(speaker_app)
     for rel, data in firmware.items():
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -217,7 +256,7 @@ def main() -> None:
         h = digest(path)
         lines.append(f"{h}  {rel}")
     (out / "SHA256SUMS").write_text("\n".join(lines) + "\n")
-    require(all((out / rel).is_file() for rel in (device_package.D31, menu_path)), "package copy incomplete")
+    require(all((out / rel).is_file() for rel in (installed, menu_path)), "package copy incomplete")
     total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     print(f"[esp_export] wrote {out} ({len(lines)} files, {total} bytes)")
     if trial:

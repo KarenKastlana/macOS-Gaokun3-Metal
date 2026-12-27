@@ -248,8 +248,21 @@ struct StreamSurvey {
     }
 };
 
+// During a live Iris session the board owns two exact, disjoint
+// aliases. Only the Q6APM observer under the routing lock can supply
+// those two slots. Wildcards, overlaps and other context banks fail.
+struct IrisSlots {
+    unsigned first=kSmmuGroups,second=kSmmuGroups;
+    bool active() const {return first<kSmmuGroups && second<kSmmuGroups && first!=second;}
+    bool owns(unsigned i,uint32_t smr,uint32_t route) const {
+        return active() && route==kVideoBank &&
+            ((i==first && smr==(0x80000000u|kSmmuSidDma)) ||
+             (i==second && smr==(0x80000000u|kSmmuSidDma|kSmmuSidMask)));
+    }
+};
+
 template <class Bus>
-inline void auditSmmu(Bus &smmuBus, SmmuAudit &out, StreamSurvey *extra=nullptr) {
+inline void auditSmmu(Bus &smmuBus, SmmuAudit &out, StreamSurvey *extra=nullptr, IrisSlots iris={}) {
     out = {};
     if (extra) {
         *extra={extra->sid,extra->bank};
@@ -297,7 +310,11 @@ inline void auditSmmu(Bus &smmuBus, SmmuAudit &out, StreamSurvey *extra=nullptr)
             uint32_t hits = unsigned(smrMatchesSid(smr, sid)) |
                             (unsigned(smrMatchesSid(smr, sid | kSmmuSidMask)) << 1);
             if (!hits) return;
-            if (stream.hits) out.ambiguous = true;
+            if (stream.hits) {
+                const bool pair=extra && sid==kSmmuSidDma && !(hits&stream.hits) &&
+                    iris.owns(stream.index,stream.smr,stream.s2cr) && iris.owns(i,smr,s2cr);
+                if (!pair) out.ambiguous=true;
+            }
             stream = {stream.hits | hits, s2cr, smr, i};
         };
         match(out.dma, kSmmuSidDma);
@@ -328,6 +345,7 @@ inline void auditSmmu(Bus &smmuBus, SmmuAudit &out, StreamSurvey *extra=nullptr)
     if (out.videoAttr2 == UINT32_MAX) return;
     if ((out.dma.hits && (out.dma.index == out.fw.index || out.dma.index == out.arp.index)) ||
         (out.arp.hits && out.arp.index == out.fw.index)) out.ambiguous = true;
+    if (iris.active() && (out.dma.hits!=3 || !iris.owns(out.dma.index,out.dma.smr,out.dma.s2cr))) out.ambiguous=true;
     out.ok = !out.ambiguous && !out.gfsr && smmuBus.read(0x000u) == cr0 &&
              smmuBus.read(0x048u) == 0u;
     if (extra) extra->complete=out.ok;

@@ -71,14 +71,18 @@ def fetch_repo(dest: Path, url: str, commit: str | None, *, history: bool = Fals
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="list pinned repositories without cloning")
-    ap.add_argument("--video-planes", action="store_true",
+    optional = ap.add_mutually_exclusive_group()
+    optional.add_argument("--audio-hal", action="store_true",
+                          help="fetch only the optional Pipa macOS speaker plug-in source")
+    optional.add_argument("--video-planes", action="store_true",
                     help="fetch only the optional TB710FU video-plane source")
     args = ap.parse_args()
 
     data = tomllib.loads(SOURCES_LOCK.read_text(encoding="utf-8"))
-    if args.video_planes:
-        pin = data["video_planes"]
-        dest = ROOT / ".build/refs/UniXNU-tb710fu"
+    if args.video_planes or args.audio_hal:
+        pin = data["audio_hal" if args.audio_hal else "video_planes"]
+        dest = (upstream_root() / "UniXNU-pipa-macos27" if args.audio_hal
+                else ROOT / ".build/refs/UniXNU-tb710fu")
         if args.dry_run:
             print(pin["url"], pin["commit"], "->", dest)
         elif dest.exists():

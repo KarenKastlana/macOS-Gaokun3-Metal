@@ -203,6 +203,34 @@ void testSmmuAudit() {
     assert(a.dma.s2cr == (1u << 16));
     assert(a.fw.hits == 0x0u);
 
+    {
+        FakeBus q=smmu;
+        q.regs.resize(5);
+        q.regs.push_back({0x800+4*10,0x80002a00u});
+        q.regs.push_back({0xc00+4*10,kVideoBank});
+        q.regs.push_back({0x800+4*11,0x80002e00u});
+        q.regs.push_back({0xc00+4*11,kVideoBank});
+        StreamSurvey audio{0xc01,103};
+        auditSmmu(q,a,&audio);
+        assert(!a.ok && !audio.complete);
+        auditSmmu(q,a,&audio,{10,11});
+        assert(a.ok && audio.complete && !audio.matches && a.videoUsed && a.dma.hits==3);
+        for (const auto wrong : {IrisSlots{11,10},IrisSlots{10,12}}) {
+            auditSmmu(q,a,&audio,wrong);
+            assert(!a.ok);
+        }
+        q.regs.back().second=103;
+        auditSmmu(q,a,&audio,{10,11});
+        assert(!a.ok);
+        q.regs.back().second=kVideoBank;
+        q.regs[5].second|=0x04000000;
+        auditSmmu(q,a,&audio,{10,11});
+        assert(!a.ok);
+        q.regs[5].second=0x80002a00u;
+        q.regs.pop_back();q.regs.pop_back();
+        auditSmmu(q,a,&audio,{10,11});
+        assert(!a.ok);
+    }
     // A mask covering another SID and an indirect S2 user are both
     // visible. A duplicate match is retained as ambiguity, never "free".
     {

@@ -182,6 +182,17 @@ def modules(tree, out, cc):
                 compile_obj(SOURCE / "GaokunVideoBoot.cpp"),
             ]
         )
+        import adsp as adsp_build
+        adsp_srcs, adsp_incs = adsp_build.sources(out)
+        for adsp_src in adsp_srcs:
+            adsp_obj = out / (adsp_src.stem + ".o")
+            cc(tree, adsp_src, adsp_obj, [*includes, *adsp_incs])
+            extra.append(adsp_obj)
+        audio_service = adsp_build.output_service(out)
+        adsp_driver_obj = out / "GaokunAdsp.o"
+        cc(tree, SOURCE / "GaokunAdsp.cpp", adsp_driver_obj, [*includes, *adsp_incs])
+        extra.append(adsp_driver_obj)
+        extra.append(compile_obj(audio_service,True))
         board_hid = compile_obj(SOURCE / "GaokunBoardHid.cpp", True)
         probe = (out / "GaokunWifiProbe.o").read_bytes()
         # W2 (gaokun-wifi=2) permits strictly reversible temporary ATU0 programming;

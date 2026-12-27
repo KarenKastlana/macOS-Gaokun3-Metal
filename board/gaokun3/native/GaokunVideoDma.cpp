@@ -9,9 +9,11 @@
 #include "GaokunReadBus.h"
 #include "GaokunPinnedDma.h"
 #include "GaokunVideoDma.h"
+#include "GaokunMediaRoutes.h"
 #include "GaokunVideoDomain.h"
 #include "GaokunVideoPower.h"
 #include "IrisStreams.h"
+#include "GaokunAdspDma.h"
 #include "QcomIrisMmu.h"
 #include "IrisQueues.h"
 
@@ -22,6 +24,7 @@ extern "C" boolean_t pmap_valid_page(ppnum_t);
 #if GK3_IRIS_VT
 #include "iris/GaokunIrisRuntime.h"
 #endif
+namespace gaokun {MediaRoutes mediaRoutes{};}
 namespace gaokun::video {
 namespace {
 #include "IrisPages.inc"
@@ -42,7 +45,7 @@ VideoDomain v{};
 // one verified free bank. Never map the other clients' context pages.
 template<unsigned Bank>
 struct DomainIo {
-    static_assert(Bank==kVideoBank || Bank==kVideoFwCandidate);
+    static_assert(Bank==kVideoBank || Bank==kVideoFwCandidate || Bank==adsp_board::AudioDma::bank);
     static constexpr unsigned context=kAperture/2+Bank*kPage;
     static constexpr unsigned attrOff=kPage+4*Bank;
     unsigned fwSlot=kSmmuGroups;
@@ -71,6 +74,9 @@ struct DomainIo {
             if (off != attrOff && off != attrOff+0x800) {
                 if constexpr (Bank==kVideoBank) {
                     if (!ownsDmaSlot(d.routes,d.reservedSlots,off)) return 1;
+                } else if constexpr (Bank==adsp_board::AudioDma::bank) {
+                    if (d.reservedSlots!=1 || !adsp_board::AudioDma::allows(
+                            d.routes[0].slot,d.prior[0],off,val)) return 1;
                 } else if (!firmwareRouteWrite(d.fwSlot,off,val)) return 1;
             }
             d.gr.ptr[off/4] = val;
@@ -246,7 +252,8 @@ int runtime::unmap(uint32_t iova,uint64_t bytes) {
 }
 #endif
 
-int testDma(unsigned stage, const SmmuAudit &audit, DmaReport &r, const VideoShutdown &shutdown, PowerStart powerOn) {
+int testDma(MediaLease &routes,unsigned stage, const SmmuAudit &audit, DmaReport &r, const VideoShutdown &shutdown, PowerStart powerOn) {
+    const unsigned initialFree=routes.capacity(audit.freeSmrs);
     r.phase = 1;
     if (!firmwareRoute(audit) || !globalPolicy(audit.cr0) || audit.videoUsed ||
         audit.videoAttr!=kFault || audit.videoAttr2 || audit.arp.hits ||
@@ -314,7 +321,9 @@ int testDma(unsigned stage, const SmmuAudit &audit, DmaReport &r, const VideoShu
             !tables.verify(pool,true)) return -198;
         fw.fwSlot=audit.fw.index;
         FirmwareDomain child{fw.kit,audit,r.boot,static_cast<uint64_t *>(pool.cpu),pool.pa};
-        const int error=testBoot(stage,uc,v.iova,r.boot,&child,shutdown,stage>=7 && stage<=15 ? &v.frame : nullptr);
+        const int error=routes.video(dev.routes[0].slot,dev.routes[1].slot,[&] {
+            return testBoot(stage,uc,v.iova,r.boot,&child,shutdown,stage>=7 && stage<=15 ? &v.frame : nullptr);
+        });
         if (!r.boot.canRelease()) tables.retainForReboot();
         return error;
     };
@@ -348,7 +357,7 @@ int testDma(unsigned stage, const SmmuAudit &audit, DmaReport &r, const VideoShu
         gaokun::ReadBus bus;
         SmmuAudit after{};
         auditSmmu(bus,after);
-        if (!firmwareRoute(after) || audit.cr0!=after.cr0 || after.videoUsed || after.freeSmrs!=audit.freeSmrs ||
+        if (!firmwareRoute(after) || audit.cr0!=after.cr0 || after.videoUsed || routes.capacity(after.freeSmrs)!=initialFree ||
             after.videoAttr!=audit.videoAttr || after.videoAttr2!=audit.videoAttr2 ||
             (r.boot.separate && (after.fw.index!=audit.fw.index ||
              after.candidateUsed || after.candidateAttr!=audit.candidateAttr))) return false;
@@ -360,3 +369,65 @@ int testDma(unsigned stage, const SmmuAudit &audit, DmaReport &r, const VideoShu
     return rc ? rc : (r.pinned ? -137 : 0);
 }
 } // namespace gaokun::video
+
+
+namespace gaokun::adsp_board {
+// Reuse the same bank-scoped register filter and pinned WC page checks
+// as video. Revalidate the read-only survey under the media lease before
+// opening a single context page. Neither region contains client data.
+int probePlaybackDma(const video::StreamSurvey &survey,AudioMapResult &r,MapProbe probe) {
+    using namespace gaokun::video;
+    if (!probe || r.phase || r.retained || !AudioDma::available(survey)) return -EINVAL;
+    MediaLease routes(mediaRoutes);
+    gaokun::ReadBus bus;
+    SmmuAudit audit{};
+    StreamSurvey now{AudioDma::sid,AudioDma::bank};
+    auditSmmu(bus,audit,&now,{routes.first(),routes.second()});
+    const unsigned initialFree=routes.capacity(audit.freeSmrs);
+    if (!audit.ok || !globalPolicy(audit.cr0) || !now.same(survey)) return -EBUSY;
+    DomainIo<AudioDma::bank> dev;
+    if (!dev.gr.open(kAppsSmmuBasePa,kAppsSmmuGrSize)) return -ENOMEM;
+    unsigned slot=kSmmuGroups;
+    for (unsigned i=kSmmuGroups;i>0;--i) {
+        if (dev.gr.read(0x800+4*(i-1))) continue;
+        const auto old=dev.gr.read(0xc00+4*(i-1));
+        if (old && old!=kFault) continue;
+        slot=i-1;
+        dev.prior[0]=old;
+        break;
+    }
+    if (slot>=kSmmuGroups) return -EBUSY;
+    if (!dev.cb.open(kAppsSmmuBasePa+AudioDma::context,kPage)) return -ENOMEM;
+    PinnedDma data,tables;
+    struct Span {void *cpu;uint64_t pa;size_t bytes;} pcm{},pt{};
+    if (!data.take(pcm,AudioDma::bytes,true) || !data.verify(pcm,true) ||
+        !tables.take(pt,AudioDma::pool,true) || !tables.verify(pt,true)) return -ENOMEM;
+    bzero(pcm.cpu,pcm.bytes);
+    bzero(pt.cpu,pt.bytes);
+    dev.routes[0]={slot,AudioDma::sid};
+    if (dev.gr.read(0x800+4*slot) || dev.gr.read(0xc00+4*slot)!=dev.prior[0]) return -EBUSY;
+    dev.reservedSlots=1;
+    AudioDma binding{dev.kit,r,static_cast<uint64_t *>(pt.cpu),pt.pa,pcm.pa};
+    const auto rc=binding.probe(now,audit.cr0,slot,dev.prior[0],[&](AudioMapResult &status) {
+        return routes.streaming(1,[&]{ return probe(status,pcm.cpu); });
+    });
+    if (r.retained) {
+        tables.retainForReboot();
+        data.retainForReboot();
+        return -EIO;
+    }
+    if (rc || !r.restored) return -EIO;
+    StreamSurvey after{AudioDma::sid,AudioDma::bank};
+    SmmuAudit check{};
+    auditSmmu(bus,check,&after,{routes.first(),routes.second()});
+    if (!check.ok || !after.same(survey) || routes.capacity(check.freeSmrs)!=initialFree ||
+        check.cr0!=audit.cr0) {
+        r.restored=false;
+        r.retained=true;
+        tables.retainForReboot();
+        data.retainForReboot();
+        return -EIO;
+    }
+    return 0;
+}
+} // namespace gaokun::adsp_board

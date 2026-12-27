@@ -17,12 +17,14 @@ Build-time dependencies declared in `pins/sources.lock.toml` are fetched separat
 - `UniXNU/AdrenoMetal` & `UniXNU/metal2vulkan` — Metal/AIR lowering references
 - `UniXNU/GopFramebuffer` — Scanout and framebuffer headers
 - `UniXNU/UniXNU-sheng` & `xVanTuring/UniXNU-pipa` — macOS 27.3 ABI recipes and GMU helpers
-- `DevEslam1/UniXNU-pipa-macos27` — macOS 27.3 ABI / pipa reference
+- `DevEslam1/UniXNU-pipa-macos27` — macOS 27.3 ABI, output HAL and shared control page (13ed0feb, BSD-2-Clause-Patent)
 - `MisaZhu/ewokos.hardwares` — Apache-2.0 SC8280XP GPU clock and register tables
 - `UniXNU/Ath12kWifi` & `Jakjjeong/UniXNU-gts8wifi` — Qualcomm Darwin Wi-Fi driver base
 - `apple-oss-distributions/IONetworkingFamily` — APSL-2.0 networking headers
-- `grayawa/Gaokun3-UniXNU` — Gaokun3 SC8280XP DTS and Qualcomm support
+- `grayawa/Gaokun3-UniXNU` — Gaokun3 SC8280XP DTS, QcomGpr, QcomAudioReach, WSA/SoundWire and output service (69132822, BSD-2-Clause-Patent)
 - `yzddmr6/onepluspad-2pro-macos` & `breezeczz/UniXNU-caihong` — Darwin bundle identity and macOS 27.3 APFS integration
+- `UniXNU/UniXNU-sheng` — SMEM, SMP2P and GLINK transport at d2e65cc1 (BSD-2-Clause-Patent)
+- `stephan-gh/qebspil` — SC8280XP ADSP EFI preloader at 8e4d9e67 and pinned gnu-efi headers. See efi/adsp and the generated COPYING file. Supply board firmware separately.
 - `TravMurav/slbounce` — Qualcomm Secure Launch EL1-to-EL2 reference
 - `limingerf/UniXNU-tb710fu` — two-plane IOSurface patch 0008, VtHost finish guard, VideoToolbox test and Tb710fuIrisVideo startup worker at 4c507c15 (BSD-2-Clause-Patent)
 - `lenzhang/UniXNU-xiaomipad8pro` — Dbuf cancellation model from PianoVideoVTHost.cpp at db63836a (BSD-2-Clause-Patent, copyright 2026 Leo Zhang)

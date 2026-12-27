@@ -202,4 +202,30 @@ static int gaokun_vt_info_sysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_vt_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_vt_info_sysctl, "A", "Aggregate counters of the optional decoder host.");
 #endif
+
+extern int gaokun_adsp_info_read(char *, size_t);
+extern int gaokun_adsp_probe_now(unsigned);
+static int gaokun_adsp_info_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char text[1024];
+    int n = gaokun_adsp_info_read(text, sizeof(text));
+    return gaokun_snapshot_out(req, text, sizeof(text), n);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_adsp_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_adsp_info_sysctl, "A",
+            "SC8280XP ADSP SMEM + GLINK adsp_apps attach-only status");
+
+static int gaokun_adsp_probe_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = 0, changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+    if (value < 1 || value > 13) return EINVAL;
+    int rc = gaokun_adsp_probe_now((unsigned)value);
+    return rc == 0 ? 0 : (rc < 0 ? -rc : EIO);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_adsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_adsp_probe_sysctl, "I",
+            "Root-only ADSP attach-only probe: 1 read-only SMEM survey, 2 GLINK adsp_apps + SPF, 3 PRM vote/release, 4 VA/WSA readback, 5 WSA clocks only, 6 silent playback graph, 7 read-only Q6APM route, 8 map/unmap, 9 enumerate, 10 muted WSA setup, 11 silent PCM, 12 L/R, 13 publish HAL");
 #endif // GK3_MAIN

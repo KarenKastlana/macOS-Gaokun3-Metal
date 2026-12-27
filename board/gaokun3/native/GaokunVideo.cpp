@@ -15,6 +15,7 @@
 #include "GaokunUsb.h"
 #include "GaokunVideoPower.h"
 #include "GaokunVideoDma.h"
+#include "GaokunMediaRoutes.h"
 #include "GaokunVideoSurvey.h"
 
 #if GK3_IRIS_VT
@@ -92,6 +93,7 @@ int testClocks(unsigned stage, bool startup=false) {
     DmaReport dma{};
     FirmwareSurvey survey{};
     gVideoTtbrValid = false;
+    gaokun::MediaLease routes(gaokun::mediaRoutes);
     auditSmmu(smmuBus, smmu);
     int temp=0;
     const auto capture = [&]() {
@@ -137,7 +139,7 @@ int testClocks(unsigned stage, bool startup=false) {
         };
         if (stage==3) return powerOn();
         if (stage>=7) streamed=true;
-        return testDma(stage,smmu,dma,{trial,io},{&powerOn,[](void *f) {
+        return testDma(routes,stage,smmu,dma,{trial,io},{&powerOn,[](void *f) {
             return (*static_cast<decltype(powerOn) *>(f))();
         }});
     }();

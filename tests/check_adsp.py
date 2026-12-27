@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Run ADSP board tests against the pinned sheng and Gaokun3 R35 code."""
+from pathlib import Path
+import sys
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/_lib"))
+import adsp
+from platform_a690 import MMU
+
+def hosts(work):
+    native = ROOT / "board/gaokun3/native"
+    flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    def cc(src, *opts):
+        obj = work / (src.stem+".o")
+        sp.run(["xcrun", "clang", "-std=c11", *flags, *opts, "-c", src, "-o", obj], check=True)
+        return obj
+    sp.run(["xcrun", "clang", "-std=c11", *flags, ROOT/"tests/adsp_efi_host.c",
+            "-o", work/"efi"], check=True)
+    sp.run([work/"efi"], check=True)
+    sources, includes = adsp.sources(work)
+    adsp.output_service(work)
+    objs = [cc(path) for path in sources]
+    smmu = [cc(MMU / ("ArmSmmu4K"+k+".c")) for k in ("", "Context", "Program")]
+    smmu.append(cc(native/"IrisStreams.c", "-I", MMU))
+    for name, extra in (("adsp_board_host", []), ("adsp_routes_host", []), ("adsp_swr_host", []), ("adsp_dma_host", smmu)):
+        sp.run(["xcrun", "clang++", "-std=c++17", *flags, "-I", native, "-I", MMU,
+                *includes, ROOT/"tests"/(name+".cpp"), *objs, *extra, "-o", work/name], check=True)
+        sp.run([work/name], check=True)
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        hosts(Path(tmp))

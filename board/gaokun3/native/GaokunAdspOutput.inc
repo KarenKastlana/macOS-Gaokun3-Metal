@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// R35 setupSharedRings and submitPeriod, output only. Immutable geometry
+// and the clock origin are private; no caller-provided DMA addresses.
+constexpr unsigned kRingFrames=SHENG_AUDIO_RING_FRAMES,kChannels=2,kPeriodFrames=480;
+static_assert(kChannels==SHENG_AUDIO_OUT_CHANNELS && kPeriodFrames==SHENG_AUDIO_PERIOD_FRAMES &&
+              SHENG_AUDIO_RATE==48000 && kRingFrames==65536);
+IOBufferMemoryDescriptor *controlMemory=nullptr,*outputMemory=nullptr;
+ShengAudioControl *ctl=nullptr;
+int16_t *g_outRing=nullptr;
+uint64_t anchor=0;
+uint32_t serving=0,want=0,workerUp=0,starts=0,stops=0;
+uint32_t peak=0,periods=0,sound=0,under=0;
+int playbackError=0;
+bool publishing=false;
+unsigned sourceMode=0;
+PaGuard amp{};
+uint64_t timeUs() {
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+    return ns/1000;
+}
+static uint64_t framesNow() {
+    uint64_t ns=0;
+    const uint64_t now=mach_absolute_time();
+    if (now<=anchor) return 0;
+    absolutetime_to_nanoseconds(now-anchor,&ns);
+    return (ns/1000)*48/1000;
+}
+static void mixPeriod(uint64_t n,int16_t *dst,SpeakerLevel &level) {
+    const auto written=__atomic_load_n(&ctl->out_written,__ATOMIC_ACQUIRE);
+    if (written<(n+1)*kPeriodFrames || written-n*kPeriodFrames>kRingFrames) {
+        ++under;
+        bzero(dst,PcmQueue::bytes);
+        return;
+    }
+#include "R35Period.inc"
+    level.apply(dst);
+}
+// Never wake the PA for a client that only holds the device open.
+static bool recentOutput() {
+    uint64_t end=__atomic_load_n(&ctl->out_written,__ATOMIC_ACQUIRE);
+    const uint64_t start=framesNow();
+    if (end<=start || end-start>kRingFrames) return false;
+    for(uint64_t i=start;i<end;++i) {
+        const auto at=2*(i%kRingFrames);
+        if (g_outRing[at] || g_outRing[at+1]) return true;
+    }
+    return false;
+}
+static int runClocks(unsigned);
+static void outputWorker(void *,wait_result_t) {
+    thread_set_thread_name(current_thread(),"gaokun-speaker");
+    for (;;) {
+        if (__atomic_load_n(&want,__ATOMIC_ACQUIRE)) {
+            if (!recentOutput()) { IOSleep(10);continue; }
+            if (__atomic_exchange_n(&gBusy,true,__ATOMIC_ACQUIRE)) { IOSleep(5);continue; }
+            ++starts;
+            gState.error=runClocks(14);
+            ++stops;
+            if (gState.error) {
+                __atomic_store_n(&playbackError,gState.error,__ATOMIC_RELEASE);
+                __atomic_store_n(&want,0u,__ATOMIC_RELEASE);
+                __atomic_and_fetch(&ctl->state,~uint32_t(ShengAudioOutputReady),__ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&gBusy,false,__ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&workerUp,0u,__ATOMIC_RELEASE);
+        if (!__atomic_load_n(&want,__ATOMIC_ACQUIRE) ||
+            __atomic_exchange_n(&workerUp,1u,__ATOMIC_ACQ_REL)) break;
+    }
+    thread_terminate(current_thread());
+}
+static void releaseOutputMemory() {
+    ctl=nullptr;g_outRing=nullptr;
+    outputMemory->complete();controlMemory->complete();
+    OSSafeReleaseNULL(outputMemory);OSSafeReleaseNULL(controlMemory);
+}
+static int publishOutput(bool boot=false) {
+    if (publishing || speakerFault || !spk.restored || audioMap.retained || audioMap.pending ||
+        gGraph.uncertain() || gVotes.uncertain() || gState.error || pcm.count || pcm.failed ||
+        !spk.dev[0] || !spk.dev[1] || spk.pa[0] || spk.pa[1]) return -EBUSY;
+    // Boot only identifies the two powered-down speakers. No sound,
+    // graph or PCM mapping until CoreAudio actually supplies samples.
+    if (boot ? (spk.at!=7 || !routeStable || !AudioDma::available(audioRoute)) :
+        (!audioMap.restored || amp.muted!=3 || amp.enabled!=3 || sourceMode!=12 || pcm.done!=88))
+        return -EBUSY;
+    const IOOptionBits opts=IOOptionBits(kIODirectionInOut)|kIOMemoryKernelUserShared;
+    const unsigned ringBytes=kRingFrames*kChannels*sizeof(int16_t);
+    auto *cm=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,opts,16384,16384);
+    auto *om=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,opts,ringBytes,16384);
+    const bool c=cm && cm->getBytesNoCopy() && cm->prepare()==kIOReturnSuccess;
+    const bool o=om && om->getBytesNoCopy() && om->prepare()==kIOReturnSuccess;
+    if (!c || !o) {
+        if (c) cm->complete();
+        if (o) om->complete();
+        OSSafeReleaseNULL(cm);OSSafeReleaseNULL(om);
+        return -ENOMEM;
+    }
+    bzero(cm->getBytesNoCopy(),16384);
+    bzero(om->getBytesNoCopy(),ringBytes);
+    ctl=static_cast<ShengAudioControl *>(cm->getBytesNoCopy());
+    g_outRing=static_cast<int16_t *>(om->getBytesNoCopy());
+    ctl->rate=48000;ctl->out_channels=kChannels;ctl->period_frames=kPeriodFrames;
+    ctl->ring_frames=kRingFrames;ctl->lead_frames=30*kPeriodFrames;
+    uint64_t ticks=0;
+    nanoseconds_to_absolutetime(1000000000ULL,&ticks);
+    ctl->ticks_per_frame_q32=(ticks<<32)/48000;
+    ctl->out_anchor_host=anchor=mach_absolute_time();
+    ctl->state=ShengAudioOutputReady;
+    ctl->version=SHENG_AUDIO_VERSION;
+    __atomic_store_n(&ctl->magic,SHENG_AUDIO_MAGIC,__ATOMIC_RELEASE);
+    controlMemory=cm;outputMemory=om;
+    publishing=true;
+    void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) { releaseOutputMemory();return -92; }
+    gaokun_audio_service_static_init();
+    if (OSMetaClass::postModLoad(handle)) { releaseOutputMemory();return -93; }
+    __atomic_store_n(&serving,1u,__ATOMIC_RELEASE);
+    sheng_audio_service_start();
+    if (native_audio_service[0]!=1) {
+        __atomic_store_n(&serving,0u,__ATOMIC_RELEASE);
+        releaseOutputMemory();
+        return -94;
+    }
+    return 0;
+}
