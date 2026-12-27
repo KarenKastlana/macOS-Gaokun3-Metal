@@ -10,6 +10,9 @@
 #include <libkern/crypto/sha2.h>
 #include <sys/param.h>
 #include <sys/systm.h>
+#if GK3_SHARED_APFS
+#include "GaokunImages.h"
+#endif
 
 #if GK3_MAIN
 namespace {
@@ -53,7 +56,13 @@ extern "C" bool gaokun_data_provider(IOService *);
 extern "C" int native_ram_block_volume_seed(const char *,dev_t *,char *,size_t,uint64_t *,uint64_t *,uint8_t *);
 extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t capacity,
                                              uint64_t *base,uint64_t *length,uint8_t *digest) {
-    if (!uuid || strcmp(uuid,"E7B1C4A2-8280-4A01-9D3E-6A0C00160001") ||
+    const char *expectedUuid =
+#if GK3_SHARED_APFS
+        GkImages::dataUuid;
+#else
+        "E7B1C4A2-8280-4A01-9D3E-6A0C00160001";
+#endif
+    if (!uuid || strcmp(uuid, expectedUuid) ||
         !device || !path || capacity<7 || !base || !length || !digest) return 0;
     *device=NODEV;
     *base=*length=0;
@@ -77,9 +86,15 @@ extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char 
         auto *ma=OSDynamicCast(OSNumber,m->getProperty(kIOBSDMajorKey));
         auto *mi=OSDynamicCast(OSNumber,m->getProperty(kIOBSDMinorKey));
         auto *sz=OSDynamicCast(OSNumber,m->getProperty("Size"));
+        const uint64_t maxBytes =
+#if GK3_SHARED_APFS
+            GkImages::storeSectors * 512ULL;
+#else
+            (32ULL << 30);
+#endif
         if (!name || !name->getLength() || name->getLength()>capacity-6 ||
             !ma || !mi || ma->unsigned64BitValue()>255 || mi->unsigned64BitValue()>0xffffff ||
-            !sz || !sz->unsigned64BitValue() || sz->unsigned64BitValue()>(GK3_SHARED_APFS ? 265562112ULL*512 : 32ULL<<30) ||
+            !sz || !sz->unsigned64BitValue() || sz->unsigned64BitValue()>maxBytes ||
             (sz->unsigned64BitValue() & 4095)) continue;
         IOService *v=m;
         for (unsigned i=0;v && i<64;++i,v=v->getProvider()) {

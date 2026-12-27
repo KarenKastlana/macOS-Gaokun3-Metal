@@ -162,6 +162,8 @@ def build(out, cfg):
         "#pragma once",
         "namespace GkImages {",
         "struct Image {unsigned index,position,records; const char *uuid; uint8_t digest[48];};",
+        f'constexpr const char *dataUuid = "{layout["data"]}";',
+        f"constexpr uint64_t storeSectors = {layout['bytes'] // 512}ULL;",
         "constexpr uint8_t storeId[]="
         + fields(uuid.UUID(layout["container"]).bytes)
         + ";",

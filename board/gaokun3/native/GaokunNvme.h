@@ -2,6 +2,9 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#if GK3_SHARED_APFS
+#include "GaokunImages.h"
+#endif
 
 namespace GaokunNvme {
 // SC8280XP PCIe2A, Huawei Gaokun3.
@@ -64,7 +67,7 @@ inline bool mapRead(uint64_t base, uint64_t capacity, uint64_t block, uint64_t c
 
 #if GK3_SHARED_APFS
 // Size belongs to the validated shared image, independent of GPT order and disk size.
-constexpr uint64_t kSharedImageSectors=265562112;
+constexpr uint64_t kSharedImageSectors = GkImages::storeSectors;
 bool sharedMutable(uint64_t base,uint64_t lba,uint64_t count);
 inline bool espRange(const Report &r,uint64_t lba,uint64_t count) {
     using namespace Log;
