@@ -732,10 +732,12 @@ const char *serveUsbSharedStore() {
             }
         };
 
-        if (!U::mscStart(engine, mmioVa, dmaVirt, dmaPhys, C::kDmaArenaBytes, cfgHeap)) {
-            printf("[GAOKUN-USB-STORE] port %s no USB Mass Storage found\n", spec.name);
+        const bool started = U::mscStart(engine, mmioVa, dmaVirt, dmaPhys, C::kDmaArenaBytes, cfgHeap);
+        U::reportProbe(*engine, grant, spec);
+        if (!started) {
             releasePort();
-            lastFail = "usb-no-msc";
+            if (engine->xhci.rootPort || !strcmp(lastFail, "usb-no-store"))
+                lastFail = engine->xhci.stage ? engine->xhci.stage : "usb-no-msc";
             continue;
         }
         mscActive = true;

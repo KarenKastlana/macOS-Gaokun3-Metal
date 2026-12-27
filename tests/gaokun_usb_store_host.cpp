@@ -3,6 +3,7 @@
 // Host unit tests for GaokunUsbStoreCore invariants (P0/P1 safety & parsers).
 
 #include "GaokunUsbStoreCore.h"
+#include "GaokunUsbLink.h"
 
 #include <cassert>
 #include <cstdint>
@@ -13,6 +14,29 @@
 namespace {
 
 using namespace GaokunUsbStoreCore;
+
+void testHighSpeedLink() {
+    constexpr uint32_t enabled = (3U<<10) | 0x263U;
+    unsigned writes = 0, delays = 0;
+    const auto write = [&](uint32_t bits) {
+        assert(writes == delays);
+        assert(bits == (0x0e000200U | (1U<<16) | (writes ? 0U : 15U<<5)));
+        ++writes;
+    };
+    const auto wait = [&](unsigned ms) {
+        assert(writes == delays+1 && ms == (delays ? 2U : 20U));
+        ++delays;
+    };
+    assert(!gkusb::resumeUsb2IfU3(enabled & ~0x1e0U, write, wait));
+    assert(!gkusb::resumeUsb2IfU3(enabled & ~1U, write, wait));
+    assert(!gkusb::resumeUsb2IfU3((4U<<10)|0x263U, write, wait));
+    assert(!gkusb::resumeUsb2IfU3(UINT32_MAX, write, wait));
+    assert(gkusb::resumeUsb2IfU3(enabled | 0x0efe0000U, write, wait));
+    assert(writes==2 && delays==2);
+    assert(initialMediaRetry({true,6,0x29,0}) && initialMediaRetry({true,2,4,1}));
+    assert(!initialMediaRetry({false,6,0x29,0}) && !initialMediaRetry({true,3,0x11,0}));
+    assert(!initialMediaRetry({true,2,0x3a,0}));
+}
 
 void testExternalPortOwnership() {
     ExternalPortTable table;
@@ -602,6 +626,7 @@ void testVirtualGptDualCrcAndCorruption() {
 } // namespace
 
 int main() {
+    testHighSpeedLink();
     testExternalPortOwnership();
     testFallbackGate();
     testMscSyncSensePolicy();
@@ -609,6 +634,6 @@ int main() {
     testSmmuBankSelectionAndArenaTables();
     testExfatChecksumsAndClusterChains();
     testVirtualGptDualCrcAndCorruption();
-    std::printf("gaokun_usb_store_host: PASS (all 7 suites)\n");
+    std::printf("gaokun_usb_store_host: PASS (all 8 suites)\n");
     return 0;
 }

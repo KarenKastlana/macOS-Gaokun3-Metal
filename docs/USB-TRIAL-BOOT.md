@@ -2,23 +2,39 @@
 
 适用于华为 MateBook E Go（gaokun3）和 26C62 共享 APFS 镜像。内置盘沿用原来的单项菜单。外置盘有自己的 EFI 和一项菜单，开机时用固件的一次性启动菜单选盘。
 
-| 外置 EFI 的启动参数 | 选择系统盘的规则 |
+## 已验证的范围
+
+**首次试启动优先用右侧 USB-C。** 平板横放、屏幕朝向自己、键盘在下。关机后直连一个试启动盘，开机按 F12 选 USB。进入系统后保持连接，切回内置前应完全关机。
+
+| 项目 | 26C62 实机结果 |
+| --- | --- |
+| 右侧 `usb1-c1` | 64 GiB `Shared.raw` 从 `USB ONLY` 启动，到达登录界面和桌面。关机后只读核对，外置 Data 卷的 APFS 事务号已推进，出现了新建的系统日志和 Dock 偏好 |
+| 左侧 `usb0-c0` | 同一只 `152d:0580` 硬盘盒可以枚举，在磁盘就绪阶段停下，日志出现 `sense=020401`。尚未验证该口冷启动成功 |
+| 恢复内置启动 | 已验证可回到内置 NVMe 桌面。无需修改内置菜单 |
+| 外置系统 Wi-Fi | 本次桌面无法开启 Wi-Fi。右侧启动通过不代表联网或长期运行已经通过 |
+
+这次验证使用集成 [#24](https://github.com/gaokun3/macos/pull/24) 后的外置专用加载器和内核，未覆盖其他硬盘盒、全部 BIOS 批次或自动回退模式。内置系统中两个接口都能识别该硬盘盒。启动驱动先探测 c0，再探测 c1，两次探测之间有时间差，不能据此判定左侧接口损坏。
+
+## 如何选盘
+
+| 启动参数 | 选择系统盘的规则 |
 | --- | --- |
 | 省略或 `gaokun-usb-store=0` | 只走原有的内置 NVMe 启动流程 |
 | `gaokun-usb-store=1` | 先检查内置盘。仅当有效的内置 GPT 没有 macOS 分区时才尝试 USB。链路故障、损坏或不匹配的系统盘都会停止启动 |
 | **`gaokun-usb-store=2`** | **只用外置盘**。跳过内置 NVMe 驱动探测。内外盘均有 macOS、只想试外置系统，或没有内置 NVMe 时选这个 |
 
-启动后不会自动换盘。只连接一个试启动盘。系统运行时拔盘可能损坏外置镜像，切回内置前请彻底关机。
+内外盘同时装有 macOS 时，请使用 `=2`。从外置 EFI 进入 `=1` 仍可能启动内置系统。系统盘发布后不会自动换盘。
 
 ## 准备镜像和 EFI
 
 1. 按 [复现指南](../REPRODUCE.md) 准备源码、固件和 IPSW。已有一套匹配的镜像、布局和内核时可以直接导出 EFI。需要新镜像时，先在仓库根目录执行 `python3 tools/make_shared_apfs.py --gib 64`，把 64 改成所需整数 GiB。内核要用同一份 `.build/26C62/layout.json` 重新构建。外置盘的 exFAT 分区 GUID 不需要填入镜像的 `store_guid`。
-2. 按复现指南完成内核构建。外置引导器使用上游 UniXNU 的 `PcdUniXNUConfigPath` 单独指定 `EFI/UniXNU/GK3USB.CFG`，避免固件回退扫描时读入内置的 `unixnu.toml`。下面使用仓库日用图形配置。若使用 M9 插件，将日用参数中的 `gkh=7` 改为 `gkh=8`，需要双 VIG 旋转时再追加 `gk-dpu-rot=1`。将 `TCBLAUNCH` 设为已验证的配套文件路径，输出目录须为空。
+2. 按复现指南完成内核构建。外置引导器使用上游 UniXNU 的 `PcdUniXNUConfigPath` 单独指定 `EFI/UniXNU/GK3USB.CFG`，避免固件回退扫描时读入内置的 `unixnu.toml`。下面读取仓库日用参数。复现实测的 M9 配置时，先按复现指南构建配套的 M9 插件及内核，再启用下面注释中的那一行。将 `TCBLAUNCH` 设为已验证的配套文件路径，输出目录须为空。
 
 ```sh
 make check-candidates
 python3 tools/build_efi.py --usb
 flags="$(cat board/gaokun3/configs/rework-daily.args)"
+# flags="$(printf '%s' "$flags" | sed 's/gkh=7/gkh=8/') gk-dpu-rot=1"
 python3 tools/esp_export.py --output .build/usb-esp \
   --efi-dir .build/efi/usb-pair --tcblaunch "$TCBLAUNCH" \
   --boot-args "$flags gaokun-usb-store=2"
@@ -51,13 +67,24 @@ mcopy -s -i .build/usb-efi.img .build/usb-esp/* ::/
 cp -n .build/26C62/Shared.raw /Volumes/GK3DATA/Shared.raw
 ```
 
-## 启动和排查
+## 核对启动结果
 
-安全弹出后接到平板。开机按 F12 进入一次性启动菜单，选择外置 UEFI 项。若通过 Visor 启动，选择 `Gaokun3 USB - macOS 27.3`。外置专用 UniXNU 菜单标有 `USB ONLY`，单项直接启动，无需再按回车。加载器按最多 256 KiB 分段读取文件并报告进度。若仍显示内置日用标题，请重新确认固件选盘。进桌面后检查 `sysctl -n kern.bootargs` 中的 `gaokun-usb-store=2`，并执行 `ioreg -r -n GaokunUsbSharedStore` 确认设备已发布。两边的镜像可能有相同 UUID，只看桌面无法判断来源。
+安全弹出后按开头的步骤启动。若通过 Visor 启动，选择 `Gaokun3 USB - macOS 27.3`。外置专用 UniXNU 菜单标有 `USB ONLY`，单项直接启动，无需再按回车。加载器按最多 256 KiB 分段读取文件并报告进度。若仍显示内置日用标题，请重新确认固件选盘。
+
+进桌面后打开终端，核对下面两条命令。第一条应显示 `gaokun-usb-store=2`，第二条应看到 `GaokunUsbSharedStore`，不应出现 `GaokunNVMe`。单看桌面或菜单不能确认系统盘来源。
+
+```sh
+sysctl -n kern.bootargs | tr ' ' '\n' | grep '^gaokun-usb-store='
+ioreg -p IOService -w0 | grep -E 'Gaokun(UsbSharedStore|NVMe) '
+```
+
+### 按最后一行日志排查
+
 
 - 看不到启动项时，检查 GPT 类型、FAT32 卷标和可移动介质引导文件路径。重试前彻底关机。
 - 若反复回到菜单，先看 `returned` 后的状态。读完 `.vroot` 后显示 `COMPROMISED DATA` 时，先核对 DarwinBoot 的 GOP 日志。部分华为固件横屏模式的显存基址为零。USB 引导复用 [Gaokun3-UniXNU 的原生显示模式处理](https://github.com/grayawa/Gaokun3-UniXNU/blob/691328224104a897131ad26764e4edf09c563a2d/integration/DarwinBoot.patch)，仅在匹配原生 1600×2560 模式时使用显示保留区。
 - USB 设备树为 DarwinBoot 预留 128 条内存排除记录和 64 条窗口外记录，并保留位于 `0xc6200000` 的 36 MiB 显存区域。日志中的 `memory span 1` 表示可跨越内存空洞。上述步骤发生在内核接管 USB 之前，无需为此重新制作 APFS 镜像。
-- 停在 USB 探测时，检查接口供电、BOT 支持和缓存同步。两个 USB-C 口按 c0、c1 顺序尝试，失败的端口只有在控制器和映射安全回收后才可交给系统。
+- 看到 `sense=020401` 表示设备正在就绪。先关机，将同一块盘改接右侧，再试一次。此时不必重做 APFS。其他 USB 探测失败先检查接口供电、BOT 支持和缓存同步。两个 USB-C 口按 c0、c1 顺序尝试，失败的端口只有在控制器和映射安全回收后才可交给系统。
+- 已出现 `[GKUSB]` 表示 XNU 接管了这个端口。按端口看最后停留的阶段，另一个空口出现 `connect` 属于正常现象。卡在 `port-reset`、`address` 或 `device8` 时先看端口状态、`cc` 和 `fsr`。到 `interface` 时检查设备是否提供 BOT。到 `cbw`、`data-in`、`csw` 或 `scsi` 时记录命令 `op` 和设备返回的 `sense`。`ready` 只表示可以读块，仍需看到镜像校验和设备发布成功。
 - 找不到镜像时，检查 exFAT 是否干净、文件是否完整分配、根目录位置以及内核和布局是否同批。支持单 FAT、最多 64 个文件区段和连续的分配位图、大小写表。镜像仅允许写入通过 APFS 身份和原有可写范围检查的块。
-- 如果外置桌面没联网，先查只读 EFI 上的四个 Wi-Fi 固件。外置专用路径在无线设备静止时才初始化 PCIe 共享队列，只为 WCN6855 建立映射。仅看固件文件存在不能确认联网。
+- 如果外置桌面没联网，先查只读 EFI 上的四个 Wi-Fi 固件。外置专用路径在无线设备静止时才初始化 PCIe 共享队列，只为 WCN6855 建立映射。本次四个固件和 Wi-Fi 服务文件均已核实，仍未能开启 Wi-Fi，排查时应将联网与系统盘启动分开验收。

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <IOKit/IOLib.h>
+#include "GaokunUsbLink.h"
 #include <IOKit/IODeviceMemory.h>
 extern "C" void gaokun_usb_log(const char *,...) __attribute__((format(printf,1,2)));
 extern "C" void gaokun_usb_start(void);

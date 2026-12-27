@@ -55,7 +55,7 @@ constexpr uint32_t kPortPlc = 1U << 22;
 constexpr uint32_t kPortCec = 1U << 23;
 constexpr uint32_t kPortWpr = 1U << 31;
 constexpr uint32_t kPortChangeBits = kPortCsc | kPortPec | kPortWrc | kPortOcc | kPortPrc | kPortPlc | kPortCec;
-constexpr uint32_t kPortRwMask = ~(kPortPed | kPortPr | kPortWpr | kPortChangeBits);
+constexpr uint32_t kPortRwMask = gkusb::portKeep;
 
 constexpr uint32_t kTrbSize = 16U;
 constexpr uint32_t kCmdRingTrbs = 64U;
@@ -337,6 +337,14 @@ inline bool xhciQuiesceBeforeSmmuSwitch(uintptr_t base) {
             if (mmioRd32(base + xecp) & (1U << 16)) return false;
         }
     }
+    // Match GaokunCover::publishExternalUsbC before the first HCRST.
+    const uint32_t ctl = mmioRd32(base + 0xc110U);
+    const uint32_t ctl1 = mmioRd32(base + 0xc11cU);
+    if (ctl == UINT32_MAX || ctl1 == UINT32_MAX) return false;
+    if (((ctl >> 12) & 3U) != 1U)
+        mmioWr32(base + 0xc110U, (ctl & ~(3U << 12)) | (1U << 12));
+    if (!(ctl1 & gkusb::hsResumeOpmode))
+        mmioWr32(base + 0xc11cU, ctl1 | gkusb::hsResumeOpmode);
     const uintptr_t op = base + capLen;
     if ((mmioRd32(op + kXhciOpUsbSts) & kXhciStsHch) == 0U) {
         mmioWr32(op + kXhciOpUsbCmd, mmioRd32(op + kXhciOpUsbCmd) & ~(kXhciCmdRs | (1U << 2)));
@@ -568,6 +576,9 @@ struct Controller {
     uint32_t scratchpads;
     uint32_t ac64;
     bool failed;
+    const char *stage;
+    uint32_t rootPort, rootSpeed, vidPid, completion, scsiOp, sense, resumes;
+    uint32_t activeSlot, lastDci, errorEvent;
 
     uint8_t *dma;
     uint64_t dmaBusBase;
@@ -683,6 +694,9 @@ inline bool xhciPoll(Controller *x, Event *ev) {
     ev->control = control;
     ev->type = (control >> 10) & 0x3fU;
     ev->code = (ev->status >> 24) & 0xffU;
+    if (ev->code != kXhciCompSuccess && ev->code != kXhciCompShortPacket)
+        x->errorEvent = (ev->type << 24) | (ev->code << 16) |
+                        ((control >> 24) << 8) | ((control >> 16) & 31U);
     x->eventIndex++;
     if (x->eventIndex == kEventRingTrbs) {
         x->eventIndex = 0U;
@@ -740,6 +754,7 @@ inline bool xhciCommand(Controller *x, uint64_t param, uint32_t control, Event *
     uint8_t *slot = ringPush(x, &x->cmd, param, 0U, control);
     mmioWr32(x->db, 0U);
     if (!awaitEvent(x, kTrbCommandCompletion, dmaAddr(x, slot), out, timeoutMs)) return false;
+    if (((control >> 10) & 63U) != kTrbDisableSlot) x->completion = out->code;
     return out->code == kXhciCompSuccess;
 }
 
@@ -765,6 +780,7 @@ inline void xhciStop(Controller *x) {
 inline bool xhciInit(Controller *x, uintptr_t base, uint8_t *dma, uint64_t dmaBusBase, uint64_t dmaSize) {
     bzero(x, sizeof(*x));
     x->base = base;
+    x->stage = "caps";
     x->dma = dma;
     x->dmaBusBase = dmaBusBase;
     x->dmaSize = dmaSize;
@@ -790,10 +806,12 @@ inline bool xhciInit(Controller *x, uintptr_t base, uint8_t *dma, uint64_t dmaBu
         (dmaBusBase + dmaSize) > (1ULL << 36)) {
         return false;
     }
+    x->stage = "halt";
     if ((mmioRd32(x->op + kXhciOpUsbSts) & kXhciStsHch) == 0U) {
         mmioWr32(x->op + kXhciOpUsbCmd, mmioRd32(x->op + kXhciOpUsbCmd) & ~kXhciCmdRs);
         if (!waitOpBits(x, kXhciOpUsbSts, kXhciStsHch, kXhciStsHch, 2000U)) return false;
     }
+    x->stage = "reset";
     mmioWr32(x->op + kXhciOpUsbCmd, kXhciCmdHcrst);
     if (!waitOpBits(x, kXhciOpUsbCmd, kXhciCmdHcrst, 0U, 2000U)) return false;
     if (!waitOpBits(x, kXhciOpUsbSts, kXhciStsCnr, 0U, 2000U)) return false;
@@ -801,6 +819,7 @@ inline bool xhciInit(Controller *x, uintptr_t base, uint8_t *dma, uint64_t dmaBu
     x->pageSize = 4096U;
     dwc3HostQuirks(base);
 
+    x->stage = "rings";
     x->dmaUsed = 0ULL;
     x->dcbaa = reinterpret_cast<volatile uint64_t *>(xhciAlloc(x, uint64_t(x->maxSlots + 1U) * 8ULL, 64ULL));
     uint8_t *cmdRing = xhciAlloc(x, uint64_t(kCmdRingTrbs) * kTrbSize, 64ULL);
@@ -839,6 +858,7 @@ inline bool xhciInit(Controller *x, uintptr_t base, uint8_t *dma, uint64_t dmaBu
     mmioWr64HighFirst(x->ir0 + kXhciIrErstBa, dmaAddr(x, x->erst));
     mmioWr32(x->ir0 + kXhciIrImod, 0U);
 
+    x->stage = "run";
     mmioWr32(x->op + kXhciOpUsbCmd, mmioRd32(x->op + kXhciOpUsbCmd) | kXhciCmdRs);
     return waitOpBits(x, kXhciOpUsbSts, kXhciStsHch, 0U, 2000U);
 }
@@ -846,6 +866,20 @@ inline bool xhciInit(Controller *x, uintptr_t base, uint8_t *dma, uint64_t dmaBu
 inline uint32_t portSc(Controller *x, uint32_t port) { return mmioRd32(x->op + portscOff(port)); }
 inline void portScWrite(Controller *x, uint32_t port, uint32_t bits) {
     mmioWr32(x->op + portscOff(port), (portSc(x, port) & kPortRwMask) | bits);
+}
+
+inline void wakeUsb2(Controller *x, unsigned port) {
+    if (port != 1U) return; // c0/c1 each have one USB2 companion port
+    if (gkusb::resumeUsb2IfU3(portSc(x, port), [x,port](uint32_t value) {
+            mmioWr32(x->op + portscOff(port), value);
+        }, [](unsigned ms) { IOSleep(ms); })) ++x->resumes;
+}
+
+inline void ringEndpoint(Controller *x, const Device *d, unsigned dci) {
+    wakeUsb2(x, d->rootPort);
+    x->activeSlot = d->slot;
+    x->lastDci = dci;
+    mmioWr32(x->db + 4U * d->slot, dci);
 }
 
 inline bool resetRootPort(Controller *x, uint32_t port, uint32_t rstBit, uint32_t doneBit) {
@@ -914,6 +948,7 @@ inline bool addressDevice(Controller *x, Device *d, uint32_t rootPort, uint32_t 
     d->ttPortNum = ttPort;
 
     Event ev = {};
+    x->stage = "slot";
     if (!xhciCommand(x, 0ULL, kTrbEnableSlot << 10, &ev, 1000U)) return false;
     d->slot = (ev.control >> 24) & 0xffU;
     if (!d->slot || d->slot > x->maxSlots) return false;
@@ -950,6 +985,8 @@ inline bool addressDevice(Controller *x, Device *d, uint32_t rootPort, uint32_t 
     x->dcbaa[d->slot] = dmaAddr(x, d->deviceContext);
     dmaCleanRange(const_cast<uint64_t *>(&x->dcbaa[d->slot]), 8U);
 
+    x->stage = "address";
+    wakeUsb2(x, rootPort);
     if (!xhciCommand(x, dmaAddr(x, d->inputContext),
                      (kTrbAddressDevice << 10) | (d->slot << 24), &ev, 2000U)) {
         disableSlot(x, d);
@@ -978,10 +1015,11 @@ inline int controlTransfer(Controller *x, Device *d, uint32_t reqType, uint32_t 
     }
     uint8_t *last = ringPush(x, &d->ep[1], 0ULL, 0U,
                              (kTrbStatus << 10) | (dirIn ? 0U : (1U << 16)) | (1U << 5));
-    mmioWr32(x->db + 4U * d->slot, 1U);
+    ringEndpoint(x, d, 1U);
 
     Event ev = {};
     if (!awaitEvent(x, kTrbTransferEvent, dmaAddr(x, last), &ev, timeoutMs)) return -1;
+    x->completion = ev.code;
     if (ev.code != kXhciCompSuccess && ev.code != kXhciCompShortPacket) {
         if (ev.code == kXhciCompStall) {
             Event cmdEv = {};
@@ -1076,10 +1114,11 @@ inline int bulkTransfer(Controller *x, Device *d, uint32_t dci, uint8_t *dmaBuf,
     else dmaCleanRange(dmaBuf, bytes);
     uint8_t *slot = ringPush(x, &d->ep[dci], dmaAddr(x, dmaBuf), bytes,
                              (kTrbNormal << 10) | (1U << 5) | (1U << 2));
-    mmioWr32(x->db + 4U * d->slot, dci);
+    ringEndpoint(x, d, dci);
 
     Event ev = {};
     if (!awaitEvent(x, kTrbTransferEvent, dmaAddr(x, slot), &ev, timeoutMs)) return -1;
+    x->completion = ev.code;
     if (ev.code != kXhciCompSuccess && ev.code != kXhciCompShortPacket) {
         if (ev.code == kXhciCompStall) {
             if (outStalled) *outStalled = true;
@@ -1107,6 +1146,7 @@ inline uint32_t parseSsBurst(const uint8_t *tail, uint32_t rem, uint32_t speed, 
 inline int botCommand(Engine *m, const uint8_t *cdb, uint8_t cdbLen, uint32_t dataBytes,
                       bool isInput, uint32_t timeoutMs = 4000U) {
     if (!cdb || cdbLen == 0U || cdbLen > 16U) return -1;
+    m->xhci.scsiOp = cdb[0];
     dmaZero(m->cbwDma, 31U);
     auto *cbw = reinterpret_cast<volatile uint8_t *>(m->cbwDma);
     wrLe32Vol(cbw + 0U, 0x43425355U);
@@ -1120,16 +1160,19 @@ inline int botCommand(Engine *m, const uint8_t *cdb, uint8_t cdbLen, uint32_t da
     dmaBarrier();
 
     bool stalled = false;
+    m->xhci.stage = "cbw";
     if (bulkTransfer(&m->xhci, &m->dev, m->outDci, m->cbwDma, 31U, 2000U, &stalled) != 31) return -1;
 
     int moved = 0;
     bool dataStalled = false;
     if (dataBytes > 0U) {
+        m->xhci.stage = isInput ? "data-in" : "data-out";
         moved = bulkTransfer(&m->xhci, &m->dev, isInput ? m->inDci : m->outDci,
                              m->dataDma, dataBytes, timeoutMs, &dataStalled);
         if (moved < 0 && !dataStalled) return -1;
     }
 
+    m->xhci.stage = "csw";
     dmaZero(m->cswDma, 16U);
     bool cswStalled = false;
     int cswLen = bulkTransfer(&m->xhci, &m->dev, m->inDci, m->cswDma, 13U, 2000U, &cswStalled);
@@ -1141,6 +1184,7 @@ inline int botCommand(Engine *m, const uint8_t *cdb, uint8_t cdbLen, uint32_t da
     uint8_t csw[13] = {};
     dmaFromDev(csw, m->cswDma, sizeof(csw));
     if (rdLe32(csw) != 0x53425355U || rdLe32(csw + 4U) != tag) return -1;
+    m->xhci.stage = "scsi";
     if (csw[12] != 0U) return (csw[12] == 1U) ? 1 : -1;
     if (dataStalled) return -1;
     return (static_cast<uint32_t>(moved) == dataBytes && rdLe32(csw + 8U) == 0U) ? 0 : -1;
@@ -1148,30 +1192,29 @@ inline int botCommand(Engine *m, const uint8_t *cdb, uint8_t cdbLen, uint32_t da
 
 inline bool scsiInit(Engine *m) {
     const uint8_t inq[6] = {0x12U, 0U, 0U, 0U, 36U, 0U};
-    if (botCommand(m, inq, sizeof(inq), 36U, true, 2000U) != 0) return false;
-
-    const uint8_t tur[6] = {0x00U, 0U, 0U, 0U, 0U, 0U};
-    const uint8_t sense[6] = {0x03U, 0U, 0U, 0U, 18U, 0U};
-    bool ready = false;
-    for (unsigned attempt = 0; attempt < 15U; ++attempt) {
-        const int rc = botCommand(m, tur, sizeof(tur), 0U, false, 2000U);
-        if (rc == 0) {
-            ready = true;
-            break;
+    const uint8_t tur[6] = {};
+    const uint8_t cap10Cdb[10] = {0x25U};
+    // A freshly reset bridge can report NOT READY or UNIT ATTENTION when
+    // its media is still spinning up. Never retry a failed BOT transport.
+    auto probe = [m](const uint8_t *cdb, uint8_t len, unsigned bytes, unsigned tries) {
+        for (unsigned i=0; i<tries; ++i) {
+            int rc = botCommand(m, cdb, len, bytes, bytes != 0, 3000U);
+            if (rc == 0) return true;
+            if (rc != 1) return false;
+            const uint8_t sense[6] = {0x03U, 0U, 0U, 0U, 18U, 0U};
+            if (botCommand(m, sense, sizeof(sense), 18U, true, 2000U) != 0) return false;
+            uint8_t raw[18];
+            dmaFromDev(raw, m->dataDma, sizeof(raw));
+            const auto s = GaokunUsbStoreCore::parseScsiSense(raw, sizeof(raw));
+            m->xhci.scsiOp = cdb[0];
+            m->xhci.sense = (uint32_t(s.senseKey) << 16) | (uint32_t(s.asc) << 8) | s.ascq;
+            if (!GaokunUsbStoreCore::initialMediaRetry(s)) return false;
+            delayUs(150000U);
         }
-        if (rc < 0) return false;
-        if (botCommand(m, sense, sizeof(sense), 18U, true, 2000U) != 0) return false;
-        delayUs(150000ULL);
-    }
-    if (!ready) return false;
-
-    const uint8_t cap10Cdb[10] = {0x25U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
-    int capRc = botCommand(m, cap10Cdb, sizeof(cap10Cdb), 8U, true, 3000U);
-    if (capRc == 1) {
-        if (botCommand(m, sense, sizeof(sense), 18U, true, 2000U) != 0) return false;
-        capRc = botCommand(m, cap10Cdb, sizeof(cap10Cdb), 8U, true, 3000U);
-    }
-    if (capRc != 0) return false;
+        return false;
+    };
+    if (!probe(inq, sizeof(inq), 36, 3) || !probe(tur, sizeof(tur), 0, 15) ||
+        !probe(cap10Cdb, sizeof(cap10Cdb), 8, 2)) return false;
 
     uint8_t cap10[8] = {};
     dmaFromDev(cap10, m->dataDma, sizeof(cap10));
@@ -1188,9 +1231,11 @@ inline bool scsiInit(Engine *m) {
         blockLen = rdBe32(cap16 + 8U);
         m->useCdb16 = true;
     }
+    m->xhci.stage = "sector";
     if (blockLen != 512U || last64 >= UINT64_MAX / 512U) return false;
     m->sectorSize = blockLen;
     m->sectors = last64 + 1ULL;
+    m->xhci.stage = "ready";
     return m->sectors > 0ULL;
 }
 
@@ -1198,15 +1243,19 @@ inline bool attachBotOrHub(Engine *m, const Device &cand, uint32_t depth) {
     Controller *x = &m->xhci;
     Device dev = cand;
 
+    x->stage = "device8";
     if (controlTransfer(x, &dev, 0x80U, 6U, 0x0100U, 0U, m->ctrlScratchDma, 8U, 2000U) != 8) return false;
     uint8_t devDesc[18] = {};
     dmaFromDev(devDesc, m->ctrlScratchDma, 8U);
     const uint32_t realPkt0 = (dev.speed >= 4U) ? 512U : (devDesc[7] >= 8U ? uint32_t(devDesc[7]) : dev.packet0);
     if (!updateEp0MaxPkt(x, &dev, realPkt0)) return false;
 
+    x->stage = "device";
     if (controlTransfer(x, &dev, 0x80U, 6U, 0x0100U, 0U, m->ctrlScratchDma, 18U, 2000U) != 18) return false;
     dmaFromDev(devDesc, m->ctrlScratchDma, 18U);
     const uint8_t devClass = devDesc[4];
+    x->vidPid = (uint32_t(rdLe16(devDesc+8)) << 16) | rdLe16(devDesc+10);
+    x->stage = "config";
 
     if (controlTransfer(x, &dev, 0x80U, 6U, 0x0200U, 0U, m->ctrlScratchDma, 9U, 2000U) != 9) return false;
     uint8_t cfgHdr[9] = {};
@@ -1221,6 +1270,7 @@ inline bool attachBotOrHub(Engine *m, const Device &cand, uint32_t depth) {
     const uint8_t cfgVal = cfg[5];
     if (!cfgVal) return false;
 
+    x->stage = "interface";
     bool foundBot = false;
     bool isHub = (devClass == 0x09U);
     uint8_t botIf = 0U, botAlt = 0U;
@@ -1228,7 +1278,6 @@ inline bool attachBotOrHub(Engine *m, const Device &cand, uint32_t depth) {
     bool inBot = false;
     uint8_t curIf = 0U, curAlt = 0U;
     uint32_t curDci[2] = {0U, 0U}, curPkt[2] = {0U, 0U}, curBurst[2] = {0U, 0U};
-    uint8_t altCnt[32] = {};
 
     for (uint32_t at = 0; at + 2U <= totalLen;) {
         const uint8_t sz = cfg[at];
@@ -1240,7 +1289,6 @@ inline bool attachBotOrHub(Engine *m, const Device &cand, uint32_t depth) {
             const uint8_t cls = cfg[at + 5U];
             const uint8_t sub = cfg[at + 6U];
             const uint8_t proto = cfg[at + 7U];
-            if (ifNum < 32U && altCnt[ifNum] < 255U) altCnt[ifNum]++;
             if (cls == 0x09U) isHub = true;
             if (!foundBot) {
                 inBot = (cls == 0x08U && sub == 0x06U && proto == 0x50U);
@@ -1276,11 +1324,15 @@ inline bool attachBotOrHub(Engine *m, const Device &cand, uint32_t depth) {
     }
 
     if (foundBot) {
+        x->stage = "set-config";
         if (controlTransfer(x, &dev, 0x00U, 9U, cfgVal, 0U, nullptr, 0U, 2000U) < 0) return false;
-        const bool multiAlt = (botIf < 32U && altCnt[botIf] > 1U);
-        if (botAlt != 0U || multiAlt) {
+        // SET_CONFIGURATION already selects alternate 0. A BOT/UAS bridge
+        // need not accept a redundant SET_INTERFACE for its default BOT path.
+        if (botAlt != 0U) {
+            x->stage = "set-alt";
             if (controlTransfer(x, &dev, 0x01U, 11U, botAlt, botIf, nullptr, 0U, 2000U) < 0) return false;
         }
+        x->stage = "bulk-eps";
         if (!configureBulkEps(x, &dev, botDci, botPkt, botBurst)) return false;
         m->dev = dev;
         m->outDci = botDci[0];
@@ -1386,6 +1438,7 @@ inline bool mscStart(Engine *m, uintptr_t mmio, uint8_t *dma, uint64_t dmaBus, u
     m->cfgScratchHeap = cfgHeap;
     if (!xhciInit(&m->xhci, mmio, dma, dmaBus, dmaSize)) return false;
 
+    m->xhci.stage = "buffers";
     m->cbwDma = xhciAlloc(&m->xhci, 64ULL, 64ULL);
     m->cswDma = xhciAlloc(&m->xhci, 64ULL, 64ULL);
     m->ctrlScratchDma = xhciAlloc(&m->xhci, 64ULL, 64ULL);
@@ -1399,6 +1452,7 @@ inline bool mscStart(Engine *m, uintptr_t mmio, uint8_t *dma, uint64_t dmaBus, u
     for (uint32_t n = 1U; n <= x->maxPorts; ++n) {
         if ((portSc(x, n) & kPortPp) == 0U) portScWrite(x, n, kPortPp);
     }
+    x->stage = "connect";
     const uint64_t connectEnd = nowUs() + 2500000ULL;
     bool anyCcs = false;
     do {
@@ -1419,14 +1473,19 @@ inline bool mscStart(Engine *m, uintptr_t mmio, uint8_t *dma, uint64_t dmaBus, u
         return false;
     }
 
+    // Allow the USB2 connect state to settle before asserting reset.
+    delayUs(100000ULL);
     for (unsigned pass = 0; pass < 2U; ++pass) {
         for (uint32_t port = 1U; port <= x->maxPorts; ++port) {
             const uint32_t st = portSc(x, port);
             if ((st & kPortCcs) == 0U) continue;
             const bool isSs = ((st >> 10) & 0xfU) >= 4U;
             if ((pass == 0U && !isSs) || (pass == 1U && isSs)) continue;
+            x->rootPort = port;
+            x->stage = "port-reset";
             if (!prepareRootPort(x, port)) continue;
             const uint32_t rootSpeed = (portSc(x, port) >> 10) & 0xfU;
+            x->rootSpeed = rootSpeed;
             const uint64_t savedUsed = x->dmaUsed;
             Device rootDev = {};
             if (!addressDevice(x, &rootDev, port, 0U, rootSpeed, 0U, 0U)) {
@@ -1442,6 +1501,22 @@ inline bool mscStart(Engine *m, uintptr_t mmio, uint8_t *dma, uint64_t dmaBus, u
     }
     xhciStop(x);
     return false;
+}
+
+// One summary per controller, before releasing its mappings. No physical
+// addresses, serials or filesystem data. cid = USB VID/PID, not a serial.
+inline void reportProbe(const Engine &m, const SmmuGrant &g, const gkusb::Port &port) {
+    const auto &x = m.xhci;
+    gkusb::Window cb;
+    const unsigned fault = cb.open(kAppsSmmuCbBase + 4096*g.cb, 4096, true)
+        ? cb.read(0x58) : UINT32_MAX;
+    printf("[GKUSB] %s %s p=%u sp=%u cid=%08x u2=%08x u3=%08x sts=%x fsr=%x\n",
+           port.name, x.stage ? x.stage : "init", x.rootPort, x.rootSpeed, x.vidPid,
+           mmioRd32(x.base + gkusb::portsc(1)), mmioRd32(x.base + gkusb::portsc(2)),
+           mmioRd32(x.base + gkusb::sts), fault);
+    printf("[GKUSB] %s cc=%u err=%08x timeout=%u slot=%u ep=%u op=%02x sense=%06x resume=%u events=%u\n",
+           port.name, x.completion, x.errorEvent, unsigned(x.failed), x.activeSlot, x.lastDci,
+           x.scsiOp, x.sense, x.resumes, x.eventIndex);
 }
 
 inline bool mscTransferNative(Engine *m, uint64_t nativeLba, uint32_t nativeCount, bool isRead) {

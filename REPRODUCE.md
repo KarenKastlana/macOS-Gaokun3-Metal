@@ -80,7 +80,7 @@ python3 tools/fetch.py --dry-run
 python3 tools/make_shared_apfs.py --gib 64
 ```
 
-用于安装时，生成前把目标 `macOS` 分区的 PARTUUID 赋给 `STORE_GUID`，在命令末尾追加 `--store-guid "$STORE_GUID"`。分区应与镜像等大。输出在 `.build/26C62/` 下，包含 `Shared.raw` 和 `layout.json`。生成成功后直接进入第 3 节。参见[镜像生成速查](tools/SHARED_APFS.md)。
+直接写入内置分区时，生成前把目标 `macOS` 分区的 PARTUUID 赋给 `STORE_GUID`，在命令末尾追加 `--store-guid "$STORE_GUID"`。分区应与镜像等大。输出在 `.build/26C62/` 下，包含 `Shared.raw` 和 `layout.json`。生成成功后直接进入第 3 节。参见[镜像生成速查](tools/SHARED_APFS.md)。
 
 <details>
 <summary>手工制作流程与布局字段（使用生成工具时可跳过）</summary>
@@ -224,7 +224,7 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 - M9 插件也支持保留 `gkh=7` 的 SYSMEM 渲染和全分辨率 UBWC 双缓冲。120 Hz 下，后续提交最多为同步旋转等 6 ms。显式选择 `gkh=8` 后，兼容的任务可使用 GMEM，捕获的 UBWC 帧可在同一条 CP 队列预留一次旋转，等待上限为 32 ms。超时不会被当成 GPU 完成。
 - 若需要键盘盖与实时调频共用，在上述 8 核配置上使用 `gk-ubwc-scan=1 gpu-ttbr=2 gaokun-cover=1 gk-live-cover=1`。保留 `gaokun-wifi=5 gkp=1 gk-pair=9 gkl=1`，不要叠加 USB 或蓝牙探测。切换配置时只替换当前启动项。
 - **7 核回退**：`--boot-args gk8=0`（`menu()` 保留模板的 `cpus=7` 并生成不含 `gk8`/`gkfq` 的参数；手工编辑 `unixnu.toml` 时等价的设备端写法是 `gk8=0 cpus=7`）。
-- **外置 USB-C 试启动**使用独立的外置 EFI 和 exFAT 根目录下的 `Shared.raw`。内外双盘共存时，在外置菜单使用 `gaokun-usb-store=2`。内置菜单保持原样。`=1` 仅在内置 GPT 完整且没有 macOS 分区时尝试 USB。详见[制作及验证步骤](docs/USB-TRIAL-BOOT.md)。
+- **外置 USB-C 试启动**已用右侧接口（键盘在下）和 64 GiB 镜像进入桌面。左侧冷启动和外置 Wi-Fi 仍待验证。使用 `python3 tools/build_efi.py --usb` 生成独立的引导组合，把 `Shared.raw` 放在外置 exFAT 根目录。内外双盘共存时，在外置菜单使用 `gaokun-usb-store=2`。内置菜单保持原样。`=1` 仅在内置 GPT 完整且没有 macOS 分区时尝试 USB。详见[制作及验证步骤](docs/USB-TRIAL-BOOT.md)。
 
 ### 作者环境专用的在线更新命令（仅历史发行版 / 维护者）
 

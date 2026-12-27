@@ -33,7 +33,7 @@ python3 tools/fetch.py --dry-run
 
 ### 3. Build
 
-Create the shared macOS image before the first kernel build. For a **64 GiB** image, use the command below. Change `64` to another whole number of GiB (minimum 22, default 36). For installation, add `--store-guid "$STORE_GUID"` using the target macOS partition’s PARTUUID. See the [image guide](tools/SHARED_APFS.md).
+Create the shared macOS image before the first kernel build. For a **64 GiB** image, use the command below. Change `64` to another whole number of GiB (minimum 22, default 36). For a raw internal partition, add `--store-guid "$STORE_GUID"` using the target macOS partition’s PARTUUID. See the [image guide](tools/SHARED_APFS.md).
 
 ```bash
 python3 tools/make_shared_apfs.py --gib 64
@@ -48,6 +48,8 @@ make kernel     # -> ath11k Wi-Fi core + XNU 26C62 kernel + validated p5 package
 Existing working loaders can stay in place. For the optional BIOS 9.01 path, read the [pairing and recovery notes](efi/slbounce/README.md) first.
 
 ### 4. Deploy & Inspect Logs
+
+For a [USB-C trial boot](docs/USB-TRIAL-BOOT.md), use the right port with the keyboard below the display. A 64 GiB image reached the desktop there. The left port stopped at disk readiness, and Wi-Fi did not turn on in the external system. Use `python3 tools/build_efi.py --usb` and `gaokun-usb-store=2` on the external EFI only. Keep the internal boot menu unchanged.
 
 For a new layout, follow the ESP export instructions in [section 4 of the guide](REPRODUCE.md). The online commands below require the original verified partition layout.
 

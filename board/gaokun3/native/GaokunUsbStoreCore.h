@@ -155,6 +155,13 @@ inline SenseInfo parseScsiSense(const uint8_t *sense, size_t len) {
     return out;
 }
 
+// Only during discovery, before the drive has been published. A medium
+// change on a live root is never a retryable event.
+inline bool initialMediaRetry(const SenseInfo &s) {
+    return s.valid && ((s.senseKey == 6U && (s.asc == 0x28U || s.asc == 0x29U)) ||
+                       (s.senseKey == 2U && s.asc == 4U && s.ascq == 1U));
+}
+
 inline MscSyncOutcome evaluateMscSync(int scsiRc,
                                       bool senseOk,
                                       const uint8_t *sense,

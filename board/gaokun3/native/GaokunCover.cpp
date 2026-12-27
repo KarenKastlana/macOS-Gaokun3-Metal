@@ -90,19 +90,14 @@ static void resumePortSetIfU3(uintptr_t hp, unsigned nUsb2, unsigned *guard, boo
             volatile uint32_t *psc=reinterpret_cast<volatile uint32_t *>(hp+gkusb::portsc(port));
             const uint32_t ps=*psc;
             __asm__ volatile("dsb ld" ::: "memory");
-            const uint32_t spd=(ps>>10)&0xfu;
-            if(spd>=1u && spd<=3u && (ps&0x1e3u)==0x63u) {
-                const uint32_t keep=ps&0x0e00c200u; // preserve PP/PIC/W*E only; keep RW1CS PED(1)/PR(4)/RW1C(23:17) = 0
-                *psc=keep|(1u<<16)|(15u<<5); // LWS=1, PLS=15 (Resume)
-                __asm__ volatile("dsb sy" ::: "memory");
-                if(canSleep) IOSleep(20);
-                else IODelay(20000);
-                *psc=keep|(1u<<16)|(0u<<5);  // LWS=1, PLS=0 (U0)
-                __asm__ volatile("dsb sy" ::: "memory");
-                if(canSleep) IOSleep(2);
-                else IODelay(2000);
-                if(countMp) inc(u3Resumes);
-            }
+            const bool resumed=gkusb::resumeUsb2IfU3(ps,[psc](uint32_t value) {
+                *psc=value;
+                __asm__ volatile("dsb sy":::"memory");
+            },[canSleep](unsigned ms) {
+                if(canSleep) IOSleep(ms);
+                else IODelay(1000*ms);
+            });
+            if(countMp && resumed) inc(u3Resumes);
         }
     }
     if(guard) __atomic_store_n(guard,0u,__ATOMIC_RELEASE);
@@ -870,7 +865,7 @@ static void publishExternalUsbC() {
             rw.ptr[0xc110/4]=(gctl&~(3u<<12))|(1u<<12);
             __asm__ volatile("dsb sy":::"memory");
         }
-        rw.ptr[0xc11c/4]=rw.read(0xc11c)|(1u<<10);
+        rw.ptr[0xc11c/4]=rw.read(0xc11c)|gkusb::hsResumeOpmode;
         __asm__ volatile("dsb sy":::"memory");
         uint32_t cmdv=rw.read(gkusb::cmd);
         if(cmdv&1u) {
