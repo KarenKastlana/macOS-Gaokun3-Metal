@@ -29,13 +29,16 @@ static UInt32 deviceCount(void) {
                     kAudioObjectPropertyScopeGlobal,&device,sizeof(device))/sizeof(device);
 }
 
+#ifndef GK3_MIC_TEST
+#define GK3_MIC_TEST 0
+#endif
 #if TEST_SIGNED_HAL
 int main(int argc,char **argv) {
     assert(argc==2);
     void *image=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);
     if (!image) fprintf(stderr,"%s\n",dlerror());
     assert(image);
-    void *(*create)(CFAllocatorRef,CFUUIDRef)=dlsym(image,"GaokunAudio_Create");
+    void *(*create)(CFAllocatorRef,CFUUIDRef)=dlsym(image,GK3_MIC_TEST ? "GaokunMic_Create" : "GaokunAudio_Create");
     assert(create && !create(NULL,IUnknownUUID));
     driver=create(NULL,kAudioServerPlugInTypeUUID);
     assert(driver && *driver && !deviceCount());
@@ -58,7 +61,7 @@ static io_service_t fakeService(mach_port_t port,CFDictionaryRef match) {
 }
 static kern_return_t connect(io_service_t obj,task_t task,uint32_t type,io_connect_t *out) {
     (void)task;
-    assert(obj==1 && !type);
+    assert(obj==1 && type==GK3_MIC_TEST);
     *out=1;++opens;
     return KERN_SUCCESS;
 }
@@ -70,7 +73,8 @@ static kern_return_t disconnect(io_connect_t port) {
 static kern_return_t map(io_connect_t port,uint32_t type,task_t task,mach_vm_address_t *addr,
                           mach_vm_size_t *size,IOOptionBits flags) {
     (void)task;(void)flags;
-    assert(port==1 && type<=ShengAudioMemoryOutput); // never request the input ring
+    assert(port==1 && (!type || type==(GK3_MIC_TEST?ShengAudioMemoryInput:ShengAudioMemoryOutput)));
+    assert(!!(flags&kIOMapReadOnly)==GK3_MIC_TEST);
     *addr=(uintptr_t)(type ? (void *)pcm : page);
     *size=type ? sizeof(pcm) : sizeof(page);
     if ((mode==2 && !type) || (mode==3 && type)) *size=16;
@@ -85,12 +89,22 @@ static kern_return_t unmap(io_connect_t port,uint32_t type,task_t task,mach_vm_a
 }
 static kern_return_t recordCall(io_connect_t port,uint32_t selector,const uint64_t *in,
                                 uint32_t n,uint64_t *out,uint32_t *nout) {
-    assert(port==1 && !in && !n && !out && !nout && selector<=ShengAudioStopOutput);
+    assert(port==1 && !in && !n && !out && !nout);
+#if GK3_MIC_TEST
+    assert(selector==ShengAudioStartInput || selector==ShengAudioStopInput);
+    if (selector==ShengAudioStartInput) {
+        if (rejectStart) return kIOReturnError;
+        ++starts;
+        ctl->state|=ShengAudioInputRunning;
+    } else {++stops;ctl->state&=~ShengAudioInputRunning;}
+#else
+    assert(selector<=ShengAudioStopOutput);
     if (selector==ShengAudioStartOutput) {
         if (rejectStart) return kIOReturnError;
         ++starts;
         ctl->state|=ShengAudioOutputRunning;
     } else {++stops;ctl->state&=~ShengAudioOutputRunning;}
+#endif
     return KERN_SUCCESS;
 }
 static OSStatus changed(AudioServerPlugInHostRef host,AudioObjectID object,UInt32 count,
@@ -113,6 +127,51 @@ static OSStatus volume(float v) {
     const AudioObjectPropertyAddress a={kAudioLevelControlPropertyScalarValue,kAudioObjectPropertyScopeGlobal,0};
     return (*driver)->SetPropertyData(driver,kVolume,0,&a,0,NULL,sizeof(v),&v);
 }
+#if GK3_MIC_TEST
+static OSStatus readFrames(double sample, Float32 *data, UInt32 count) {
+    AudioServerPlugInIOCycleInfo cycle={0};
+    cycle.mInputTime.mSampleTime=sample;
+    return (*driver)->DoIOOperation(driver,kDevice,kInStream,1,kAudioServerPlugInIOOperationReadInput,
+                                   count,&cycle,data,NULL);
+}
+int main(void) {
+    driver=GaokunMic_Create(NULL,kAudioServerPlugInTypeUUID);
+    AudioServerPlugInHostInterface host={.PropertiesChanged=changed};
+    assert(driver && !(*driver)->Initialize(driver,&host));
+    assert(!deviceCount());
+    mode=1;
+    *ctl=(ShengAudioControl){.magic=SHENG_AUDIO_MAGIC,.version=SHENG_AUDIO_VERSION,
+        .rate=48000,.in_channels=1,.ring_frames=SHENG_AUDIO_RING_FRAMES,.period_frames=480,
+        .ticks_per_frame_q32=(uint64_t)(gHostTicksPerFrame*4294967296.0),
+        .in_anchor_host=mach_absolute_time(),.state=ShengAudioOutputReady};
+    assert(connectService() && !deviceCount() && !starts);
+    ctl->state|=ShengAudioInputReady;
+    assert(!connectService() && deviceCount()==1 && !starts);
+    AudioObjectID stream=0;
+    assert(!property(kDevice,kAudioDevicePropertyStreams,kAudioObjectPropertyScopeOutput,&stream,4));
+    assert(property(kDevice,kAudioDevicePropertyStreams,kAudioObjectPropertyScopeInput,&stream,4)==4);
+    assert(stream==kInStream);
+    AudioStreamBasicDescription fmt={0};
+    property(stream,kAudioStreamPropertyVirtualFormat,kAudioObjectPropertyScopeGlobal,&fmt,sizeof(fmt));
+    assert(fmt.mSampleRate==48000 && fmt.mChannelsPerFrame==1 && fmt.mBitsPerChannel==32);
+    Boolean will=true, inPlace=false;
+    assert(!(*driver)->WillDoIOOperation(driver,kDevice,1,kAudioServerPlugInIOOperationWriteMix,&will,&inPlace) && !will);
+    rejectStart=true;
+    assert((*driver)->StartIO(driver,kDevice,1) && !gIoUsers);
+    rejectStart=false;
+    assert(!(*driver)->StartIO(driver,kDevice,1) && !(*driver)->StartIO(driver,kDevice,2) && starts==1);
+    pcm[0]=16384;pcm[1]=-8192;
+    ctl->in_written=2;
+    Float32 x[3]={};
+    assert(!readFrames(0,x,3) && x[0]==0.5f && x[1]==-0.25f && x[2]==0);
+    assert(!volume(0) && !readFrames(0,x,3) && !x[0] && !x[1]);
+    assert(!volume(1) && !readFrames(0,x,3) && x[0]==1);
+    assert(readFrames(NAN,x,1) && readFrames(-1,x,1));
+    assert(!(*driver)->StopIO(driver,kDevice,1) && !stops);
+    assert(!(*driver)->StopIO(driver,kDevice,2) && stops==1 && readFrames(0,x,1));
+    puts("PASS input-only HAL, zero I/O at load, read-only mapping, mono read, gain, mute, stop");
+}
+#else
 static OSStatus writeFrames(double sample, Float32 *data, UInt32 count) {
     AudioServerPlugInIOCycleInfo cycle={0};
     cycle.mOutputTime.mSampleTime=sample;
@@ -204,4 +263,5 @@ int main(void) {
     assert(!deviceCount() && (*driver)->StartIO(driver,kDevice,1));
     puts("PASS output-only HAL, no service, size guards, rate, stereo wrap, mute, timestamps and close");
 }
+#endif
 #endif

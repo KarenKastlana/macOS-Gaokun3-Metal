@@ -59,13 +59,15 @@ struct Trial {
     }
     void verify() {
         assert(reg(smr)==(0x80000000|D::sid) && reg(s2cr)==D::bank);
-        assert((reg(D::context)&1) && report.leaves==8);
+        assert((reg(D::context)&1) && report.leaves==(domain.access==AudioAccess::Duplex?16u:8u));
         auto *l2=tables+512,*l3=l2+512;
         for (unsigned i=0;i<512;++i) {
             assert(tables[i]==(i==0 ? pool+4096+3 : 0));
             assert(l2[i]==(i==D::iova/(2<<20) ? pool+8192+3 : 0));
-            const uint64_t pte=(data+i*4096)|(3ULL<<53)|0xec3; // NC, RO, XN
-            assert(l3[i]==(i<8 ? pte : 0));
+            const bool duplex=domain.access==AudioAccess::Duplex;
+            unsigned index=i-(domain.access==AudioAccess::Capture?8:0);
+            const uint64_t pte=(data+index*4096ULL)|(3ULL<<53)|(i>=8?0xe43:0xec3);
+            assert(l3[i]==(index<(duplex?16u:8u) ? pte : 0));
         }
     }
     int xfer(const uint8_t *packet,unsigned n,GraphReply &response,uint32_t &status,bool &sent) {
@@ -78,8 +80,8 @@ struct Trial {
         assert(p.payload_bytes>=sizeof(fields));
         memcpy(fields,p.payload,sizeof(fields));
         if (!unmap) {
-            assert(fields[0]==0x10003 && fields[1]==0 && fields[2]==D::iova &&
-                   fields[3]==1 && fields[4]==32768);
+            assert(fields[0]==0x10003 && fields[1]==0 && fields[2]==D::iova+(domain.access==AudioAccess::Capture?D::bytes:0) &&
+                   fields[3]==1 && fields[4]==(domain.access==AudioAccess::Duplex?65536u:32768u));
         } else assert(fields[0]==0x371);
         if (mode==NoSend) return -1;
         sent=true;
@@ -110,7 +112,10 @@ struct Trial {
     }
     int run() {
         return domain.probe(survey,0x230406,slot,0,[&](AudioMapResult &r) {
-            return mapAndRelease<D>(r,token,reply,[&](auto &&...args){return xfer(args...);});
+            auto rpc=[&](auto &&...args){return xfer(args...);};
+            if (domain.access==AudioAccess::Duplex) return mapAndRelease<DuplexDma>(r,token,reply,rpc);
+            return domain.access==AudioAccess::Capture ?
+                mapAndRelease<CaptureDma>(r,token,reply,rpc) : mapAndRelease<D>(r,token,reply,rpc);
         });
     }
 };
@@ -118,8 +123,10 @@ struct Trial {
 int main() {
     assert(!D::allows(kSmmuGroups,0,smr,D::sid) && !D::allows(slot,0,0x800,0));
     assert(!D::allows(slot,0,smr,0x84000c01) && !D::allows(slot,0,s2cr,101));
+    for (auto access:{AudioAccess::Playback,AudioAccess::Capture,AudioAccess::Duplex})
     for (auto type:{Good,NoMap,NoSend,DropMap,DropUnmap,RejectUnmap,FailContext,AfterMapFault,Remap}) {
         Trial t(type);
+        t.domain.access=access;
         const int rc=t.run();
         assert((type==Good)==!rc);
         assert(reg(0x800+4*7)==0x84002a02 && reg(0xc00+4*7)==0x3000078);
@@ -146,5 +153,5 @@ int main() {
         }
         assert(t.run() && !t.writes && !t.commands);
     }
-    puts("PASS isolated Q6APM 32 KiB RO/NX, GPR map/unmap, fault and lost-ack retention");
+    puts("PASS isolated Q6APM 32 KiB RO playback + separate RW capture, NX, GPR map/unmap, fault and lost-ack retention");
 }

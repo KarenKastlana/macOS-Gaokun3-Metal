@@ -208,7 +208,7 @@ extern int gaokun_adsp_probe_now(unsigned);
 static int gaokun_adsp_info_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     if (req->newptr) return EPERM;
-    char text[1024];
+    char text[1536];
     int n = gaokun_adsp_info_read(text, sizeof(text));
     return gaokun_snapshot_out(req, text, sizeof(text), n);
 }

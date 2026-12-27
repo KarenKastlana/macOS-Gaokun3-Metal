@@ -48,24 +48,37 @@ static bool recentOutput() {
     return false;
 }
 static int runClocks(unsigned);
-static void outputWorker(void *,wait_result_t) {
-    thread_set_thread_name(current_thread(),"gaokun-speaker");
+uint32_t micWant=0;
+static bool requested(const uint32_t &flag) {return __atomic_load_n(&flag,__ATOMIC_ACQUIRE)!=0;}
+static int serveInput(bool together);
+// R35 uses one owner for GLINK and the shared APM address space. Re-evaluate
+// both clients after every drain, including starts received during teardown.
+static void audioWorker(void *,wait_result_t) {
+    thread_set_thread_name(current_thread(),"gaokun-audio");
     for (;;) {
-        if (__atomic_load_n(&want,__ATOMIC_ACQUIRE)) {
-            if (!recentOutput()) { IOSleep(10);continue; }
+        if (requested(want) || requested(micWant)) {
             if (__atomic_exchange_n(&gBusy,true,__ATOMIC_ACQUIRE)) { IOSleep(5);continue; }
-            ++starts;
-            gState.error=runClocks(14);
-            ++stops;
-            if (gState.error) {
+            const bool recording=requested(micWant);
+            const bool playing=requested(want) && recentOutput();
+            if (!recording && !playing) {
+                __atomic_store_n(&gBusy,false,__ATOMIC_RELEASE);
+                IOSleep(10);continue;
+            }
+            if (playing) ++starts;
+            gState.error=recording ? serveInput(playing) : runClocks(14);
+            if (playing) ++stops;
+            if (recording && gState.error)
+                __atomic_store_n(&micWant,0u,__ATOMIC_RELEASE);
+            if (gState.error && (!recording || speakerFault || audioMap.retained || audioMap.pending)) {
                 __atomic_store_n(&playbackError,gState.error,__ATOMIC_RELEASE);
                 __atomic_store_n(&want,0u,__ATOMIC_RELEASE);
                 __atomic_and_fetch(&ctl->state,~uint32_t(ShengAudioOutputReady),__ATOMIC_RELEASE);
             }
             __atomic_store_n(&gBusy,false,__ATOMIC_RELEASE);
+            continue;
         }
         __atomic_store_n(&workerUp,0u,__ATOMIC_RELEASE);
-        if (!__atomic_load_n(&want,__ATOMIC_ACQUIRE) ||
+        if ((!requested(want) && !requested(micWant)) ||
             __atomic_exchange_n(&workerUp,1u,__ATOMIC_ACQ_REL)) break;
     }
     thread_terminate(current_thread());

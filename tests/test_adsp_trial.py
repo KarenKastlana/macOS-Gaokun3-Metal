@@ -31,6 +31,12 @@ class AudioTrial(unittest.TestCase):
         from nvme_esp_tool import _menu_paths
         source=('[boot]\ndefault = "d31"\n'+DAILY+'args = "gkh=8 gpu-addon=1 gk-vfw=1 gk-vt=1"\n').encode()
         menu=speaker_menu(source)
+        self.assertNotIn(b"gk-mic=",menu)
+        self.assertEqual(speaker_menu(source,microphone=True),menu.replace(b"gk-spk=1",b"gk-spk=1 gk-mic=1"))
+        with self.assertRaises((ValueError,SystemExit)):
+            speaker_menu(source.replace(b"gkh=8",b"gk-mic=1"),microphone=True)
+        with self.assertRaises((ValueError,SystemExit)):
+            speaker_menu(source.replace(b"gkh=8",b"x=" + b"a"*903),microphone=True)
         paths=_menu_paths(menu)
         self.assertIn("EFI/UniXNU/Payloads/AdspTrial.efi",paths)
         self.assertEqual(len(paths),6)

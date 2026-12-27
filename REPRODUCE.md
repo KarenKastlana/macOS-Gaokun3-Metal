@@ -229,6 +229,8 @@ python3 tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch /path/to/legac
     --boot-args "$flags" --output .build/esp-media
 ```
 
+如需[板载麦克风](board/gaokun3/AUDIO.md#内置麦克风)，在上面的导出命令中增加 `--microphone`，单独构建并安装 `GaokunMic.driver`。
+
 导出器会给扬声器入口加入 `gk-spk=1`。固件交接标志 `gk-adsp-pre` 由 EFI 应用生成。普通入口和 USB 专用入口均不手填该标志。
 
 日用参数不包含登录屏幕键盘。如果首装依赖屏幕键盘，请按下面的完整示例生成登录配置，检查匹配的 OSK、Wi-Fi 和信任缓存。不要把两个配置的同名参数拼接在一起。
@@ -277,6 +279,7 @@ make verify IP="$UBUNTU_IP"
 | `gkh=8 gkl=1 gk-ubwc-scan=1 gpu-ttbr=2 gk-dpu-rot=1` | M9 桌面启用双 VIG 硬件旋转和独立 GPU 页表，须配套插件。 |
 | `gk-vfw=1 gk-vt=1` | 独立固件域与硬件视频解码自动注册。 |
 | `gk-spk=1` | 由 `--speaker-efi` 生成，只在完成 ADSP 预加载的入口启用扬声器。 |
+| `gk-mic=1` | 由 `--microphone` 在内置扬声器入口生成。开机只注册输入设备，按 CoreAudio 请求采集。 |
 | `gk8=0 cpus=7` | 回退到 7 核兼容模式（默认已启用全部 8 核 `gk8=2 cpus=8`） |
 
 ### 在 macOS 内直接在线更新（FSKit，仅作者布局）

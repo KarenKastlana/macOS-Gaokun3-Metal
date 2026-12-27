@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gaokun3 (SC8280XP) ADSP Attach-Only SMEM + GLINK (`adsp_apps`) + GPR Probe.
-// Strictly OPT-IN (default OFF = 0) via root-only sysctl `kern.gaokun_adsp_probe`:
+// gk-spk=1 + EFI handoff attach CoreAudio. gk-mic=1 optionally publishes
+// input to coreaudiod. Only a live input client can start capture.
+// Offline bring-up (no published service) via root-only kern.gaokun_adsp_probe:
 //   1 = Strictly read-only SMEM (0x80900000) + SMP2P (item 443) + GLINK item
 //       (478/479/480) survey. Zero MMIO/SMEM/TCSR/IPCC writes.
 //   2 = Attach-only GLINK bring-up to the UEFI-booted ADSP (qcom,broken-reset):
@@ -33,6 +35,9 @@
 #include "GaokunAdspGraph.h"
 #include "GaokunAdspSwr.h"
 #include "GaokunAdspPcm.h"
+#include "GaokunAdspCapture.h"
+#include "GaokunVaMic.h"
+#include "GaokunMicBias.h"
 #include "GaokunAdspDma.h"
 #include "GaokunMediaRoutes.h"
 #include "GaokunReadBus.h"
@@ -45,6 +50,7 @@ void gaokun_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioS
 void sheng_audio_service_start(void);
 IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t);
 int sheng_audio_request(uint32_t);
+IOBufferMemoryDescriptor *gaokun_input_memory(uint32_t);
 #include "QcomGlink.h"
 #include "QcomScm.h"
 #include "QcomSmem.h"
@@ -135,6 +141,7 @@ PrmReply gPrm{};
 PlaybackGraph gGraph{};
 GraphReply gGraphReply{};
 PcmQueue pcm{};
+MicQueue input{};
 
 volatile uint8_t *findItem(uint16_t id, uint32_t *sizeOut) {
     uint32_t at = 0, bytes = 0;
@@ -203,7 +210,7 @@ void onChannelState(void *, QcomGlinkChannel *, int up) {
 }
 
 void onChannelRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
-    if (pcm.consume(data,length)) return;
+    if (pcm.consume(data,length) || input.consume(data,length)) return;
     if (gPrm.expected && gPrm.consume(data,length)) return;
     if (gGraphReply.expected && gGraphReply.consume(data,length)) return;
     const SpfReply r = parseGprReply(data, length);
@@ -501,6 +508,7 @@ WsaClocks wsaRead{};
 bool macroReady=false;
 struct MacroIo {
     struct Reg : gkusb::Window {
+        static void sleep(unsigned ms) { IOSleep(ms); }
         void w32(unsigned off,uint32_t data) {
             if (off>=length || (off&3)) return;
             ptr[off/4]=data;
@@ -571,13 +579,14 @@ int runPlaybackMap() {
 #include "GaokunAdspSpeaker.inc"
 #include "GaokunAdspOutput.inc"
 #include "GaokunAdspPlayback.inc"
+#include "GaokunAdspInput.inc"
 static int runClocks(unsigned stage) {
     if (stage==12 && (sourceMode!=11 || pcm.done!=16 || pcm.failed || pcm.count || streamSteps!=63)) return -EBUSY;
     if ((stage==11 || stage==12) && (spk.at!=11 || spk.checked!=3 || !spk.restored)) return -EBUSY;
     if (stage==10 && (spk.at!=7 || !spk.restored)) return -EBUSY;
     if (stage>=9 && (speakerFault || gState.pre!=0 || audioMap.retained || audioMap.pending)) return -EBUSY;
     if (stage>=9 && stage<=12 && (audioMap.phase!=6 || !audioMap.restored || audioMap.ack!=3)) return -EBUSY;
-    if (stage==14 && !__atomic_load_n(&serving,__ATOMIC_ACQUIRE)) return -EBUSY;
+    if (stage>=14 && !requested(serving)) return -EBUSY;
     if (gVotes.uncertain() || gGraph.uncertain() || (wsaRead.changed && !wsaRead.restored)) return -EBUSY;
     if (stage==6 && (!macroReady || vaId!=0x201 || vaMclk || wsaMclk || wsaSwr || gState.pre!=0))
         return -EBUSY;
@@ -592,6 +601,8 @@ static int runClocks(unsigned stage) {
     int rc=gVotes.run(prmRequest,[&]{
         if (stage==4) return sampleMacros();
         if (stage==5) return sampleSWR();
+        if (stage==26) return withSpeakers(runDuplex);
+        if (stage==25) return runCapture();
         if (stage>=11) return withSpeakers(runPlayback);
         if (stage==9) return withSpeakers([](Swr &,MacroIo &){return 0;});
         if (stage==10) return withSpeakers([](Swr &s,MacroIo &){return spk.configure(s);});
@@ -621,6 +632,11 @@ void speakerStartup(void *,wait_result_t) {
     });
     if (!rc) rc=surveyPlaybackRoute();
     if (!rc) rc=publishOutput(true);
+    // Optional input endpoint. No capture or microphone power at boot.
+    unsigned enableInput=0;
+    if (!rc && PE_parse_boot_argn("gk-mic",&enableInput,sizeof(enableInput)) && enableInput==1) {
+        mic.error=publishMic();
+    }
     gState.stage=16;
     gState.error=rc;
     __atomic_store_n(&gBusy,false,__ATOMIC_RELEASE);
@@ -665,7 +681,12 @@ extern "C" int gaokun_adsp_probe_now(unsigned stage) {
 
 extern "C" int gaokun_adsp_info_read(char *out, size_t cap) {
     if (!out || cap < 64U) return 0;
-    if (__atomic_exchange_n(&gBusy,true,__ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_exchange_n(&gBusy,true,__ATOMIC_ACQUIRE)) {
+        // Never read the in-flight DMA / graph structures without ownership.
+        const int n=snprintf(out,cap,"GK3ADSP busy=1 requested=%u/%u",
+                             unsigned(requested(want)),unsigned(requested(micWant)));
+        return n>0 && size_t(n)<cap ? n+1 : 0;
+    }
     struct Unlock { ~Unlock() {__atomic_store_n(&gBusy,false,__ATOMIC_RELEASE);} } unlock;
     if (gState.stage == 0U && gState.error == 0) {
         const int n = snprintf(out, cap,
@@ -675,7 +696,7 @@ extern "C" int gaokun_adsp_info_read(char *out, size_t cap) {
     const int n = snprintf(
         out, cap,
         "GK3ADSP stage=%u err=%d items=%x slave=%d desc=%x/%x/%x/%x sz=%x/%x "
-        "irq=%u ver=%u brk=%u up=%u rx=%u tx=%u pres=%u spf=%u/%u/%u op=%x bst=%x pre=%d drop=%u p2p=%u/%d/%x/%x/%x/%x prm=%x/%x/%x fail=%x/%x macro=%x/%x/%x/%x swr=%x/%x/%x/%u step=%u/%x/%x freq=%x/%x graph=%x/%x/%x/%u gerr=%u/%x apm=%u/%u/%u/%x/%x cb103=%u/%u/%x/%x map=%u/%u/%u/%x/%u/%u/%u mstat=%x/%x enum=%u/%x/%x/%u/%u ids=%x.%x/%x.%x dev=%u/%u var=%x/%x rev=%x/%x pa=%x/%x fsm=%x/%x reg=%x pins=%x/%x/%x/%x/%x/%x/%x/%x/%x cfg=%u/%x/%x/%x play=%x/%u/%x pcm=%u/%u/%u/%x/%x amp=%x/%x/%x/%x/%x out=%u/%u/%u/%u svc=%d/%d/%d/%d/%d/%d work=%u/%u/%d ch=[%s] cr=[%s]",
+        "irq=%u ver=%u brk=%u up=%u rx=%u tx=%u pres=%u spf=%u/%u/%u op=%x bst=%x pre=%d drop=%u p2p=%u/%d/%x/%x/%x/%x prm=%x/%x/%x fail=%x/%x macro=%x/%x/%x/%x swr=%x/%x/%x/%u step=%u/%x/%x freq=%x/%x graph=%x/%x/%x/%u gerr=%u/%x apm=%u/%u/%u/%x/%x cb103=%u/%u/%x/%x map=%u/%u/%u/%x/%u/%u/%u mstat=%x/%x enum=%u/%x/%x/%u/%u ids=%x.%x/%x.%x dev=%u/%u var=%x/%x rev=%x/%x pa=%x/%x fsm=%x/%x reg=%x pins=%x/%x/%x/%x/%x/%x/%x/%x/%x cfg=%u/%x/%x/%x play=%x/%u/%x pcm=%u/%u/%u/%x/%x amp=%x/%x/%x/%x/%x out=%u/%u/%u/%u svc=%d/%d/%d/%d/%d/%d work=%u/%u/%d mic=%u/%u/%d/%x/%x/%x/%u read=%u/%u/%u/%u/%x sig=%u/%u/%u/%u/%u wcd=%u/%x/%x/%x/%x/%u/%x/%x/%x txbus=%u/%d/%x/%x/%x/%x/%x halin=%u/%u/%u duplex=%u/%u/%u/%u/%u/%d ch=[%s] cr=[%s]",
         gState.stage, gState.error, gState.itemMask, gState.slaveBits,
         gState.desc[0], gState.desc[1], gState.desc[2], gState.desc[3],
         gState.txSize, gState.rxSize,
@@ -700,6 +721,12 @@ extern "C" int gaokun_adsp_info_read(char *out, size_t cap) {
         amp.checks,amp.enabled,amp.muted,amp.reg,amp.bad,periods,sound,peak,under,
         native_audio_service[0],native_audio_service[1],native_audio_service[2],native_audio_service[3],
         native_audio_service[4],native_audio_service[5],starts,stops,playbackError,
+        mic.mode,mic.step,mic.error,mic.clk,mic.mux,mic.tx,unsigned(mic.restored),
+        input.sent,input.done,input.error,input.wireSize,input.status,
+        mic.frames,mic.nonzero,mic.peak,unsigned(mic.frames?mic.magnitude/mic.frames:0),mic.clipped,
+        bias.at,bias.version,bias.params,bias.lo,bias.hi,bias.dev,bias.reg,bias.voltage,bias.off,
+        bias.attempt,bias.result,bias.chip[0],bias.chip[1],bias.fifo,bias.irq,bias.slave,
+        micReady,micOpens,micStops,both.runs,both.reads,both.writes,both.overlap,both.signal,both.result,
         gState.unknownNames,gState.crashText);
     return (n > 0 && size_t(n) < cap) ? (n + 1) : 0;
 }
@@ -711,19 +738,31 @@ extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type) {
     if (m) m->retain();
     return m;
 }
+extern "C" IOBufferMemoryDescriptor *gaokun_input_memory(uint32_t type) {
+    if (!__atomic_load_n(&micReady,__ATOMIC_ACQUIRE)) return nullptr;
+    auto *m=type==ShengAudioMemoryControl ? micControlPage :
+            type==ShengAudioMemoryInput ? micSamplePages : nullptr;
+    if (m) m->retain();
+    return m;
+}
 extern "C" int sheng_audio_request(uint32_t selector) {
-    if (!__atomic_load_n(&serving,__ATOMIC_ACQUIRE)) return -ENXIO;
-    if (selector==ShengAudioStopOutput) {
-        __atomic_store_n(&want,0u,__ATOMIC_RELEASE);
+    if (!requested(serving)) return -ENXIO;
+    const bool recording=selector==ShengAudioStartInput || selector==ShengAudioStopInput;
+    if (recording && !requested(micReady)) return -ENXIO;
+    auto &flag=recording?micWant:want;
+    if (selector==ShengAudioStopOutput || selector==ShengAudioStopInput) {
+        __atomic_store_n(&flag,0u,__ATOMIC_RELEASE);
         wakeAdsp(4);
         return 0;
     }
-    if (selector!=ShengAudioStartOutput || __atomic_load_n(&playbackError,__ATOMIC_ACQUIRE)) return -EINVAL;
-    __atomic_store_n(&want,1u,__ATOMIC_RELEASE);
+    if ((!recording && selector!=ShengAudioStartOutput) ||
+        __atomic_load_n(&playbackError,__ATOMIC_ACQUIRE)) return -EINVAL;
+    __atomic_store_n(&flag,1u,__ATOMIC_RELEASE);
+    wakeAdsp(4);
     if (!__atomic_exchange_n(&workerUp,1u,__ATOMIC_ACQ_REL)) {
         thread_t t=nullptr;
-        if (kernel_thread_start(outputWorker,nullptr,&t)!=KERN_SUCCESS) {
-            __atomic_store_n(&want,0u,__ATOMIC_RELEASE);
+        if (kernel_thread_start(audioWorker,nullptr,&t)!=KERN_SUCCESS) {
+            __atomic_store_n(&flag,0u,__ATOMIC_RELEASE);
             __atomic_store_n(&workerUp,0u,__ATOMIC_RELEASE);
             return -EAGAIN;
         }

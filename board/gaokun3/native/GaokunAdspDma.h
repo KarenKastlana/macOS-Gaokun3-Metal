@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Q6APM (sc8280xp.dtsi and R35 GaokunAudio.cpp). The playback side of
-// the ring is eight 4K slots. No capture pages or identity mapping.
+// Q6APM (sc8280xp.dtsi and R35 GaokunAudio.cpp). Each direction has its own
+// bounded window of eight non-executable pages. Never write-enable playback.
 #pragma once
 #include "GaokunVideoDma.h"
 #include "IrisStreams.h"
@@ -10,6 +10,7 @@ struct AudioMapResult {
     uint32_t phase=0, slot=video::kSmmuGroups, leaves=0, ack=0, status=0, fault=0;
     bool pending=false, retained=false, restored=false;
 };
+enum class AudioAccess { Playback, Capture, Duplex };
 struct AudioDma {
     static constexpr uint32_t sid=0xc01, bank=103, iova=0x10200000;
     static constexpr uint64_t address=(uint64_t(sid&15)<<32)|iova;
@@ -32,6 +33,7 @@ struct AudioDma {
     AudioMapResult &r;
     uint64_t *cpu;
     uint64_t tablePa, dataPa;
+    AudioAccess access=AudioAccess::Playback;
     ArmSmmu4KConfig lower{};
     ArmSmmu4KResult result{};
     ArmSmmu4KContextConfig config{};
@@ -63,14 +65,21 @@ struct AudioDma {
     }
     bool build() {
         constexpr uint64_t limit=1ULL<<36;
+        const unsigned span=access==AudioAccess::Duplex?2*bytes:bytes;
         if (!cpu || !tablePa || !dataPa || ((tablePa|dataPa)&0x3fff) ||
-            tablePa>limit-pool || dataPa>limit-bytes ||
-            (tablePa<dataPa+bytes && dataPa<tablePa+pool)) return false;
-        lower={32,36,tablePa,bytes/video::kPage};
-        const ArmSmmu4KRange range{iova,dataPa,bytes,ArmSmmu4KRead,0,2};
-        if (ArmSmmu4KBuild(&lower,&range,1,cpu,pool/video::kPage,&result)) return false;
+            tablePa>limit-pool || dataPa>limit-span ||
+            (tablePa<dataPa+span && dataPa<tablePa+pool)) return false;
+        lower={32,36,tablePa,span/video::kPage};
+        // R35 maps one 64 KiB handle for concurrent streams. Keep the
+        // speaker half read-only even when the DSP writes to the second.
+        const ArmSmmu4KRange ranges[]={
+            {iova,dataPa,bytes,ArmSmmu4KRead,0,2},
+            {iova+bytes,dataPa+span-bytes,bytes,ArmSmmu4KRead|ArmSmmu4KWrite,0,2}
+        };
+        if (ArmSmmu4KBuild(&lower,ranges+(access==AudioAccess::Capture),span/bytes,
+                           cpu,pool/video::kPage,&result)) return false;
         r.leaves=unsigned(result.leaf_pages);
-        if (r.leaves!=8 || result.table_pages!=3 || result.mair!=0xff44 || io.barrier(io.cookie)) return false;
+        if (r.leaves!=span/video::kPage || result.table_pages!=3 || result.mair!=0xff44 || io.barrier(io.cookie)) return false;
         config.lower=&lower;config.lower_tables=&result;config.asid=bank;
         return true;
     }
@@ -144,5 +153,16 @@ struct AudioDma {
     }
 };
 using MapProbe=int (*)(AudioMapResult &,void *);
-int probePlaybackDma(const video::StreamSurvey &,AudioMapResult &,MapProbe);
+struct DuplexDma {
+    static constexpr uint32_t bytes=2*AudioDma::bytes;
+    static constexpr uint64_t address=AudioDma::address;
+};
+struct CaptureDma {
+    static constexpr uint32_t bytes=AudioDma::bytes;
+    static constexpr uint64_t address=AudioDma::address+bytes; // R35 kCapDmaOffset
+};
+int withPcmDma(const video::StreamSurvey &,AudioMapResult &,MapProbe,AudioAccess);
+inline int probePlaybackDma(const video::StreamSurvey &s,AudioMapResult &r,MapProbe work) {
+    return withPcmDma(s,r,work,AudioAccess::Playback);
+}
 } // namespace gaokun::adsp_board

@@ -86,23 +86,24 @@ def trial_menu(body: bytes, mode: str) -> bytes:
     return text.encode()
 
 
-def speaker_menu(body: bytes) -> bytes:
+def speaker_menu(body: bytes, *, microphone: bool = False) -> bytes:
     """AdspTrial chains to the RW2 kernel on the same volume."""
     text = body.decode()
     (entry,) = tomllib.loads(text)["entry"]
     flags = entry["args"]
     require(entry["type"] == "xnu" and entry["path"] == "Payloads/kernel-d31.macho" and
-            not any(x.startswith(("gk-spk=", "gk-adsp-pre=", "gaokun-usb-store=")) for x in flags.split()),
+            not any(x.startswith(("gk-spk=", "gk-mic=", "gk-adsp-pre=", "gaokun-usb-store=")) for x in flags.split()),
             "expected an internal XNU entry without ADSP handoff parameters")
-    require(len(flags.encode()) < 935, "no room for the ADSP handoff")
+    extension = " gk-mic=1" if microphone else ""
+    require(len((flags+extension).encode()) < 935, "no room for the ADSP handoff")
     for old, new in (('type = "xnu"', 'type = "efi"'),
                      ('path = "Payloads/kernel-d31.macho"', 'path = "Payloads/AdspTrial.efi"'),
-                     (f'args = "{flags}"', f'args = "{flags} gk-spk=1"')):
+                     (f'args = "{flags}"', f'args = "{flags} gk-spk=1{extension}"')):
         require(text.count(old) == 1, "unexpected speaker boot menu")
         text = text.replace(old, new)
     (result,) = tomllib.loads(text)["entry"]
     require(result == dict(entry, type="efi", path="Payloads/AdspTrial.efi",
-                           args=flags+" gk-spk=1"), "speaker entry drift")
+                           args=flags+" gk-spk=1"+extension), "speaker entry drift")
     return text.encode()
 
 
@@ -120,7 +121,13 @@ def main() -> None:
     ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for the optional GK3LOG.BIN header)")
     ap.add_argument("--speaker-efi", type=Path,
                     help="AdspTrial.efi from build_adsp_efi.py for an internal RW2 speaker boot")
+    ap.add_argument("--microphone", action="store_true",
+                    help="enable the separate GaokunMic HAL endpoint on the internal speaker entry")
     args = ap.parse_args()
+    if args.microphone and not args.speaker_efi:
+        ap.error("--microphone requires --speaker-efi")
+    if any(x.startswith("gk-mic=") for x in args.boot_args.split()):
+        ap.error("use --microphone instead of adding gk-mic to the base arguments")
 
     out: Path = args.output.expanduser().resolve()
     require(not out.exists() or (out.is_dir() and not any(out.iterdir())),
@@ -194,7 +201,9 @@ def main() -> None:
                 "kernel-rw2.macho".encode("utf-16-le") in speaker_app and
                 "gk-adsp-pre=".encode("utf-16-le") in speaker_app, "unexpected ADSP EFI app")
         require(b"gk-spk\0" in (root / device_package.D31).read_bytes(), "kernel lacks speaker startup")
-        body = speaker_menu(body)
+        if args.microphone:
+            require(b"gk-mic\0" in (root / device_package.D31).read_bytes(), "kernel lacks microphone support")
+        body = speaker_menu(body, microphone=args.microphone)
     out.mkdir(parents=True, exist_ok=True)
     # 1. Validated kernel payloads and menu from make kernel / make package.
     for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "sha256.json"):

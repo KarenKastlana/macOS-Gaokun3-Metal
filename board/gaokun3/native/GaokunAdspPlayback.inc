@@ -52,7 +52,7 @@ struct WsaRx {
 
 unsigned streamSteps=0,streamAt=0;
 uint32_t streamStatus=0;
-static int playCommand(uint32_t op,uint32_t sg,unsigned step) {
+static int playCommand(PlaybackGraph &graph,unsigned &steps,uint32_t op,uint32_t sg,unsigned step) {
     uint8_t packet[96]{};
     const uint32_t token=++gState.token;
     const auto bytes=ar_graph_command(packet,sizeof(packet),kGraphPort,token,op,sg);
@@ -61,17 +61,19 @@ static int playCommand(uint32_t op,uint32_t sg,unsigned step) {
     int rc=graphRequest(packet,bytes,{token,AR_APM_IID,op},status,sent);
     if (rc || !sent || status) {
         if (!streamAt) {streamAt=step;streamStatus=status;}
-        if (sent && status==UINT32_MAX) gGraph.pending=step+7;
+        if (sent && status==UINT32_MAX) graph.pending=step+7;
         return -EIO;
     }
-    streamSteps|=1u<<(step-1);
+    steps|=1u<<(step-1);
     return 0;
 }
 static Swr *wire=nullptr;
 static WsaRx *route=nullptr;
 
-static int deliverPeriods(uint8_t *cpu) {
-    const bool live=sourceMode==14, audible=sourceMode==12 || live;
+template<class Pump> static int deliverPeriods(uint8_t *cpu,Pump capture) {
+    const bool duplex=sourceMode==26;
+    bool drained=!duplex;
+    const bool live=sourceMode==14 || duplex, audible=sourceMode==12 || live;
     unsigned limit=live ? UINT32_MAX : (audible ? 88u : 16u);
     uint64_t next=0,until=timeUs()+500000;
     peak=periods=sound=under=0;
@@ -80,15 +82,19 @@ static int deliverPeriods(uint8_t *cpu) {
     SpeakerLevel level{};
     amp={};
     auto run=[&]() -> int {
-        while (pcm.done<limit) {
+        while (pcm.done<limit || !drained) {
             if (serviceSlave() || !gAudioCh || !gAudioCh->up || qcom_glink_poll(&gGlink)<0 ||
                 gGlink.broken || pcm.failed) return -EIO;
             if (periods!=pcm.done) {
                 periods=pcm.done;
                 until=timeUs()+250000;
             }
-            if (live && !__atomic_load_n(&want,__ATOMIC_ACQUIRE) && limit==UINT32_MAX)
+            if (live && limit==UINT32_MAX && (!requested(want) || requested(micWant)!=duplex))
                 limit=pcm.sent+6;
+            if (duplex && !drained) {
+                const int err=capture(limit!=UINT32_MAX,drained);
+                if (err) return err;
+            }
             if (audible && !powered && pcm.done>=4 && (!live || limit==UINT32_MAX)) {
                 if (!wire || !route || !wire->waitWrDone() || spk.checked!=3 ||
                     !amp.enable(*wire,spk.dev,timeUs,reinterpret_cast<volatile uint32_t *>(cpu)))
@@ -140,7 +146,7 @@ static int deliverPeriods(uint8_t *cpu) {
             }
             if (live && ctl) ctl->out_frames=uint64_t(pcm.done)*480;
             if (timeUs()>=until) return -ETIMEDOUT;
-            if (pcm.done<limit) (void)waitMs(3);
+            if (pcm.done<limit || !drained) (void)waitMs(3);
         }
         return 0;
     };
@@ -157,17 +163,28 @@ static int deliverPeriods(uint8_t *cpu) {
     }
     return rc;
 }
+// Gaokun3 R35 graphCmd / capGraphCmd. Both streams must stop before
+// their endpoints. Do not issue another command past a lost acknowledgement.
+template<class Work>
+static int runPcmGraph(uint32_t device,uint32_t stream,Work work,
+                       PlaybackGraph &graph=gGraph,unsigned &steps=streamSteps) {
+    auto call=[&](uint32_t op,uint32_t sg,unsigned n) {return playCommand(graph,steps,op,sg,n);};
+    int err=call(AR_OP_GRAPH_PREPARE,device,1);
+    if (!err) err=call(AR_OP_GRAPH_PREPARE,stream,2);
+    if (!err) err=call(AR_OP_GRAPH_START,device,3);
+    if (!err) err=call(AR_OP_GRAPH_START,stream,4);
+    if (!err) err=work();
+    if ((steps&8) && !graph.pending && call(AR_OP_GRAPH_STOP,stream,5)) err=-EIO;
+    if ((steps&4) && !graph.pending && call(AR_OP_GRAPH_STOP,device,6)) err=-EIO;
+    return err;
+}
 static int startPcm(AudioMapResult &r,void *cpu) {
     return withAudioMap<AudioDma>(r,gState.token,gGraphReply,exchange<GraphReply>,[&](uint32_t handle) {
         pcm={};pcm.base=AudioDma::address;pcm.handle=handle;
         const int rc=gGraph.withStream(gState.token,graphRequest,[&]() {
-            int err=playCommand(AR_OP_GRAPH_PREPARE,AR_SG_SPEAKER,1);
-            if (!err) err=playCommand(AR_OP_GRAPH_PREPARE,AR_SG_PLAY,2);
-            if (!err) err=playCommand(AR_OP_GRAPH_START,AR_SG_SPEAKER,3);
-            if (!err) err=playCommand(AR_OP_GRAPH_START,AR_SG_PLAY,4);
-            if (!err) err=deliverPeriods(static_cast<uint8_t *>(cpu));
-            if ((streamSteps&8) && !gGraph.pending && playCommand(AR_OP_GRAPH_STOP,AR_SG_PLAY,5)) err=-EIO;
-            if ((streamSteps&4) && !gGraph.pending && playCommand(AR_OP_GRAPH_STOP,AR_SG_SPEAKER,6)) err=-EIO;
+            int err=runPcmGraph(AR_SG_SPEAKER,AR_SG_PLAY,[&]{
+                return deliverPeriods(static_cast<uint8_t *>(cpu),[](bool,bool &){return 0;});
+            });
             if (pcm.count || pcm.failed) err=-EIO;
             return err;
         });
@@ -176,6 +193,7 @@ static int startPcm(AudioMapResult &r,void *cpu) {
         return rc;
     });
 }
+static int startDuplex(AudioMapResult &,void *);
 static int runPlayback(Swr &s,MacroIo &io) {
     const auto ready=spk.configure(s);
     if (ready) return ready;
@@ -185,7 +203,8 @@ static int runPlayback(Swr &s,MacroIo &io) {
     if (rx.begin()) {
         audioMap={};
         wire=&s;route=&rx;
-        rc=probePlaybackDma(audioRoute,audioMap,startPcm);
+        rc=sourceMode==26 ? withPcmDma(audioRoute,audioMap,startDuplex,AudioAccess::Duplex) :
+                            probePlaybackDma(audioRoute,audioMap,startPcm);
         wire=nullptr;route=nullptr;
     }
     if (!rx.restore()) {speakerFault=true;return -81;}

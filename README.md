@@ -4,7 +4,7 @@ Clean, reproducible port of **macOS 27.3 (`26C62`)** to the **Huawei MateBook E 
 
 See [hardware status](STATUS.md) for measured results and remaining limits, and the [build guide](REPRODUCE.md) for installation and recovery.
 
-The internal test system uses M9 on the A690, 120 Hz DPU rotation, per-process GPU address spaces, SPI touch, the keyboard cover and trackpad, and WCN6855 Wi-Fi. [Iris VideoToolbox decode](board/gaokun3/VIDEO.md) and [stereo speaker output](board/gaokun3/AUDIO.md) can start together at boot. The audio driver currently supports output only. Microphone capture, Bluetooth and hardware encoding remain unverified.
+The internal test system uses M9 on the A690, 120 Hz DPU rotation, per-process GPU address spaces, SPI touch, the keyboard cover and trackpad, and WCN6855 Wi-Fi. [Iris VideoToolbox decode](board/gaokun3/VIDEO.md) and [stereo speaker output](board/gaokun3/AUDIO.md) can start together at boot. A separate [built-in microphone](board/gaokun3/AUDIO.md#内置麦克风) device provides 48 kHz mono input. Bluetooth and hardware encoding remain unverified.
 
 ## Repository Layout
 

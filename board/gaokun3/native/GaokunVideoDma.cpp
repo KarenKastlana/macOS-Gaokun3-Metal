@@ -375,7 +375,7 @@ namespace gaokun::adsp_board {
 // Reuse the same bank-scoped register filter and pinned WC page checks
 // as video. Revalidate the read-only survey under the media lease before
 // opening a single context page. Neither region contains client data.
-int probePlaybackDma(const video::StreamSurvey &survey,AudioMapResult &r,MapProbe probe) {
+int withPcmDma(const video::StreamSurvey &survey,AudioMapResult &r,MapProbe probe,AudioAccess access) {
     using namespace gaokun::video;
     if (!probe || r.phase || r.retained || !AudioDma::available(survey)) return -EINVAL;
     MediaLease routes(mediaRoutes);
@@ -400,17 +400,23 @@ int probePlaybackDma(const video::StreamSurvey &survey,AudioMapResult &r,MapProb
     if (!dev.cb.open(kAppsSmmuBasePa+AudioDma::context,kPage)) return -ENOMEM;
     PinnedDma data,tables;
     struct Span {void *cpu;uint64_t pa;size_t bytes;} pcm{},pt{};
-    if (!data.take(pcm,AudioDma::bytes,true) || !data.verify(pcm,true) ||
+    const auto span=access==AudioAccess::Duplex?DuplexDma::bytes:AudioDma::bytes;
+    if (!data.take(pcm,span,true) || !data.verify(pcm,true) ||
         !tables.take(pt,AudioDma::pool,true) || !tables.verify(pt,true)) return -ENOMEM;
     bzero(pcm.cpu,pcm.bytes);
     bzero(pt.cpu,pt.bytes);
     dev.routes[0]={slot,AudioDma::sid};
     if (dev.gr.read(0x800+4*slot) || dev.gr.read(0xc00+4*slot)!=dev.prior[0]) return -EBUSY;
     dev.reservedSlots=1;
-    AudioDma binding{dev.kit,r,static_cast<uint64_t *>(pt.cpu),pt.pa,pcm.pa};
+    AudioDma binding{dev.kit,r,static_cast<uint64_t *>(pt.cpu),pt.pa,pcm.pa,access};
     const auto rc=binding.probe(now,audit.cr0,slot,dev.prior[0],[&](AudioMapResult &status) {
         return routes.streaming(1,[&]{ return probe(status,pcm.cpu); });
     });
+    if (access!=AudioAccess::Playback) {
+        // WCOMB pages. Never send microphone data to logs or a diagnostic client.
+        bzero(pcm.cpu,pcm.bytes);
+        __asm__ volatile("dsb sy":::"memory");
+    }
     if (r.retained) {
         tables.retainForReboot();
         data.retainForReboot();

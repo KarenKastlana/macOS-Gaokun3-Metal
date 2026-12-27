@@ -33,6 +33,8 @@ def stage(out: Path) -> Path:
         (dest / name).write_text(source("qcom/" + name))
     stage_wsa(dest)
     soundwire(dest, source("GaokunAudio.cpp"))
+    capture_route(dest, source("GaokunAudio.cpp"))
+    wcd_tx(dest, source("GaokunAudio.cpp"))
     return dest
 
 
@@ -111,8 +113,23 @@ def soundwire(dest: Path, body: str):
     (dest/"GaokunWsaRx.inc").write_text("// SPDX-License-Identifier: BSD-2-Clause-Patent\n"+rx+'\n')
 
 
+def capture_route(dest: Path, body: str):
+    """Extract only the R35 DMIC0/1 pair and VA TX0 sequence. No codec, PA or jack."""
+    start = body.index('      va.upd32(0x0094u',body.index('  void powerVaMic('))
+    stop = body.index('      g_diag.vaDmicCtl',start)
+    route = body[start:stop].replace('IOSleep(', 'io.sleep(')
+    if route.count('va.upd32(') != 19 or route.count('va.w32(') != 1:
+        raise ValueError("review R35 TX0 programming")
+    pins = body[body.index('    lpi.w32(6u * 0x1000u'):body.index('    lpi.w32(8u * 0x1000u')]
+    if pins.count('lpi.') != 3:
+        raise ValueError("review R35 DMIC01 pinmux")
+    require = body.splitlines()[0] + "\n// From Gaokun3-UniXNU R35 GaokunAudio.cpp\n"
+    (dest/"R35DmicPins.inc").write_text(require + pins.replace('6u * 0x1000u','0u').replace('7u * 0x1000u','0x1000u'))
+    (dest/"R35VaTx.inc").write_text(require + route)
+
+
 def output_service(out: Path) -> Path:
-    """Reuse R35's service and playback reader, excluding capture and host clock writes."""
+    """Reuse R35's service and playback reader, with isolated CoreAudio direction checks and no host clock writes."""
     from board_drivers import source
     dest = out/"adsp"
     abi = source("ShengAudioAbi.h")
@@ -120,19 +137,33 @@ def output_service(out: Path) -> Path:
     svc = source("ShengAudioService.cpp")
     svc = svc[:svc.index('extern "C" vm_offset_t phystokv')] + '#include <sys/kauth.h>\n#include <kern/task.h>\n' + svc[svc.index('class ShengAudio :'):]
     svc = svc[:svc.index("        if (selector == ShengAudioSetHostClock")] + svc[svc.index("        if (selector > ShengAudioStopInput"):]
-    svc = svc.replace("selector > ShengAudioStopInput","selector > ShengAudioStopOutput")
-    svc = svc.replace("        sheng_audio_request(ShengAudioStopInput);\n","")
-    svc = svc.replace('    task_t owner = nullptr;\n','').replace('        owner = task;\n','')
+    # IOKit connection 0 retains the speaker ABI. Connection 1 belongs to
+    # coreaudiod only and has no output controls or writable mappings.
+    svc = svc.replace('    task_t owner = nullptr;', '    task_t owner = nullptr;\n    bool inputOnly = false;')
     svc = svc.replace('        if (!IOUserClient::initWithTask', '''        const auto uid = kauth_cred_getuid(kauth_cred_get());
-        if (type || task != current_task() || (uid != 202 && uid != 0)) return false;
+        if (type > 1 || task != current_task() || (uid != 202 && (uid || type))) return false;
+        inputOnly = type == 1;
         if (!IOUserClient::initWithTask''')
+    svc = svc.replace('        sheng_audio_request(ShengAudioStopOutput);\n        sheng_audio_request(ShengAudioStopInput);',
+                      '        sheng_audio_request(inputOnly ? ShengAudioStopInput : ShengAudioStopOutput);')
+    svc = svc.replace('        IOBufferMemoryDescriptor *m = sheng_audio_memory(type);', '''        if (inputOnly && owner != current_task()) return kIOReturnNotPermitted;
+        if (type != ShengAudioMemoryControl && type != (inputOnly ? ShengAudioMemoryInput : ShengAudioMemoryOutput))
+            return kIOReturnBadArgument;
+        IOBufferMemoryDescriptor *m = inputOnly ? gaokun_input_memory(type) : sheng_audio_memory(type);''')
+    svc = svc.replace('        *options = 0;', '        *options = inputOnly ? kIOMapReadOnly : 0;')
+    svc = svc.replace('        if (selector > ShengAudioStopInput', '''        if ((inputOnly && owner != current_task()) || inputOnly != (selector >= ShengAudioStartInput))
+            return kIOReturnNotPermitted;
+        if (selector > ShengAudioStopInput''')
+    svc = svc.replace('class ShengAudio :', 'extern "C" IOBufferMemoryDescriptor *gaokun_input_memory(uint32_t);\nclass ShengAudio :')
+    if svc.count('inputOnly')!=9 or 'kIOMapReadOnly' not in svc or 'gaokun_input_memory(type)' not in svc:
+        raise ValueError("review R35 user client direction checks")
     svc = svc.replace('class ShengAudio ', 'class GaokunAudio ').replace('ShengAudioUserClient','GaokunAudioUserClient')
     for before,after in [('Structors(ShengAudio','Structors(GaokunAudio'),('OSDynamicCast(ShengAudio,','OSDynamicCast(GaokunAudio,'),
                          ('ShengAudio *audio = OSTypeAlloc(ShengAudio);','GaokunAudio *audio = OSTypeAlloc(GaokunAudio);')]:
         svc=svc.replace(before,after)
     svc=svc.replace('        setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd");\n','')
     svc='\n'.join(line for line in svc.splitlines() if "iOS's audio server" not in line)+'\n'
-    if any(bad in svc for bad in ('setHostClock','phystokv','ShengAudioStopInput','pmap_find_pa','NativeSandboxGrantProcess')):
+    if any(bad in svc for bad in ('setHostClock','phystokv','pmap_find_pa','NativeSandboxGrantProcess')):
         raise ValueError("review the pinned R35 service")
     (dest/"ShengAudioService.cpp").write_text(svc)
     body=source("GaokunAudio.cpp")
@@ -144,3 +175,27 @@ def output_service(out: Path) -> Path:
     a=body.index("static const int16_t kSine64")
     (dest/"R35Sine.inc").write_text(body.splitlines()[0]+"\n"+body[a:body.index('};',a)+2]+"\n")
     return dest/"ShengAudioService.cpp"
+
+
+def wcd_tx(dest: Path, body: str) -> None:
+    """R35's WCD bring-up for the DMIC0/1 supply only. Skip DACs, jack detect and MB2/3."""
+    import re
+    def seq(a,b):
+        i=body.index(a)
+        return body[i:body.index(b,i)]
+    on = seq("      (void)swrTx.updateReg(dev, 0x3103u", "      // Complete wcd938x_io_init")
+    on += seq("      (void)swrTx.updateReg(dev, 0x306Bu", "      (void)swrTx.updateReg(dev, 0x306Eu")
+    on += seq("      (void)swrTx.updateReg(dev, 0x3022u, 0x3F", "      (void)swrTx.updateReg(dev, 0x3023u, 0x3F")
+    on += seq("      (void)swrTx.updateReg(dev, 0x3409u, 0xF0", "      (void)swrTx.updateReg(dev, 0x3025u, 0xC0")
+    actions=[]
+    for row in on.splitlines():
+        args=re.search(r"updateReg\(dev, (.+?)\);",row)
+        if args:
+            actions.append("        if (!set("+args[1]+")) return -1;")
+        elif "IOSleep(" in row:
+            actions.append("        io.mmio.delay("+str(1000*int(row.split("(")[1].split(")")[0]))+");")
+        elif row.strip():
+            raise ValueError("review R35 WCD bias sequence")
+    if len(actions)!=18 or "0x3022u, 0x3Fu, 0x10u" not in on:
+        raise ValueError("verify WCD9380 MICB1 voltage (1800 mV)")
+    (dest/"R35MicBias.inc").write_text(body.splitlines()[0]+"\n"+"\n".join(actions)+"\n")

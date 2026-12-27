@@ -15,11 +15,15 @@ The internal test system uses the [daily flags](board/gaokun3/configs/rework-dai
 | Wi-Fi | WCN6855, system Wi-Fi menu, DHCP and SSH on internal NVMe. Wi-Fi also connected after USB boot on each side. | Export the firmware and matching service trustcache with the selected menu. |
 | [External boot](docs/USB-TRIAL-BOOT.md) | A 64 GiB image booted over either USB-C port with `gaokun-usb-store=2`. Internal boot still works. | Verified with a directly attached BOT bridge. Automatic fallback, UAS and arbitrary enclosures are unverified. |
 | [Video decode](board/gaokun3/VIDEO.md) | Iris VPU2 and VideoToolbox. H.264, HEVC Main and Main10 passed 2,164 isolated frame checks and 894 AVPlayer/Metal readbacks. Automatic registration worked across two boots. | Requires `--iris-vt`, `gk-vfw=1 gk-vt=1` and the pinned VPU image on Data. Encoding is disabled. Safari and 4K need separate verification. |
-| [Built-in speakers](board/gaokun3/AUDIO.md) | Stereo CoreAudio output at 48 kHz. Both channels were heard. Audio and HEVC Main10 passed playback in both start orders. | Internal speaker EFI entry and HAL required. The current speaker driver has output only. |
-| [Built-in microphones](board/gaokun3/AUDIO.md#内置麦克风准备) | No input device yet. | Host tests cover VA graph packets and synthetic mono readback. DMIC routing, capture DMA and CoreAudio input await hardware tests. |
+| [Built-in speakers](board/gaokun3/AUDIO.md) | Stereo CoreAudio output at 48 kHz. Both channels were heard. Audio and HEVC Main10 passed playback in both start orders. | Internal speaker EFI entry and HAL required. The speaker driver remains output only. |
+| [Built-in microphone](board/gaokun3/AUDIO.md#内置麦克风) | WCD9380 MICB1 and VA DMIC1. 48 kHz mono input, live macOS input meter and concurrent playback and capture in both start orders. | Optional internal boot with `--speaker-efi`, `--microphone` and the separate GaokunMic HAL. Array processing and headset capture remain untested. |
 | Bluetooth | No verified controller for daily use. | Work is paused. |
 
-## Latest internal deployment
+## Internal verification
+
+The [microphone tests](board/gaokun3/AUDIO.md#内置麦克风) cover 29,181 completed reads in a single input session. Both microphone and speakers work on kernel `e2f48e23` with the [#33](https://github.com/gaokun3/macos/pull/33) and [#34](https://github.com/gaokun3/macos/pull/34) GPU changes. Changing stream direction rebuilds the graphs and can briefly interrupt audio.
+
+With both audio streams active, AVPlayer returned 142/144 Main10 frames on the first run after reboot. Repeat playback and isolated VideoToolbox decode both matched all 144 timestamps and frame hashes. The first-run gap remains open.
 
 After rebuilding the M9 plugin with [#30](https://github.com/gaokun3/macos/pull/30), kernel `994a637a` loaded the new signed executable (`6baccf64`). The desktop reported 120 Hz, `ubwc=1 drot=1 uerr=0`. Both media services registered and the speaker HAL remained the default 48 kHz output. An HEVC Main10 AVPlayer test reused 19 surfaces across 90 frames. All 90 Metal readbacks and presentation timestamps matched the software reference. This check measures output correctness. Frame-rate comparisons require a separate workload.
 

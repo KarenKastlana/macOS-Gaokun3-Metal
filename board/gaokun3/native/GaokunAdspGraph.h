@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SC8280XP R35 playback graph and acknowledged memory leases.
+// SC8280XP R35 playback and capture graph and acknowledged memory leases.
 #pragma once
 #include "QcomAudioReach.h"
 #include "QcomGpr.h"
@@ -70,7 +70,21 @@ struct PlaybackGraph {
     uint32_t confirmed=0, opened=0, closed=0, pending=0;
     uint32_t failed=0, status=0;
     bool uncertain() const {return pending || opened!=closed;}
-    static uint32_t build(uint8_t *pkt,uint32_t n,uint32_t token,Step step) {
+    static uint32_t build(uint8_t *pkt,uint32_t n,uint32_t token,Step step,bool capture=false) {
+        if (capture) {
+            const ArFormat mono{48000,16,1};
+            switch (step) {
+            case Speaker: return ar_open_va_mic_device(pkt,n,kGraphPort,token);
+            case Interface: return ar_config_va_mic_device(pkt,n,kGraphPort,token,&mono,1);
+            case Stream: return ar_open_capture_stream(pkt,n,kGraphPort,token);
+            case Convert: return ar_config_capture_stream(pkt,n,kGraphPort,token,&mono);
+            case Format: return 0; // No playback-only shmem format on the read endpoint.
+            case CloseStream:
+            case CloseSpeaker:
+                return ar_graph_command(pkt,n,kGraphPort,token,AR_OP_GRAPH_CLOSE,
+                                        step==CloseStream ? AR_SG_REC : AR_SG_MIC);
+            }
+        }
         const ArFormat fmt{48000,16,2};
         switch (step) {
         case Speaker: return ar_open_wsa_speaker_device(pkt,n,kGraphPort,token);
@@ -88,13 +102,13 @@ struct PlaybackGraph {
     template<class Rpc> int run(uint32_t &token,Rpc rpc) {
         return withStream(token,rpc,[]{return 0;});
     }
-    template<class Rpc,class StreamBody> int withStream(uint32_t &token,Rpc rpc,StreamBody stream) {
+    template<class Rpc,class StreamBody> int withStream(uint32_t &token,Rpc rpc,StreamBody stream,bool capture=false) {
         if (uncertain()) return -1;
         *this={};
         auto call=[&](Step step) {
             uint8_t packet[GPR_MAX_PACKET]{};
             if (!++token) ++token;
-            const uint32_t size=build(packet,sizeof(packet),token,step);
+            const uint32_t size=build(packet,sizeof(packet),token,step,capture);
             const uint32_t opcode=step==Speaker || step==Stream ? AR_OP_GRAPH_OPEN :
                 step>=CloseStream ? AR_OP_GRAPH_CLOSE : AR_OP_SET_CFG;
             const uint32_t destination=step==Format ? AR_IID_PLAY_SHMEM : AR_APM_IID;
@@ -125,10 +139,10 @@ struct PlaybackGraph {
             if (!rc) opened|=2;
         }
         if (!rc) rc=call(Convert);
-        if (!rc) rc=call(Format);
+        if (!rc && !capture) rc=call(Format);
         if (!rc) rc=stream();
         // No teardown across an outstanding command. The PCM graph
-        // references the WSA endpoint until its own CLOSE is confirmed.
+        // references the device endpoint until its own CLOSE is confirmed.
         if (pending) return rc;
         if (opened&2) {
             const int e=call(CloseStream);
