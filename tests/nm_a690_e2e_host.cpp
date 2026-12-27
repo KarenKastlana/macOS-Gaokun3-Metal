@@ -29,6 +29,8 @@
 
 #include "NativeMetalV2FFI.h"
 #include "native_metal/command_batch.h"
+#include "native_metal/fence_contract.h"
+#include "pm4_a740/ubwc_a740.h"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "a690_compat.hpp"
 
@@ -148,7 +150,87 @@ void emit_frozen_to_ib(NmV2Device *dev, const std::string &ib_dir, const std::st
     nm_pm4_a740_result_free(&res);
 }
 
+// Reading an earlier mip aliases the render target. The in-pass barrier
+// precedes the draw, so a later read of the stored pixels needs its own sync.
+void test_mip_store(NmV2Device *dev, const NmV2ResourceInfo &pool, NmV2RenderPipelineDesc pipeline,
+                    const NmV2ResourceInfo &output) {
+    constexpr uint32_t dim = 256;
+    constexpr auto format = NM_FMT_RGBA16_FLOAT;
+    NmA740Ubwc4MipLayout layout{};
+    assert(nm_a740_compute_ubwc4_mip_layout(dim, dim, format, 1, 2, 1, &layout) == NM_EMIT_OK);
+    const auto &base = layout.base;
+    NmV2ResourceInfo root{}, mip{};
+    assert(nm_v2_resource_alloc_with_layout(dev, NM_RES_TEXTURE_2D, base.total_bo_bytes, 4096,
+                                            format, NM_LAYOUT_UBWC_4, dim, dim, base.pixel_pitch, 0, &root) == NM_V2_OK);
+    assert(nm_v2_resource_set_ubwc_explicit(dev, root.token_id, root.gpu_va + base.pixel_offset,
+                                           root.gpu_va, base.flag_pitch, base.flag_layer_size) == NM_V2_OK);
+    assert(nm_v2_resource_create_view_with_layout(
+        dev, root.token_id, root.token_generation, root.token_kind, root.token_flags,
+        NM_RES_TEXTURE_2D, NM_LAYOUT_UBWC_4, base.pixel_offset + layout.pixel_level_offset[1],
+        layout.pixel_level_size[1], format, dim / 2, dim / 2, layout.pixel_level_pitch[1], &mip) == NM_V2_OK);
+    assert(nm_v2_resource_set_ubwc_explicit(dev, mip.token_id, mip.gpu_va,
+                                           root.gpu_va + layout.flag_level_offset[1],
+                                           layout.flag_level_pitch[1], base.flag_layer_size) == NM_V2_OK);
+
+    NmV2CommandBatch *cb = nullptr;
+    assert(nm_v2_batch_create(dev, &cb) == NM_V2_OK);
+    auto render = [&](const NmV2ResourceInfo &dst, unsigned size, uint16_t fmt) {
+        NmV2RenderPassDesc rp{};
+        rp.color_count = 1;
+        rp.render_width = rp.render_height = size;
+        rp.sample_count = 1;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        auto &color = rp.colors[0];
+        color.token_id = dst.token_id;
+        color.token_generation = dst.token_generation;
+        color.token_kind = dst.token_kind;
+        color.token_flags = dst.token_flags;
+        color.load_action = NM_LOAD_ACTION_DONT_CARE;
+        color.store_action = NM_STORE_ACTION_STORE;
+        assert(nm_v2_batch_begin_render_pass(cb, &rp) == NM_V2_OK);
+        pipeline.mrt0_format = fmt;
+        pipeline.blend_enable = 0;
+        assert(nm_v2_batch_bind_render_pipeline(cb, &pipeline) == NM_V2_OK);
+        const uint8_t read = 0;
+        assert(nm_v2_batch_set_graphics_bindless_ex(
+            cb, 1, pool.token_id, pool.token_generation, pool.token_kind, pool.token_flags,
+            &root.token_id, &root.token_generation, &root.token_kind, &root.token_flags, &read, 1) == NM_V2_OK);
+        assert(nm_v2_batch_draw_primitives(cb, NM_PRIM_TRIANGLE_LIST, 0, 3, 1, 0) == NM_V2_OK);
+        assert(nm_v2_batch_end_render_pass(cb) == NM_V2_OK);
+    };
+    render(mip, dim / 2, format);
+    render(output, dim, NM_FMT_BGRA8_UNORM);
+    uint64_t fence = 0;
+    assert(nm_v2_batch_commit(dev, cb, &fence) == NM_V2_OK);
+    nm_v2_batch_destroy(cb);
+
+    std::vector<uint8_t> batch(256u * 1024u);
+    size_t bytes = 0;
+    uint64_t generation = 0;
+    assert(nm_v2_host_test_copy_last_frozen_batch(
+        dev, batch.data(), batch.size(), &bytes, &generation) == NM_V2_OK);
+    // In-process batches omit the wire checksum, as in nm_pm4_a740_emit_batch_inprocess.
+    assert(nm_command_batch_validate_opts(batch.data(), bytes, generation, 0) == NM_EMIT_OK);
+    NmCommandBatchHeader header{};
+    std::memcpy(&header, batch.data(), sizeof(header));
+    const size_t end = header.commands_offset + header.commands_bytes;
+    bool stored = false;
+    const uint32_t sync = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+    for (size_t offset = header.commands_offset; offset < end; offset += sizeof(NmCommandRecord)) {
+        NmCommandRecord command{};
+        std::memcpy(&command, batch.data() + offset, sizeof(command));
+        if (command.opcode == NM_CMD_END_PASS) stored = true;
+        if (stored && command.opcode == NM_CMD_BEGIN_PASS) break;
+        if (stored && command.opcode == NM_CMD_BARRIER && (command.flags & sync) == sync &&
+            (command.inline_args[0] & NM_STAGE_COLOR_OUTPUT) &&
+            (command.inline_args[1] & NM_STAGE_FRAGMENT)) return;
+    }
+    assert(false && "missing color-to-fragment barrier after aliased mip store");
+}
+
 int run_e2e(const std::string &ib_dir) {
+    // Enable UBWC before the device creates its reusable command plans.
+    assert(setenv("NATIVE_METAL_DISABLE_UBWC", "0", 1) == 0);
     NmV2Device *dev = nullptr;
     assert(nm_v2_device_create(0, &dev) == NM_V2_OK && dev != nullptr);
 
@@ -313,6 +395,9 @@ int run_e2e(const std::string &ib_dir) {
         assert(fence >= 2u);
         nm_v2_batch_destroy(cb);
         emit_frozen_to_ib(dev, ib_dir, "e2e_02_sysmem_3d_depth_indexed", scratch_va, 0x1du);
+
+        test_mip_store(dev, pool0, pl, rt_color);
+        emit_frozen_to_ib(dev, ib_dir, "e2e_03_mip_store", scratch_va, 0x1du);
     }
 
     nm_v2_device_destroy(dev);
