@@ -46,15 +46,15 @@ package:
 
 deploy:
 	@test -n "$(IP)" || (echo "Usage: make deploy IP=<tablet-ip>"; exit 1)
-	$(PYTHON) tools/deploy.py --ip $(IP) update
+	$(PYTHON) tools/deploy.py $(IP) update
 
 verify:
 	@test -n "$(IP)" || (echo "Usage: make verify IP=<tablet-ip>"; exit 1)
-	$(PYTHON) tools/deploy.py --ip $(IP) verify
+	$(PYTHON) tools/deploy.py $(IP) verify
 
 logs:
 	@test -n "$(IP)" || (echo "Usage: make logs IP=<tablet-ip>"; exit 1)
-	$(PYTHON) tools/deploy.py --ip $(IP) logs
+	$(PYTHON) tools/deploy.py $(IP) logs
 
 # Rotation shader artifacts consumed by `make kernel` (nm_kernel.py).
 local-rotate:

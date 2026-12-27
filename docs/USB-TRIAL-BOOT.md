@@ -15,6 +15,8 @@
 
 本次验证使用集成 [#24](https://github.com/gaokun3/macos/pull/24) 及后续修复的内核，采用 `gaokun-usb-store=2` 和直连的 `152d:0580` 硬盘盒。其他硬盘盒、BIOS 批次、自动回退和长期负载不在本次验证范围内。
 
+外置启动沿用 USB 专用 EFI。内置扬声器的 `--speaker-efi` 选项和 `AdspTrial.efi` 不用于此路径。
+
 ## 如何选盘
 
 | 启动参数 | 选择系统盘的规则 |

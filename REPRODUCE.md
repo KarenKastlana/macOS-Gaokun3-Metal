@@ -4,11 +4,20 @@
 
 > 建议保留平板上的 Windows 分区（`p1`–`p4`）以及一份可启动的 Ubuntu ARM64 救援系统（`p11` / `p12`），以便在启动失败时读取 `GK3LOG.BIN` 日志和回退。
 
+如果已经能进桌面，更新驱动通常不需要重做 `Shared.raw`。保留原来的 `layout.json`、设备身份和独立恢复入口，从第 3 节重新生成有改动的组件。日用参数、M9 和带音视频的内置启动项有不同的构建要求，先按下表选一条路径。
+
+| 目标 | 构建和安装 |
+| --- | --- |
+| 内置盘基础桌面 | 按第 1–4 节构建 M8b，按实际需要选登录键盘与桌面配置。 |
+| M9、DPU 旋转、硬解 | 按第 3 节选择 M9，按[视频指南](board/gaokun3/VIDEO.md)安装固件并选择 VT 启动参数。 |
+| 内置双扬声器与硬解共存 | 参考[完整外放步骤](board/gaokun3/AUDIO.md)。使用专用 EFI 应用、RW2、输出插件和 M9 视频配置。 |
+| 外置盘试启动 | 使用[外置盘指南](docs/USB-TRIAL-BOOT.md)中的专用加载器及配置文件，保持内置菜单不变。 |
+
 ## 1. 宿主机环境与前置材料
 
 ### 宿主机依赖
 
-- **macOS 宿主机**（推荐 Apple Silicon，安装**完整版 Xcode** 并确认 `xcode-select -p` 指向 `/Applications/Xcode.app/Contents/Developer`，仅装 Command Line Tools 缺少 XNU 编译所需的 `iig` 与 `migcom`）：用于构建 `arm64e` 内核、NativeMetal A690 GPU 插件及制作共享 APFS 容器。
+- **macOS 宿主机**（推荐 Apple Silicon，安装**完整版 Xcode** 并确认 `xcode-select -p` 指向 `/Applications/Xcode.app/Contents/Developer`，仅装 Command Line Tools 时参照第 6 节补齐 XNU 编译所需的 `iig` 与 `migcom`）：用于构建 `arm64e` 内核、NativeMetal A690 GPU 插件及制作共享 APFS 容器。
   ```bash
   brew install llvm dtc meson ninja
   ```
@@ -45,7 +54,7 @@
 
 ### 硬件固件
 
-Adreno 690（`a660_gmu.bin`、`a660_sqe.fw`、`qcdxkmsuc8280.mbn`、`qcvss8280.mbn`）与 WCN6855 Wi-Fi（`wcn6855/{amss,board-2,m3,regdb}.bin`）固件已随仓库放在 `firmware/` 中，构建脚本会自动读取（可通过 `GK3_FIRMWARE_DIR` 覆盖）。详见 `firmware/README.md`。
+仓库 [firmware/](firmware/README.md) 包含 GPU、Wi-Fi 和 Iris 视频固件。自动硬解需要把 `qcvss8280.mbn` 放进目标系统的 Data 卷。内置外放另需自行提供 `qcadsp8280.mbn`，它由 `tools/build_adsp_efi.py` 打包进本地 EFI 应用。两个固件用途不同。
 
 ## 2. 拉取上游源码并制作共享 APFS 容器
 
@@ -59,7 +68,7 @@ python3 tools/fetch.py --dry-run
 
 所有上游仓库会按 `pins/sources.lock.toml` 检出到 `.build/upstream/`（参考与 NativeMetal 上游，可通过 `GK3_UPSTREAM_DIR` 覆盖）和 `.build/src/`（内核与驱动补丁基线）。`UniXNU/NativeMetal` 需要读取历史提交（如 `f99ddcd` 的 M7 panel-pacing 源码），`tools/fetch.py` 会为它拉取完整历史；其余仓库为浅克隆。
 
-> 本仓库的固件已放在 `firmware/`；不要修改或删除 `.build/` 之外的任何已检入文件。
+上游提交由锁文件决定。检查上游进展时可单独 fetch，修改构建版本前要验证所用补丁和接口。
 
 ### 规划平板分区布局
 
@@ -131,37 +140,34 @@ make plugin
 make kernel
 ```
 
-**首次构建必需的网络资源**：`make mesa` 会由上游 UniXNU 脚本下载 Mesa 源与 Python 构建依赖（meson/mako 等进入 `.build/upstream/UniXNU-latest/.cache/mesa-venv`）；`make plugin` 会由 Cargo 拉取 NativeMetal 依赖的 crates（首次需要 crates.io 访问，设 `CARGO_NET_OFFLINE=false`；仓库不再强制离线，联网后可保留本地 cargo 缓存供后续离线构建）。`make kernel` 首次会通过 `unixnu ipsw fetch` 从 Apple CDN 解包 IPSW（需磁盘约 60 GiB+）。**注意**：以上 `make plugin` 产出的 M8b 插件才可被后续 `make kernel` 打包；请先成功完成 `make plugin`。
+**首次构建必需的网络资源**：`make mesa` 会由上游 UniXNU 脚本下载 Mesa 源与 Python 构建依赖（meson/mako 等进入 `.build/upstream/UniXNU-latest/.cache/mesa-venv`）；`make plugin` 会由 Cargo 拉取 NativeMetal 依赖的 crates（首次需要 crates.io 访问，设 `CARGO_NET_OFFLINE=false`；仓库不再强制离线，联网后可保留本地 cargo 缓存供后续离线构建）。`make kernel` 首次会通过 `unixnu ipsw fetch` 从 Apple CDN 解包 IPSW（需磁盘约 60 GiB+）。请先构建选定版本的插件，再打包匹配的内核。
 
 ### 构建 M9 `gkh=8`（GMEM binning + 私有 UBWC4）插件
 
-M8b（默认，`gkh=7`）是已验证可回退的默认桌面；M9 是 opt-in 的新路径。M9 要求显式传入新的私有工作目录（脚本拒绝复用已存在的目录），并同时组合 capture-sync 豁免：
+第 3 节前面的 `make plugin` 和 `make kernel` 构建基础版。选择 M9 时，完成 Mesa 和旋转着色器构建后，改用下面的命令。每次使用新的工作目录，后续打包保持同一个 `GK3_NM_BUNDLE_DIR`。
 
 ```bash
-mkdir -p .build/m9
-python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir "$PWD/.build/m9/<任意新目录名>"
-# 产物：<work-dir>/NativeAdrenoMetal.bundle 与 <work-dir>/bundle-receipt.json
-# 带参数调用不会自动替换 .build/nm_a690_plugin；用环境变量让内核打包直接使用 M9 插件：
-export GK3_NM_BUNDLE_DIR="$PWD/.build/<work-dir>"
-python3 -B tools/build_kernel.py --skip-wifi
+python3 tools/fetch.py --video-planes
+export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9-$(date +%Y%m%d-%H%M%S)"
+python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --sync-video-planes \
+    --work-dir "$GK3_NM_BUNDLE_DIR"
+python3 tools/build_kernel.py --iris-vt
 ```
 
-注意：`make kernel` 生成的默认 `unixnu.toml` 只有基线选项，并不包含 `gkh=7`/`gkh=8`/`gkl=1` 这组 A690 flow 开关（这些由在线安装器切换时追加）。所以使用 M9 插件打包后，还必须在导出/安装菜单时显式加入 M9 的完整 `--boot-args`（见第 4 节，其中 `gkh=8 gkl=1`），否则新插件不会按 M9 flow 激活。
-
-M9 运行需要启动参数 `gkh=8 gkl=1`（`gkl=1` 为 WindowServer M7 live panel 策略；脚本在 M9`+`capture-fix 组合下会自动处理 capture 计数器声明）。若用仓库内的在线更新控制，`nm-gmem`/`nm-gmem-off` 从已验证的 `gkh=7` `#112061 / be303429` + capfix 插件基线切换；这些精确哈希锁只适用于本仓库历史发行版，**不是通用平板的部署路径**（见第 4 节）。
+这套配置启用 M9 和视频表面复用修复。只做 M9 图形时可省略 `--iris-vt`。修改 `build_pm4_a690.py` 后必须重编插件，例如 #27 的稀疏绘制和 #30 的密集绘制策略。请将插件、内核、GPU addon 和 trustcache 当作一套，导出时明确选择第 4 节对应的启动参数。
 
 如果只需要重编内核（跳过 `ath11k`）或只重新校验打包当前候选：
 
 ```bash
-python3 tools/build_kernel.py --skip-wifi
-python3 tools/build_kernel.py --package-only
+python3 tools/build_kernel.py --skip-wifi --iris-vt  # 复用 Wi-Fi，保留硬解
+python3 tools/build_kernel.py --package-only         # 只校验并打包已有候选
 ```
 
 **已知前置（从干净 clone 必读）**：`make kernel` 的 `rebuild.configure()` 还会读取 `.build/26C62/layout.json`（共享 APFS 卷 UUID 与容量，见第 2 节）并校验三个 trustcache/解压内核缓存；只提供 IPSW 文件路径并不会自动生成 `layout.json` 与 `Shared.raw`。首次构建请先按第 2 节运行 [`tools/make_shared_apfs.py`](tools/SHARED_APFS.md)。
 
 ### 组装 `p5`（`MAC27EFI`）目录
 
-引导组合和内核包分开构建。下图展示导出后的结构。
+引导组合和内核包分开构建。下图是普通内置盘导出结构。使用扬声器选项时，内核包改名为 `kernel-rw2.macho*`，同目录会多出 `AdspTrial.efi`。
 
 ```text
 MAC27EFI (p5)
@@ -210,16 +216,29 @@ python3 tools/esp_export.py \
 
 导出工具按最终菜单选择 `WIFI_FW/` 中的固件。`gaokun-wifi=5` 或 `6` 使用四个 WCN6855 文件，`4` 只使用 `amss.bin`，关闭 Wi-Fi 时无需固件。默认读取仓库 `firmware/wcn6855/`，可用 `--wifi-fw <目录>` 指定相同版本的文件。写出前检查 SHA-256，排除个人联网配置 `GK3JOIN.BIN`。
 
-导出目录包含 `EFI/BOOT/BOOTAA64.EFI`、`EFI/UniXNU/Drivers/{Gaokun3SlBounce,DarwinBoot}.efi`、`EFI/UniXNU/Payloads/kernel-d31.macho*`（由 `tools/build_kernel.py` 的候选打包产出复制）、单条目 `unixnu.toml`、Visor 菜单项 `loader/entries/gaokun3-unixnu.conf`、`tcblaunch.exe`、可选的 4 MiB `GK3LOG.BIN`（`--esp-partuuid` 写入你的分区 UUID）与 `SHA256SUMS`。它**不**写入设备、不识别分区号、不修改 EFI 变量。之后用你自己的工具把目录内容复制到目标 ESP 根目录（例如在 Ubuntu 中挂载自己的 p5 后 `rsync -a --delete .build/esp-export/ /mnt/esptarget/`），并在 Visor 菜单中选择 `macOS 27.3 - UniXNU`。若目标机器尚未有共享 APFS 容器/系统卷，仅部署 EFI 还不能启动（见第 2 节）。
+普通内置导出目录包含 `EFI/BOOT/BOOTAA64.EFI`、`EFI/UniXNU/Drivers/{Gaokun3SlBounce,DarwinBoot}.efi`、`EFI/UniXNU/Payloads/kernel-d31.macho*`（由 `tools/build_kernel.py` 的候选打包产出复制）、单条目 `unixnu.toml`、Visor 菜单项 `loader/entries/gaokun3-unixnu.conf`、`tcblaunch.exe`、可选的 4 MiB `GK3LOG.BIN`（`--esp-partuuid` 写入你的分区 UUID）与 `SHA256SUMS`。导出器只生成本地文件。平板还需要第 2 节的系统卷。
 
-生成/重新生成 `unixnu.toml` 时可用 `--boot-args` 传入板级选项；必须像下面这样给出**完整展开**的板级集合（设备端习惯的简写 `gk3=1 gkp=1 gkh=8 gkl=1` 会被 `device_package.menu()` 拒绝为不完整，不能直接传给 `--boot-args`）。干净首装 8 核 M8 桌面（`gkh=7`）示例：
+首次部署到空白专用 ESP 时，核对挂载点后复制导出目录的内容，在目标卷根目录执行 `sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`）。更新已有 ESP 时先备份，逐项核对同名文件，特别是默认加载器、菜单和日志。仅替换本次更新所需文件并回读校验，保留其他系统的引导文件和独立恢复槽。
+
+导出时传入完整的板级参数。已有可用输入设备的内置桌面可直接读取[仓库日用参数](board/gaokun3/configs/rework-daily.args)。下面示范带视频和双扬声器的版本，需提前按板级指南构建 ADSP 应用、HAL 和带 `--iris-vt` 的内核。普通 M9 配置可以去掉音视频选项。
+
+```bash
+flags="$(sed 's/gkh=7/gkh=8/g' board/gaokun3/configs/rework-daily.args) gk-dpu-rot=1 gk-vfw=1 gk-vt=1"
+python3 tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch /path/to/legacy/tcblaunch.exe \
+    --speaker-efi .build/efi/adsp/AdspTrial.efi \
+    --boot-args "$flags" --output .build/esp-media
+```
+
+导出器会给扬声器入口加入 `gk-spk=1`。固件交接标志 `gk-adsp-pre` 由 EFI 应用生成。普通入口和 USB 专用入口均不手填该标志。
+
+日用参数不包含登录屏幕键盘。如果首装依赖屏幕键盘，请按下面的完整示例生成登录配置，检查匹配的 OSK、Wi-Fi 和信任缓存。不要把两个配置的同名参数拼接在一起。
 
 ```text
 gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup=1 gaokun-pmap-slice=1 gaokun-osk=1 gaokun-osk-lock=1 gaokun-osk-login=1 gaokun-wifi=5 gkp=1 gk8=2 gw=1 gaokun-ec-info=1 gk-pair=9 gkh=7 gkl=1
 ```
 
 - **M9（`gkh=8`）**：使用同一行但把 `gkh=7` 替换为 `gkh=8`（`gkl=1` 必须保留）；且打包内核时必须通过 `GK3_NM_BUNDLE_DIR` 指向按上节构建的 M9 插件。
-- **M9 全分辨率 UBWC 扫描输出**：在上面的 M9 参数末尾追加 `gk-ubwc-scan=1 gpu-ttbr=2`。前者让 A690 将 2560×1600 的半浮点合成结果旋转到 1600×2560 的 UBWC4 双缓冲，后者启用进程独立页表和硬件页表切换。启动后用 `sysctl kern.gaokun_pace kern.gaokun_cadence kern.gaokun_hz hw.unixnu_panel_hz` 检查。动画期间 `ubwc=1`、`uflips` 持续增加、`uerr=0` 表示双路显示控制器正在确认翻页。实际帧率取两次 `uflips` 之差除以采样秒数。
+- **M9 全分辨率 UBWC 扫描输出**：在上面的 M9 参数末尾追加 `gk-ubwc-scan=1 gpu-ttbr=2`。前者让 A690 将 2560×1600 的半浮点合成结果旋转到 1600×2560 的 UBWC4 双缓冲，后者启用进程独立页表和硬件页表切换。启动后用 `sysctl kern.gaokun_pace kern.gaokun_cadence kern.gaokun_hz hw.unixnu_panel_hz` 检查。动画期间 `ubwc=1`、`uflips` 持续增加、`uerr=0` 表示双路显示控制器正在确认翻页。两次 `uflips` 之差除以采样秒数得到全屏翻页率，单个应用的帧率还需单独测量。
 - **可选的 DPU 旋转**。在上述 `gkh=8 gkl=1 gk-ubwc-scan=1 gpu-ttbr=2` 配置末尾追加 `gk-dpu-rot=1`，重新打包并启动。A690 将半浮点画面直接转换为横向 2560×1600 的 XBGR8888 UBWC4，两路 VIG 各读取 2560×800 并顺时针旋转。检查 `kern.gaokun_pace` 中的 `ubwc=1 drot=1`、`uerr=0` 和持续增加的 `uflips`。在 60 Hz 和 120 Hz 下分别查看实屏，确认字形方向正确、画面中线两侧连续。去掉 `gk-dpu-rot=1` 并重启即可使用原来的 A690 旋转路径（`drot=0`）。
 - M9 插件也支持保留 `gkh=7` 的 SYSMEM 渲染和全分辨率 UBWC 双缓冲。120 Hz 下，后续提交最多为同步旋转等 6 ms。显式选择 `gkh=8` 后，兼容的任务可使用 GMEM，捕获的 UBWC 帧可在同一条 CP 队列预留一次旋转，等待上限为 32 ms。超时不会被当成 GPU 完成。
 - 若需要键盘盖与实时调频共用，在上述 8 核配置上使用 `gk-ubwc-scan=1 gpu-ttbr=2 gaokun-cover=1 gk-live-cover=1`。保留 `gaokun-wifi=5 gkp=1 gk-pair=9 gkl=1`，不要叠加 USB 或蓝牙探测。切换配置时只替换当前启动项。
@@ -228,19 +247,19 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 
 ### 作者环境专用的在线更新命令（仅历史发行版 / 维护者）
 
-> **警告：** 以下命令只适用于已有与本仓库历史包完全匹配的平板（`device_install.py` 远程脚本固定检查 `/dev/nvme0n1p5`、PARTUUID `2064b796-031c-422d-bafc-a331e5832d5c`、卷标 `MAC27EFI`、起始扇区 `732555264`、大小 `2097152` 扇区，以及 `p6` 几何/APFS UUID）。第三方平板不要使用这些命令，改用上一节 `esp_export.py` 导出后自行复制。`mac-update` 还要求 `.build/ssh/gaokun-macos-known_hosts` 中已固定平板 macOS 的 SSH 主机公钥（通过 `ssh-keyscan` 生成并人工核对指纹）。
+以下命令仅适用于与历史安装包完全匹配的设备。`device_install.py` 会检查 GPT 分区号、标识、大小、APFS 卷和候选摘要。其他布局请用上一节的 `esp_export.py`。这里的 `UBUNTU_IP` 和 `MACOS_IP` 分别填写平板在两个系统下的地址。
 
-在作者布局的平板进入 Ubuntu（`p12`）并联网后，通过 `deploy.py` 或 `Makefile` 预检、写入并回读校验 `p5`（`GK3_UBUNTU_PASS` 可选，未设时会交互提示输入 sudo 密码）：
+平板进入 Ubuntu 并联网后先预检。未设置 `GK3_UBUNTU_PASS` 时，按提示输入 sudo 密码。
 
 ```bash
 # 先只读检查 p5 状态
-python3 tools/deploy.py --ip <UBUNTU_IP> preflight
+python3 tools/deploy.py "$UBUNTU_IP" preflight
 
 # 部署当前候选内核与启动包（首次加 --visor 生成 Visor 菜单项）
-make deploy IP=<UBUNTU_IP>
+make deploy IP="$UBUNTU_IP"
 
-# 独立只读回读校验 9/9 SHA-256
-make verify IP=<UBUNTU_IP>
+# 只读回查启动清单中各文件的 SHA-256
+make verify IP="$UBUNTU_IP"
 ```
 
 ### 常用 `boot-args` 开关速查
@@ -251,10 +270,13 @@ make verify IP=<UBUNTU_IP>
 | :--- | :--- |
 | `gaokun-digitizer=1 gaokun-ec=1 gaokun-buttons=1` | 启用触摸屏、EC 电量与物理按键 |
 | `gaokun-wifi=5` | 启用 WCN6855 `ath11k` Wi-Fi 与系统 Wi-Fi 菜单 |
-| `gaokun-osk=1 gaokun-osk-lock=1 gaokun-osk-login=1` | 登录窗口与锁屏自动启用系统辅助屏幕键盘（干净首装必选） |
-| `gaokun-touch-spi=1 gaokun-touch-geni=1` | 启用 `HX83121A` 硬件 GENI SPI6 触摸（不加则退回 I²C） |
+| `gaokun-osk=1 gaokun-osk-lock=1 gaokun-osk-login=1` | 需要时在登录和锁屏窗口启用系统辅助屏幕键盘 |
+| `gaokun-touch-spi=1 gaokun-touch-geni=1` | 启用 HX83121A 硬件 SPI6，`gk3=1` 已在[板级配置](board/gaokun3/native/GaokunProfile.def)提供默认值 |
 | `gaokun-esp-rw=1` | 允许在 macOS 内通过 FSKit 挂载读写 `p5`（用于在线更新） |
 | `gaokun-bl=1 gaokun-ec-info=1` | 启用双路 DSI 背光调节（下限 82）与电池充放电时间估算 |
+| `gkh=8 gkl=1 gk-ubwc-scan=1 gpu-ttbr=2 gk-dpu-rot=1` | M9 桌面启用双 VIG 硬件旋转和独立 GPU 页表，须配套插件。 |
+| `gk-vfw=1 gk-vt=1` | 独立固件域与硬件视频解码自动注册。 |
+| `gk-spk=1` | 由 `--speaker-efi` 生成，只在完成 ADSP 预加载的入口启用扬声器。 |
 | `gk8=0 cpus=7` | 回退到 7 核兼容模式（默认已启用全部 8 核 `gk8=2 cpus=8`） |
 
 ### 在 macOS 内直接在线更新（FSKit，仅作者布局）
@@ -262,8 +284,8 @@ make verify IP=<UBUNTU_IP>
 当系统已带 `gaokun-esp-rw=1` 启动并开启 SSH，且你已在 `.build/ssh/gaokun-macos-known_hosts` 固定了平板 macOS 的 SSH 主机公钥后，可以在 macOS 运行期间完成 `p5` 测试与双槽热更新（不会自动重启）；同样只适用于上述固定 GPT/PARTUUID 布局：
 
 ```bash
-python3 tools/deploy.py --ip <MACOS_IP> mac-esp-test
-python3 tools/deploy.py --ip <MACOS_IP> mac-update
+python3 tools/deploy.py "$MACOS_IP" mac-esp-test
+python3 tools/deploy.py "$MACOS_IP" mac-update
 ```
 
 ## 5. 首启验收、运行时调节与救援
@@ -289,19 +311,25 @@ ioreg -rc GaokunBattery -l | grep -E 'TimeRemaining|TimeToEmpty|TimeToFull|Gaoku
 # 背光调节（范围 0–100，硬件控制值 82–4095）
 sudo sysctl -w kern.gaokun_bright=30
 
-# 60 / 120 Hz 运行时刷新率切换（手指离开屏幕时执行，若异常切回 60）
-sysctl kern.gaokun_hz
-sudo sysctl -w kern.gaokun_hz=120
+# 在系统设置的显示器页面切换刷新率，进入桌面后检查面板和扫出数据
+sysctl kern.gaokun_hz kern.gaokun_pace
+
+# 启用相应媒体功能时再执行
+sysctl kern.gaokun_vt_boot kern.gaokun_vt_info
+sysctl kern.gaokun_adsp_info
+ioreg -r -c GaokunAudio -w0
 ```
+
+完整桌面检查 `ubwc=1 drot=1 uerr=0`。刷新率、成功翻页和应用产生的不同画面分别统计。自动硬解应有 `kern.gaokun_vt_boot=2` 和 `up=1 mask=7`。外放应列出 Gaokun3 Speakers。按[视频](board/gaokun3/VIDEO.md)和[音频](board/gaokun3/AUDIO.md)的步骤独立验证。
 
 ### 启动失败时的救援与日志解码
 
-1. 重启后在 Visor 菜单手选 Ubuntu（`p12`）。
+1. 进入独立恢复系统，按分区标识、大小与卷标识别实际 ESP。保留原系统和当前日志。
 2. 从 Mac 拉取并自动解码 `p5` 上的 `GK3LOG.BIN`（输出到 `.build/journal/`，含 panic 调用栈符号化与 GPU/Wi-Fi/触摸状态汇总）：
    ```bash
-   make logs IP=<UBUNTU_IP>
+   make logs IP="$UBUNTU_IP"
    ```
-3. 如需回退，直接用 `python3 tools/deploy.py --ip <UBUNTU_IP> update` 切换回另一已验证的内核槽位（`d31` / `d32`），不要覆盖 `p12` Ubuntu 分区。
+3. 首先恢复上一次已验证的菜单和匹配的完整启动包，再回读核对摘要。旧版双槽安装器的 `update` 只适用于对应的历史布局。若故障发生在加载内核之前，使用独立的恢复介质还原匹配的 EFI 组合。日常只展示一个已验证启动项，临时对照测试结束后收回多余入口，保留恢复文件。
 
 ## 6. 免完整 Xcode 的纯 Command Line Tools / 平板本机自举构建
 

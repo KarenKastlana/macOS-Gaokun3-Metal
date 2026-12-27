@@ -2,7 +2,9 @@
 
 Built on top of [`gaokun3/macos`](https://github.com/gaokun3/macos) (`rework` branch) and UniXNU. All changes below are hardware-verified on a Huawei MateBook E Go (`gaokun3`, SC8280XP, Adreno 690 `0x06090000`, 2560×1600 120Hz dual-DSI) running bare-metal macOS 27.3 (`26C62`, Darwin 25.5.0 arm64).
 
-## Summary of Changes & Verified Benchmarks
+## Original contributor results
+
+These numbers describe the measurements from [PR #7](https://github.com/gaokun3/macos/pull/7). For later changes see [STATUS.md](STATUS.md).
 
 | Area | Improvement | Verified Hardware Result |
 |---|---|---|
@@ -12,7 +14,7 @@ Built on top of [`gaokun3/macos`](https://github.com/gaokun3/macos) (`rework` br
 | **Touch Latency** | Tuned Himax SPI active polling (`2 ms` active / `6 ms` warm / `12 ms` idle) & safe `5→10→20→40 ms` failure backoff | `GaokunTouchFilterHz: 39 → 120 Hz`, drag rate `24.8 → 35.6 Hz` (+43.5%), `avg_dt: 38.9 → 26.6 ms`, `first_move: 141.8 → 54.5 ms`, `Recoveries = 0` |
 | **XNU Shutdown / Restart** | `board/gaokun3/patches/xnu/pm-active-event-sources.patch`: mark `IOPMRequestQueue`, `IOPMWorkQueue`, `IOPMCompletionQueue` active (`kActive`) in `IOServicePM.cpp` | Eliminates 30s `Restart timed out in phase 'Quiescing PM'` kernel panic |
 
-## Build Instructions
+## Reproducing the original comparison
 
 ### 1. (Required) Rebuild & Flash `NativeAdrenoMetal.bundle` (`gpuaddon` + `trustcache`)
 > **Important:** Do **not** pair the new kernel (`gkh=8 gkl=1 gk-ubwc-scan=1 gpu-ttbr=2`) with an older (e.g. Dec 23) `NativeAdrenoMetal.bundle` / `kernel-*.macho.gpuaddon`.
@@ -24,31 +26,11 @@ Built on top of [`gaokun3/macos`](https://github.com/gaokun3/macos) (`rework` br
 - `kernel-*.macho.gpuaddon`
 - `kernel-*.macho.trustcache`
 
-### 1b. Clear Stale Icon Caches After Updating `gpuaddon` (UniXNU #307)
-If Finder folders or System Settings sidebar icons appear blank or garbled after switching GPU bundles, clear the stale `iconservices` stores and restart Finder/Dock:
-```bash
-sudo rm -rf /Library/Caches/com.apple.iconservices.store
-sudo find /private/var/folders -maxdepth 4 \( -name "com.apple.iconservices" -o -name "com.apple.iconservices.store" -o -name "com.apple.dock.iconcache" \) -exec rm -rf {} +
-sudo killall -9 iconservicesagent iconservicesd
-killall Finder Dock
-```
+For current setup use the [M9 build and deployment guide](REPRODUCE.md) and [hardware status](STATUS.md). Use a fresh plugin directory after PM4 changes. Capture cache and shader diagnostics before changing any system caches. Delayed Apps icons immediately after login can populate on their own.
 
-### 2. Build Kernel + Addons
-```bash
-export JOBS=3
-export GK3_NM_BUNDLE_DIR=/Users/cool/gaokun3-macos/.build/m9/fb_fix
-export RUSTUP_HOME=/Users/cool/gaokun3-macos/.build/rustup
-export RUSTUP_TOOLCHAIN=1.98.0
-/opt/homebrew/bin/python3 tools/build_kernel.py --skip-wifi
-```
+### Current rotation options
 
-### 3. Recommended `unixnu.toml` Boot Arguments
-Append to your D39 M9 boot entry:
-```text
-gk-ubwc-scan=1 gpu-ttbr=2
-```
-- `gk-ubwc-scan=1`: enables full-screen 32-bit UBWC 4.0 A2D rotated hardware scanout at 120Hz.
-- `gpu-ttbr=2`: enables per-process pagetables with boot-time `checkCpSwitch()` verification (automatically falls back to `gpu-ttbr=1` CPU idle `TTBR0` switch if needed).
+The original benchmark used GPU rotation. The current internal media profile adds `gk-dpu-rot=1` to `gkh=8 gkl=1 gk-ubwc-scan=1 gpu-ttbr=2`. This moves rotation to the two DPU8 VIG pipes. Check `drot=1 ubwc=1` in `kern.gaokun_pace` after the desktop is visible. The GPU still converts the compositor output to a scanout surface.
 
 ## Credits
 Built on [`gaokun3/macos`](https://github.com/gaokun3/macos) and **UniXNU**. All original licenses preserved.

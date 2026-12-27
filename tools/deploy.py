@@ -3,10 +3,10 @@
 """Deploy, verify, or pull boot logs from the Gaokun3 tablet (p5 ESP).
 
 Usage:
-    python3 tools/deploy.py --ip <TABLET_IP> preflight    # check p5 state without writing
-    python3 tools/deploy.py --ip <TABLET_IP> update       # deploy built candidate to p5
-    python3 tools/deploy.py --ip <TABLET_IP> verify       # verify installed p5 checksums
-    python3 tools/deploy.py --ip <TABLET_IP> logs         # pull and decode GK3LOG.BIN
+    python3 tools/deploy.py <TABLET_IP> preflight    # check p5 state without writing
+    python3 tools/deploy.py <TABLET_IP> update       # deploy built candidate to p5
+    python3 tools/deploy.py <TABLET_IP> verify       # verify installed p5 checksums
+    python3 tools/deploy.py <TABLET_IP> logs         # pull and decode GK3LOG.BIN
     python3 tools/deploy.py --help                        # show all deploy options
 """
 

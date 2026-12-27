@@ -1,6 +1,6 @@
 # Hardware Firmware & Proprietary Boot Blobs
 
-This directory holds the hardware firmware blobs required at runtime by the Qualcomm SC8280XP (Adreno 690 GPU + WCN6855 Wi-Fi) on the Huawei MateBook E Go (`gaokun3`). These files are proprietary hardware microcode redistributed from the device's stock firmware / `linux-firmware` and are **not** covered by the repository's `BSD-2-Clause-Patent` license.
+This directory holds the hardware firmware blobs required at runtime by the Qualcomm SC8280XP (Adreno 690 GPU, Iris VPU2 and WCN6855 Wi-Fi) on the Huawei MateBook E Go (`gaokun3`). These files are proprietary hardware microcode redistributed from the device's stock firmware / `linux-firmware` and are **not** covered by the repository's `BSD-2-Clause-Patent` license.
 
 ## Included Firmware Blobs
 
@@ -16,6 +16,15 @@ This directory holds the hardware firmware blobs required at runtime by the Qual
 | `wcn6855/regdb.bin` | 24,310 | `e1b774b1feda4cab01f5a26089124059539fc31544ac34129dce45c8ff26d645` | WCN6855 regulatory database |
 
 Build tools read from `firmware/` automatically (override with `GK3_FIRMWARE_DIR`).
+
+## Runtime media firmware
+
+| Image | Installation | Check |
+| --- | --- | --- |
+| `qcvss8280.mbn` | Copy the included image to `/private/var/db/gaokun-video/qcvss8280.mbn` on the tablet, owned by root and wheel, mode `0444`. | [Video startup](../board/gaokun3/VIDEO.md) requires the matching kernel and `kern.gaokun_vt_boot=2` after automatic registration. |
+| [`qcadsp8280.mbn`](https://github.com/gaokun3/firmware/blob/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/qcom/sc8280xp/HUAWEI/gaokun3/qcadsp8280.mbn) | Supply this separately to `tools/build_adsp_efi.py`. The [speaker entry](../board/gaokun3/AUDIO.md) embeds it in the local EFI application. | The build checks the 12,950,508-byte image against `adsp.firmware` in [the source lock](../pins/sources.lock.toml). |
+
+Keep generated EFI applications, private device data and the HAL binary out of source control.
 
 ## `tcblaunch.exe` (User-Supplied — Legacy Version Required)
 

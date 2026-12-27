@@ -9,6 +9,12 @@ SC8280XP / macOS 27.3（26C62），内置盘。系统输出设备为 **Gaokun3 S
 
 ```sh
 make fetch
+make efi-pair
+make mesa
+make local-nm-rotate
+python3 tools/fetch.py --video-planes
+export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9-$(date +%Y%m%d-%H%M%S)"
+python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --sync-video-planes --work-dir "$GK3_NM_BUNDLE_DIR"
 python3 tools/fetch.py --audio-hal
 make check-candidates
 python3 -B tests/check_adsp.py

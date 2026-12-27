@@ -24,12 +24,14 @@ SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 
 
 ```sh
 make fetch
+make mesa
+make local-nm-rotate
 python3 tools/fetch.py --video-planes
 make check-candidates
 python3 -B tests/check_iris.py
 python3 -B tests/iris_vt_suite.py --tsan
 python3 tests/verify_iris_samples.py
-export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9-video"
+export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9-$(date +%Y%m%d-%H%M%S)"
 python3 tools/_lib/build_nm_a690_plugin.py --ws-gmem --ws-capture-fix \
     --sync-video-planes --work-dir "$GK3_NM_BUNDLE_DIR"
 python3 tools/build_kernel.py --iris-vt
