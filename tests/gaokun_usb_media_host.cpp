@@ -174,12 +174,20 @@ void wifi() {
     Bus usb;
     assert(P::start(usb,t,pa,nullptr,0,trace));
     assert(P::start(usb,t,pa,buf,1,trace,true));
+    assert(usb.read(P::kAck)==0);
+    assert(W::checkOwner(usb,t,pa,true)); // cannot require a live queue before USB-only setup
     assert(!P::start(usb,t,pa,nullptr,0,trace,true));
     for (auto d:t.directory) assert(!d);
     assert(!t.streams[0][0] && !t.context[0] && !t.l3[0]);
     auto attach=[&]() {
         return W::attachWifi(usb,t,pa,nullptr,0,wt,wp,wb,1,nullptr,st,nullptr,nullptr,true);
     };
+    for (auto off : {P::kAck, P::kEvtProd, P::kEvtCons}) {
+        const auto prev=usb.read(off);
+        usb.write(off, off==P::kAck ? 0 : 1);
+        assert(attach() && !st.attached && !st.uncertain && !t.directory[W::kWifiL1]);
+        usb.write(off, prev);
+    }
     usb.stopped=false;
     assert(attach());
     usb.stopped=true;

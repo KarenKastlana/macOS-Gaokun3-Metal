@@ -377,6 +377,10 @@ const char *attachWifi(Bus &bus,
     if (!validIsolation(wifiPa, buffers, count, nvmePa, nvmeBuffers, nvmeCount, extra!=nullptr, ath!=nullptr, wifiOnly))
         return "wifi-smmu-pages";
     if (auto err=checkOwner(bus,nvmeTables,nvmePa,wifiOnly)) return err;
+    // Preserve the ath11k zero-event baseline after the owner has started
+    // CR0 and before a valid Wi-Fi stream can become visible to the device.
+    if ((ath || wifiOnly) && (bus.read(Nvme::kEvtProd) || bus.read(Nvme::kEvtCons)))
+        return "smmu-evt";
     if (nvmeTables.directory[kWifiL1] != 0U) return "wifi-busy";
 
     if (!wifiOnly && !matchesNvme(nvmeTables,nvmeBuffers,nvmeCount)) return "nvme-inventory";

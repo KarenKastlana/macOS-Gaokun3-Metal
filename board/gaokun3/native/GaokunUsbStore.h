@@ -1174,16 +1174,24 @@ inline int botCommand(Engine *m, const uint8_t *cdb, uint8_t cdbLen, uint32_t da
 
     m->xhci.stage = "csw";
     dmaZero(m->cswDma, 16U);
-    bool cswStalled = false;
-    int cswLen = bulkTransfer(&m->xhci, &m->dev, m->inDci, m->cswDma, 13U, 2000U, &cswStalled);
-    if (cswLen < 0 && cswStalled) {
-        cswLen = bulkTransfer(&m->xhci, &m->dev, m->inDci, m->cswDma, 13U, 2000U, &cswStalled);
+    const int cswLen = GaokunUsbStoreCore::readBulkStatus([m](bool *stalledIn) {
+        return bulkTransfer(&m->xhci, &m->dev, m->inDci, m->cswDma, 13U, 2000U, stalledIn);
+    });
+    if (cswLen != 13) {
+        m->xhci.stage = cswLen < 0 ? "csw-transfer" : "csw-short";
+        return -1;
     }
-    if (cswLen != 13) return -1;
 
     uint8_t csw[13] = {};
     dmaFromDev(csw, m->cswDma, sizeof(csw));
-    if (rdLe32(csw) != 0x53425355U || rdLe32(csw + 4U) != tag) return -1;
+    if (rdLe32(csw) != 0x53425355U) {
+        m->xhci.stage = "csw-signature";
+        return -1;
+    }
+    if (rdLe32(csw + 4U) != tag) {
+        m->xhci.stage = "csw-tag";
+        return -1;
+    }
     m->xhci.stage = "scsi";
     if (csw[12] != 0U) return (csw[12] == 1U) ? 1 : -1;
     if (dataStalled) return -1;
@@ -1194,9 +1202,13 @@ inline bool scsiInit(Engine *m) {
     const uint8_t inq[6] = {0x12U, 0U, 0U, 0U, 36U, 0U};
     const uint8_t tur[6] = {};
     const uint8_t cap10Cdb[10] = {0x25U};
+    // Let the bridge finish spin-up after SET_CONFIGURATION. Apply equally
+    // to both ports, and only before publication of the root volume.
+    IOSleep(GaokunUsbStoreCore::kMediaSettleMs);
+    const auto deadline = nowUs() + 5000000ULL;
     // A freshly reset bridge can report NOT READY or UNIT ATTENTION when
     // its media is still spinning up. Never retry a failed BOT transport.
-    auto probe = [m](const uint8_t *cdb, uint8_t len, unsigned bytes, unsigned tries) {
+    auto probe = [m,deadline](const uint8_t *cdb, uint8_t len, unsigned bytes, unsigned tries) {
         for (unsigned i=0; i<tries; ++i) {
             int rc = botCommand(m, cdb, len, bytes, bytes != 0, 3000U);
             if (rc == 0) return true;
@@ -1208,8 +1220,9 @@ inline bool scsiInit(Engine *m) {
             const auto s = GaokunUsbStoreCore::parseScsiSense(raw, sizeof(raw));
             m->xhci.scsiOp = cdb[0];
             m->xhci.sense = (uint32_t(s.senseKey) << 16) | (uint32_t(s.asc) << 8) | s.ascq;
-            if (!GaokunUsbStoreCore::initialMediaRetry(s)) return false;
-            delayUs(150000U);
+            const unsigned waitMs = GaokunUsbStoreCore::initialRetryMs(s);
+            if (!waitMs || i+1 == tries || nowUs()+1000ULL*waitMs > deadline) return false;
+            IOSleep(waitMs);
         }
         return false;
     };

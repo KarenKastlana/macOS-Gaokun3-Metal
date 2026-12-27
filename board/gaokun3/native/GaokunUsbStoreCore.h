@@ -162,6 +162,29 @@ inline bool initialMediaRetry(const SenseInfo &s) {
                        (s.senseKey == 2U && s.asc == 4U && s.ascq == 1U));
 }
 
+// Linux drivers/usb/storage/usb.c delays the initial SCSI scan by 1 s.
+// Give a bridge explicitly reporting 02/04/01 time to become ready.
+// An empty peer port's enumeration timeout must not be our settling delay.
+constexpr unsigned kMediaSettleMs = 1000;
+inline unsigned initialRetryMs(const SenseInfo &s) {
+    if (!initialMediaRetry(s)) return 0;
+    return s.senseKey == 2U ? kMediaSettleMs : 150U;
+}
+
+// Match usb_stor_Bulk_transport() in drivers/usb/storage/transport.c.
+// Only consume the extra status packet. Never repeat a CBW, data or write.
+template<class Read>
+inline int readBulkStatus(Read read) {
+    bool stalled = false;
+    int n = read(&stalled);
+    if (n == 0) {
+        stalled = false;
+        n = read(&stalled);
+    }
+    if (n < 0 && stalled) n = read(&stalled);
+    return n;
+}
+
 inline MscSyncOutcome evaluateMscSync(int scsiRc,
                                       bool senseOk,
                                       const uint8_t *sense,

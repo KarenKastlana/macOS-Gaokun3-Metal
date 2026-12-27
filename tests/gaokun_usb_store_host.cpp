@@ -38,6 +38,34 @@ void testHighSpeedLink() {
     assert(!initialMediaRetry({true,2,0x3a,0}));
 }
 
+void testColdMediaStatus() {
+    const uint8_t becomingReady[] = {0x70,0,2,0,0,0,0,10,0,0,0,0,4,1,0,0,0,0};
+    assert(initialRetryMs(parseScsiSense(becomingReady, sizeof(becomingReady))) == 1000);
+    assert(initialRetryMs({true,6,0x29,0}) == 150);
+    assert(!initialRetryMs({true,2,4,3})); // manual intervention
+    assert(!initialRetryMs({true,3,0x11,0}));
+    // A zero-length packet on bulk IN can precede the real CSW.
+    for (int mode=0; mode<6; ++mode) {
+        int calls=0;
+        int got=readBulkStatus([&](bool *stall) {
+            ++calls;
+            *stall = false;
+            if (mode==0) return 13;
+            if (mode==1) return calls==1 ? 0 : 13;
+            if (mode==2) {
+                if (calls==1) return 0;
+                *stall = calls==2;
+                return calls==2 ? -1 : 13;
+            }
+            if (mode==3) return 5;
+            if (mode==4) return -1;
+            return 0;
+        });
+        const int expected[] = {13,13,13,5,-1,0}, reads[] = {1,2,3,1,1,2};
+        assert(got==expected[mode] && calls==reads[mode]);
+    }
+}
+
 void testExternalPortOwnership() {
     ExternalPortTable table;
     assert(table.owner(0) == ExternalPortOwner::Free);
@@ -627,6 +655,7 @@ void testVirtualGptDualCrcAndCorruption() {
 
 int main() {
     testHighSpeedLink();
+    testColdMediaStatus();
     testExternalPortOwnership();
     testFallbackGate();
     testMscSyncSensePolicy();
@@ -634,6 +663,6 @@ int main() {
     testSmmuBankSelectionAndArenaTables();
     testExfatChecksumsAndClusterChains();
     testVirtualGptDualCrcAndCorruption();
-    std::printf("gaokun_usb_store_host: PASS (all 8 suites)\n");
+    std::printf("gaokun_usb_store_host: PASS (all 9 suites)\n");
     return 0;
 }

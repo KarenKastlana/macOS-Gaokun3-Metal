@@ -63,7 +63,11 @@ struct AthOwner {
             for(unsigned j=0;j<4;++j){pa[i+j]=base+j*4096U;attrs[i+j]=2;}
         }
         uint64_t iova=0;
-        valid=valid && io.healthy() && io.cfg.read(0)==GaokunWifi::kExpectedId &&
+        // Prove link and bus-master quiescence first. With a USB root the
+        // PCIe queues are still off here. attach_raw starts them under the
+        // owner lock. attachWifi checks live queues before publishing a
+        // stream, then healthy() checks again before enabling the radio.
+        valid=valid && io.good && io.link() && io.cfg.read(0)==GaokunWifi::kExpectedId &&
             !((io.cfg.read(4)|io.dbi.read(4))&GaokunWifi::kCmdBme);
         const char *err=gaokun_wifi_smmu_attach_raw(valid,pa,attrs,WS::kAthPages,&iova,
             &io.baseline,&pinned,nullptr,0);
