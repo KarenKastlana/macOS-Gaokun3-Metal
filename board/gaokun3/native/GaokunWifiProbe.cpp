@@ -1169,4 +1169,6 @@ extern "C" unsigned gaokun_wifi_w1_rows(char (*rows)[96]) {
 extern "C" void gaokun_wifi_stop(void);
 extern "C" void gaokun_wifi_stop(void) {
     __atomic_store_n(&gWifiStopping,1U,__ATOMIC_RELEASE);
+    // Do not depend on the sleeping pump running before PCIe powers down.
+    if(gaokun_wifi_msi_quiesce)gaokun_wifi_msi_quiesce();
 }

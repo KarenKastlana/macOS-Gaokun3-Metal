@@ -111,10 +111,12 @@ void testConcurrentStormDuringAttach() {
             [&]() { ++masks; },
             []() {});
     }
-    assert(disables == 1 && masks == 1);
+    assert(disables == 0 && masks == 1); // programming still belongs to the worker
     assert(ctl.snapshot().state == Quiesced);
     // Worker's finishAttach(0) MUST NOT overwrite Quiesced back to Active!
     assert(!ctl.finishAttach(0));
+    ctl.cleanup([](){return true;}, [&](){++disables;}, [&](){++masks;}, [](){});
+    assert(disables == 1 && masks == 1);
     assert(ctl.snapshot().state == Quiesced);
     assert(!ctl.live());
     assert(!ctl.pollIrqMode(0));
@@ -160,9 +162,46 @@ void testQuiesceAndLateIrqOnLinkLoss() {
     assert(ctl2.snapshot().state == Quiesced);
 }
 
+void testStopOwnership() {
+    for (int scenario=0; scenario<16; ++scenario) {
+        const bool up=scenario&1, late=scenario&2, attaching=scenario&4, refused=scenario&8;
+        if (refused && (!attaching || late)) continue;
+        Controller ctl{};
+        bool stopping=false;
+        unsigned masked=0, disabled=0, wakes=0;
+        auto link=[&](){return up;};
+        auto mask=[&](){assert(!masked && !wakes); ++masked;};
+        auto disable=[&](){assert(masked && !wakes && up); ++disabled;};
+        auto wake=[&](){assert(masked); ++wakes;};
+        auto irq=[&](){
+            ctl.handleIrq(link, [](){assert(false); return 1u;}, [](uint32_t){assert(false);},
+                          disable, mask, wake, stopping);
+        };
+        auto stop=[&](){ctl.shutdown(link,disable,mask,wake);};
+        assert(ctl.beginAttach());
+        if (!attaching) assert(ctl.finishAttach(0));
+        stopping=true;
+        if (late) irq(); // between publishing software stop and the explicit shutdown
+        stop();
+        stop();
+        if (attaching) {
+            assert(!ctl.finishAttach(refused ? -1 : 0));
+            if (!refused) ctl.cleanup(link,disable,mask,wake);
+        }
+        irq();
+        stop();
+        assert(masked==unsigned(!refused) && wakes==masked && disabled==unsigned(up && !refused));
+        assert(!ctl.beginAttach() && !ctl.live());
+    }
+    Controller off{};
+    off.shutdown([](){return true;}, [](){assert(false);}, [](){assert(false);}, [](){assert(false);});
+    assert(!off.beginAttach());
+}
+
 } // namespace
 
 int main() {
+    testStopOwnership();
     testSilentMsiRecovery();
     testTxActivityWithSilentRxMsi();
     testPendingAndFailure();

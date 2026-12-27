@@ -6,6 +6,7 @@ extern "C" void gaokun_wifi_power_ready(void);
 extern "C" int gaokun_ath_file(const char *, const uint8_t **, size_t *);
 extern "C" bool gaokun_ath_healthy(void);
 extern "C" bool gaokun_ath_irq_link(void);
+extern "C" bool gaokun_ath_stopping(void);
 extern "C" void gaokun_ath_report(unsigned, int, unsigned, unsigned, unsigned, unsigned, unsigned);
 extern "C" bool gaokun_ath_bind(const uint8_t *);
 extern "C" void gaokun_ath_fail(int);
@@ -42,10 +43,7 @@ void msiMaskSpi() {
     if (armcpu_spi_mask) (void)armcpu_spi_mask(32 + kMsiSpi, true);
 }
 void msiQuiesce() {
-    if (!gMsi.beginQuiesce()) return;
-    msiMaskSpi();
-    msiDisableDbi();
-    gaokun_wifi_wake_irq();
+    gMsi.shutdown(gaokun_ath_irq_link, msiDisableDbi, msiMaskSpi, gaokun_wifi_wake_irq);
 }
 void halt() {
     msiQuiesce();
@@ -66,7 +64,7 @@ void msiIrq(void *) {
         },
         []() { msiDisableDbi(); },
         []() { msiMaskSpi(); },
-        []() { gaokun_wifi_wake_irq(); });
+        []() { gaokun_wifi_wake_irq(); }, gaokun_ath_stopping());
 }
 int msiAttach() {
     if (!armcpu_spi_attach || !armcpu_spi_mask) return -78;
@@ -87,26 +85,30 @@ int msiAttach() {
     if (!gMsi.beginAttach()) return -EBUSY;
     // Do not touch the receiver if another handler owns this SPI.
     const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
-    if (!gMsi.finishAttach(rc)) {
-        if (rc == 0) msiMaskSpi();
-        return rc ? rc : -EIO;
+    if (rc) {
+        (void)gMsi.finishAttach(rc);
+        return rc;
     }
-    if (gMsi.snapshot().state != gaokun_wifi_msi::Active || !gaokun_ath_healthy()) {
-        msiQuiesce();
+    // Publish Active only after the final enable write. A stop during
+    // registration/programming leaves all receiver cleanup to this worker.
+    auto cancel = []() {
+        (void)gMsi.beginQuiesce();
+        gMsi.cleanup(gaokun_ath_irq_link, msiDisableDbi, msiMaskSpi, gaokun_wifi_wake_irq);
         return -EIO;
-    }
+    };
+    if (gMsi.snapshot().state != gaokun_wifi_msi::Attaching || !gaokun_ath_healthy())
+        return cancel();
     gMsiDbi.va[kMsiEnable0 / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     gMsiDbi.va[kMsiAddrLo / 4] = uint32_t(gMem.pa);
     gMsiDbi.va[kMsiAddrHi / 4] = uint32_t(gMem.pa >> 32);
     gMsiDbi.va[kMsiMask0 / 4] = 0;
     gMsiDbi.va[kMsiStatus0 / 4] = 0xffffffffu;
+    if (gMsi.snapshot().state != gaokun_wifi_msi::Attaching || !gaokun_ath_healthy())
+        return cancel();
     gMsiDbi.va[kMsiEnable0 / 4] = 0xffffffffu;
     __asm__ volatile("dsb sy" ::: "memory");
-    if (gMsi.snapshot().state != gaokun_wifi_msi::Active) {
-        msiDisableDbi();
-        return -EIO;
-    }
+    if (!gMsi.finishAttach(0)) return cancel();
     return 0;
 }
 void msiWait(unsigned ms) {

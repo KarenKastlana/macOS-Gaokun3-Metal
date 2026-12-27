@@ -24,6 +24,7 @@ struct Snapshot {
 
 struct Controller {
     uint32_t state = Off;
+    uint32_t masked = 0;
     uint32_t count = 0;
     uint32_t bits = 0;
     uint32_t pending = 0;
@@ -70,24 +71,48 @@ struct Controller {
         return prev == Active;
     }
 
-    // IRQ handler body. Never accesses DBI when Off/Quiesced or !healthy().
+    // A delivered IRQ proves SPI ownership even before attach returns.
+    // The worker alone finalizes a cancelled attachment after programming.
+    template <class Mask>
+    void maskOnce(Mask mask) {
+        if (!__atomic_exchange_n(&masked, 1u, __ATOMIC_ACQ_REL)) mask();
+    }
+
+    template <class Link, class Disable, class Mask, class Wake>
+    void cleanup(Link link, Disable disable, Mask mask, Wake wake) {
+        maskOnce(mask);
+        if (link()) disable();
+        wake();
+    }
+
+    template <class Link, class Disable, class Mask, class Wake>
+    void shutdown(Link link, Disable disable, Mask mask, Wake wake) {
+        if (beginQuiesce()) cleanup(link, disable, mask, wake);
+    }
+
+    // link() is physical accessibility, independent of the software stop.
     template <class HealthyFn, class ReadStatusFn, class ClearStatusFn,
               class DisableDbiFn, class MaskSpiFn, class WakeFn>
-    void handleIrq(HealthyFn &&healthy, ReadStatusFn &&readStatus,
+    void handleIrq(HealthyFn &&link, ReadStatusFn &&readStatus,
                    ClearStatusFn &&clearStatus, DisableDbiFn &&disableDbi,
-                   MaskSpiFn &&maskSpi, WakeFn &&wake) {
+                   MaskSpiFn &&maskSpi, WakeFn &&wake, bool stopping = false) {
         const uint32_t st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
         if (st == Off || st == Quiesced) return;
-        if (!healthy()) {
-            __atomic_store_n(&state, Quiesced, __ATOMIC_RELEASE);
-            maskSpi();
-            wake();
-            return;
-        }
+        auto stopIrq = [&](bool up) {
+            if (beginQuiesce()) {
+                cleanup([&]() { return up && link(); }, disableDbi, maskSpi, wake);
+            } else if (st == Attaching) {
+                maskOnce(maskSpi);
+            }
+        };
+        if (stopping) { stopIrq(true); return; }
+        if (!link()) { stopIrq(false); return; }
+        if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == Quiesced) return;
         const uint32_t status = readStatus();
         if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == Quiesced) return;
         __atomic_add_fetch(&count, 1u, __ATOMIC_RELAXED);
         if (status) {
+            if (!link()) { stopIrq(false); return; }
             clearStatus(status);
             __atomic_fetch_or(&pending, status, __ATOMIC_RELEASE);
             __atomic_fetch_or(&bits, status, __ATOMIC_RELEASE);
@@ -95,12 +120,7 @@ struct Controller {
             wake();
         } else {
             const uint32_t e = __atomic_add_fetch(&empty, 1u, __ATOMIC_ACQ_REL);
-            if (e > kEmptyStormLimit) {
-                __atomic_store_n(&state, Quiesced, __ATOMIC_RELEASE);
-                if (healthy()) disableDbi();
-                maskSpi();
-                wake();
-            }
+            if (e > kEmptyStormLimit) stopIrq(true);
         }
     }
 

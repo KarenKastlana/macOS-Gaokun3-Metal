@@ -135,7 +135,11 @@ extern "C" bool gaokun_ath_healthy(void) {
 // The owner's DBI mapping stays pinned for the hardware lifetime.
 extern "C" bool gaokun_ath_irq_link(void);
 extern "C" bool gaokun_ath_irq_link(void) {
-    return ath && ath->io.link();
+    return ath && ath->io.physicalLink();
+}
+extern "C" bool gaokun_ath_stopping(void);
+extern "C" bool gaokun_ath_stopping(void) {
+    return stopping();
 }
 extern "C" void gaokun_ath_report(unsigned,int,unsigned,unsigned,unsigned,unsigned,unsigned);
 extern "C" void gaokun_ath_report(unsigned stage,int err,unsigned scans,unsigned bss,
