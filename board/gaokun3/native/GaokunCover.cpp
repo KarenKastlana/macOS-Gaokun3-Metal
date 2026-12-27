@@ -130,11 +130,8 @@ void resumeUsb2PortsIfU3(bool canSleep) {
     }
     __atomic_store_n(&resumingPort,0u,__ATOMIC_RELEASE);
 }
-// Host-mode power follows the DWC3 reference implementation (UniXNU
-// QcomDwc3): without forcing the root ports on, AppleUSBHostPort drops back
-// to kPowerStateSuspended during enumeration, the SuperSpeed link enters U3
-// and the first GET_DESCRIPTOR completes with a transaction error.
-static constexpr const char *kCoverPmForcedKey = "gaokun-usbc-pm-forced";
+// Join the PM tree once. Descendant transitions belong to IOPM.
+// In particular, never call setPowerState from the IRQ watcher.
 static void attachCoverNubPower(IOService *nub) {
     static IOPMPowerState states[2] = {
         {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -149,76 +146,6 @@ static void attachCoverNubPower(IOService *nub) {
         nub->changePowerStateTo(1);
         nub->changePowerStateToPriv(1);
     }
-}
-static void walkCoverHostPower(IOService *parent, unsigned depth) {
-    if (!parent || depth > 16u) return;
-    OSIterator *it = parent->getChildIterator(gIOServicePlane);
-    if (!it) return;
-    while (OSObject *obj = it->getNextObject()) {
-        IOService *svc = OSDynamicCast(IOService, obj);
-        if (!svc || svc->isInactive() || svc->metaCast("IOUserClient")) continue;
-        const bool hasPm = svc->getProperty("IOPowerManagement") != nullptr;
-        if (svc->metaCast("AppleUSBHostPort")) {
-            if (hasPm) {
-                const bool first = !svc->getProperty(kCoverPmForcedKey);
-                if (first || svc->getPowerState() < 3) {
-                    svc->makeUsable();
-                    (void)svc->changePowerStateTo(3);
-                    (void)svc->changePowerStateToPriv(3);
-                    if (first) {
-                        if (svc->getPowerState() < 3) {
-                            (void)svc->powerStateWillChangeTo(kIOPMPowerOn, 3, svc);
-                            (void)svc->setPowerState(3, svc);
-                            (void)svc->powerStateDidChangeTo(kIOPMPowerOn, 3, svc);
-                        }
-                        svc->setProperty(kCoverPmForcedKey, kOSBooleanTrue);
-                    }
-                }
-            }
-        } else if (svc->metaCast("IOUSBHostDevice")) {
-            if (hasPm && svc->getPowerState() < 2) {
-                svc->makeUsable();
-                (void)svc->changePowerStateTo(2);
-                (void)svc->changePowerStateToPriv(2);
-                if (!svc->getProperty(kCoverPmForcedKey)) {
-                    (void)svc->powerStateDidChangeTo(kIOPMPowerOn, 3, parent);
-                    (void)svc->setPowerState(2, svc);
-                    svc->setProperty(kCoverPmForcedKey, kOSBooleanTrue);
-                }
-            }
-        } else if (svc->metaCast("AppleUSBHub") || svc->metaCast("AppleUSBHostHub")) {
-            if (hasPm) {
-                unsigned long targetPs = svc->maxCapabilityForDomainState(kIOPMPowerOn);
-                if (targetPs > 0 && svc->getPowerState() < targetPs) {
-                    svc->makeUsable();
-                    (void)svc->changePowerStateTo(targetPs);
-                    (void)svc->changePowerStateToPriv(targetPs);
-                    if (!svc->getProperty(kCoverPmForcedKey)) {
-                        (void)svc->powerStateWillChangeTo(kIOPMPowerOn, targetPs, svc);
-                        (void)svc->setPowerState(targetPs, svc);
-                        (void)svc->powerStateDidChangeTo(kIOPMPowerOn, targetPs, svc);
-                        svc->setProperty(kCoverPmForcedKey, kOSBooleanTrue);
-                    }
-                }
-            }
-        } else if (hasPm && !svc->getProperty(kCoverPmForcedKey)) {
-            unsigned long targetPs = svc->maxCapabilityForDomainState(kIOPMPowerOn);
-            if (targetPs > 0 && svc->getPowerState() < targetPs) {
-                svc->makeUsable();
-                (void)svc->changePowerStateTo(targetPs);
-                (void)svc->changePowerStateToPriv(targetPs);
-                (void)svc->powerStateWillChangeTo(kIOPMPowerOn, targetPs, svc);
-                (void)svc->setPowerState(targetPs, svc);
-                (void)svc->powerStateDidChangeTo(kIOPMPowerOn, targetPs, svc);
-            }
-            svc->setProperty(kCoverPmForcedKey, kOSBooleanTrue);
-        }
-        walkCoverHostPower(svc, depth + 1u);
-    }
-    it->release();
-}
-static void ensureCoverHostPower(IOService *host) {
-    if (host) walkCoverHostPower(host, 0);
 }
 void pageStats(char *s,size_t size) {
     const auto hp=__atomic_load_n(&hostPage,__ATOMIC_ACQUIRE);
@@ -423,7 +350,6 @@ class GaokunCoverNub final:public IOService {
     }
     uint8_t running=0;
     bool ssReady=false;
-    IOService *hostRoot=nullptr;
     static bool valid(int src){return src>=0 && unsigned(src)<vectors;}
     static unsigned get(const unsigned &v){return __atomic_load_n(&v,__ATOMIC_ACQUIRE);}
     static void bump(unsigned &v){__atomic_fetch_add(&v,1u,__ATOMIC_RELAXED);}
@@ -487,7 +413,7 @@ class GaokunCoverNub final:public IOService {
         auto *self=static_cast<GaokunCoverNub *>(p);
         thread_set_thread_name(current_thread(),"gaokun-mp-events");
         unsigned scans=0, idlePolls=0, burstKicks=0, u3Ms=0;
-        uint64_t nextOrientation=0, nextPower=0, freq=0;
+        uint64_t nextOrientation=0, freq=0;
         unsigned lastLinks=UINT32_MAX, attempted=0;
         if(self->ssReady) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
         const bool isMp=(self->port==&gkusb::mp);
@@ -512,10 +438,6 @@ class GaokunCoverNub final:public IOService {
                                       self->port->name,a&3u,hs,b&3u,ss,(b>>5)&15u,core.read(0x438));
                             }
                             gkusb::serviceExternalUsbC(self->port==&gkusb::c1?1u:0u,core,attempted);
-                            if(now>=nextPower) {
-                                nextPower=now+freq;
-                                ensureCoverHostPower(self->hostRoot);
-                            }
                         }
                     }
                 }
@@ -598,7 +520,7 @@ class GaokunCoverNub final:public IOService {
     }
 public:
     void setPort(const gkusb::Port *p,bool ready=false) { if(p) port=p; ssReady=ready; }
-    void setHostRoot(IOService *h){hostRoot=h;}
+    const char *portName() const {return port->name;}
     void setHostVa(uintptr_t va) { __atomic_store_n(&hostVa,va,__ATOMIC_RELEASE); }
     bool superSpeedReady() const { return ssReady; }
     unsigned *u3GuardPtr() { return &u3Guard; }
@@ -782,6 +704,8 @@ class GaokunCoverHost final : public AppleUSBXHCI {
 public:
     bool isMp=true;
     uintptr_t myHostPage=0;
+    unsigned controlSamples=0;
+    unsigned ssWakeRequests=0;
     GaokunCoverNub *nubRef=nullptr;
     // Called exactly once between init() and attach(). The internal
     // AppleUSBHostDMABufferMemoryDescriptor allocations bypass slot 335.
@@ -849,9 +773,16 @@ public:
     uint32_t regRead32(uint64_t base,uint32_t offset) override {
         const auto value=AppleUSBXHCI::regRead32(base,offset);
         __asm__ volatile("dsb ld" ::: "memory");
-        if(!isMp && offset==0 && (value&0xffu)==0x20u && !__atomic_load_n(&myHostPage,__ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&myHostPage,uintptr_t(base),__ATOMIC_RELEASE);
-            if(nubRef) nubRef->setHostVa(uintptr_t(base));
+        if(!isMp && !__atomic_load_n(&myHostPage,__ATOMIC_ACQUIRE)) {
+            // Apple may read CAPLENGTH as a byte. Also accept validated
+            // capability offsets with a split base, like the MP host.
+            const auto at=uintptr_t(base+offset), off=at&PAGE_MASK;
+            if((off==0 && (value&0xffu)==0x20u) || (off==16 && value==gkusb::c0.hcc) ||
+               (off==20 && value==gkusb::db) || (off==24 && value==0x1000)) {
+                uintptr_t empty=0;
+                if(__atomic_compare_exchange_n(&myHostPage,&empty,at-off,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED) && nubRef)
+                    nubRef->setHostVa(at-off);
+            }
         }
         if(isMp) {
             observeCapability(base+offset,value);
@@ -865,18 +796,49 @@ public:
     void regWrite32(uint64_t base,uint32_t offset,uint32_t value) override {
         const auto hp=isMp?__atomic_load_n(&hostPage,__ATOMIC_ACQUIRE):__atomic_load_n(&myHostPage,__ATOMIC_ACQUIRE);
         const auto off=(hp && uintptr_t(base+offset)>=hp && uintptr_t(base+offset)<hp+0x8000u)?unsigned(uintptr_t(base+offset)-hp):UINT32_MAX;
-        if(off>gkusb::db && off<=gkusb::db+4*64 && !(off&3) && value!=0) {
+        const bool slot=off>gkusb::db && off<=gkusb::db+4*64 && !(off&3u) && value!=0;
+        const bool ss=!isMp && hp && nubRef && nubRef->superSpeedReady();
+        if(ss && off==gkusb::portsc(2)+4u) value=gkusb::ssTimeoutsOff(value);
+        if(slot) {
             if(isMp) resumeUsb2PortsIfU3(false);
-            else {
-                resumePortSetIfU3(hp,1u,nubRef?nubRef->u3GuardPtr():nullptr,false,false);
-                if(nubRef && nubRef->superSpeedReady()) {
-                    auto *mm=reinterpret_cast<volatile uint32_t *>(hp);
-                    auto *p2=mm+gkusb::portsc(2)/4;
-                    if((mm[gkusb::cmd/4]&3u)==1 && !(mm[gkusb::sts/4]&(1u|gkusb::fatal))) {
-                        gkusb::resumeSuperSpeedIfU3(*p2,[p2](uint32_t bits) {
-                            *p2=bits;
+            else resumePortSetIfU3(hp,1u,nubRef?nubRef->u3GuardPtr():nullptr,false,false);
+        }
+        // DB0 carries Address Device as well as other commands. Remove
+        // inherited timeouts before addressing, without waking an idle
+        // device for an unrelated command. Never touch PORTSC on DB0.
+        const bool ep0=slot && (value&0xffu)==1u;
+        unsigned sample=0;
+        uint32_t snap=0,pmsc=0,li=0;
+        if(ss && (off==gkusb::db || slot)) {
+            auto *mm=reinterpret_cast<volatile uint32_t *>(hp);
+            auto *p2=mm+gkusb::portsc(2)/4;
+            if((mm[gkusb::cmd/4]&3u)==1 && !(mm[gkusb::sts/4]&(1u|gkusb::fatal))) {
+                snap=p2[0];
+                if(gkusb::ssEnabled(snap)) {
+                    if(off==gkusb::db || ep0) {
+                        pmsc=p2[1];
+                        const auto clean=gkusb::ssTimeoutsOff(pmsc);
+                        if(clean!=pmsc) {
+                            p2[1]=clean;
                             __asm__ volatile("dsb sy":::"memory");
-                        });
+                        }
+                        if(ep0 && counter(controlSamples)<12u) {
+                            li=p2[2];
+                            sample=__atomic_add_fetch(&controlSamples,1u,__ATOMIC_RELAXED);
+                        }
+                    }
+                    if(slot && gkusb::resumeSuperSpeedIfU3(snap,[p2](uint32_t bits) {
+                        *p2=bits;
+                        __asm__ volatile("dsb sy":::"memory");
+                    })) {
+                        inc(ssWakeRequests);
+                        // The MMIO write only requests U0. Bound the wait here
+                        // (no sleeps in register callbacks); xHCI owns recovery.
+                        for(unsigned i=0;i<50u;++i) {
+                            const uint32_t st=p2[0];
+                            if(!gkusb::ssEnabled(st) || !(st&0x1e0u))break;
+                            IODelay(2);
+                        }
                     }
                 }
             }
@@ -886,6 +848,9 @@ public:
         __asm__ volatile("dmb oshst" ::: "memory");
         AppleUSBXHCI::regWrite32(base,offset,value);
         __asm__ volatile("dsb sy" ::: "memory");
+        if(sample && sample<=12u)
+            IOLog("GK3USBC-EP0 %s n=%u ps=%x pm=%x li=%x wake=%u\n",
+                  nubRef->portName(),sample,snap,pmsc,li,counter(ssWakeRequests));
         if(isMp) {
             if(off==gkusb::cmd && (value&1))inc(runWrites);
             if(off==gkusb::portsc(3) && (value&16))inc(portResets);
@@ -964,6 +929,9 @@ static void publishExternalUsbC() {
     const gkusb::Port *ports[2]={&gkusb::c0,&gkusb::c1};
     const char *names[2]={"usb0-c0","usb1-c1"};
     const bool superSpeed=option("gaokun-usbc-ss",1);
+    unsigned ssMask=1u; // retain C1 as the known HS recovery port in this build
+    PE_parse_boot_argn("gk-ssmask",&ssMask,sizeof(ssMask));
+    IOLog("GK3USBC-AB ss=%u mask=%u\n",unsigned(superSpeed),ssMask);
     unsigned extActive=0;
     char summary[320]={};
     size_t pos=0;
@@ -1018,7 +986,7 @@ static void publishExternalUsbC() {
         bool ssReady=false;
         int phyRc=1;
         char phyDiag[96]={};
-        if(superSpeed && extPortIdle(&rw) && clkView.clocked(pt,cmask)) {
+        if(gkusb::useExternalSs(superSpeed,ssMask,idx) && extPortIdle(&rw) && clkView.clocked(pt,cmask)) {
             const int rc=gkusb::prepareExternalUsbC(idx,rw,phyDiag,sizeof(phyDiag));
             phyRc=rc;
             ssReady=rc==0;
@@ -1084,23 +1052,8 @@ static void publishExternalUsbC() {
         }
         if(ok && !hc->start(nub)) { ok=false; failTag="start"; }
         if(ok) {
-            // Keep the xHCI root ports at kPowerStateOn while the host role
-            // lasts; otherwise enumeration's first GET_DESCRIPTOR hits the
-            // suspended-port/U3 transaction-error path seen on the DWC3
-            // reference ports. The helper is idempotent and walked again by
-            // the watcher for reconnect/hotplug.
             hc->makeUsable();
             (void)hc->changePowerStateTo(3);
-            (void)hc->changePowerStateToPriv(3);
-            for(unsigned w=0;w<15 && hc->getPowerState()<3;++w) IOSleep(10);
-            if(hc->getPowerState()<3) {
-                (void)hc->powerStateWillChangeTo(kIOPMPowerOn,3,hc);
-                (void)hc->setPowerState(3,hc);
-                (void)hc->powerStateDidChangeTo(kIOPMPowerOn,3,hc);
-            }
-            IOSleep(100);
-            ensureCoverHostPower(hc);
-            nub->setHostRoot(hc);
             IOLog("GK3USBC-HOST %s started irq=%u smmu=100 phy=%d %s\n",names[idx],pt.irq,phyRc,phyDiag);
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=ok(irq=%u,phy=%d%s%s) ",
                                  pt.name,pt.irq,phyRc,*phyDiag?",":"",phyDiag));
