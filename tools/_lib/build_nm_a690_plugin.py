@@ -47,7 +47,7 @@ OUT_ROOT = BUILD / "nm_a690_plugin"
 E2E_TEST_SRC = ROOT / "tests/nm_a690_e2e_host.cpp"
 
 PINS = {
-    "NativeMetal-latest": "24d15979cf470f90b312c2c5db42f41a80638e0b",
+    "NativeMetal-latest": "6e484f522ef620d1fa93a58a32f3f27ea054b43e",
     "UniXNU-latest": "733ec93c4b6e41e9b08eef71c7062a9f4758418f",
     "Adreno740-latest": "0bd6c5e4528833401bd635224862c3f111587866",
     "GopFramebuffer-latest": "53f49cd506aa8e07adcfda22a620a2c70671e5b6",
@@ -719,15 +719,9 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
         "    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n",
         "NativeAdrenoMetalV2.mm A690 default SYSMEM render_mode",
     )
-    # Default-enable ca-triple-buffer unless ca-triple-buffer=0 (NativeMetal-upstream 5a3b1bf).
-    mm_txt = must_replace(
-        mm_txt,
-        "    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY\n"
-        "    if (nm_v2_bootarg_set(\"ca-triple-buffer=1\")) {\n",
-        "    // 1. ca-triple-buffer (default on; override with ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY\n"
-        "    if (!nm_v2_bootarg_set(\"ca-triple-buffer=0\")) {\n",
-        "NativeAdrenoMetalV2.mm default-enable ca-triple-buffer",
-    )
+    # Upstream 5a3b1bf (#111) already default-enables ca-triple-buffer unless ca-triple-buffer=0.
+    if 'if (!nm_v2_bootarg_set("ca-triple-buffer=0"))' not in mm_txt:
+        raise RuntimeError("expected upstream default-on ca-triple-buffer policy")
     # Keep CLI stderr clean (e.g. fastfetch) unless NATIVE_METAL_STDERR=1; os_log and NATIVE_METAL_DIAG_LOG remain active.
     mm_txt = must_replace(
         mm_txt,
@@ -1048,7 +1042,7 @@ def stage_ws_post_submit(src: Path) -> None:
     impl = (objc / "NativeAdrenoMetalV2.mm").read_text()
     for marker in ("canAsync = (!_hasDirectCaptureWrite", "if (anySyncDirect) _hasDirectCaptureWrite = YES;",
                    "nm_v2_gk_present(st->_dev, capFence, gkPanelVa) == gkproof::granted",
-                   "capFence != 0ULL && !grant", "nm_v2_wait_fence(st->_dev, capFence,"):
+                   "if (hasDirectCaptureWrite && capFence != 0ULL)", "nm_v2_wait_fence(st->_dev, capFence,"):
         if impl.count(marker) != 1:
             raise RuntimeError(f"unexpected post-submit path: {marker}")
     print("Staged A690 M6, inline submit + descriptor-qualified post-submit waits", flush=True)
@@ -1090,75 +1084,24 @@ def test_recycled_planes(work: Path, src: Path) -> None:
 
 
 def stage_iosurface_views(src: Path) -> None:
-    """Keep the IOSurface root kind on sRGB, plane and nested texture views."""
-    path = "rust/native-metal-v2-ffi/src/lib.rs"
-    raw = subprocess.check_output(["git", "-C", REFS / "NativeMetal-latest", "show", f"{NM_95}:{path}"])
-    if hashlib.sha256(raw).hexdigest() != "4547eaeae75b2e3e967ac534cab8c9e8a208ae251833da10ed7e30e8ed6f3ab2":
-        raise RuntimeError("unreviewed NativeMetal IOSurface view source")
-
-    # Reuse only the token constructor. Keep the A690 import and cache policy
-    # for ordinary buffers, including views over shared MTLBuffer storage.
-    def token(text: str) -> str:
-        start = text.index("    let seq = d.next_view_seq.fetch_add", text.index("fn resource_create_view_impl("))
-        return text[start:text.index("    let view_align =", start)]
-
-    target = src / path
-    text = target.read_text()
-    old, new = token(text), token(raw.decode())
-    if "root_tok.kind == ResourceKind::ExternalIoSurface" not in new or "kind: if view_kind == 0" not in old:
-        raise RuntimeError("unexpected NativeMetal view token")
-    target.write_text(must_replace(text, old, new, "NativeMetal #95 IOSurface root kind"))
+    """Verify upstream #95 IOSurface root kind on sRGB, plane and nested texture views."""
+    text = (src / "rust/native-metal-v2-ffi/src/lib.rs").read_text()
+    if "root_tok.kind == ResourceKind::ExternalIoSurface" not in text:
+        raise RuntimeError("expected upstream NativeMetal #95 IOSurface view root kind")
 
 
 def stage_ws_adaptive(src: Path, work_root: Path) -> None:
-    """Bring over #95's live-rate branch only, after the qualified M6 patch.
-
-    Keep the pinned A690 PM4, per-surface query, IPC and synchronisation
-    rules. Do not take the A750 emitters or the general capture wait bypass.
-    """
-    rev = NM_95
-    path = "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-    raw = subprocess.check_output(["git", "-C", REFS / "NativeMetal-latest", "show", f"{rev}:{path}"])
-    if hashlib.sha256(raw).hexdigest() != "a40abc55474be751b835ba5963211aa17e366e19f30fbd1e8096073d3bf8656c":
-        raise RuntimeError("unreviewed NativeMetal adaptive panel source")
-    target = src / path
+    """Verify upstream #95 live-rate panel clock and release LTO are active."""
+    target = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     text = target.read_text()
     start = "            const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);"
     last = "            return now > ahead ? now : ahead;"
-
-    def section(s: str) -> str:
-        if s.count(start) != 1 or s.count(last) != 1:
-            raise RuntimeError("unexpected CA wake hook")
-        return s[s.index(start):s.index(last) + len(last)]
-
-    prior, live = section(text), section(raw.decode())
-    old_check = "            if (panelHz && panelHz != hz) return grid;"
-    if old_check not in prior or "const double effRefresh" not in live:
-        raise RuntimeError("expected pinned nominal and dynamic CA clocks")
-    # Both hooks use the same cached hw.unixnu_panel_hz reader and CA kill
-    # switch. Use the pinned wall-independent clock in both modes.
-    body = "            if (gkLiveRate) {\n" + live + "\n            }\n" + prior
-    edited = must_replace(text, prior, body, "CA live panel clock")
-    anchor = "        const double refresh = 1.0 / (double)hz;"
-    edited = must_replace(edited, anchor, anchor + '\n        const bool gkLiveRate = nm_v2_bootarg_set("gkl=1");',
-                          "read the live panel policy once")
-    target.write_text(edited)
-    wake_src = ROOT / "tests/nm_adaptive_wake.cpp"
-    if wake_src.is_file():
-        (work_root / "ca_wake.inc").write_text(body + "\n")
-        test = work_root / "adaptive_wake"
-        subprocess.run(["xcrun", "clang++", "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
-                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-iquote", work_root,
-                        wake_src, "-o", test], check=True)
-        subprocess.run([test], check=True)
-    # Same release optimisation as #95. Verify that no dependency, target
-    # feature, debug profile or other manifest entry is imported.
-    cargo = src / "Cargo.toml"
-    release = subprocess.check_output(["git", "-C", REFS / "NativeMetal-latest", "show", rev + ":Cargo.toml"])
-    if must_replace(cargo.read_text(), 'lto = "thin"', 'lto = "fat"', "release LTO") != release.decode():
-        raise RuntimeError("unexpected upstream release profile")
-    cargo.write_bytes(release)
-    print("Staged M7 panel pacing and release LTO from NativeMetal " + rev, flush=True)
+    if text.count(start) != 1 or text.count(last) != 1 or "const double effRefresh = 1.0 / (double)effHz;" not in text:
+        raise RuntimeError("expected upstream NativeMetal #95 live panel clock")
+    cargo = (src / "Cargo.toml").read_text()
+    if 'lto = "fat"' not in cargo:
+        raise RuntimeError("expected upstream release LTO = fat in Cargo.toml")
+    print("Verified upstream #95 live panel pacing and release LTO", flush=True)
 
 
 def stage_ws_tiles(src: Path) -> None:
@@ -1215,19 +1158,9 @@ static std::atomic<unsigned> gkTiles[6]{};
 
 
 def stage_ws_capture_fix(src: Path) -> None:
-    """Port NativeMetal-upstream 7b8620c: no capture sync for live compositor frames.
-
-    24d15979 treats every WindowServer write into a linear IOSurface as a screen
-    capture and waits for GPU retirement before returning, including the
-    2560x1600 RGhA frame on every update. Upstream exempts passes inside
-    CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate (already
-    ordered by GPU/DPU fences) and surfaces SkyLight/CoreAnimation keep in use.
-    One-shot captures (IOSurfaceIsInUse == false) and replayd stay synchronous.
-    """
+    """Verify upstream 7b8620c compositor capture-sync exemption and add Gaokun3 counters."""
     target = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     text = target.read_text()
-    # Declare the counters next to the M8 tile counters when --ws-tiles is active; M9 (--ws-gmem)
-    # has no gkTiles array, so declare them beside the WindowServer process helper instead.
     tile_counters = "static std::atomic<unsigned> gkTiles[6]{};\n"
     if tile_counters in text:
         text = must_replace(text, tile_counters,
@@ -1238,24 +1171,22 @@ def stage_ws_capture_fix(src: Path) -> None:
         text = must_replace(text, anchor_decl,
                             "static std::atomic<unsigned> gGkCapture[3]{};\n" + anchor_decl,
                             "capture counters (M9)")
-    anchor = ("static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {\n"
-              "    if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;\n")
-    helper = CAPTURE_HELPER
-    if "static inline BOOL nm_v2_is_ws_in_external_update(void) {" in text:
-        # M7 (f99ddcd) already carries the upstream helper; reuse it.
-        helper = helper[helper.index("static inline BOOL nm_v2_is_ws_linear_iosurface_write"):]
-    text = must_replace(text, anchor, helper, "upstream external-update capture exemption")
-    anchor = ("    if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;\n"
-              "    return YES;\n}")
-    text = must_replace(text, anchor, CAPTURE_TAIL, "upstream in-use capture exemption")
+    text = must_replace(
+        text,
+        "    if (isWs && nm_v2_is_ws_in_external_update()) return NO;\n",
+        "    if (isWs && nm_v2_is_ws_in_external_update()) { ++gGkCapture[0]; return NO; }\n",
+        "upstream external-update capture counter",
+    )
+    text = must_replace(
+        text,
+        "    if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;\n",
+        "    if (isWs && IOSurfaceIsInUse(base->_iosurface)) { ++gGkCapture[1]; return NO; }\n    ++gGkCapture[2];\n",
+        "upstream in-use capture counter",
+    )
     anchor = '        fprintf(fp, "  GK_POST:'
     text = must_replace(text, anchor, CAPTURE_REPORT + anchor, "capture counters in the CPU report")
     target.write_text(text)
-    # 7b8620c excludes all external updates from capture waits. Identify
-    # the live panel separately and carry this update across the RT queue.
-    patch = ROOT / "gpu/native/nm-async-panel.patch"
-    subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=src, check=True)
-    print("Staged NativeMetal 7b8620c compositor capture-sync exemption", flush=True)
+    print("Verified upstream NativeMetal 7b8620c compositor capture-sync exemption + counters", flush=True)
 
 
 CAPTURE_HELPER = r"""static inline BOOL nm_v2_is_ws_in_external_update(void) {

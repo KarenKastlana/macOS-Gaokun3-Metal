@@ -1,12 +1,12 @@
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2284,4 +2284,5 @@
+@@ -2655,4 +2655,5 @@
      return sIsWs;
  }
 +extern "C" void nm_a690_configure_filter_waves(bool);
 
  static inline BOOL nm_v2_is_replayd_proc(void) {
-@@ -2674,4 +2675,5 @@
+@@ -3270,4 +3271,5 @@
          gGkM9Flags.store(m9, std::memory_order_release);
          nm_v2_a690_set_m9_flags(m9);
 +        nm_a690_configure_filter_waves((m9 & 1u) && nm_v2_is_window_server_proc());
@@ -29,7 +29,7 @@
 +}
 
  namespace {
-@@ -570,4 +580,10 @@
+@@ -579,4 +589,10 @@
      put_u32(buf, NM_AIR_CABI_VERSION);
      put_u32(buf, chip_id);
 +    // Isolate M9 fragment variants from the ordinary AIR cache. Stitched
@@ -77,7 +77,7 @@
 +}
 
  std::string nir_to_string(nir_shader *s) {
-@@ -11559,5 +11584,7 @@
+@@ -11598,5 +11623,7 @@
      }();
      struct ir3_shader_options sh_opts{};
 -    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||

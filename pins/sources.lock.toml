@@ -7,7 +7,7 @@ commit = "733ec93c4b6e41e9b08eef71c7062a9f4758418f"
 
 [upstream."UniXNU/NativeMetal"]
 url = "https://github.com/UniXNU/NativeMetal.git"
-commit = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+commit = "6e484f522ef620d1fa93a58a32f3f27ea054b43e"
 
 [upstream."xVanTuring/Adreno650"]
 url = "https://github.com/xVanTuring/Adreno650.git"

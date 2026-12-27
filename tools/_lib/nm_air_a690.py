@@ -209,7 +209,7 @@ def build_queue(work):
     pins = kernel_src_pins()
     for repo, rev in ((client, pins["xVanTuring/Adreno650"]),
                       (gop, pins["UniXNU/GopFramebuffer"]),
-                      (NM, "24d15979cf470f90b312c2c5db42f41a80638e0b"),
+                      (NM, "6e484f522ef620d1fa93a58a32f3f27ea054b43e"),
                       (M2V, "0c9db4976504d3eba5898506098e7ec00b7418dc")):
         git = ["git", "-C", repo]
         if (subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip() != rev or
