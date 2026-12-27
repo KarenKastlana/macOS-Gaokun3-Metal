@@ -144,6 +144,10 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     )
     res_rs.write_text(res_txt, encoding="utf-8")
 
+    # Track stores that follow an aliased in-pass read of another UBWC mip.
+    patch = ROOT / "gpu/native/nm-ubwc-store.patch"
+    subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=src, check=True)
+
     # 4. Patch backend-xnu-adreno for Gaokun3's exact kernel ABI:
     #    - MockXnuTransport advertises A690 (0x0609_0000, 4 MiB GMEM) and emulates Gaokun3's
     #      unattached GET_STATUS (kIOReturnUnsupported) when NM_HOST_MOCK_A690=1.
