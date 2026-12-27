@@ -9,6 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def hosts(work):
+    # The NVMe test only probes the controller. Give it a disposable
+    # generated-header fixture so it also runs before any disk image exists.
+    (work / "GaokunImages.h").write_text(
+        "#pragma once\nnamespace GkImages { constexpr uint64_t storeSectors = (36ULL << 30) / 512; }\n"
+    )
     flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
              "-fno-sanitize-recover=all", "-I", ROOT / "board/gaokun3/native"]
     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "dcvs_host", "gaokun_dcvs_host",
@@ -16,7 +21,8 @@ def hosts(work):
         c = name == "slbounce_host"
         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
-        sp.run([*compiler, *flags, source, "-o", work/name], check=True)
+        fixture = ["-I", work] if name == "gaokun_nvme_probe_host" else []
+        sp.run([*compiler, *flags, *fixture, source, "-o", work/name], check=True)
         sp.run([work/name], check=True)
         print("PASS", name, flush=True)
 

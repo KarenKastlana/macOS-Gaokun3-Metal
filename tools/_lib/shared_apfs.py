@@ -13,7 +13,6 @@ import struct
 import sys
 import uuid
 
-import release_apfs as rel
 from d30 import digest, require
 from stack import R, U, read
 
@@ -29,6 +28,7 @@ LEGACY_STORE_GUID = "bc7f75c9-4409-4704-829e-a929708bf65c"
 def store_guid(layout):
     value = layout.get("store_guid")
     if value is None:
+        import release_apfs as rel
         legacy = (layout["os"].upper() == rel.LEGACY_SYSTEM.decode().upper()
                   and layout["bytes"] == rel.LEGACY_BYTES)
         require(legacy, "APFS layout must include store_guid (p6 GPT PARTUUID) for a non-author container")
@@ -59,7 +59,7 @@ def reader():
     return lib
 
 
-def runs(lib, bs, block, sb, sealed):
+def runs(lib, bs, block, sb, sealed, store_blocks):
     u = lib.u64
     require(
         not u(sb, lib.APSB_SNAPSHOTS)
@@ -102,7 +102,7 @@ def runs(lib, bs, block, sb, sealed):
     merged = []
     for pos, length in sorted(spans):
         require(
-            pos > 0 and length and pos + length <= rel.SECTORS // 8,
+            pos > 0 and length and pos + length <= store_blocks,
             "extent outside store",
         )
         if merged and pos == sum(merged[-1]):
@@ -114,10 +114,14 @@ def runs(lib, bs, block, sb, sealed):
 
 
 def inventory(image, lib, layout):
+    # A first build has no published layout. Rebuilds may be changing the
+    # size and Data group, so use this candidate throughout the walk.
+    size = layout["bytes"]
+    require(type(size) is int and size > 0 and size % PAGE == 0, "bad store size")
     bs = lib.Blocks(image)
     txn = lib.Transaction(bs)
     require(
-        lib.u64(txn.sb, 40) * PAGE == layout["bytes"] == rel.SECTORS * 512
+        lib.u64(txn.sb, 40) * PAGE == size
         and txn.sb[72:88] == uuid.UUID(layout["container"]).bytes,
         "wrong physical store",
     )
@@ -127,16 +131,17 @@ def inventory(image, lib, layout):
     for (idx, _, block, sb), name in zip(
         volumes, ("os", "data", "app", "systemos"), strict=True
     ):
+        require(idx == len(areas), "unexpected APFS volume index")
         require(sb[240:256] == uuid.UUID(layout[name]).bytes, "wrong volume " + name)
         require(not lib.u64(sb, 72) and not lib.u64(sb, 80), "reserve or quota")
         if idx < 2:
             role = struct.unpack_from("<H", sb, lib.APSB_ROLE)[0]
             require(
                 role == lib.ROLES[("S", "D")[idx]]
-                and sb[1008:1024] == uuid.UUID(rel.DATA).bytes,
+                and sb[1008:1024] == uuid.UUID(layout["data"]).bytes,
                 "volume group mismatch",
             )
-        areas[name] = runs(lib, bs, block, sb, idx >= 2)
+        areas[name] = runs(lib, bs, block, sb, idx >= 2, size // PAGE)
     spans = sorted(pair for part in areas.values() for pair in part)
     require(
         all(p + n <= t for (p, n), (t, _) in zip(spans, spans[1:])),
@@ -150,8 +155,10 @@ def fields(raw):
 
 
 def build(out, cfg):
+    import release_apfs as rel
     lib = reader()
     layout = rel.LAYOUT
+    require(layout["bytes"] == rel.SECTORS * 512 and layout["data"] == rel.DATA, "release layout changed")
     guid = store_guid(layout)
     image_path = rel.ROOT / "Shared.raw"
     require(
@@ -162,6 +169,8 @@ def build(out, cfg):
         "#pragma once",
         "namespace GkImages {",
         "struct Image {unsigned index,position,records; const char *uuid; uint8_t digest[48];};",
+        f'constexpr const char *dataUuid = "{layout["data"]}";',
+        f"constexpr uint64_t storeSectors = {layout['bytes'] // 512}ULL;",
         "constexpr uint8_t storeId[]="
         + fields(uuid.UUID(layout["container"]).bytes)
         + ";",
