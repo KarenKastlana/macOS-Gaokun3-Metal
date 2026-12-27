@@ -12,7 +12,7 @@ See `STATUS.md` for current hardware bring-up status and `REPRODUCE.md` for the 
 - `gpu/` — NativeMetal A690 PM4/AIR compatibility layer, kernel GPU bring-up, and display rotation shaders
 - `licenses/` — Third-party upstream license texts
 - `pins/` — Pinned public upstream commits (`sources.lock.toml`) and Apple OS metadata (`apple.lock.toml`)
-- `tools/` — Four user-facing CLI commands (`fetch.py`, `build_plugin.py`, `build_kernel.py`, `deploy.py`); internal helper modules live in `tools/_lib/`
+- `tools/` — [Build and deployment commands](tools/README.md), including the [Shared.raw image builder](tools/SHARED_APFS.md)
 
 ## Quick Start
 
@@ -33,6 +33,12 @@ python3 tools/fetch.py --dry-run
 
 ### 3. Build
 
+Create the shared macOS image before the first kernel build. For a **64 GiB** image, use the command below. Change `64` to another whole number of GiB (minimum 22, default 36). For installation, add `--store-guid "$STORE_GUID"` using the target macOS partition’s PARTUUID. See the [image guide](tools/SHARED_APFS.md).
+
+```bash
+python3 tools/make_shared_apfs.py --gib 64
+```
+
 ```bash
 make efi-pair   # optional matched Huawei loader set in .build/efi/pair
 make plugin     # -> arm64e NativeMetal A690 GPU plugin
@@ -42,6 +48,8 @@ make kernel     # -> ath11k Wi-Fi core + XNU 26C62 kernel + validated p5 package
 Existing working loaders can stay in place. For the optional BIOS 9.01 path, read the [pairing and recovery notes](efi/slbounce/README.md) first.
 
 ### 4. Deploy & Inspect Logs
+
+For a new layout, follow the ESP export instructions in [section 4 of the guide](REPRODUCE.md). The online commands below require the original verified partition layout.
 
 ```bash
 make deploy IP=<tablet-ip>

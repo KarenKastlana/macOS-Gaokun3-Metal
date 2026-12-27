@@ -70,9 +70,20 @@ python3 tools/fetch.py --dry-run
 | `p1`–`p4` | 原位不动 | Windows 11 ARM64 |
 | `p11` / `p12` | 原位不动 | Ubuntu EFI 与救援系统 |
 | `p5`（`MAC27EFI`） | `1 GiB`（FAT32） | 独立 macOS EFI 引导分区与 `GK3LOG.BIN` 持久日志 |
-| `p6`（`macOS`） | 剩余空间（按 1 MiB 对齐，如 ~126 GiB） | 单 APFS 容器，共享 `System`、`Data`、`AppOS`、`SystemOS` 四个卷 |
+| `p6`（`macOS`） | 与镜像等大，例如 64 GiB | 单 APFS 容器，共享 `System`、`Data`、`AppOS`、`SystemOS` 四个卷 |
 
-### 在 Mac 本地生成 `Shared.raw` 与 `layout.json`
+### 在 Mac 上按 GiB 生成镜像
+
+准备好第 1 节的 IPSW 并完成 `make fetch` 后，在仓库根目录运行以下命令即可生成 **64 GiB** 的四卷共享镜像。只需把 `64` 换成所需的整数 GiB 数，最小 22，默认 36。
+
+```bash
+python3 tools/make_shared_apfs.py --gib 64
+```
+
+用于安装时，生成前把目标 `macOS` 分区的 PARTUUID 赋给 `STORE_GUID`，在命令末尾追加 `--store-guid "$STORE_GUID"`。分区应与镜像等大。输出在 `.build/26C62/` 下，包含 `Shared.raw` 和 `layout.json`。生成成功后直接进入第 3 节。参见[镜像生成速查](tools/SHARED_APFS.md)。
+
+<details>
+<summary>手工制作流程与布局字段（使用生成工具时可跳过）</summary>
 
 1. **解包 IPSW**：使用 `.build/upstream/UniXNU-latest` 的 `Ipsw` 工具按 `pins/apple.lock.toml` 提取 `kernelcache.release.mac17j`（解压后 SHA-256 应为 `7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e`）、DeviceTree、三份 trustcache、root hash 及三个明文镜像：
    - OS：`141-78788-086.dmg.aea`（明文 `14,384,365,568` B / `3,511,808` 个 4 KiB 块）
@@ -81,20 +92,19 @@ python3 tools/fetch.py --dry-run
 2. **生成干净 Data 种子**：运行 `UniXNU` 的 `make-macos-data-seed.py`（加 `--skip-setup --interactive-user` 和板级 Data UUID）创建初始 `Data.raw`，确认 UID 501 属于 `admin`/`staff` 且 `/private/etc/sudoers` 权限为 `0440`。
 3. **合并为单容器镜像 `Shared.raw`**：
    - 将 OS 明文 DMG 复制为 `.build/26C62/Shared.raw` 并稀疏扩展到平板 `p6` 的精确字节数。
-   - 使用 `.build/upstream/onepluspad-2pro-macos/image/apfs-tools/apfs-add-volumes.py` 将 `Data.raw` 以 `D` 角色加入并与 `S` 卷成组。
-   - 用 `hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount` 挂接 `Shared.raw`，通过 `diskutil apfs addVolume` 建两个无配额暂存卷，分别拷入 `AppOS` 和 `SystemOS` 明文 DMG 后卸载并用 `apfs_invert` 转换为倒置卷。
+   - 使用 `.build/upstream/onepluspad-2pro-macos/image/apfs-tools/scripts/apfs-add-volumes.py` 将 `Data.raw` 以 `D` 角色加入并与 `S` 卷成组。
+   - 用 `hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount` 挂接 `Shared.raw`，先建好两个无配额暂存卷并分别放入 `AppOS`、`SystemOS` 镜像。两个暂存卷均卸载后，依次用 `apfs_invert` 转换。
    - 运行 `fsck_apfs -n` 确认容器与四卷健康、两倒置卷通过 `apfs_checkseal`，并将实际生成的 `os` / `data` / `app` / `systemos` / `container` UUID 与字节数写入 `.build/26C62/layout.json`。
-4. **写入平板 `p6`**：在 Ubuntu 救援环境下确认目标设备为 `p6`（切勿覆盖正在运行的 `p12`），将 `Shared.raw` 稀疏写入 `p6` 并回读验证 APFS 容器头。
 
-> 每次重做 `Shared.raw` 或调整 `p6` 大小后，都必须重新生成 `System.vroot`、内核与 ADT，不可混用不同容器的写保护表。
->
 > **`layout.json`（构建的单一布局来源）：** `tools/_lib/release_apfs.py` 现在从 `.build/26C62/layout.json` 读取（也可用环境变量 `GK3_APFS_LAYOUT` 指向另一份），不再把作者卷 UUID/容量写死。它据此生成 release profile 的 volume UUID、`XNU_OWNER_DATA_VOLUME_UUID`、`System.vroot` 卷 ID 与 `data_sectors`，并把 `store_guid` 编入 `GkImages::storeGuid` 供 `GaokunNvmeGpt.h` 匹配 GPT 的 p6 分区项。字段（必须与你的实际容器一致）：
 >
 > - `os`、`data`、`app`、`systemos`、`container`：实际生成后的 APFS 卷 UUID 与容器 UUID（UUID 字符串；读取时会规范为大写）。
 > - `bytes`：实际 `Shared.raw` / p6 的字节数（正整数且为 4096 的倍数；p6 按 512 字节扇区对齐）。
 > - `store_guid`：**第三方容器必须提供**，是你平板 `p6` 的 GPT 分区 PARTUUID（例：`lsblk -ndo PARTUUID /dev/nvme0n1p6` 或对应 GPT 导出）。作者原始布局没有该字段时保留历史值 `BC7F75C9-4409-4704-829E-A929708BF65C` 作为兼容；其他 UUID/容量布局缺少 `store_guid` 会在构建 `System.vroot` 时明确拒绝，避免生成启动后找不到自身 p6 的内核。
 >
-> 每次重做 `Shared.raw` 或调整 `p6` 大小/UUID 后，都要同步更新 `layout.json` 并重新生成 `System.vroot`、内核与 ADT。线上安装器 `tools/deploy.py` / `device_install.py` 仍保留作者历史 GPT/PARTUUID/扇区检查，**不是**通用第三方安装器；第三方请用第 4 节的 `tools/esp_export.py`。另外，仓库提供的是手工容器制作步骤（下方 1–4），仍未附带“Apple IPSW → Shared.raw/layout.json”的一键自动生成脚本；首次制作需要按步骤自己执行并验证。
+</details>
+
+每次重新生成镜像，都要用配套的 `layout.json` 重新生成 `System.vroot`、内核和 ADT。生成命令只在 Mac 上创建文件。首次安装还需在救援环境中核对目标分区并写入 `Shared.raw`，另按第 4 节导出配套 ESP。
 
 ## 3. 构建 EFI、GPU 插件与内核启动包
 
@@ -147,7 +157,7 @@ python3 tools/build_kernel.py --skip-wifi
 python3 tools/build_kernel.py --package-only
 ```
 
-**已知前置（从干净 clone 必读）**：`make kernel` 的 `rebuild.configure()` 还会读取 `.build/26C62/layout.json`（共享 APFS 卷 UUID 与容量，见第 2 节）并校验三个 trustcache/解压内核缓存；只提供 IPSW 文件路径并不会自动生成 `layout.json` 与 `Shared.raw`。首次从零构建必须先按第 2 节手工生成这两个文件（目前仓库未附带自动生成脚本）。
+**已知前置（从干净 clone 必读）**：`make kernel` 的 `rebuild.configure()` 还会读取 `.build/26C62/layout.json`（共享 APFS 卷 UUID 与容量，见第 2 节）并校验三个 trustcache/解压内核缓存；只提供 IPSW 文件路径并不会自动生成 `layout.json` 与 `Shared.raw`。首次构建请先按第 2 节运行 [`tools/make_shared_apfs.py`](tools/SHARED_APFS.md)。
 
 ### 组装 `p5`（`MAC27EFI`）目录
 
