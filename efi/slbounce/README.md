@@ -26,3 +26,24 @@ The driver looks for the launch file in `\EFI\UniXNU\Drivers`, then `\EFI\UniXNU
 - Unpack `tcblaunch.exe` PE headers and sections by `VirtualAddress` into a 2 MiB `EfiLoaderData` buffer; QHEE verifies the unpacked image, not raw file offsets.
 - Embed `sl_el2_ctx_t` inline at `sl_tz_data_t + 0x68` (`tcblaunch.exe` passes `x0 = tz_data + 0x68` directly to `sl_el2_entry`).
 - Never read or flush `tz_data` or `tcb_buf` after `SL_CMD_PREPARE`: QHEE removes both from HLOS Stage-2 page tables during `SL_CMD_PREPARE`, so any subsequent EL1 access or `dc civac` causes an immediate Stage-2 Data Abort.
+
+## Dual-boot bypass (Windows 11 / EL1 OS chainload)
+
+When `Gaokun3SlBounce.efi` is loaded globally by `UniXNU`, a non-macOS `type = "efi"` entry (such as Windows 11 `bootmgfw.efi`) can opt out of the EL1→EL2 bounce by setting the volatile UEFI variable `GaokunSlDisable` (`6a0c8280-2730-4c62-9a69-474b33534c01`) to a non-zero `u8` value:
+
+```toml
+[[entry]]
+id = "windows-11"
+title = "Windows 11"
+type = "efi"
+path = "/EFI/Microsoft/Boot/bootmgfw.efi"
+
+[[entry.variable]]
+name = "GaokunSlDisable"
+guid = "6a0c8280-2730-4c62-9a69-474b33534c01"
+type = "u8"
+value = 1
+volatile = true
+```
+
+On the next `GetMemoryMap()` call, `Gaokun3SlBounce.efi` restores the original `GetMemoryMap` and `ExitBootServices` pointers, recalculates `BootServices->Hdr.CRC32`, frees its preallocated Secure Launch and memory-map buffers, and hands execution cleanly to the original firmware services in EL1.

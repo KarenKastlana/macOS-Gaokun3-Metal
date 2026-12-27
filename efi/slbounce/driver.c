@@ -4,11 +4,14 @@
 // Derived from TravMurav/slbounce (3-Clause BSD).
 
 #include "sl.h"
+#include "sl_bypass.h"
 #include "sl_map.h"
 
 static EFI_BOOT_SERVICES     *gBS;
+static EFI_RUNTIME_SERVICES  *gRT;
 static EFI_GET_MEMORY_MAP     gOrigGetMemoryMap;
 static EFI_EXIT_BOOT_SERVICES gOrigExitBootServices;
+static uint32_t               gOrigBsCrc;
 
 static sl_map_t               gMap;
 static sl_state_t             gSl;
@@ -113,6 +116,19 @@ static EFI_STATUS EFIAPI hooked_get_memory_map(
     UINTN *DescriptorSize,
     uint32_t *DescriptorVersion
 ) {
+    if (sl_bypass_requested(gRT)) {
+        sl_unhook_boot_services(gBS, gOrigGetMemoryMap, gOrigExitBootServices, gOrigBsCrc);
+        sl_free_data(gBS, &gSl);
+        if (gMap.data) {
+            gBS->FreePool(gMap.data);
+            gMap.data = NULL;
+            gMap.capacity = 0;
+            gMap.bytes = 0;
+        }
+        return gOrigGetMemoryMap(
+            MemoryMapSize, MemoryMap, MapKey, DescriptorSize, DescriptorVersion
+        );
+    }
     EFI_STATUS status = gOrigGetMemoryMap(
         MemoryMapSize, MemoryMap, MapKey, DescriptorSize, DescriptorVersion
     );
@@ -157,6 +173,10 @@ static uint64_t flush_memory_regions(uint64_t sp) {
 }
 
 static EFI_STATUS EFIAPI hooked_exit_boot_services(EFI_HANDLE ImageHandle, UINTN MapKey) {
+    if (sl_bypass_requested(gRT)) {
+        sl_unhook_boot_services(gBS, gOrigGetMemoryMap, gOrigExitBootServices, gOrigBsCrc);
+        return gOrigExitBootServices(ImageHandle, MapKey);
+    }
     if (!gMap.bytes || gMap.key != MapKey) return EFI_INVALID_PARAMETER;
 
     uint64_t sp;
@@ -211,6 +231,7 @@ EFI_STATUS EFIAPI EfiDriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
         return EFI_INVALID_PARAMETER;
     }
     gBS = SystemTable->BootServices;
+    gRT = SystemTable->RuntimeServices;
 
     if (current_el() == 2ULL) {
         con_puts(SystemTable, u"GAOKUN3-SLBOUNCE: already EL2; hook not needed\r\n");
@@ -247,6 +268,7 @@ EFI_STATUS EFIAPI EfiDriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
         return EFI_OUT_OF_RESOURCES;
     }
     uint32_t crc = gBS->Hdr.CRC32;
+    gOrigBsCrc            = crc;
     gOrigGetMemoryMap     = gBS->GetMemoryMap;
     gOrigExitBootServices = gBS->ExitBootServices;
     gBS->GetMemoryMap     = hooked_get_memory_map;

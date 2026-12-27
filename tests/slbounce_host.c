@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../efi/slbounce/sl_bypass.h"
 #include "../efi/slbounce/sl_image.h"
 #include "../efi/slbounce/sl_map.h"
 
@@ -96,8 +97,100 @@ static void map_test(void) {
     assert(!sl_snapshot(&map, &bs, &desc, sizeof(desc) - 1, sizeof(desc), 126));
 }
 
+static EFI_STATUS mock_var_status;
+static uint8_t mock_var_data[16];
+static UINTN mock_var_len;
+static unsigned mock_var_calls;
+
+static EFI_STATUS EFIAPI mock_get_variable(
+    const CHAR16 *name, const EFI_GUID *guid, uint32_t *attr, UINTN *sz, void *data
+) {
+    static const CHAR16 expected[] = u"GaokunSlDisable";
+    ++mock_var_calls;
+    assert(attr == NULL && name != NULL && guid != NULL && sz != NULL && data != NULL);
+    assert(memcmp(name, expected, sizeof(expected)) == 0);
+    assert(memcmp(guid, &kGaokunSlVarGuid, sizeof(EFI_GUID)) == 0);
+    if (EFI_ERROR(mock_var_status)) return mock_var_status;
+    if (*sz < mock_var_len) {
+        *sz = mock_var_len;
+        return EFI_BUFFER_TOO_SMALL;
+    }
+    *sz = mock_var_len;
+    memcpy(data, mock_var_data, mock_var_len);
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI stub_get_map(
+    UINTN *a, EFI_MEMORY_DESCRIPTOR *b, UINTN *c, UINTN *d, uint32_t *e
+) {
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI stub_exit_bs(EFI_HANDLE a, UINTN b) {
+    (void)a; (void)b;
+    return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI mock_crc_ok(const void *p, UINTN n, uint32_t *out) {
+    assert(p != NULL && n == sizeof(EFI_BOOT_SERVICES));
+    *out = 0x12345678U;
+    return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI mock_crc_fail(const void *p, UINTN n, uint32_t *out) {
+    (void)p; (void)n; (void)out;
+    return EFI_INVALID_PARAMETER;
+}
+
+static void bypass_test(void) {
+    EFI_RUNTIME_SERVICES rt = {.GetVariable = mock_get_variable};
+    assert(!sl_bypass_requested(NULL));
+    EFI_RUNTIME_SERVICES rt_null = {0};
+    assert(!sl_bypass_requested(&rt_null));
+
+    mock_var_status = EFI_NOT_FOUND;
+    assert(!sl_bypass_requested(&rt));
+
+    mock_var_status = EFI_SUCCESS;
+    mock_var_len = 1;
+    mock_var_data[0] = 0;
+    assert(!sl_bypass_requested(&rt));
+
+    mock_var_data[0] = 1;
+    assert(sl_bypass_requested(&rt));
+
+    // Multi-byte values up to 8 bytes (e.g. u32 or ASCII "01") must not fail
+    // with EFI_BUFFER_TOO_SMALL.
+    mock_var_len = 2;
+    mock_var_data[0] = '0';
+    mock_var_data[1] = '1';
+    assert(sl_bypass_requested(&rt));
+
+    mock_var_len = 0;
+    assert(!sl_bypass_requested(&rt));
+
+    mock_var_len = 9;
+    mock_var_data[0] = 1;
+    assert(!sl_bypass_requested(&rt));
+
+    EFI_BOOT_SERVICES bs = {0};
+    bs.Hdr.HeaderSize = sizeof(bs);
+    bs.Hdr.CRC32 = 0xdeadbeefU;
+    bs.CalculateCrc32 = mock_crc_ok;
+    sl_unhook_boot_services(&bs, stub_get_map, stub_exit_bs, 0xabcdef01U);
+    assert(bs.GetMemoryMap == stub_get_map && bs.ExitBootServices == stub_exit_bs);
+    assert(bs.Hdr.CRC32 == 0x12345678U);
+
+    bs.CalculateCrc32 = mock_crc_fail;
+    bs.GetMemoryMap = NULL;
+    bs.ExitBootServices = NULL;
+    sl_unhook_boot_services(&bs, stub_get_map, stub_exit_bs, 0xabcdef01U);
+    assert(bs.GetMemoryMap == stub_get_map && bs.ExitBootServices == stub_exit_bs);
+    assert(bs.Hdr.CRC32 == 0xabcdef01U);
+    assert(mock_var_calls == 6);
+}
+
 int main(void) {
     image_test();
     map_test();
-    puts("PASS slbounce PE ranges, certificates, map snapshots and live stack frames");
+    bypass_test();
+    puts("PASS slbounce PE ranges, certificates, map snapshots, live stack frames and dual-boot bypass");
 }

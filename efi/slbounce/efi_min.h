@@ -176,6 +176,34 @@ typedef struct {
 } EFI_BOOT_SERVICES;
 
 typedef struct {
+    EFI_TABLE_HEADER Hdr;
+
+    // Time Services
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+
+    // Virtual Memory Services
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+
+    // Variable Services
+    EFI_STATUS (EFIAPI *GetVariable)(
+        const CHAR16 *VariableName,
+        const EFI_GUID *VendorGuid,
+        uint32_t *Attributes,
+        UINTN *DataSize,
+        void *Data
+    );
+    void *GetNextVariableName;
+    void *SetVariable;
+} EFI_RUNTIME_SERVICES;
+
+_Static_assert(__builtin_offsetof(EFI_RUNTIME_SERVICES, GetVariable) == 0x48,
+               "EFI_RUNTIME_SERVICES.GetVariable offset mismatch");
+
+typedef struct {
     EFI_TABLE_HEADER                 Hdr;
     CHAR16                          *FirmwareVendor;
     uint32_t                         FirmwareRevision;
@@ -185,11 +213,16 @@ typedef struct {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
     EFI_HANDLE                       StandardErrorHandle;
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
-    void                            *RuntimeServices;
+    EFI_RUNTIME_SERVICES            *RuntimeServices;
     EFI_BOOT_SERVICES               *BootServices;
     UINTN                            NumberOfTableEntries;
     void                            *ConfigurationTable;
 } EFI_SYSTEM_TABLE;
+
+_Static_assert(__builtin_offsetof(EFI_SYSTEM_TABLE, RuntimeServices) == 0x58,
+               "EFI_SYSTEM_TABLE.RuntimeServices offset mismatch");
+_Static_assert(__builtin_offsetof(EFI_SYSTEM_TABLE, BootServices) == 0x60,
+               "EFI_SYSTEM_TABLE.BootServices offset mismatch");
 
 typedef struct {
     uint32_t          Revision;
