@@ -114,9 +114,10 @@ def validate(addon, trust, base, *, require_shim=False):
     magic, count, reserved, total = struct.unpack_from("<8sIIQ", data)
     # Detect NativeMetal A690 6-entry shared addon (5 GPU files + 1 APFS bootshim, no Turnip dylib)
     # vs signed Turnip 7-entry shared addon (6 GPU files + 1 APFS bootshim) or legacy 6-entry beta addon.
-    nm_a690 = base.name == "Release.trustcache" and count == 6 and digest(addon) != GPU_ONLY
+    has_nmpack = b"Resources/air-cache.nmpack\x00" in data
+    nm_a690 = base.name == "Release.trustcache" and (count == 6 or (count == 7 and has_nmpack)) and digest(addon) != GPU_ONLY
     shared = base.name == "Release.trustcache" and (count == 7 or nm_a690)
-    expected_count = 6 if (nm_a690 or not shared) else 7
+    expected_count = 7 if (has_nmpack or (not nm_a690 and shared)) else 6
     require((magic, count, reserved, total) == (b"NGPUADD2", expected_count, 0, len(data)),
             "GPU header")
     # Allow exact six-entry artifacts for rollback/verification of older boots.
@@ -137,6 +138,8 @@ def validate(addon, trust, base, *, require_shim=False):
         "Resources/gpu-build.json",
         *("MacOS/" + name for name in active_cdhash),
     }
+    if (active_plugin / NAME / "Contents/Resources/air-cache.nmpack").is_file():
+        names.add("Resources/air-cache.nmpack")
     boot_cd = BOOT_CD
     published = False
     at = 24
