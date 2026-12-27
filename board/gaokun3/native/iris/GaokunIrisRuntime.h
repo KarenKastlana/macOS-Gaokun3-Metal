@@ -9,7 +9,8 @@ namespace runtime {
 constexpr unsigned serviceStage=17;
 bool published();
 void record(unsigned stage, int result, unsigned verified);
-int publish();
+int publish(); // Manual qualification via actual frame tests.
+int publishAtBoot(); // Only after readyForVideoHost on the pinned firmware.
 int pump(gen1::iris_core &);
 int cycle();
 int map(IOMemoryDescriptor *,uint64_t,uint64_t,uint32_t *);

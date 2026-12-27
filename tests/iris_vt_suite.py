@@ -135,6 +135,8 @@ struct PinnedDma {
                         ("host",[vt/"IrisMedia.cpp",vt/"VtHost.cpp",vt/"client.cpp",
                                  native/"iris/GaokunIrisRuntime.cpp"])):
         sp.run(["xcrun","clang++","-std=gnu++20",*flags,*files,*objs,"-pthread","-o",vt/name],check=True)
+        if name=="runtime":
+            sp.run([vt/name,"boot"],check=True,timeout=45)
         if name=="host":
             sp.run([vt/name,"avc-only"],check=True,timeout=45)
         sp.run([vt/name],check=True,timeout=45)

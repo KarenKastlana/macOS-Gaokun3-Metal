@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gaokun3 (SC8280XP) Video Codec power and read-only probes (default OFF).
-// Boot argument: `gaokun-video=<stage>` (default 0 = disabled, zero MMIO access).
+// gk-vt=1 + gk-vfw=1 opts an Iris VT build into automatic bring-up.
+// gaokun-video=1 remains a separate read-only diagnostic.
 //   1 = strictly read-only prerequisite-gated snapshot of GCC video clocks,
 //       SC8280XP VIDEOCC, Iris VPU2 wrapper, and apps_smmu SID 0x2a00/0x2a02.
 #include <IOKit/IOLib.h>
@@ -18,6 +19,8 @@
 
 #if GK3_IRIS_VT
 #include "iris/GaokunIrisRuntime.h"
+#include <kern/thread.h>
+#include <kern/task.h>
 #endif
 namespace {
 
@@ -28,6 +31,8 @@ bool gVideoTtbrValid = false;
 bool gVideoBusy = false;
 #if GK3_IRIS_VT
 unsigned gVerifiedPictures=0;
+bool gBootChecked=false, gManualPower=false;
+int gBootStatus=0;
 #endif
 bool gVideoProbed = false;
 
@@ -63,18 +68,21 @@ struct VideoWindows {
     static void delay(void *, unsigned us) { IODelay(us); }
 };
 
-// No boot argument enables writes. Stage 2 opens only the two critical
+// The manual sequence starts with stage 2, opening the two critical
 // GCC branches. Stage 3 runs one VPU2 power cycle. Stage 4 exercises
 // the UC mapping while the processor is held in reset. 5 and 6 require
 // successful teardown of the previous stage in the same boot.
-int testClocks(unsigned stage) {
+int testClocks(unsigned stage, bool startup=false) {
     static bool uncertain;
     static unsigned proven = 3;
     if (uncertain) return -1;
     // Each codec fixture depends on the two-session proof, never on
     // another bitstream. Never repower an active decoder without a domain.
     static bool streamed;
-    if ((stage>=7 ? proven<6 : stage>proven+1) || (stage==3 && streamed)) return -2;
+    // Stage 6 includes the same domain checks and firmware handshake as
+    // stages 4 and 5. Enter it directly only from the one-shot boot worker.
+    if (startup ? (stage!=6 || streamed) :
+        ((stage>=7 ? proven<6 : stage>proven+1) || (stage==3 && streamed))) return -2;
     VideoWindows win;
     sm8550_video_cc_io io{&win,VideoWindows::read,VideoWindows::write,VideoWindows::delay};
     ClockRun trial{};
@@ -97,7 +105,7 @@ int testClocks(unsigned stage) {
         // Refuse unsupported firmware probes before rail votes, clocks or DMA.
         uint32_t child = 0;
         if (stage>=5 && PE_parse_boot_argn("gk-vfw",&child,sizeof(child)) && child>1) return -195;
-        if (stage>=7 && child!=1) return -224;
+        if ((startup || stage>=7) && child!=1) return -224;
         if (const int rc = preflightBoot(stage,dma.boot,child==1)) return rc;
         auto supply = gaokun_video_supply();
         if (supply) return supply;
@@ -116,8 +124,7 @@ int testClocks(unsigned stage) {
             if (!snap.irisRead || !snap.irisHwVersion || snap.irisHwVersion == UINT32_MAX ||
                 !gdscPowered(snap.vccMvs0Gdscr) || !cbcrRunning(snap.vccMvs0Cbcr)) return -109;
             if (stage == 3 || stage == 4 || dma.boot.separate) {
-                // No boot argument reaches this diagnostic. Separate the two
-                // powered read sets so a failed context audit stops the trial.
+                // A failed context audit must stop the power-up here.
                 gaokun::ReadBus gr, context, wrapper;
                 if (const int rc = survey.read(stage>=4 ? 4 : 3,snap,smmu,gr,context,wrapper)) return rc;
                 if (dma.boot.separate && !survey.idleForChild(smmu)) return -196;
@@ -136,6 +143,7 @@ int testClocks(unsigned stage) {
     }();
     if (!dma.boot.canRelease() || !trial.finish(io) || win.failed || dma.pinned) uncertain = true;
     if (!result && uncertain) result = -110;
+    if (startup && !result && (!trial.restored || !readyForVideoHost(dma))) result=-269;
     if (!result && stage>proven) proven = stage;
 #if GK3_IRIS_VT
     gVerifiedPictures=dma.boot.verified;
@@ -180,7 +188,7 @@ int testClocks(unsigned stage) {
 #if GK3_IRIS_VT
     // Normal app open/close cycles must not emit probe telemetry on
     // every autosuspend. Keep the most recent row in the sysctl.
-    if (stage==runtime::serviceStage) {
+    if (startup || stage==runtime::serviceStage) {
         int verbose=0;
         if (!PE_parse_boot_argn("gaokun-verbose",&verbose,sizeof(verbose)) || verbose!=1) return result;
     }
@@ -196,6 +204,7 @@ extern "C" int gaokun_video_power_now(unsigned stage) {
     int result=-1;
 #if GK3_IRIS_VT
     using namespace gaokun::video;
+    gManualPower=true;
     if (stage==16) result=runtime::publish();
     else if (!runtime::published()) {
         result=testClocks(stage);
@@ -209,6 +218,49 @@ extern "C" int gaokun_video_power_now(unsigned stage) {
 }
 
 #if GK3_IRIS_VT
+// UniXNU-tb710fu 4c507c15, Tb710fuIrisVideo.cpp probeWorker and
+// tb710fu_iris33_trigger. Keep platform setup off the session thread.
+namespace {
+void bootWorker(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(),"gaokun-iris-init");
+    int rc=-EBUSY;
+    // Readers briefly hold this guard. Never retry a hardware transaction.
+    for (unsigned i=0;i<100;++i) {
+        if (__atomic_exchange_n(&gVideoBusy,true,__ATOMIC_ACQUIRE)) {
+            IOSleep(1);
+            continue;
+        }
+        if (!gManualPower && !runtime::published()) {
+            rc=testClocks(6,true);
+            if (!rc) rc=runtime::publishAtBoot();
+        }
+        __atomic_store_n(&gVideoBusy,false,__ATOMIC_RELEASE);
+        break;
+    }
+    __atomic_store_n(&gBootStatus,rc ? rc : 2,__ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+}
+extern "C" int gaokun_vt_boot_read(void);
+extern "C" int gaokun_vt_boot_read(void) {
+    return __atomic_load_n(&gBootStatus,__ATOMIC_ACQUIRE);
+}
+extern "C" void gaokun_vt_boot_start(void);
+extern "C" void gaokun_vt_boot_start(void) {
+    if (__atomic_exchange_n(&gBootChecked,true,__ATOMIC_ACQ_REL)) return;
+    unsigned enabled=0, child=0;
+    if (!PE_parse_boot_argn("gk-vt",&enabled,sizeof(enabled)) || !enabled) return;
+    if (enabled!=1 || !PE_parse_boot_argn("gk-vfw",&child,sizeof(child)) || child!=1) {
+        __atomic_store_n(&gBootStatus,-EINVAL,__ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&gBootStatus,1,__ATOMIC_RELEASE);
+    thread_t worker=nullptr;
+    if (kernel_thread_start(bootWorker,nullptr,&worker)==KERN_SUCCESS)
+        thread_deallocate(worker);
+    else __atomic_store_n(&gBootStatus,-EAGAIN,__ATOMIC_RELEASE);
+}
+
 int gaokun::video::runtime::cycle() {
     // An app may open while class publication is still returning. An
     // unrelated read-only snapshot also holds this lock for a short time.

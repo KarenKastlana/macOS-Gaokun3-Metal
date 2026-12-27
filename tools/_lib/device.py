@@ -363,7 +363,7 @@ def build(kind="stable", *, iris_vt=False):
         ):
             require((name in syms) == (kind == "stable"), "unexpected Wi-Fi linkage " + name)
         require("_qcom_iris_encoder_" not in syms, "unexpected Iris encoder linkage")
-        for name in ("_gaokun_vt_info_read", "_vt_paravirt_attach", "_gk_iris_reply"):
+        for name in ("_gaokun_vt_info_read", "_gaokun_vt_boot_start", "_vt_paravirt_attach", "_gk_iris_reply"):
             require((name in syms)==iris_vt, "mismatched opt-in Iris host " + name)
         for op in ("attachWifi", "detachWifi"):
             require(("GaokunWifi::Smmu::" + op in syms) == (kind == "stable"),

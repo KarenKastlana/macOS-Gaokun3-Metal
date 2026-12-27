@@ -35,7 +35,7 @@ def main() -> None:
     ap.add_argument("--package-only", action="store_true", help="skip compiling and only validate/package the current candidate")
     ap.add_argument("--variant", default=None, help="optional kernel variant passed to _lib/device.py")
     ap.add_argument("--iris-vt",action="store_true",
-                    help="compile the experimental decoder-only host, inactive until hardware qualification")
+                    help="compile the decoder host (gk-vfw=1 gk-vt=1 for automatic startup, see board/gaokun3/VIDEO.md)")
     args = ap.parse_args()
     if args.iris_vt and (args.package_only or args.variant not in (None,"stable")):
         ap.error("--iris-vt requires a full stable board build")

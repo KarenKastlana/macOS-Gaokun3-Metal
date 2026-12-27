@@ -104,6 +104,10 @@ unsigned gaokun_gpu_telemetry(char (*)[96],bool);
 bool gaokun_rotation_active(void);
 void gaokun_wifi_w1_probe(void);
 void gaokun_video_probe(void);
+#if GK3_IRIS_VT
+bool gaokun_desktop_live(void);
+void gaokun_vt_boot_start(void);
+#endif
 unsigned gaokun_wifi_w1_rows(char (*)[96]);
 void gaokun_frame_trace_enable(void);
 unsigned gaokun_frame_trace_sample(char (*)[96]);
@@ -934,6 +938,11 @@ void run(void *,wait_result_t) {
             if(wifiEarly)IOLog("GK3WIFI early desktop=%u\n",unsigned(desktop));
             gaokun_wifi_w1_probe();
         }
+#if GK3_IRIS_VT
+        // Data mounted, WindowServer scanning out and AGX registered.
+        // Existing processes may cache VT availability on first use.
+        if (displaying && gaokun_desktop_live()) gaokun_vt_boot_start();
+#endif
         if(desktop && !launched) {
             launched=true;
             if(se6)surveySpi(surveyRows,se6Mode);

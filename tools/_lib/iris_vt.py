@@ -46,8 +46,8 @@ def stage(out: Path) -> Path:
     for name in ("VtWire.h","VtHost.cpp","VtParavirt.cpp","IrisMedia.h","IrisMedia.cpp"):
         (root/name).write_text(kit("kernel/"+name))
     sp.run(["git","apply","--no-index","--whitespace=error",str(ROOT/"board/gaokun3/patches/iris/vt-host.patch")],cwd=root,check=True)
-    # The registered decoder list is constrained by this boot's
-    # non-simulated, exact-output fixtures. No Gen2 or encoder fallback.
+    # The board selects the offered formats after firmware bring-up or
+    # explicit frame tests. No Gen2 or encoder fallback.
     host=(root/"VtHost.cpp").read_text()
     for required in ("gaokun_iris_hevc_enabled()", "vp9Offered() { return false; }",
                      "av1Offered() { return false; }", "if (!vtVerbose()) return;"):

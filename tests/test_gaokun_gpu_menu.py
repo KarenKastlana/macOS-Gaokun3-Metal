@@ -64,6 +64,24 @@ class TestGpuMenu(unittest.TestCase):
             kernel.write_bytes(b"gk-vfw\0gaokun_video_power\0gaokun_video_probe\0")
             package.validate_video_options({key:"1"}, kernel)
 
+    def test_auto_vt_requires_firmware_and_enabled_kernel(self):
+        trial = UBWC + " gk-dpu-rot=1 gk-vfw=1"
+        self.assertNotIn("gk-vt", self.arguments(trial))
+        args = self.arguments(trial + " gk-vt=1")
+        self.assertEqual(args["gk-vt"], "1")
+        for bad in ("gk-vt=1", "gk-vfw=0 gk-vt=1", "gk-vfw=1 gk-vt=2",
+                    "gk-vfw=1 gk-vt=1 gk-vt=0"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+        with tempfile.TemporaryDirectory() as work:
+            kernel = Path(work) / "kernel"
+            old = b"gk-vfw\0gaokun_video_power\0gaokun_video_probe\0gaokun_vt_info\0"
+            kernel.write_bytes(old)
+            with self.assertRaises(ValueError):
+                package.validate_video_options(args, kernel)
+            kernel.write_bytes(old + b"gk-vt\0gaokun_vt_boot\0")
+            package.validate_video_options(args, kernel)
+
     def test_usb_is_explicit_and_requires_a_capable_kernel(self):
         key = package.USB_STORE
         for flags in ("", UBWC + " gk-dpu-rot=1"):

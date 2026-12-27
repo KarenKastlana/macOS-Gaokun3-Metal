@@ -24,7 +24,7 @@ Build-time dependencies declared in `pins/sources.lock.toml` are fetched separat
 - `grayawa/Gaokun3-UniXNU` — Gaokun3 SC8280XP DTS and Qualcomm support
 - `yzddmr6/onepluspad-2pro-macos` & `breezeczz/UniXNU-caihong` — Darwin bundle identity and macOS 27.3 APFS integration
 - `TravMurav/slbounce` — Qualcomm Secure Launch EL1-to-EL2 reference
-- `limingerf/UniXNU-tb710fu` — two-plane IOSurface patch 0008, VtHost finish guard and VideoToolbox test at 4c507c15
+- `limingerf/UniXNU-tb710fu` — two-plane IOSurface patch 0008, VtHost finish guard, VideoToolbox test and Tb710fuIrisVideo startup worker at 4c507c15 (BSD-2-Clause-Patent)
 - `lenzhang/UniXNU-xiaomipad8pro` — Dbuf cancellation model from PianoVideoVTHost.cpp at db63836a (BSD-2-Clause-Patent, copyright 2026 Leo Zhang)
 - `gaokun3/linux` — A690 register protection, SC8280XP clocks, VPU2 and HFI Gen1 (GPL-2.0, pinned at fc0dc32e)
 - `UniXNU/UniXNU-sm8550-common` — `Sm8550VideoCc.c` and its header at e595ea04, adapted to SC8280XP by the video clock patch (GPL-2.0-only). The build applies the patch to a private copy.

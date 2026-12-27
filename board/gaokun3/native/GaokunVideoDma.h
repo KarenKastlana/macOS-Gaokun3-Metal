@@ -49,6 +49,16 @@ struct DmaReport {
     uint32_t tcr = 0, mair = 0, mair1 = 0, slot0 = 0, slot1 = 0;
     BootReport boot{};
 };
+// One Gen1 handshake and two empty decoder sessions on the pinned image.
+// No sample bitstreams, frame workspace, encoder or PAS fallback at boot.
+inline bool readyForVideoHost(const DmaReport &d) {
+    const auto &b=d.boot;
+    return d.reserved && d.released && !d.pinned && !d.gfsr && !(d.fsr&kContextFaults) &&
+           b.separate && b.canRelease() && b.hwOff && b.restored &&
+           !(b.fwFault&kContextFaults) && !b.fwResult && !b.error && b.version[0] &&
+           b.sessions==2 && b.read && b.read==b.written;
+}
+
 // Linux binds the DMA device before its clocks can wake the bus master.
 // The previous boot test exposed a 0x2a00 global stream fault at the
 // following MVS0 power-up when the lifetime only covered firmware traffic.

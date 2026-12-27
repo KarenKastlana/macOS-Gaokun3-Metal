@@ -154,7 +154,38 @@ static void testLeafInvalidation() {
     assert(!result.tlb_synchronized && trace.sync==1);
 }
 
+static void testStartupHandoff() {
+    DmaReport d{};
+    assert(!readyForVideoHost(d));
+    d.reserved=d.released=true;
+    auto &b=d.boot;
+    b.separate=b.hwOff=b.restored=true;
+    b.version[0]='1';
+    b.read=b.written=23;
+    b.sessions=2;
+    assert(readyForVideoHost(d));
+    for (unsigned i=0;i<12;++i) {
+        auto bad=d;
+        switch (i) {
+        case 0: bad.boot.sessions=1; break;
+        case 1: bad.boot.read=22; break;
+        case 2: bad.boot.version[0]=0; break;
+        case 3: bad.boot.live=true; break;
+        case 4: bad.boot.restored=false; break;
+        case 5: bad.pinned=true; break;
+        case 6: bad.fsr=0x80000002; break;
+        case 7: bad.boot.fwFault=2; break;
+        case 8: bad.gfsr=2; break;
+        case 9: bad.boot.separate=false; break;
+        case 10: bad.boot.hwOff=false; break;
+        case 11: bad.released=false; break;
+        }
+        assert(!readyForVideoHost(bad));
+    }
+}
+
 int main() {
+    testStartupHandoff();
     testLeafInvalidation();
     assert(!firmwareRouteWrite(kSmmuGroups,0xc00+4*kSmmuGroups,D::saved));
     assert(!firmwareRouteWrite(171,0xc00,D::target) && !firmwareRouteWrite(171,id,D::target));

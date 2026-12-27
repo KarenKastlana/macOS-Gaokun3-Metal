@@ -43,7 +43,8 @@ struct Owner {
 };
 Owner owner{};
 bool installed=false, online=false;
-unsigned mask=0;
+// Keep observed test qualifications distinct from registered capabilities.
+unsigned mask=0, offered=0;
 unsigned qualified() {return __atomic_load_n(&mask,__ATOMIC_ACQUIRE);}
 
 uint64_t deadline(unsigned ms) {
@@ -180,16 +181,15 @@ void record(unsigned stage,int result,unsigned verified) {
     if (result || (stage>=13 && verified!=12)) __atomic_fetch_and(&mask,~bit,__ATOMIC_RELEASE);
     if (!result && stage>=13 && verified==12) __atomic_fetch_or(&mask,bit,__ATOMIC_RELEASE);
 }
-int publish() {
+static int attach(unsigned codecs) {
     if (published()) return -EALREADY;
-    // H.264 is always present in the guest ABI. Advertise HEVC only
-    // after the 8- and 10-bit streams have both passed on this boot.
-    if (!(qualified()&1)) return -ENXIO;
+    if (!(codecs&1)) return -ENXIO;
     if (!owner.lock) owner.lock=IOLockAlloc();
     if (!owner.lock) return -ENOMEM;
     owner.api.num_vpp_pipe=4;
     owner.api.next_session_id=0x100;
     owner.api.state=QcomIrisCoreDeinit;
+    offered=codecs;
     __atomic_store_n(&installed,true,__ATOMIC_RELEASE);
     __atomic_store_n(&online,true,__ATOMIC_RELEASE);
     if (vt_paravirt_attach()) {
@@ -197,6 +197,12 @@ int publish() {
         return -EIO;
     }
     return 0;
+}
+int publish() { return attach(qualified()); }
+int publishAtBoot() {
+    // H.264, HEVC Main and Main10 were validated for this exact firmware.
+    // Never set diagnostic bits on behalf of the automatic path.
+    return attach(7);
 }
 int pump(gen1::iris_core &core) {
     IOLockLock(owner.lock);
@@ -239,7 +245,7 @@ bool reclaim() {
 } // namespace gaokun::video::runtime
 
 extern "C" bool gaokun_iris_hevc_enabled() {
-    return __atomic_load_n(&online,__ATOMIC_ACQUIRE) && (qualified()&6)==6;
+    return __atomic_load_n(&online,__ATOMIC_ACQUIRE) && (offered&6)==6;
 }
 extern "C" void gk_iris_quarantine(qcom_iris_session *,uint32_t code) {abortCore(code);}
 bool QcomIrisDeviceReady() {return __atomic_load_n(&online,__ATOMIC_ACQUIRE);}
@@ -315,7 +321,7 @@ extern "C" int gaokun_vt_info_read(char *out,size_t cap) {
             "GK3VT up=%u mask=%x state=%u runs=%u errno=%d fault=%x maps=%u bytes=%llu rx=%u late=%u "
             "pv=%u opens=%u messages=%u sessions=%u/%u in=%u out=%u pic=%u queued=%u errors=%u hosterr=%u sessionerr=%u "
             "dropped=%u skipped=%u hoststage=%u/%d dbufcancel=%u",
-            unsigned(QcomIrisDeviceReady()),qualified(),owner.running ? 1u : owner.starting ? 2u : owner.winding ? 3u : 0u,
+            unsigned(QcomIrisDeviceReady()),offered,owner.running ? 1u : owner.starting ? 2u : owner.winding ? 3u : 0u,
             owner.cycles,owner.result,owner.fault,
             owner.maps,(unsigned long long)owner.bytes,owner.replies,owner.late,vt_paravirt_stage,
             __atomic_load_n(&vt_paravirt_opens,__ATOMIC_RELAXED),

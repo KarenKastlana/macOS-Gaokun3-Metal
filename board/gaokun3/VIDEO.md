@@ -1,10 +1,12 @@
 # Gaokun3 视频硬解
 
-SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。**需要显式构建并启用 VideoToolbox 服务**。默认内核保留诊断接口。编码关闭，ARP 域保持原状。
+SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。默认内核保留诊断接口。编码关闭，ARP 域保持原状。
 
 ## 真机结果
 
-内置 NVMe，8 核、A690 M9、120 Hz、DPU 旋转。证据来自内核 SHA-256 前缀 `59d43d7b` 的三次启动。每轮阶段 13–15 都单独给 VPU 上下电，连续打开三个会话，每个会话核对四张图和时间戳。
+自动版 `872e766c` 两次重启都自动注册成功。第二次在应用使用前读到 `st=6 pos=23/23 sessions=2 rel=1 off=1`，此时 `runs=0 maps=0 bytes=0`。第一次锁屏期间观察到 `WallpaperAerials` 打开 VT 服务，驱动收到并交付 480 帧。随后 H.264、HEVC Main、Main10 的 1080p 强制硬解各 90 帧通过软解对照。回收后 `in=out=pic=750 sessions=7/7 maps=0 bytes=0`。锁屏计数不包含逐帧视觉检查。
+
+内置 NVMe，8 核、A690 M9、120 Hz、DPU 旋转。以下多轮验收来自内核 SHA-256 前缀 `59d43d7b` 的三次启动。每轮阶段 13–15 都单独给 VPU 上下电，连续打开三个会话，每个会话核对四张图和时间戳。
 
 | 格式 | 多会话 | 强制 VideoToolbox 硬解 | AVPlayer 可见播放及 Metal 回读 |
 | --- | --- | --- | --- |
@@ -36,21 +38,28 @@ python3 tools/build_kernel.py --iris-vt
 已有匹配的 Wi-Fi 产物可加 `--skip-wifi`。显卡插件、内核与信任缓存保持同一包。测试槽保留独立恢复入口。对照仓库日用参数，测试配置将 `gkh` 改为 8 并追加下列选项。若已有同名参数只保留一份。
 
 ```sh
-flags="$(sed 's/gkh=7/gkh=8/g' board/gaokun3/configs/rework-daily.args) gk-dpu-rot=1 gk-vfw=1"
+flags="$(sed 's/gkh=7/gkh=8/g' board/gaokun3/configs/rework-daily.args) gk-dpu-rot=1 gk-vfw=1 gk-vt=1"
 python3 tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch /path/to/tcblaunch.exe \
     --output .build/esp-video --boot-args "$flags"
 ```
 
-`gk-vfw=1` 只选择独立固件域。把下列文件传到目标系统，再按相同的相对路径执行安装。目录须由 root 拥有。使用[板级固件清单](https://github.com/gaokun3/firmware/blob/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/SHA256SUMS)的 `qcvss8280.mbn`，2,035,748 字节，SHA-256 为 `06f9ff1fb6f547055bf25b5591feb62b024dff7c9022ac4cd1c628e57f6dbd3f`。内核校验实际读入的固件、ELF32 段和样本。
+`gk-vfw=1` 选择独立固件域，`gk-vt=1` 开启内核自动注册。首次启用前把固件传到目标系统并安装。目录须由 root 拥有。使用[板级固件清单](https://github.com/gaokun3/firmware/blob/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/SHA256SUMS)的 `qcvss8280.mbn`，2,035,748 字节，SHA-256 为 `06f9ff1fb6f547055bf25b5591feb62b024dff7c9022ac4cd1c628e57f6dbd3f`。内核校验实际读入的固件、ELF32 段和样本。
 
 ```sh
 sudo install -d -o root -g wheel -m 0755 /private/var/db/gaokun-video
-sudo install -o root -g wheel -m 0444 firmware/qcvss8280.mbn tests/fixtures/iris/*.au /private/var/db/gaokun-video/
-sudo sh tools/iris_vt_start.sh all
+sudo install -o root -g wheel -m 0444 firmware/qcvss8280.mbn /private/var/db/gaokun-video/
+```
+
+重启后无需用户态任务或测试片。内核采用 [TB710FU 的一次性工作线程](https://github.com/limingerf/UniXNU-tb710fu/blob/4c507c15b5932aa0f6319bbe3704688d684a1dbd/package/Tb710fuIris/Tb710fuIrisVideo.cpp#L752-L765)和[一加 Pad 2 Pro 的启动参数开关](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/190aa67ffd3069f0e4b33e0123f2e9b8c246e615/drivers/soc/video/Sm8750Video.cpp#L1786-L1789)。Data 已挂载、WindowServer 开始输出且 A690 就绪后，只执行一次阶段 6。它包含时钟、SMMU、固件校验和 HFI 握手，开关 H.264、HEVC 空会话后释放映射和电源，再发布解码服务。应用首次解码时按需唤醒 VPU。
+
+```sh
+sysctl -n kern.gaokun_vt_boot
 sysctl -n kern.gaokun_vt_info
 ```
 
-每次启动后运行一次[启用脚本](../../tools/iris_vt_start.sh)，再打开播放器。它按序检查阶段 1–6，各跑三轮阶段 13、14、15，全部通过才执行阶段 16。期望 `up=1 mask=7 pv=2`。只测 H.264 时以 `h264` 替换 `all`，期望 `mask=1`。已注册的服务独占设备至重启。任一步失败应先读 `sysctl -n kern.gaokun_video_info`，不要循环重试。遇到 `pin=1`、`live=1`、`hold=1` 或已上电但 `off=0`，正常重启后排查。
+- `kern.gaokun_vt_boot` 为 0 表示尚未启动或未开启，1 表示初始化中，2 表示注册成功，负数为失败码。此节点只存在于支持自动初始化的 VT 内核。失败后不会反复上电，先读 `sysctl -n kern.gaokun_video_info`。
+- `up=1 mask=7 pv=2` 表示三种格式已开放。这里的 `mask` 是公开的格式集合，自动初始化不生成帧验证记录。播放前 `runs=0` 是正常状态。有些进程会缓存首次查询结果，必要时重新启动播放器。
+- 要关闭自动注册，移除 `gk-vt=1` 后重启。要跑完整回归，保留 `gk-vfw=1`，按下文准备样本，在手动模式执行[启用脚本](../../tools/iris_vt_start.sh)。服务注册后独占设备到下次重启。
 
 ## 复测应用层
 
@@ -84,7 +93,14 @@ python3 tests/verify_vt_output.py --playback clip.mp4 playback.log
 
 ## 分阶段诊断
 
-手动诊断和启用脚本二选一。在同一次启动中按下表执行，每步检查 `kern.gaokun_video_info`。
+仅在没有 `gk-vt=1` 的手动模式下执行。将样本和脚本复制到平板。下面的完整回归依次运行阶段 1–6，阶段 13–15 各三轮，全部通过才执行阶段 16。只测 H.264 时把 `all` 换成 `h264`，期望 `mask=1`。
+
+```sh
+sudo install -o root -g wheel -m 0444 tests/fixtures/iris/*.au /private/var/db/gaokun-video/
+sudo sh tools/iris_vt_start.sh all
+```
+
+若要逐项定位，改为在同一次启动中按下表执行，每步检查 `kern.gaokun_video_info`。任一步失败就停止。遇到 `pin=1`、`live=1`、`hold=1` 或已上电但 `off=0`，正常重启后排查。
 
 | 阶段 | 命令 | 核心检查 |
 | --- | --- | --- |

@@ -83,10 +83,22 @@ int unmap(uint32_t iova,uint64_t length) {
 }
 }
 
-int main() {
+int main(int argc, char **) {
     using namespace gaokun::video::runtime;
     using namespace gaokun::video;
     assert(!published() && !QcomIrisDeviceReady());
+    if (argc>1) {
+        assert(publish()==-ENXIO && !qualified());
+        assert(!publishAtBoot() && published() && QcomIrisDeviceReady());
+        assert(!qualified() && gaokun_iris_hevc_enabled());
+        assert(publishAtBoot()==-EALREADY && publish()==-EALREADY && attaches==1);
+        char text[512]{};
+        GkVtStats stats{};
+        assert(gaokun_vt_info_read(text,sizeof(text)) && gk_stats_parse(text,&stats));
+        assert(stats.mask==7 && !stats.runs && gk_stats_idle(&stats));
+        puts("PASS automatic VT registration independent of diagnostic bits");
+        return 0;
+    }
     for (unsigned n=7;n<13;++n) record(n,0,4);
     assert(publish()==-ENXIO && attaches==0);
     record(13,0,12);

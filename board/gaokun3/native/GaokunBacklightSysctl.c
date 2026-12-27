@@ -180,6 +180,17 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_video_power, CTLTYPE_INT | CTLFLAG_RW | CTLF
             "Root-only Iris test. 2 VIDEOCC, 3 VPU2, 4 UC mapping, 5 boot, 6 decoder sessions, 7-9 single and 10-12 four frames, 13-15 warm reopen H.264, HEVC, Main10.");
 
 #if GK3_IRIS_VT
+extern int gaokun_vt_boot_read(void);
+static int gaokun_vt_boot_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    int value=gaokun_vt_boot_read(),changed=0;
+    return sysctl_io_number(req,value,sizeof value,&value,&changed);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_vt_boot, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_vt_boot_sysctl, "I",
+            "Iris auto startup: 0 inactive, 1 starting, 2 registered, negative error.");
+
 extern int gaokun_vt_info_read(char *,size_t);
 static int gaokun_vt_info_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
