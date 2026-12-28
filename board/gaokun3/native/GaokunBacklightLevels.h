@@ -54,7 +54,17 @@ constexpr uint32_t payload(uint32_t level) {
 }
 // msm/registers/display/dsi.xml: CTRL.ENABLE | VID_MODE_EN; STATUS0
 // bits 0..2 belong to command engines, bit 3 is the live video pipeline.
+enum class Precheck : uint8_t {
+    Ready = 0,
+    TransientBusy = 1,
+    HardFault = 2,
+};
+constexpr Precheck precheck(uint32_t ctrl, uint32_t status, uint32_t tpg, uint32_t ack) {
+    if (ctrl == UINT32_MAX || (ctrl & 3u) != 3u || tpg || ack) return Precheck::HardFault;
+    if (status & 0x80000007u) return Precheck::TransientBusy;
+    return Precheck::Ready;
+}
 constexpr bool available(uint32_t ctrl, uint32_t status, uint32_t tpg, uint32_t ack) {
-    return ctrl != UINT32_MAX && (ctrl & 3u) == 3u && !(status & 0x80000007u) && !tpg && !ack;
+    return precheck(ctrl, status, tpg, ack) == Precheck::Ready;
 }
 } // namespace gaokun_bl

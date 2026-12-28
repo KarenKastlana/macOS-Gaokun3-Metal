@@ -46,6 +46,20 @@ void testBacklightLevelsAndBlank() {
     assert(gaokun_bl::fadeStepLevel(0, 2000, 500, 500) == 2000u);
     assert(gaokun_bl::fadeStepLevel(2000, 0, 0, 0) == 0u);
     assert(gaokun_bl::payload(0) == 0xff000051u);
+
+    // Precheck distinguishes ready, transient command-engine busy, and hard DSI faults.
+    using gaokun_bl::Precheck;
+    assert(gaokun_bl::precheck(3u, 0x8u, 0u, 0u) == Precheck::Ready);
+    assert(gaokun_bl::available(3u, 0x8u, 0u, 0u));
+    assert(gaokun_bl::precheck(3u, 0x9u, 0u, 0u) == Precheck::TransientBusy);
+    assert(gaokun_bl::precheck(3u, 0x2u, 0u, 0u) == Precheck::TransientBusy);
+    assert(gaokun_bl::precheck(3u, 0x4u, 0u, 0u) == Precheck::TransientBusy);
+    assert(gaokun_bl::precheck(3u, 0x80000008u, 0u, 0u) == Precheck::TransientBusy);
+    assert(!gaokun_bl::available(3u, 0x1u, 0u, 0u));
+    assert(gaokun_bl::precheck(UINT32_MAX, 0u, 0u, 0u) == Precheck::HardFault);
+    assert(gaokun_bl::precheck(1u, 0u, 0u, 0u) == Precheck::HardFault);
+    assert(gaokun_bl::precheck(3u, 0u, 1u, 0u) == Precheck::HardFault);
+    assert(gaokun_bl::precheck(3u, 0u, 0u, 1u) == Precheck::HardFault);
 }
 
 void testLidDebounce() {
@@ -74,8 +88,13 @@ void testLidDebounce() {
     assert(d.stableClosed);
     assert(d.observe(true) == ClamshellAction::None);
 
-    // 2 consecutive open samples confirm Opened once.
+    // Fault reset clears stale partial transition so recovery requires 2 clean samples.
     assert(d.observe(false) == ClamshellAction::None);
+    d.resetPending();
+    assert(d.observe(false) == ClamshellAction::None);
+    assert(d.stableClosed);
+
+    // 2nd consecutive post-reset open sample confirms Opened once.
     assert(d.observe(false) == ClamshellAction::Opened);
     assert(!d.stableClosed);
     assert(d.observe(false) == ClamshellAction::None);
@@ -85,6 +104,15 @@ void testLidDebounce() {
     assert(bootedClosed.observe(true) == ClamshellAction::Closed);
     assert(bootedClosed.stableClosed);
     assert(bootedClosed.observe(true) == ClamshellAction::None);
+
+    // Bounded exponential EC fault backoff keeps lid polling alive.
+    assert(gaokun_standby::ecBackoffMs(0u) == 250u);
+    assert(gaokun_standby::ecBackoffMs(1u) == 250u);
+    assert(gaokun_standby::ecBackoffMs(2u) == 250u);
+    assert(gaokun_standby::ecBackoffMs(3u) == 500u);
+    assert(gaokun_standby::ecBackoffMs(4u) == 1000u);
+    assert(gaokun_standby::ecBackoffMs(5u) == 2000u);
+    assert(gaokun_standby::ecBackoffMs(99u) == 2000u);
 }
 
 void testTouchLidGateAndEffectiveBacklight() {

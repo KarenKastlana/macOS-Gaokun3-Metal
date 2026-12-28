@@ -13,15 +13,18 @@
  
  #include <IOKit/IODeviceMemory.h>
  #include <IOKit/IOLib.h>
-@@ -23,6 +27,7 @@
+@@ -23,8 +27,10 @@
  #include <pexpert/pexpert.h>
  
  extern "C" {
 +int gaokun_backlight_sysctl_anchor(void);
  extern kmod_info_t g_kernel_kmod_info;
  extern void gaokun_backlight_static_init(void) __asm__("__GLOBAL__sub_I_GaokunBacklight.cpp");
++__attribute__((weak)) void gaokun_perf_set_panel_off(bool) {}
  }
-@@ -67,9 +72,8 @@
+ 
+ namespace {
+@@ -67,9 +73,8 @@
  // TEST_PATTERN_GEN_CTRL: CMD_DMA_PATTERN_SEL=3 (bits 17:16) | TPG_DMA_FIFO_MODE (bit 2) | CMD_DMA_TPG_EN (bit 1)
  constexpr uint32_t kTpgDmaFifoEnable  = (3U << 16) | (1U << 2) | (1U << 1);
  
@@ -33,7 +36,7 @@
  constexpr uint32_t kMinNits           = 5U;
  constexpr uint32_t kMidNits           = 140U;
  constexpr uint32_t kMaxNits           = 400U;
-@@ -86,14 +90,12 @@
+@@ -86,14 +91,14 @@
      DsiWindow dsi[2];
      int stage;
      int err;
@@ -44,14 +47,16 @@
 -    bool offWrctrld;
 -    bool wrctrldSent;
      bool blEnabled;
++    bool wrUncertain;
 +    uint32_t lidClosed;
 +    uint32_t off;
      uint32_t offCnt;
 +    uint32_t effLevel;
++    uint32_t txBusy;
      uint32_t hwVer[2];
      uint32_t initCtrl[2];
      uint32_t initDma[2];
-@@ -108,12 +110,15 @@
+@@ -108,12 +113,15 @@
      uint32_t lastIntr[2];
      uint32_t lastSt0[2];
      uint32_t lastAck[2];
@@ -68,7 +73,7 @@
  
  uint32_t rd32(volatile uint32_t *base, uint32_t off) {
      return base[off / 4U];
-@@ -140,10 +145,22 @@
+@@ -140,10 +148,38 @@
      uint32_t ctrl;
      uint32_t dmaCtrl;
      uint32_t trigCtrl;
@@ -77,22 +82,38 @@
  };
  
 -bool sendDsiPacket(uint32_t w0, uint32_t w1, uint32_t dmaLen) {
-+bool sendDsiPacket(uint32_t w0, uint32_t w1, uint32_t dmaLen, uint32_t w2=0, bool panel=false) {
-+    if (!panel && __atomic_load_n(&gBl.txFail, __ATOMIC_ACQUIRE)) return false;
-+    for(unsigned i=0;i<2;++i) {
-+        if(!dsiActive(i))return false;
-+        const auto ctrl=rd32(gBl.dsi[i].va,kRegCtrl);
-+        if (!gaokun_bl::available(ctrl, rd32(gBl.dsi[i].va, kRegStatus0),
-+                                 rd32(gBl.dsi[i].va, kRegTpgCtrl),
-+                                 rd32(gBl.dsi[i].va, kRegAckErrStatus))) {
-+            if(!panel)__atomic_add_fetch(&gBl.txFail, 1U, __ATOMIC_RELEASE);
-+            return false;
++enum class DsiResult : uint8_t { Ok = 0, Busy = 1, HardFault = 2 };
++
++DsiResult sendDsiPacketEx(uint32_t w0, uint32_t w1, uint32_t dmaLen, uint32_t w2=0, bool panel=false) {
++    if (!panel && __atomic_load_n(&gBl.txFail, __ATOMIC_ACQUIRE)) return DsiResult::HardFault;
++    for (unsigned attempt = 0; attempt <= gaokun_standby::kDsiBusyRetries; ++attempt) {
++        gaokun_bl::Precheck worst = gaokun_bl::Precheck::Ready;
++        for (unsigned i = 0; i < 2; ++i) {
++            if (!dsiActive(i)) return DsiResult::HardFault;
++            const auto st = gaokun_bl::precheck(
++                rd32(gBl.dsi[i].va, kRegCtrl), rd32(gBl.dsi[i].va, kRegStatus0),
++                rd32(gBl.dsi[i].va, kRegTpgCtrl), rd32(gBl.dsi[i].va, kRegAckErrStatus));
++            if (st == gaokun_bl::Precheck::HardFault) {
++                worst = st;
++                break;
++            }
++            if (st == gaokun_bl::Precheck::TransientBusy) worst = st;
 +        }
++        if (worst == gaokun_bl::Precheck::Ready) break;
++        if (worst == gaokun_bl::Precheck::HardFault) {
++            if (!panel) __atomic_add_fetch(&gBl.txFail, 1U, __ATOMIC_RELEASE);
++            return DsiResult::HardFault;
++        }
++        if (attempt == gaokun_standby::kDsiBusyRetries) {
++            if (!panel) __atomic_add_fetch(&gBl.txBusy, 1U, __ATOMIC_RELAXED);
++            return DsiResult::Busy;
++        }
++        IODelay(200);
 +    }
      DsiSavedState saved[2] = {};
      bool armed[2] = {};
  
-@@ -154,6 +171,7 @@
+@@ -154,6 +190,7 @@
          saved[i].ctrl = rd32(dsi, kRegCtrl);
          saved[i].dmaCtrl = rd32(dsi, kRegCmdDmaCtrl);
          saved[i].trigCtrl = rd32(dsi, kRegTrigCtrl);
@@ -100,7 +121,7 @@
          saved[i].intrCtrl = rd32(dsi, kRegIntrCtrl);
  
          // Preserve active Video Mode, lanes, and clock; only add CMD_MODE_EN | ENABLE.
-@@ -161,8 +179,7 @@
+@@ -161,8 +198,7 @@
  
          // BIT(28) = EMBED_MODE: DSI controller reads the 4-byte MSM packet header from TPG FIFO.
          uint32_t dmaCtrl = saved[i].dmaCtrl | kCmdDmaEmbedMode;
@@ -110,7 +131,7 @@
          wr32(dsi, kRegCmdDmaCtrl, dmaCtrl);
  
          wr32(dsi, kRegTrigCtrl, (saved[i].trigCtrl & ~kTrigDmaMask) | kTrigDmaSw);
-@@ -177,6 +194,10 @@
+@@ -177,6 +213,10 @@
          wr32(dsi, kRegTpgCtrl, kTpgDmaFifoEnable);
          wr32(dsi, kRegTpgDmaInitVal, w0);
          wr32(dsi, kRegTpgDmaInitVal, w1);
@@ -121,7 +142,7 @@
          wr32(dsi, kRegDmaLen, dmaLen);
          armed[i] = true;
      }
-@@ -206,7 +227,7 @@
+@@ -206,7 +246,7 @@
          gBl.lastSt0[i] = rd32(dsi, kRegStatus0);
          gBl.lastAck[i] = rd32(dsi, kRegAckErrStatus);
  
@@ -130,7 +151,7 @@
              gBl.doneCnt[i]++;
          } else {
              allOk = false;
-@@ -217,47 +238,45 @@
+@@ -217,47 +257,58 @@
          wr32(dsi, kRegTpgFifoReset, 1U);
          wr32(dsi, kRegTpgFifoReset, 0U);
          wr32(dsi, kRegTpgCtrl, 0U);
@@ -143,30 +164,41 @@
  
 -    if (allOk) gBl.txOk++;
 -    else gBl.txFail++;
-+    if(panel)return allOk;
-+    if (allOk) __atomic_add_fetch(&gBl.txOk, 1U, __ATOMIC_RELAXED);
-+    else if(!panel)__atomic_add_fetch(&gBl.txFail, 1U, __ATOMIC_RELEASE);
-     return allOk;
- }
- 
- bool sendDsiBrightness(uint32_t value) {
+-    return allOk;
+-}
+-
+-bool sendDsiBrightness(uint32_t value) {
 -    if (value > kMaxLevel) value = kMaxLevel;
 -
-+    if (value != 0U && (value < gaokun_bl::floor || value > kMaxLevel)) return false;
++    if (panel) return allOk ? DsiResult::Ok : DsiResult::HardFault;
++    if (allOk) __atomic_add_fetch(&gBl.txOk, 1U, __ATOMIC_RELAXED);
++    else __atomic_add_fetch(&gBl.txFail, 1U, __ATOMIC_RELEASE);
++    return allOk ? DsiResult::Ok : DsiResult::HardFault;
++}
++
++bool sendDsiPacket(uint32_t w0, uint32_t w1, uint32_t dmaLen, uint32_t w2=0, bool panel=false) {
++    return sendDsiPacketEx(w0, w1, dmaLen, w2, panel) == DsiResult::Ok;
++}
++
++DsiResult sendDsiBrightness(uint32_t value) {
++    if (value != 0U && (value < gaokun_bl::floor || value > kMaxLevel)) return DsiResult::HardFault;
 +    if (gPanelLock) IOLockLock(gPanelLock);
-+    bool ok = false;
++    DsiResult res = DsiResult::HardFault;
      if (value == 0U) {
 -        const bool ok = sendDsiPacket(0xC0390003U, 0xFF000051U, 8U);
 -        if (gBl.sendWrctrld && gBl.offWrctrld && gBl.blEnabled) {
 -            // MIPI DCS Short Write 1-param (0x15): WRCTRLD (0x53) = 0x00 (turn off BCTRL/BL)
-+        ok = sendDsiPacket(0xC0390003U, gaokun_bl::payload(0U), 8U);
-+        if (ok && gBl.blEnabled) {
+-            if (sendDsiPacket(0x80150053U, 0U, 4U)) {
++        res = sendDsiPacketEx(0xC0390003U, gaokun_bl::payload(0U), 8U);
++        if (res == DsiResult::Ok && (gBl.blEnabled || gBl.wrUncertain)) {
 +            // MIPI DCS Short Write 1-param (0x15): WRCTRLD (0x53) = 0x00 (BCTRL/BL off)
-             if (sendDsiPacket(0x80150053U, 0U, 4U)) {
++            res = sendDsiPacketEx(0x80150053U, 0U, 4U);
++            if (res == DsiResult::Ok) {
                  gBl.blEnabled = false;
++                gBl.wrUncertain = false;
                  __atomic_add_fetch(&gBl.offCnt, 1U, __ATOMIC_ACQ_REL);
 +            } else {
-+                ok = false;
++                gBl.wrUncertain = true;
              }
          }
 -        return ok;
@@ -188,35 +220,46 @@
 -    const uint32_t w1 = 0xFF000051U | (((value >> 8) & 0xFFU) << 8) | ((value & 0xFFU) << 16);
 -    return sendDsiPacket(w0, w1, 8U);
 +    } else {
-+        bool wrOk = true;
-+        if (!gBl.blEnabled) {
++        res = DsiResult::Ok;
++        if (!gBl.blEnabled || gBl.wrUncertain) {
 +            // MIPI DCS Short Write 1-param (0x15): WRCTRLD (0x53) = 0x24 (BCTRL | BL)
-+            wrOk = sendDsiPacket(0x80152453U, 0U, 4U);
-+            if (wrOk) gBl.blEnabled = true;
++            res = sendDsiPacketEx(0x80152453U, 0U, 4U);
++            if (res == DsiResult::Ok) {
++                gBl.blEnabled = true;
++                gBl.wrUncertain = false;
++            } else {
++                gBl.wrUncertain = true;
++            }
 +        }
-+        ok = wrOk && sendDsiPacket(0xC0390003U, gaokun_bl::payload(value), 8U);
++        if (res == DsiResult::Ok) {
++            res = sendDsiPacketEx(0xC0390003U, gaokun_bl::payload(value), 8U);
++        }
 +    }
 +    if (gPanelLock) IOLockUnlock(gPanelLock);
-+    return ok;
++    return res;
  }
  
  } // namespace
-@@ -268,11 +287,12 @@
+@@ -268,11 +319,16 @@
      IOWorkLoop *loop = nullptr;
      IOTimerEventSource *fade = nullptr;
      IOTimerEventSource *request = nullptr;
 -    IOTimerEventSource *diagTimer = nullptr;
 +    IOTimerEventSource *lidTimer = nullptr;
++    IOTimerEventSource *retryTimer = nullptr;
      uint32_t level = kDefaultLevel;
      uint32_t from = kDefaultLevel;
      uint32_t to = kDefaultLevel;
 -    uint32_t lastGoal = kDefaultLevel;
++    uint32_t requestedTarget = kDefaultLevel;
++    uint32_t pendingLevel = kDefaultLevel;
 +    uint32_t lastHwEff = kDefaultLevel;
++    uint32_t busyRetries = 0;
 +    bool hwApplied = false;
      uint64_t start = 0;
      uint64_t period = 0;
  
-@@ -302,7 +322,7 @@
+@@ -302,7 +358,7 @@
          OSNumber *minMilli = OSNumber::withNumber(static_cast<uint64_t>(kMinNits) * 1000ULL, 32);
          OSNumber *maxMilli = OSNumber::withNumber(static_cast<uint64_t>(kMaxNits) * 1000ULL, 32);
          OSNumber *currentMilli = OSNumber::withNumber(
@@ -225,14 +268,14 @@
          if (brightness && milliNits && parameters && min && max && current &&
              minMilli && maxMilli && currentMilli) {
              brightness->setObject("min", min);
-@@ -388,25 +408,68 @@
+@@ -388,29 +444,111 @@
          OSSafeReleaseNULL(calib);
      }
  
 +    void publishStatus() {
-+        char info[128];
++        char info[144];
 +        snprintf(info, sizeof(info),
-+                 "stage=%d req=%u lvl=%u eff=%u lid=%u off=%u offCnt=%u ok=%u fail=%u",
++                 "stage=%d req=%u lvl=%u eff=%u lid=%u off=%u offCnt=%u ok=%u busy=%u fail=%u",
 +                 gBl.stage,
 +                 __atomic_load_n(&gBl.reqCount, __ATOMIC_RELAXED),
 +                 __atomic_load_n(&gBl.level, __ATOMIC_ACQUIRE),
@@ -241,6 +284,7 @@
 +                 __atomic_load_n(&gBl.off, __ATOMIC_ACQUIRE),
 +                 __atomic_load_n(&gBl.offCnt, __ATOMIC_ACQUIRE),
 +                 __atomic_load_n(&gBl.txOk, __ATOMIC_RELAXED),
++                 __atomic_load_n(&gBl.txBusy, __ATOMIC_RELAXED),
 +                 __atomic_load_n(&gBl.txFail, __ATOMIC_ACQUIRE));
 +        if (OSString *s = OSString::withCString(info)) {
 +            setProperty("GaokunBacklightStatus", s);
@@ -259,16 +303,33 @@
 +            __atomic_store_n(&gBl.level, value, __ATOMIC_RELEASE);
 +            return;
 +        }
-+        if (sendDsiBrightness(eff)) {
++        const DsiResult res = sendDsiBrightness(eff);
++        if (res == DsiResult::Ok) {
 +            level = value;
 +            lastHwEff = eff;
 +            hwApplied = true;
++            busyRetries = 0;
++            if (retryTimer) retryTimer->cancelTimeout();
++            const bool prevOff = __atomic_load_n(&gBl.off, __ATOMIC_ACQUIRE) != 0U;
++            const bool nextOff = (eff == 0U);
 +            __atomic_store_n(&gBl.level, value, __ATOMIC_RELEASE);
 +            __atomic_store_n(&gBl.effLevel, eff, __ATOMIC_RELEASE);
-+            __atomic_store_n(&gBl.off, eff == 0U ? 1U : 0U, __ATOMIC_RELEASE);
++            __atomic_store_n(&gBl.off, nextOff ? 1U : 0U, __ATOMIC_RELEASE);
++            if (nextOff != prevOff) gaokun_perf_set_panel_off(nextOff);
 +        } else {
-+            to = level;
-+            gBl.err = -5;
++            // Invalidate cached hardware state so partial transfers (e.g. DBV=0
++            // followed by busy WRCTRLD) never cause reopen/retry to skip DSI writes.
++            hwApplied = false;
++            if (res == DsiResult::Busy) {
++                pendingLevel = value;
++                if (retryTimer && busyRetries < gaokun_standby::kDsiBusyRetries) {
++                    ++busyRetries;
++                    retryTimer->setTimeoutMS(gaokun_standby::kDsiRetryDelayMs);
++                }
++            } else {
++                to = level;
++                gBl.err = -5;
++            }
 +        }
 +        publishStatus();
      }
@@ -276,6 +337,7 @@
      static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
          GaokunBacklight *self = static_cast<GaokunBacklight *>(owner);
          if (!self) return;
++        if (self->retryTimer) self->retryTimer->cancelTimeout();
          const uint64_t elapsed = now() - self->start;
 -        uint32_t next = self->to;
 -        if (elapsed < self->period) {
@@ -296,16 +358,40 @@
 +        else self->publish(self->level);
 +    }
 +
++    static void retryFired(OSObject *owner, IOTimerEventSource *) {
++        GaokunBacklight *self = static_cast<GaokunBacklight *>(owner);
++        if (!self) return;
++        self->applyLevel(self->pendingLevel);
++        if (self->pendingLevel == self->to) self->publish(self->level);
++    }
++
 +    static void lidFired(OSObject *owner, IOTimerEventSource *) {
 +        GaokunBacklight *self = static_cast<GaokunBacklight *>(owner);
 +        if (!self) return;
-+        if (self->fade && __atomic_load_n(&gBl.lidClosed, __ATOMIC_ACQUIRE))
-+            self->fade->cancelTimeout();
-+        self->applyLevel(self->level);
++        if (self->fade) self->fade->cancelTimeout();
++        if (self->retryTimer) self->retryTimer->cancelTimeout();
++        self->busyRetries = 0;
++        // Preserve the latest requested target (not a mid-fade interpolated level).
++        self->to = self->requestedTarget;
++        self->applyLevel(self->requestedTarget);
++        self->publish(self->level);
      }
  
      void beginFade(uint32_t goal, uint32_t milliseconds) {
-@@ -428,28 +491,19 @@
+         if (fade) fade->cancelTimeout();
++        if (retryTimer) retryTimer->cancelTimeout();
++        busyRetries = 0;
++        requestedTarget = goal;
++        if (__atomic_load_n(&gBl.lidClosed, __ATOMIC_ACQUIRE)) {
++            from = to = goal;
++            applyLevel(goal);
++            publish(level);
++            return;
++        }
+         from = level;
+         to = goal;
+         start = now();
+@@ -428,28 +566,21 @@
          }
      }
  
@@ -324,10 +410,11 @@
 -
      void publishFirst() {
 -        level = to = lastGoal = kDefaultLevel;
--        __atomic_store_n(&gBl.level, level, __ATOMIC_RELEASE);
--
 +        // The firmware level is an estimate, not a completed DCS transfer.
-+        level = to = kDefaultLevel;
++        level = to = requestedTarget = pendingLevel = kDefaultLevel;
+         __atomic_store_n(&gBl.level, level, __ATOMIC_RELEASE);
+-
++        __atomic_store_n(&gBl.effLevel, level, __ATOMIC_RELEASE);
          uint32_t control = 1U;
          PE_parse_boot_argn("gaokun-bl-control", &control, sizeof(control));
          const bool impersonated = (control == 1U) && impersonate();
@@ -342,7 +429,7 @@
              setProperty("backlight-control", true);
              setProperty("new-backlight-architecture", true);
              publishCalibration();
-@@ -457,15 +511,15 @@
+@@ -457,15 +588,15 @@
          publish(level);
          registerService();
          gBl.stage = impersonated ? 4 : 3;
@@ -361,7 +448,7 @@
          return kIOReturnSuccess;
      }
  
-@@ -474,27 +528,22 @@
+@@ -474,27 +605,24 @@
          loop = IOWorkLoop::workLoop();
          fade = IOTimerEventSource::timerEventSource(this, &GaokunBacklight::fadeStep);
          request = IOTimerEventSource::timerEventSource(this, &GaokunBacklight::requestFired);
@@ -374,8 +461,10 @@
 -        }
 -
 +        lidTimer = IOTimerEventSource::timerEventSource(this, &GaokunBacklight::lidFired);
-+        if (!loop || !fade || !request || !lidTimer) return false;
-+        if (loop->addEventSource(fade) || loop->addEventSource(request) || loop->addEventSource(lidTimer)) return false;
++        retryTimer = IOTimerEventSource::timerEventSource(this, &GaokunBacklight::retryFired);
++        if (!loop || !fade || !request || !lidTimer || !retryTimer) return false;
++        if (loop->addEventSource(fade) || loop->addEventSource(request) ||
++            loop->addEventSource(lidTimer) || loop->addEventSource(retryTimer)) return false;
 +
 +        __atomic_store_n(&gLidTimer, lidTimer, __ATOMIC_RELEASE);
          gBl.stage = 2;
@@ -400,7 +489,7 @@
      }
  
      IOReturn setProperties(OSObject *properties) override {
-@@ -504,16 +553,12 @@
+@@ -504,16 +632,12 @@
          uint32_t goal = 0U;
          uint64_t milliseconds = 0ULL;
          if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
@@ -419,7 +508,7 @@
              milliseconds = fadePeriod ? ((static_cast<uint64_t>(fadePeriod->unsigned32BitValue()) * 1000ULL) >> 16) : 0ULL;
              if (milliseconds > 5000ULL) milliseconds = 5000ULL;
              if (milliseconds > 0ULL) gBl.fadeCnt++;
-@@ -521,14 +566,7 @@
+@@ -521,14 +645,7 @@
              return kIOReturnSuccess;
          }
  
@@ -435,7 +524,7 @@
      }
  };
  
-@@ -545,31 +583,58 @@
+@@ -545,31 +662,58 @@
  OSMetaClassConstructorInit(GaokunBacklight, IOService, )
  OSDefineDefaultStructors(GaokunBacklight, IOService)
  
@@ -515,7 +604,7 @@
      if (!mapDsiWindow(gBl.dsi[0], kDsi0Base, kDsiSize) || !mapDsiWindow(gBl.dsi[1], kDsi1Base, kDsiSize)) {
          gBl.stage = -1;
          gBl.err = -12;
-@@ -588,6 +653,9 @@
+@@ -588,6 +732,9 @@
              return;
          }
      }
@@ -525,7 +614,7 @@
      gBl.stage = 1;
  
      void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-@@ -611,47 +679,14 @@
+@@ -611,47 +758,14 @@
          gBl.err = -19;
          return;
      }

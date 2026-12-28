@@ -7,6 +7,17 @@
 namespace gaokun_standby {
 
 constexpr uint32_t kLidDebounceSamples = 2u;
+constexpr uint32_t kDsiBusyRetries = 3u;
+constexpr uint32_t kDsiRetryDelayMs = 10u;
+
+// Bounded exponential backoff (ms) when EC I2C reads fail consecutively.
+// Keeps lid polling alive so reopening after a transient EC bus fault always recovers.
+constexpr uint32_t ecBackoffMs(uint32_t consecutiveFailures) {
+    if (consecutiveFailures < 3u) return 250u;
+    if (consecutiveFailures == 3u) return 500u;
+    if (consecutiveFailures == 4u) return 1000u;
+    return 2000u;
+}
 
 enum class ClamshellAction : uint8_t {
     None = 0,
@@ -20,6 +31,11 @@ struct LidDebounce {
     bool pendingClosed = false;
     uint32_t pendingCount = 0u;
     int8_t toldState = -1; // -1 none, 0 open, 1 closed
+
+    void resetPending() {
+        pendingClosed = stableClosed;
+        pendingCount = 0u;
+    }
 
     ClamshellAction observe(bool rawClosed) {
         if (!initialized) {
