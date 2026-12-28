@@ -895,6 +895,190 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "sysmem_3d.cpp Gen6 raster-order pass state",
         count=2,
     )
+
+    # A690 (A6XX_GEN4) Hardware LRZ (Low-Resolution Z) adaptation matching Mesa tu_lrz.cc:
+    # - A6XX folds fc_enable (bit 3) and disable_on_wrong_dir (bit 9) into A6XX_GRAS_LRZ_CNTL (0x8100);
+    #   GRAS_LRZ_CNTL2 (0x8102), GRAS_LRZ_CB_CNTL (0x8007), GRAS_LRZ_DEPTH_CLEAR (0x8111), and
+    #   GRAS_LRZ_DEPTH_BUFFER_INFO (0x8113) are A7XX-only.
+    # - A6XX LRZ fast-clear supports standard depth clear values 0.0f and 1.0f.
+    sys3d = must_replace(
+        sys3d,
+        "        st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));\n"
+        "        if (st != NM_EMIT_OK) return st;\n"
+        "        st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = 0u));\n"
+        "        if (st != NM_EMIT_OK) return st;\n",
+        "        st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));\n"
+        "        if (st != NM_EMIT_OK) return st;\n",
+        "sysmem_3d.cpp A690 LRZ dynamic reset + end disable (no GRAS_LRZ_CNTL2)", count=2,
+    )
+    sys3d = must_replace(
+        sys3d,
+        "NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {\n"
+        "    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true));\n"
+        "    if (st != NM_EMIT_OK) return st;\n"
+        "    st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));\n"
+        "    if (st != NM_EMIT_OK) return st;\n",
+        "NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {\n"
+        "    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true, .fc_enable = true, .disable_on_wrong_dir = true));\n"
+        "    if (st != NM_EMIT_OK) return st;\n",
+        "sysmem_3d.cpp A690 emit_sysmem_lrz_clear_event_only",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "    if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {\n"
+        "        return NM_EMIT_OK;\n"
+        "    }\n",
+        "    if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {\n"
+        "        return NM_EMIT_OK;\n"
+        "    }\n"
+        "    if (!is_reuse) {\n"
+        "        const float clr_d = std::bit_cast<float>(ds.clear_value[0]);\n"
+        "        if (clr_d != 0.0f && clr_d != 1.0f) return NM_EMIT_OK;\n"
+        "    }\n",
+        "sysmem_3d.cpp A690 LRZ fast-clear 0.0f/1.0f guard",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "    const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});\n"
+        "    const auto lrz_dinfo = GRAS_LRZ_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);\n"
+        "    const auto lrz_cb = GRAS_LRZ_CB_CNTL(\n"
+        "        A7XX, .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));\n"
+        "\n"
+        "    const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {\n"
+        "        {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},\n"
+        "        {lrz_base.reg + 1u, static_cast<uint32_t>((lrz_base.value >> 32u) & 0xFFFFFFFFu)},\n"
+        "        {lrz_pitch_reg.reg, static_cast<uint32_t>(lrz_pitch_reg.value)},\n"
+        "        {lrz_fc_base.reg, static_cast<uint32_t>(lrz_fc_base.value & 0xFFFFFFFFu)},\n"
+        "        {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},\n"
+        "        {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},\n"
+        "        {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},\n"
+        "    };\n",
+        "    (void)dfmt;\n"
+        "    const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});\n"
+        "\n"
+        "    const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {\n"
+        "        {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},\n"
+        "        {lrz_base.reg + 1u, static_cast<uint32_t>((lrz_base.value >> 32u) & 0xFFFFFFFFu)},\n"
+        "        {lrz_pitch_reg.reg, static_cast<uint32_t>(lrz_pitch_reg.value)},\n"
+        "        {lrz_fc_base.reg, static_cast<uint32_t>(lrz_fc_base.value & 0xFFFFFFFFu)},\n"
+        "        {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},\n"
+        "    };\n",
+        "sysmem_3d.cpp A690 LRZ buffer CRB (omit A7XX dinfo/cb_cntl)",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "    if (!is_reuse) {\n"
+        "        if (!defer_lrz_clear_event) {\n"
+        "            st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true));\n"
+        "            if (st != NM_EMIT_OK) return st;\n"
+        "            st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));\n"
+        "            if (st != NM_EMIT_OK) return st;\n"
+        "        }\n"
+        "        st = writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(\n"
+        "            A7XX, .gras_lrz_depth_clear = std::bit_cast<float>(ds.clear_value[0])));\n"
+        "        if (st != NM_EMIT_OK) return st;\n"
+        "\n"
+        "        if (!defer_lrz_clear_event) {\n"
+        "            const auto ev_clr = CP_EVENT_WRITE7_0(\n"
+        "                .event = LRZ_CLEAR, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);\n"
+        "            const uint32_t w_clr = static_cast<uint32_t>(ev_clr.value);\n"
+        "            st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);\n"
+        "            if (st != NM_EMIT_OK) return st;\n"
+        "        }\n"
+        "    } else {\n"
+        "        // Cross-pass reuse (Mesa tu_lrz_tiling_begin reuse + tu_lrz_before_sysmem_br errata fix):\n"
+        "        // LRZ buffer + fast-clear metadata were flushed by the producer pass; re-program\n"
+        "        // GRAS_LRZ_DEPTH_CLEAR for A6XX HW errata when lrz_write is disabled on LOAD draws.\n"
+        "        st = writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(\n"
+        "            A7XX, .gras_lrz_depth_clear = std::bit_cast<float>(saved_clear_depth_bits)));\n"
+        "        if (st != NM_EMIT_OK) return st;\n"
+        "    }\n",
+        "    (void)saved_clear_depth_bits;\n"
+        "    if (!is_reuse) {\n"
+        "        if (!defer_lrz_clear_event) {\n"
+        "            st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true, .fc_enable = true, .disable_on_wrong_dir = true));\n"
+        "            if (st != NM_EMIT_OK) return st;\n"
+        "            const auto ev_clr = CP_EVENT_WRITE7_0(\n"
+        "                .event = LRZ_CLEAR, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);\n"
+        "            const uint32_t w_clr = static_cast<uint32_t>(ev_clr.value);\n"
+        "            st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);\n"
+        "            if (st != NM_EMIT_OK) return st;\n"
+        "        }\n"
+        "    }\n",
+        "sysmem_3d.cpp A690 LRZ begin clear (no CNTL2/DEPTH_CLEAR)",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "            const auto g_cntl = GRAS_LRZ_CNTL(\n"
+        "                A6XX,\n"
+        "                .enable = true,\n"
+        "                .lrz_write = lrz_write,\n"
+        "                .greater = greater,\n"
+        "                .z_write_enable = z_write,\n"
+        "                .dir = hw_dir,\n"
+        "                .dir_write = sDisableLrzV126 ? true : z_write,\n"
+        "                .z_func = hw_zfunc,\n"
+        "            );\n"
+        "            const auto g_cntl2 = GRAS_LRZ_CNTL2(\n"
+        "                A7XX,\n"
+        "                .disable_on_wrong_dir = true,\n"
+        "                .fc_enable = true,\n"
+        "            );\n"
+        "            const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);\n"
+        "            cntl_val = static_cast<uint32_t>(g_cntl.value);\n"
+        "            cntl2_val = static_cast<uint32_t>(g_cntl2.value);\n",
+        "            const auto g_cntl = GRAS_LRZ_CNTL(\n"
+        "                A6XX,\n"
+        "                .enable = true,\n"
+        "                .lrz_write = lrz_write,\n"
+        "                .greater = greater,\n"
+        "                .z_write_enable = z_write,\n"
+        "                .dir = hw_dir,\n"
+        "                .dir_write = sDisableLrzV126 ? true : z_write,\n"
+        "                .z_func = hw_zfunc,\n"
+        "                .fc_enable = true,\n"
+        "                .disable_on_wrong_dir = true,\n"
+        "            );\n"
+        "            const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);\n"
+        "            cntl_val = static_cast<uint32_t>(g_cntl.value);\n"
+        "            cntl2_val = 0u;\n",
+        "sysmem_3d.cpp A690 per-draw GRAS_LRZ_CNTL fold fc_enable + disable_on_wrong_dir",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .dword = cntl_val));\n"
+        "    if (st != NM_EMIT_OK) return st;\n"
+        "    st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = cntl2_val));\n"
+        "    if (st != NM_EMIT_OK) return st;\n"
+        "    return writer.emit_reg32(A6XX_RB_LRZ_CNTL(.dword = rb_val));\n",
+        "    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .dword = cntl_val));\n"
+        "    if (st != NM_EMIT_OK) return st;\n"
+        "    return writer.emit_reg32(A6XX_RB_LRZ_CNTL(.dword = rb_val));\n",
+        "sysmem_3d.cpp A690 per-draw emit (no GRAS_LRZ_CNTL2)",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "        st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true));\n"
+        "        if (st != NM_EMIT_OK) return st;\n"
+        "        st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));\n"
+        "        if (st != NM_EMIT_OK) return st;\n",
+        "        st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true, .fc_enable = true, .disable_on_wrong_dir = true));\n"
+        "        if (st != NM_EMIT_OK) return st;\n",
+        "sysmem_3d.cpp A690 LRZ end flush_for_reuse",
+    )
+    sys3d = must_replace(
+        sys3d,
+        "    lrz.valid = false;\n"
+        "    st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));\n"
+        "    if (st != NM_EMIT_OK) return st;\n"
+        "    st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = 0u));\n"
+        "    if (st != NM_EMIT_OK) return st;\n",
+        "    lrz.valid = false;\n"
+        "    st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));\n"
+        "    if (st != NM_EMIT_OK) return st;\n",
+        "sysmem_3d.cpp A690 LRZ end non-reuse disable (no GRAS_LRZ_CNTL2)",
+    )
+
     sys3d_path.write_text(sys3d, encoding="utf-8")
 
     # 4b. Patch `src/gmem_a740.cpp`: exact A690 4 MiB GMEM geometry (64x32 align, 1024x1024 max,
