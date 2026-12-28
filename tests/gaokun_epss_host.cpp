@@ -326,6 +326,54 @@ void testPostBurstDecayUnmeasuredAndMidBandFrames() {
         d = gov.step(calm1);
         assert(d.tier == gkepss::kBurstGear);
     }
+
+    // 5. G4-only CPU busy band (190..279 permille) must release G5 -> G4 once frames
+    //    are sub-target, while >= 280 permille (kBurstEnterPermille) holds G5 — on both
+    //    homogeneous measured and alternating measured + swap-only streams.
+    auto runBusyBoundaryAfterBurst = [](uint32_t busyPermille, bool alternating, unsigned &g5Polls) -> unsigned {
+        gkepss::Governor gov{};
+        uint64_t t = 1000;
+        g5Polls = 0;
+        auto d = gov.step({t, 430, 0, 0, 500, false, false});
+        assert(d.tier == gkepss::kBurstGear);
+        t += 20;
+        unsigned tier = gov.currentTier;
+        static constexpr uint32_t kTierBigKHz[gkepss::kGearCount] = {
+            900000u, 1286400u, 1550000u, 1747200u, 2400000u, 2688000u
+        };
+        uint32_t reqBig = kTierBigKHz[gkepss::kBurstGear];
+        for (int i = 0; i < 500; ++i) {
+            const bool measured = !alternating || ((i & 1) == 0);
+            gkepss::Sample s{t, 430, 0, measured ? 2u : 1u, busyPermille, false, false};
+            s.lastFrameCostUs = measured ? 1000u : 0u;
+            s.lastFlushUs = measured ? 500u : 0u;
+            s.lastGapUs = 8333u;
+            s.requestedBigKHz = reqBig;
+            s.observedBigKHz = reqBig;
+            d = gov.step(s);
+            tier = d.tier;
+            if (tier == gkepss::kBurstGear) ++g5Polls;
+            reqBig = kTierBigKHz[tier];
+            t += 20;
+        }
+        return tier;
+    };
+
+    static constexpr uint32_t kG4Busies[] = {190u, 210u, 279u};
+    for (uint32_t busy : kG4Busies) {
+        unsigned polls = 0;
+        assert(runBusyBoundaryAfterBurst(busy, false, polls) == gkepss::kForegroundGear);
+        assert(polls == gkepss::kBurstReleaseFrames - 1u); // releases on 4th measured poll (3 G5 polls)
+        assert(runBusyBoundaryAfterBurst(busy, true, polls) == gkepss::kForegroundGear);
+        assert(polls == (gkepss::kBurstReleaseFrames - 1u) * 2u); // 6 G5 polls with alternating swap-only
+    }
+    {
+        unsigned polls = 0;
+        assert(runBusyBoundaryAfterBurst(280u, false, polls) == gkepss::kBurstGear);
+        assert(polls == 500u);
+        assert(runBusyBoundaryAfterBurst(280u, true, polls) == gkepss::kBurstGear);
+        assert(polls == 500u);
+    }
 }
 
 void testPanelOffStandbyMediaAndStaticPin() {

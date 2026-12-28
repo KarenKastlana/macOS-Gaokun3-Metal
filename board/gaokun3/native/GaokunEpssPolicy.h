@@ -422,8 +422,9 @@ struct Governor {
             busyWant = kForegroundGear;
             extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
             extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+            // G4-only busy demand prevents calm step-down below G4, but must
+            // NOT block burst release (G5 -> G4) once frames are sub-target.
             calmFrames = 0;
-            burstSubTargetFrames = 0;
         } else if (s.busyPermille >= (currentTier >= kNormalGear ? kNormalExitPermille : kNormalEnterPermille)) {
             busyWant = kNormalGear;
         }
