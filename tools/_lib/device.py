@@ -280,6 +280,7 @@ def configure():
             f.write(name + "\n")
         for name in (
             "user-va47.patch",
+            "edge-scheduler.patch",
             "desktop-metal.patch",
             public,
             "native-isa.patch",
