@@ -282,6 +282,8 @@ def configure():
             "user-va47.patch",
             "edge-scheduler.patch",
             "daemon-ecore-pinning.patch",
+            "fg-pcore-guard.patch",
+            "vm-bind-group-unbind.patch",
             "desktop-metal.patch",
             public,
             "native-isa.patch",
