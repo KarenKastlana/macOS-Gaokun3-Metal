@@ -448,6 +448,14 @@ def stage_and_patch(stage_dir: Path) -> None:
         return NM_EMIT_OK;"""
 
     ib_hpp = must_replace(ib_hpp, old_pkt7_emit, new_pkt7_emit, "ib_writer.hpp emit_pkt7 translation")
+    ib_hpp = must_replace(
+        ib_hpp,
+        "    uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)\n",
+        "    uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)\n"
+        "    uint32_t clear_depth_bits = 0x3F800000u; // A6XX LRZ fast-clear depth value\n"
+        "    bool clear_depth_valid = false;      // True when clear depth is 0.0f or 1.0f\n",
+        "ib_writer.hpp A690 LRZ clear depth tracking",
+    )
     ib_hpp_path.write_text(ib_hpp, encoding="utf-8")
 
     # 3. Patch `src/ib_writer.cpp`
@@ -897,6 +905,14 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     )
 
     # A690 (A6XX_GEN4) Hardware LRZ (Low-Resolution Z) adaptation matching Mesa tu_lrz.cc:
+    # A6XX LRZ fast-clear bitmap hardware limit is 512 bytes (Mesa 85fda3b freedreno_lrz.h),
+    # whereas A7XX doubles this to 1024 bytes.
+    sys3d = must_replace(
+        sys3d,
+        "    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {\n",
+        "    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 512u) {\n",
+        "sysmem_3d.cpp A690 LRZ 512B fast-clear cap",
+    )
     # - A6XX folds fc_enable (bit 3) and disable_on_wrong_dir (bit 9) into A6XX_GRAS_LRZ_CNTL (0x8100);
     #   GRAS_LRZ_CNTL2 (0x8102), GRAS_LRZ_CB_CNTL (0x8007), GRAS_LRZ_DEPTH_CLEAR (0x8111), and
     #   GRAS_LRZ_DEPTH_BUFFER_INFO (0x8113) are A7XX-only.
@@ -993,7 +1009,9 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "            A7XX, .gras_lrz_depth_clear = std::bit_cast<float>(saved_clear_depth_bits)));\n"
         "        if (st != NM_EMIT_OK) return st;\n"
         "    }\n",
-        "    (void)saved_clear_depth_bits;\n"
+        "    const uint32_t eff_clear_bits = is_reuse ? saved_clear_depth_bits : ds.clear_value[0];\n"
+        "    lrz_out.clear_depth_bits = eff_clear_bits;\n"
+        "    lrz_out.clear_depth_valid = (eff_clear_bits == 0x00000000u || eff_clear_bits == 0x3F800000u);\n"
         "    if (!is_reuse) {\n"
         "        if (!defer_lrz_clear_event) {\n"
         "            st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true, .fc_enable = true, .disable_on_wrong_dir = true));\n"
@@ -1026,22 +1044,32 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "            );\n"
         "            const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);\n"
         "            cntl_val = static_cast<uint32_t>(g_cntl.value);\n"
-        "            cntl2_val = static_cast<uint32_t>(g_cntl2.value);\n",
-        "            const auto g_cntl = GRAS_LRZ_CNTL(\n"
-        "                A6XX,\n"
-        "                .enable = true,\n"
-        "                .lrz_write = lrz_write,\n"
-        "                .greater = greater,\n"
-        "                .z_write_enable = z_write,\n"
-        "                .dir = hw_dir,\n"
-        "                .dir_write = sDisableLrzV126 ? true : z_write,\n"
-        "                .z_func = hw_zfunc,\n"
-        "                .fc_enable = true,\n"
-        "                .disable_on_wrong_dir = true,\n"
-        "            );\n"
-        "            const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);\n"
-        "            cntl_val = static_cast<uint32_t>(g_cntl.value);\n"
-        "            cntl2_val = 0u;\n",
+        "            cntl2_val = static_cast<uint32_t>(g_cntl2.value);\n"
+        "            rb_val = static_cast<uint32_t>(r_cntl.value);\n",
+        "            // A6XX lacks GRAS_LRZ_DEPTH_CLEAR: HW interprets fast-clear 0x00 as\n"
+        "            // (greater ? 0.0f : 1.0f). Guard fc_enable (and disable LRZ on non-reuse\n"
+        "            // fast-cleared passes) when clear depth mismatches draw direction.\n"
+        "            const bool fc_dir_match = lrz.clear_depth_valid &&\n"
+        "                ((greater && lrz.clear_depth_bits == 0x00000000u) ||\n"
+        "                 (!greater && lrz.clear_depth_bits == 0x3F800000u));\n"
+        "            if (fc_dir_match || lrz.is_reuse) {\n"
+        "                const auto g_cntl = GRAS_LRZ_CNTL(\n"
+        "                    A6XX,\n"
+        "                    .enable = true,\n"
+        "                    .lrz_write = lrz_write,\n"
+        "                    .greater = greater,\n"
+        "                    .z_write_enable = z_write,\n"
+        "                    .dir = hw_dir,\n"
+        "                    .dir_write = sDisableLrzV126 ? true : z_write,\n"
+        "                    .z_func = hw_zfunc,\n"
+        "                    .fc_enable = fc_dir_match,\n"
+        "                    .disable_on_wrong_dir = true,\n"
+        "                );\n"
+        "                const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);\n"
+        "                cntl_val = static_cast<uint32_t>(g_cntl.value);\n"
+        "                cntl2_val = 0u;\n"
+        "                rb_val = static_cast<uint32_t>(r_cntl.value);\n"
+        "            }\n",
         "sysmem_3d.cpp A690 per-draw GRAS_LRZ_CNTL fold fc_enable + disable_on_wrong_dir",
     )
     sys3d = must_replace(
