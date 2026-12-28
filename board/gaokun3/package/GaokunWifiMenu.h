@@ -37,7 +37,8 @@ enum Type {
     ScanCacheClear=90, Current=103, ChannelInfo=207, HwSupported=254,
     AbortScan=382, DhcpAllow=552, Connection=563
 };
-constexpr uint32_t kPhySupported=0x1U|0x2U|0x4U|0x8U|0x10U|0x80U|0x100U;
+// Matches Ath12kWifi@61c3fac src/nw_sta.c negotiated capabilities (11a/b/g/n/ac; no HE yet).
+constexpr uint32_t kPhySupported=0x1U|0x2U|0x4U|0x8U|0x10U|0x80U;
 constexpr unsigned dataMax=0x3c00, dataAt=8, requestAt=dataAt+dataMax, inputSize=requestAt+sizeof(Request);
 static_assert(inputSize==0x3c30);
 // Like the sheng type-0 client, ignore all user pointers and reserved bits.
@@ -64,17 +65,39 @@ inline Channel channel(unsigned mhz) {
         return {1U,(f-(f>=5000?5000U:2407U))/5U,2U|(f>=5000?0x10U:8U)};
     return {};
 }
+// Tracks the last valid kPower SET received while WCN6855 firmware is still
+// booting so a boot-time power-off request is never silently dropped before
+// sheng_wifi_net_start installs the live handler.
+// pending: 0 = none, 1 = power off requested, 2 = power on requested.
+struct PreReadyPower {
+    uint32_t pending=0U;
+    int record(const uint8_t *in,unsigned inLen) {
+        if(!in || inLen<12U)return EINVAL;
+        uint32_t w[3]{};
+        memcpy(w,in,sizeof(w));
+        __atomic_store_n(&pending,w[2]?2U:1U,__ATOMIC_RELEASE);
+        return 0;
+    }
+    int consume() {
+        const uint32_t v=__atomic_exchange_n(&pending,0U,__ATOMIC_ACQ_REL);
+        return v==0U?-1:(v==2U?1:0);
+    }
+};
 // Answer airportd's early bind/probe requests cleanly while WCN6855 firmware is
 // still booting (before sheng_ethernet_wifi_attach installs the live handler).
-// Keeps the radio reported as powered off until gaokun_wifi_power_ready posts
-// kEvPowerChanged, avoiding repeated kIOReturnNotReady bind tears at boot.
-inline int preReadyRequest(Request &q,bool set,Reply &out,unsigned &size) {
+// Keeps the radio reported as powered off until the live stack attaches, while
+// validating and retaining any pre-ready Power SET for handover before auto-join.
+inline int preReadyRequest(Request &q,bool set,const uint8_t *in,unsigned inLen,
+                           Reply &out,unsigned &size,PreReadyPower *pwr=nullptr) {
     size=0;
     if(q.len>dataMax)return EINVAL;
     if(set) {
         switch(q.type) {
         case Scan:case Multi:case Assoc:return ENETDOWN;
-        case Power:case PowerSave:case Locale:case CountryCode:
+        case Power:
+            if(!in || inLen<12U)return EINVAL;
+            return pwr?pwr->record(in,inLen):0;
+        case PowerSave:case Locale:case CountryCode:
         case ScanCacheClear:case AbortScan:case Disconnect:case Deauth:
         case Auth:case CipherKey:return 0;
         default:return EOPNOTSUPP;
