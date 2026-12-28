@@ -27,7 +27,7 @@
  }
  
  namespace {
-@@ -140,11 +143,14 @@
+@@ -140,11 +143,14 @@ struct EcI2c {
    }
  
    bool enableClocks() {
@@ -42,7 +42,7 @@
      wr32(gcc, kGccQup1Vote, rd32(gcc, kGccQup1Vote) | kGccQup1Bits);
      wr32(gcc, kGccQup1S7Reg, rd32(gcc, kGccQup1S7Reg) | kGccQup1S7Bit);
      for (int i = 0; i < 5; ++i) {
-@@ -223,6 +229,7 @@
+@@ -223,6 +229,7 @@ struct EcI2c {
        return false;
      }
  
@@ -50,7 +50,7 @@
      // Put SE into polled FIFO mode
      wr32(se, SE_GSI_EVENT_EN, 0);
      wr32(se, SE_IRQ_EN, 0);
-@@ -348,6 +355,7 @@
+@@ -348,6 +355,7 @@ struct EcSnapshot {
    bool lidOpen = true;
    uint8_t rawAdp = 0;
    uint8_t rawBatSt = 0;
@@ -58,10 +58,23 @@
    uint16_t percent = 0;
    uint16_t voltageMv = 0;
    uint16_t capMah = 0;
-@@ -358,9 +366,11 @@
+@@ -358,9 +366,24 @@ struct EcSnapshot {
    uint16_t cycles = 0;
  };
  
++struct EcTelemetry {
++  bool valid = false;
++  bool tempValid = false;
++  bool acOnline = false;
++  bool charging = false;
++  int tempDeciC = 0;
++  unsigned voltageMv = 0;
++  int currentMa = 0;
++  unsigned percent = 0;
++};
++static volatile uint32_t g_telemSeq = 0;
++static EcTelemetry g_telem{};
++
 +static bool g_ecInfo = false;
  static EcI2c g_ec;
  static EcSnapshot g_snap;
@@ -70,7 +83,7 @@
  static volatile uint32_t g_ecReads = 0;
  static volatile uint32_t g_ecErrs = 0;
  static volatile int g_ecLastErr = 0;
-@@ -368,9 +378,8 @@
+@@ -368,9 +391,8 @@ static volatile uint32_t g_lidOpen = 1U;
  static volatile uint32_t g_lidEvents = 0U;
  static volatile uint8_t  g_lidRaw = 0U;
  static uint32_t g_lidActionEnabled = 1U;
@@ -81,7 +94,7 @@
  }
  
  } // namespace
-@@ -378,6 +387,7 @@
+@@ -378,6 +400,7 @@ static inline uint16_t rdLe16(const uint8_t *p) {
  class GaokunBattery : public IOPMPowerSource {
    OSDeclareDefaultStructors(GaokunBattery)
    bool published = false;
@@ -89,8 +102,17 @@
  
    void setNum(const char *key, int64_t val) {
      const OSSymbol *sym = OSSymbol::withCString(key);
-@@ -393,6 +403,30 @@
+@@ -391,8 +414,39 @@ class GaokunBattery : public IOPMPowerSource {
+     if (sym) setPSProperty(sym, val ? kOSBooleanTrue : kOSBooleanFalse);
+     OSSafeReleaseNULL(sym);
    }
++  void setStr(const char *key, const char *val) {
++    const OSSymbol *sym = OSSymbol::withCString(key);
++    OSString *str = OSString::withCString(val);
++    if (sym && str) setPSProperty(sym, str);
++    OSSafeReleaseNULL(str);
++    OSSafeReleaseNULL(sym);
++  }
  
  public:
 +  bool isPublished() const { return published; }
@@ -120,19 +142,34 @@
    void publishSnapshot(const EcSnapshot &s) {
      setBatteryInstalled(s.present);
      setExternalConnected(s.acOnline);
-@@ -405,7 +439,10 @@
+@@ -405,9 +459,25 @@ public:
      setVoltage((unsigned)s.voltageMv);
      setAmperage((int)s.currentMa);
      if (s.cycles > 0) setCycleCount((unsigned)s.cycles);
 -    setTimeRemaining(0xffff);
++    gaokun_ec::Estimate est{};
 +    if (g_ecInfo) {
 +      setFlag("AppleRawExternalConnected", s.acOnline);
-+      publishEstimate(s, history.update(s));
++      est = history.update(s);
++      publishEstimate(s, est);
 +    } else setTimeRemaining(0xffff);
      setFlag("FullyCharged", s.full);
++    setFlag("built-in", true);
++    setNum("BatteryPackCount", 1);
++    setNum("DesignCycleCount", 1000);
++    setNum("DesignCycleCount9C", 1000);
++    setStr("Serial", "GAOKUN3-BAT0");
++    setStr("DeviceName", "Gaokun3-EC");
      setNum("InstantAmperage", (int64_t)s.currentMa);
++    if (s.voltageMv > 0) setNum("AppleRawBatteryVoltage", (int64_t)s.voltageMv);
++    if (s.present) {
++      setNum("PermanentFailureStatus", 0);
++      setStr("BatteryHealth", "Good");
++    }
      if (s.capMah > 0) setNum("AppleRawCurrentCapacity", (int64_t)s.capMah);
-@@ -415,24 +452,8 @@
+     if (s.fullMah > 0) {
+       setNum("AppleRawMaxCapacity", (int64_t)s.fullMah);
+@@ -415,24 +485,54 @@ public:
      }
      if (s.designMah > 0) setNum("DesignCapacity", (int64_t)s.designMah);
  
@@ -141,25 +178,65 @@
 -      if (OSNumber *f = OSNumber::withNumber(fam, 32)) {
 -        adp->setObject(kIOPMPSAdapterDetailsFamilyKey, f);
 -        f->release();
--      }
++    if (OSDictionary *bd = OSDictionary::withCapacity(14)) {
++      auto putBd = [&](const char *k, int64_t v) {
++        if (OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32)) {
++          bd->setObject(k, n);
++          n->release();
++        }
++      };
++      putBd("CurrentCapacity", (int64_t)pct);
++      putBd("MaxCapacity", 100);
++      putBd("AvgTimeToEmpty", (int64_t)est.empty);
++      putBd("FullyCharged", s.full ? 1 : 0);
++      putBd("PermanentFailureStatus", 0);
++      putBd("BatteryHealthMetric", 0);
++      const int64_t powerMw = (int64_t)s.voltageMv * (int64_t)s.currentMa / 1000LL;
++      putBd("BatteryPower", powerMw);
++      if (s.capMah > 0) {
++        putBd("AppleRawCurrentCapacity", (int64_t)s.capMah);
++        putBd("RemainingCapacity", (int64_t)s.capMah);
+       }
 -      if (s.acOnline) {
 -        if (OSNumber *w = OSNumber::withNumber(65ULL, 32)) { adp->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release(); }
 -        if (OSNumber *mv = OSNumber::withNumber(20000ULL, 32)) { adp->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release(); }
 -        if (OSNumber *ma = OSNumber::withNumber(3250ULL, 32)) { adp->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release(); }
--      }
++      if (s.fullMah > 0) {
++        putBd("AppleRawMaxCapacity", (int64_t)s.fullMah);
++        putBd("NominalChargeCapacity", (int64_t)s.fullMah);
++        putBd("FullChargeCapacity", (int64_t)s.fullMah);
+       }
 -      if (const OSSymbol *k = OSSymbol::withCString(kIOPMPSAdapterDetailsKey)) {
 -        setPSProperty(k, adp);
--        k->release();
--      }
++      if (s.designMah > 0) putBd("DesignCapacity", (int64_t)s.designMah);
++      if (const OSSymbol *k = OSSymbol::withCString("BatteryData")) {
++        setPSProperty(k, bd);
+         k->release();
+       }
 -      adp->release();
--    }
--
++      bd->release();
+     }
+ 
++    // Update lock-free seqlock telemetry snapshot for GaokunAppleSmc consumers.
++    const bool tValid = s.present && gaokun_ec::validTemp(s.tempDeciK);
++    const uint32_t seq = __atomic_load_n(&g_telemSeq, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_telemSeq, seq + 1U, __ATOMIC_RELEASE);
++    g_telem.valid = s.present;
++    g_telem.tempValid = tValid;
++    g_telem.tempDeciC = tValid ? gaokun_ec::deciC(s.tempDeciK) : 0;
++    g_telem.voltageMv = s.voltageMv;
++    g_telem.currentMa = s.currentMa;
++    g_telem.percent = pct;
++    g_telem.acOnline = s.acOnline;
++    g_telem.charging = s.charging;
++    __atomic_store_n(&g_telemSeq, seq + 2U, __ATOMIC_RELEASE);
++
 +    // The EC does not expose a negotiated adapter wattage here.
 +    setFlag("AppleClamshellState",!s.lidOpen);
      if (!published) {
        published = true;
        registerService();
-@@ -498,6 +519,7 @@
+@@ -498,6 +598,7 @@ static bool readEcStatus(EcSnapshot &s) {
    s.capMah    = rdLe16(st + 4);
    s.fullMah   = rdLe16(st + 6);
    s.currentMa = (int16_t)rdLe16(st + 10);
@@ -167,7 +244,7 @@
  
    // Bitwise decode matching huawei-gaokun-battery.c (discharging overrides stale charging bit)
    s.discharging = (bst & 1U) != 0;
-@@ -509,28 +531,60 @@
+@@ -509,11 +610,54 @@ static bool readEcStatus(EcSnapshot &s) {
    return true;
  }
  
@@ -225,10 +302,10 @@
    if (!g_ec.init()) {
      g_ecStage = -1;
      thread_terminate(current_thread());
-     return;
+@@ -521,17 +665,6 @@ static void ecBatteryThread(void *, wait_result_t) {
    }
    g_ecStage = 2;
--
+ 
 -  // Match gaokun_psy_get_bat_present(): if bat_sta (TLMM GPIO 41) is low, pull high & poke EC 0xB2/0x90
 -  uint32_t batIn = EcI2c::rd32(g_ec.tlmm, kEcBatGpio * 0x1000U + 4U) & 1U;
 -  if (!batIn) {
@@ -239,11 +316,15 @@
 -    uint8_t resp[2] = {};
 -    (void)g_ec.ecRequest(poke, 4, resp, 2);
 -  }
- 
+-
    // Register GaokunBattery metaclass late & attach to IOPlatformExpert
    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-@@ -555,141 +609,96 @@
+   if (!handle) {
+@@ -553,143 +686,121 @@ static void ecBatteryThread(void *, wait_result_t) {
+     thread_terminate(current_thread());
+     return;
    }
++  g_battery->setName("AppleSmartBattery");
    g_ecStage = 3;
  
 -  bool gotInfo = false;
@@ -265,6 +346,20 @@
 -      if (readEcStatus(s)) {
 -        if (s.present && (!gotInfo || (batLoop % 30U) == 0U)) {
 -          if (readEcInfo(s)) gotInfo = true;
+-        }
+-        g_snap = s;
+-        if (g_battery) g_battery->publishSnapshot(s);
+-        curLid = s.lidOpen;
+-        lidValid = true;
+-        ++batLoop;
+-      }
+-    } else {
+-      uint8_t lidByte = 0;
+-      if (g_ec.ecReadByte(EC_LID_STATE, &lidByte) == 0) {
+-        __atomic_store_n(&g_lidRaw, lidByte, __ATOMIC_RELEASE);
+-        curLid = (lidByte & 2U) != 0U;
+-        lidValid = true;
+-        g_snap.lidOpen = curLid;
 +  EcSnapshot info{};
 +  unsigned ss=1,external=1;
 +  const unsigned mask=gaokun::bootarg::externalSsMask();
@@ -283,11 +378,24 @@
 +        lidDebounce.resetPending();
 +        g_battery->clearEstimate();
 +        g_ecStage=-6;
-+      }
+       }
 +      // Keep polling with bounded backoff so lid open/close always recovers after a transient EC fault.
 +      IOSleep(gaokun_standby::ecBackoffMs(failures));
 +      continue;
-+    }
+     }
+-
+-    if (lidValid) {
+-      if (!lidInit) {
+-        lidInit = true;
+-        stableLid = curLid;
+-        pendingLid = curLid;
+-        pendingCount = 0;
+-        __atomic_store_n(&g_lidOpen, stableLid ? 1U : 0U, __ATOMIC_RELEASE);
+-      } else if (curLid == stableLid) {
+-        pendingCount = 0;
+-      } else {
+-        if (curLid == pendingLid) {
+-          ++pendingCount;
 +    const bool recovered = (g_ecStage == -6);
 +    failures=0;
 +    if (recovered) g_ecStage = g_battery->isPublished() ? 4 : 3;
@@ -306,40 +414,7 @@
 +          if (root) root->receivePowerNotification(kIOPMClamshellClosed);
 +          gaokun_backlight_set_lid(true);
 +          IOLog("GaokunEC: clamshell closed\n");
-+        } else {
-+          gaokun_backlight_set_lid(false);
-+          if (root) root->receivePowerNotification(kIOPMClamshellOpened | kSetValue);
-+          IOLog("GaokunEC: clamshell opened\n");
-         }
--        g_snap = s;
--        if (g_battery) g_battery->publishSnapshot(s);
--        curLid = s.lidOpen;
--        lidValid = true;
--        ++batLoop;
--      }
--    } else {
--      uint8_t lidByte = 0;
--      if (g_ec.ecReadByte(EC_LID_STATE, &lidByte) == 0) {
--        __atomic_store_n(&g_lidRaw, lidByte, __ATOMIC_RELEASE);
--        curLid = (lidByte & 2U) != 0U;
--        lidValid = true;
--        g_snap.lidOpen = curLid;
--      }
--    }
--
--    if (lidValid) {
--      if (!lidInit) {
--        lidInit = true;
--        stableLid = curLid;
--        pendingLid = curLid;
--        pendingCount = 0;
--        __atomic_store_n(&g_lidOpen, stableLid ? 1U : 0U, __ATOMIC_RELEASE);
--      } else if (curLid == stableLid) {
--        pendingCount = 0;
--      } else {
--        if (curLid == pendingLid) {
--          ++pendingCount;
--        } else {
+         } else {
 -          pendingLid = curLid;
 -          pendingCount = 1U;
 -        }
@@ -371,9 +446,12 @@
 -              gaokun_buttons_inject_power_tap();
 -            }
 -          }
--        }
--      }
--    }
++          gaokun_backlight_set_lid(false);
++          if (root) root->receivePowerNotification(kIOPMClamshellOpened | kSetValue);
++          IOLog("GaokunEC: clamshell opened\n");
+         }
+       }
+     }
 -
 -    if (lockRetryTicks > 0U) {
 -      --lockRetryTicks;
@@ -383,17 +461,6 @@
 -        printf("GaokunEC: lid still CLOSED & lit -> retry lock\n");
 -        gaokun_buttons_inject_power_tap();
 -      }
--    }
--
--    ++tick;
--    IOSleep(150);
--  }
--}
--
--} // namespace
--
-+      }
-+    }
 +    if(!(tick%20) || changed || recovered) {
 +      EcSnapshot now{};
 +      if(!gotInfo) gotInfo=readEcInfo(info);
@@ -405,12 +472,18 @@
 +        g_snap=now;
 +        g_battery->publishSnapshot(now);
 +      } else g_battery->clearEstimate();
-+    }
+     }
+-
+-    ++tick;
+-    IOSleep(150);
 +    IOSleep(250);
-+  }
+   }
 +  thread_terminate(current_thread());
 +}
-+}
+ }
+-
+-} // namespace
+-
  extern "C" {
 -
  void gaokun_ec_battery_probe(void) {
@@ -425,29 +498,6 @@
 -  } else {
 -    g_ecStage = -5;
 -  }
--}
--
--void gaokun_ec_diag_print(int sec) {
--  if (!g_ecStage) return;
--  printf("[GAOKUN-DIAG +%ds] EC-BAT: st=%d rd=%u err=%u(%d) %u%% %umV %dmA cap=%u/%u/%umAh cyc=%u ac=%d chg=%d lid=%d raw=(%02x,%02x)\n",
--         sec, g_ecStage, g_ecReads, g_ecErrs, g_ecLastErr,
--         g_snap.percent, g_snap.voltageMv, (int)g_snap.currentMa,
--         g_snap.capMah, g_snap.fullMah, g_snap.designMah, g_snap.cycles,
--         g_snap.acOnline ? 1 : 0, g_snap.charging ? 1 : 0, g_snap.lidOpen ? 1 : 0,
--         g_snap.rawAdp, g_snap.rawBatSt);
--}
--
--uint32_t gaokun_ec_is_lid_open(void) {
--  return __atomic_load_n(&g_lidOpen, __ATOMIC_ACQUIRE);
--}
--
--void gaokun_ec_get_hud_lid(uint32_t *lidOpen, uint32_t *lidEvents, uint8_t *lidRaw) {
--  if (lidOpen) *lidOpen = __atomic_load_n(&g_lidOpen, __ATOMIC_ACQUIRE);
--  if (lidEvents) *lidEvents = __atomic_load_n(&g_lidEvents, __ATOMIC_ACQUIRE);
--  if (lidRaw) *lidRaw = __atomic_load_n(&g_lidRaw, __ATOMIC_ACQUIRE);
--}
--
--} // extern "C"
 +  unsigned en=0;
 +  if(!PE_parse_boot_argn("gaokun-ec",&en,sizeof(en)) || en!=1 || g_ecStage)return;
 +  unsigned extra=0;
@@ -457,11 +507,23 @@
 +  thread_t th=nullptr;
 +  if(kernel_thread_start(ecBatteryThread,nullptr,&th)==KERN_SUCCESS)thread_deallocate(th);
 +  else g_ecStage=-5;
-+}
+ }
+-
+-void gaokun_ec_diag_print(int sec) {
+-  if (!g_ecStage) return;
+-  printf("[GAOKUN-DIAG +%ds] EC-BAT: st=%d rd=%u err=%u(%d) %u%% %umV %dmA cap=%u/%u/%umAh cyc=%u ac=%d chg=%d lid=%d raw=(%02x,%02x)\n",
+-         sec, g_ecStage, g_ecReads, g_ecErrs, g_ecLastErr,
+-         g_snap.percent, g_snap.voltageMv, (int)g_snap.currentMa,
+-         g_snap.capMah, g_snap.fullMah, g_snap.designMah, g_snap.cycles,
+-         g_snap.acOnline ? 1 : 0, g_snap.charging ? 1 : 0, g_snap.lidOpen ? 1 : 0,
+-         g_snap.rawAdp, g_snap.rawBatSt);
 +uint32_t gaokun_ec_is_lid_closed(void) {
 +  if (g_lidActionEnabled == 0U) return 0U;
 +  return ((g_ecStage >= 3 || g_ecStage == -6) && __atomic_load_n(&g_lidOpen, __ATOMIC_ACQUIRE) == 0U) ? 1U : 0U;
-+}
+ }
+-
+-uint32_t gaokun_ec_is_lid_open(void) {
+-  return __atomic_load_n(&g_lidOpen, __ATOMIC_ACQUIRE);
 +void gaokun_ec_stats(char *s,size_t n) {
 +  snprintf(s,n,"EC stage=%d read=%u err=%u pct=%u ac=%u lid=%u edges=%u",
 +      g_ecStage,g_ecReads,g_ecErrs,g_snap.percent,unsigned(g_snap.acOnline),g_lidOpen,g_lidEvents);
@@ -473,4 +535,33 @@
 +  *state = value;
 +  return 0;
 +}
-+}
++bool gaokun_ec_battery_telemetry(int *tempDeciC, bool *tempValid,
++                                 unsigned *voltageMv, int *currentMa,
++                                 unsigned *percent, bool *acOnline, bool *charging) {
++  for (unsigned tries = 0; tries < 4U; ++tries) {
++    const uint32_t s1 = __atomic_load_n(&g_telemSeq, __ATOMIC_ACQUIRE);
++    if (s1 & 1U) continue;
++    const EcTelemetry snap = g_telem;
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    const uint32_t s2 = __atomic_load_n(&g_telemSeq, __ATOMIC_ACQUIRE);
++    if (s1 != s2) continue;
++    if (!snap.valid) return false;
++    if (tempDeciC) *tempDeciC = snap.tempDeciC;
++    if (tempValid) *tempValid = snap.tempValid;
++    if (voltageMv) *voltageMv = snap.voltageMv;
++    if (currentMa) *currentMa = snap.currentMa;
++    if (percent) *percent = snap.percent;
++    if (acOnline) *acOnline = snap.acOnline;
++    if (charging) *charging = snap.charging;
++    return true;
++  }
++  return false;
+ }
+-
+-void gaokun_ec_get_hud_lid(uint32_t *lidOpen, uint32_t *lidEvents, uint8_t *lidRaw) {
+-  if (lidOpen) *lidOpen = __atomic_load_n(&g_lidOpen, __ATOMIC_ACQUIRE);
+-  if (lidEvents) *lidEvents = __atomic_load_n(&g_lidEvents, __ATOMIC_ACQUIRE);
+-  if (lidRaw) *lidRaw = __atomic_load_n(&g_lidRaw, __ATOMIC_ACQUIRE);
+ }
+-
+-} // extern "C"

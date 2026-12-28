@@ -795,6 +795,7 @@ kmod_info_t g_kernel_kmod_info = {"test"};
 extern "C" void gaokun_ec_battery_probe(void);
 extern "C" uint32_t gaokun_ec_is_lid_closed(void);
 extern "C" void gaokun_ec_stats(char *s, size_t n);
+extern "C" bool gaokun_ec_battery_telemetry(int *, bool *, unsigned *, int *, unsigned *, bool *, bool *);
 extern "C" void gaokun_ec_static_init(void) __asm__("__GLOBAL__sub_I_GaokunEcBattery.cpp");
 void gaokun_ec_static_init(void) {}
 
@@ -983,10 +984,36 @@ int main(int argc, char **argv) {
         assert(strstr(stats, "lid=1") != nullptr);
         auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
         assert(bat != nullptr);
+        assert(bat->name == "AppleSmartBattery");
         auto *tv = dynamic_cast<OSBoolean *>(bat->properties->getObject("GaokunBatteryTempValid"));
         assert(tv != nullptr && tv->getValue());
         auto *cs = dynamic_cast<OSBoolean *>(bat->properties->getObject("AppleClamshellState"));
         assert(cs != nullptr && !cs->getValue());
+        auto *bh = dynamic_cast<OSString *>(bat->properties->getObject("BatteryHealth"));
+        assert(bh != nullptr && bh->str == "Good");
+        auto *pfs = dynamic_cast<OSNumber *>(bat->properties->getObject("PermanentFailureStatus"));
+        assert(pfs != nullptr && pfs->unsigned32BitValue() == 0U);
+        auto *dcc = dynamic_cast<OSNumber *>(bat->properties->getObject("DesignCycleCount9C"));
+        assert(dcc != nullptr && dcc->unsigned32BitValue() == 1000U);
+        auto *dc = dynamic_cast<OSNumber *>(bat->properties->getObject("DesignCycleCount"));
+        assert(dc != nullptr && dc->unsigned32BitValue() == 1000U);
+        auto *ser = dynamic_cast<OSString *>(bat->properties->getObject("Serial"));
+        assert(ser != nullptr && ser->str == "GAOKUN3-BAT0");
+        auto *dev = dynamic_cast<OSString *>(bat->properties->getObject("DeviceName"));
+        assert(dev != nullptr && dev->str == "Gaokun3-EC");
+        auto *rv = dynamic_cast<OSNumber *>(bat->properties->getObject("AppleRawBatteryVoltage"));
+        assert(rv != nullptr && rv->unsigned32BitValue() == 11400U);
+        auto *bd = dynamic_cast<OSDictionary *>(bat->properties->getObject("BatteryData"));
+        assert(bd != nullptr);
+        auto *bdNom = dynamic_cast<OSNumber *>(bd->getObject("NominalChargeCapacity"));
+        assert(bdNom != nullptr && bdNom->unsigned32BitValue() == 5000U);
+        auto *bdDes = dynamic_cast<OSNumber *>(bd->getObject("DesignCapacity"));
+        assert(bdDes != nullptr && bdDes->unsigned32BitValue() == 5000U);
+        int tDeciC = 0, curMa = 0;
+        bool tValid = false, ac = true, chg = true;
+        unsigned vMv = 0, pct = 0;
+        assert(gaokun_ec_battery_telemetry(&tDeciC, &tValid, &vMv, &curMa, &pct, &ac, &chg));
+        assert(tValid && tDeciC == 269 && vMv == 11400U && curMa == -1200 && pct == 80U && !ac && !chg);
         puts("PASS generated GaokunEcBattery ASan/UBSan EC fault recovery suite");
     }
     return 0;
