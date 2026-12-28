@@ -417,6 +417,23 @@ class TestNvmeEspTool(unittest.TestCase):
             with self.assertRaises(ValueError):
                 nvme_esp_tool.verify_nvme_disk(disk_bad_gpt, layout)
 
+    def test_boot_entry_accepts_default_adsp_daily_menu(self):
+        sys.path.insert(0, str(ROOT / "tools/_lib"))
+        import device_package
+        import esp_fat
+
+        daily = " ".join((ROOT / "board/gaokun3/daily.flags").read_text(encoding="utf-8").split())
+        menu_txt = device_package.menu(device_package.STABLE, single=True, flags=daily)
+        spk_bytes = esp_export.speaker_menu(menu_txt, microphone=True)
+        entry = esp_fat.boot_entry(spk_bytes)
+        self.assertEqual(entry["type"], "efi")
+        self.assertEqual(entry["path"], "Payloads/AdspTrial.efi")
+        tokens = entry["args"].split()
+        for expected in ("gk3=1", "gk-spk=1", "gk-mic=1", "gk-vfw=1", "gk-vt=1", "sched-daemon-ecore=1"):
+            self.assertIn(expected, tokens)
+        # Keep headroom for AdspTrial.efi appending " gk-adsp-pre=0" (14 bytes) + NUL within 1024 B.
+        self.assertLessEqual(len(entry["args"].encode()) + 15, 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

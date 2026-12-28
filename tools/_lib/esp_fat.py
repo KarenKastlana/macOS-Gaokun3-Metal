@@ -60,7 +60,9 @@ def boot_entry(menu: bytes) -> dict:
     if (not isinstance(boot, dict) or not isinstance(entry.get("id"), str) or
             not entry["id"] or boot.get("default") != entry["id"]):
         raise ValueError("missing default boot entry")
-    if entry.get("type") != "xnu" or entry.get("path") != "Payloads/kernel-d31.macho":
+    valid_xnu = entry.get("type") == "xnu" and entry.get("path") == "Payloads/kernel-d31.macho"
+    valid_audio = entry.get("type") == "efi" and entry.get("path") == "Payloads/AdspTrial.efi"
+    if not (valid_xnu or valid_audio):
         raise ValueError("unexpected kernel payload path")
     args = entry.get("args")
     if not isinstance(args, str) or not args or len(args.encode()) >= 1024 or "\0" in args:

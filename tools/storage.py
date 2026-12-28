@@ -116,15 +116,18 @@ def stage_esp(disk, tree, output, layout):
     import efi_pair
     target, first = capture(disk, location=True)
     require(target == release.target_fields(layout), "target disk differs from the build layout")
-    kernel = KERNEL.replace("kernel-test", "kernel-d31")
-    expected = {kernel + ext for ext in ("", ".adt", ".vroot", ".trustcache", ".gpuaddon")}
-    expected.update({MENU, LOG, "loader/entries/gaokun3-unixnu.conf", "tcblaunch.exe", *efi_pair.ESP_PATHS})
     paths = list(tree.rglob("*"))
     require(not tree.is_symlink() and all(not p.is_symlink() and (p.is_file() or p.is_dir()) for p in paths),
             "links or special files in export")
     files = {p.relative_to(tree).as_posix() for p in paths if p.is_file()}
     require(MENU in files, "missing ESP boot menu")
     entry = boot_entry((tree / MENU).read_bytes())
+    audio_boot = entry["path"] == "Payloads/AdspTrial.efi"
+    kernel = KERNEL.replace("kernel-test", "kernel-rw2" if audio_boot else "kernel-d31")
+    expected = {kernel + ext for ext in ("", ".adt", ".vroot", ".trustcache", ".gpuaddon")}
+    if audio_boot:
+        expected.add("EFI/UniXNU/Payloads/AdspTrial.efi")
+    expected.update({MENU, LOG, "loader/entries/gaokun3-unixnu.conf", "tcblaunch.exe", *efi_pair.ESP_PATHS})
     expected.update(wifi_paths(entry["args"]))
     paired = efi_pair.ESP_RECEIPT in files
     if paired:

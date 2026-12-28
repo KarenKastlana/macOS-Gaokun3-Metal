@@ -149,6 +149,7 @@ FRAME_TRACE = "gaokun-frame-trace"
 AUDIO_SURVEY = "gaokun-audio-survey"
 CPU8 = "gk8"
 CPUFREQ = "gkfq"
+DAEMON_ECORE = "sched-daemon-ecore"
 WIFI_EARLY = "gw"
 # gk-pt=1: diagnostic, make the first framed submission switch the CP to the kernel table (M0).
 GK_PT = "gk-pt"
@@ -229,6 +230,7 @@ def options(raw):
                 or token == "gaokun-osk=2"
                 or token == CPU8 + "=2"
                 or (key == CPUFREQ and v in ("1", "2"))
+                or (key == DAEMON_ECORE and v in ("0", "1", "2"))
                 or (key == HANDOFF_RETRY and v in ("2", "3", "4", "5", "6", "7", "8"))
                 or token == USB_STORE + "=2"
                 or token == DPU_PCC + "=2"
@@ -547,6 +549,7 @@ def options(raw):
             GPU_CACHE,
             WIFI_PROBE,
             CPUFREQ,
+            DAEMON_ECORE,
             *EXPERIMENTS,
         )
         if key in values and key not in implied

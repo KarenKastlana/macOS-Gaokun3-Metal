@@ -3,4 +3,4 @@ ca-triple-buffer=1 ca-free-wakeup=1 gaokun-pmap-slice=1
 gaokun-wifi=5 gkp=1 gk8=2 gw=1 gaokun-ec-info=1
 gk-pair=9 gkh=8 gkl=1 gk-ubwc-scan=1 gk-dpu-rot=1
 gpu-ttbr=2 gaokun-cover=1 gk-live-cover=1
-gk-vfw=1 gk-vt=1
+gk-vfw=1 gk-vt=1 sched-daemon-ecore=1
