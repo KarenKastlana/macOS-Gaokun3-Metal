@@ -1,73 +1,88 @@
-# macos-gaokun3
+# macos-gaokun3 (`dev` · macOS 27.3.1 / `26C91`)
 
-Clean, reproducible port of **macOS 27.3 (`26C62`)** to the **Huawei MateBook E Go (`gaokun3`, Qualcomm SC8280XP / Adreno 690 / WCN6855)** built on top of [UniXNU](https://github.com/UniXNU/UniXNU) and [NativeMetal](https://github.com/UniXNU/NativeMetal).
+Clean, batteries-included, reproducible port of **macOS 27.3.1 (`26C91`)** for the **Huawei MateBook E Go (`gaokun3`, Qualcomm SC8280XP / Adreno 690 / WCN6855)** built on top of [UniXNU](https://github.com/UniXNU/UniXNU) and [NativeMetal](https://github.com/UniXNU/NativeMetal).
 
-See [hardware status](STATUS.md) for measured results and remaining limits, and the [build guide](REPRODUCE.md) for installation and recovery.
+See [hardware status](STATUS.md) for verified features and limits, and the [reproduction guide](REPRODUCE.md) for cloud Actions builds, Linux flashing, and local macOS builds.
 
-The internal test system uses M9 on the A690, 120 Hz DPU rotation, per-process GPU address spaces, SPI touch, the keyboard cover and trackpad, and WCN6855 Wi-Fi. [Iris VideoToolbox decode](board/gaokun3/VIDEO.md) and [stereo speaker output](board/gaokun3/AUDIO.md) can start together at boot. A separate [built-in microphone](board/gaokun3/AUDIO.md#内置麦克风) device provides 48 kHz mono input. For [H.264 and HEVC Main hardware encoding](board/gaokun3/VIDEO.md#videotoolbox-编码实验), build with `--iris-vt --iris-encode`. See the [low-latency and Screen Sharing checks](board/gaokun3/VIDEO.md#低延迟编码与高性能屏幕共享) for the separate network permissions and limitations. Bluetooth remains unverified.
+## What Is Enabled by Default
+
+Every verified hardware and UX improvement is built and enabled out of the box—no opt-in toggles or manual GPT `PARTUUID` entry required:
+
+- **macOS 27.3.1 (`26C91`)** single shared 4-volume APFS container (`System`, `Data`, `AppOS`, `SystemOS`) with **Portable GPT** matching (`GK3_PORTABLE_GPT=1`, binds by exact `NXSB` container UUID + partition size + GPT CRC)
+- **Adreno 690 M9 GPU** (`--ws-gmem --ws-capture-fix --sync-video-planes`), per-process GPU page tables + alias isolation, per-process CP ring backpressure, full DCVS ladder, and 120 Hz dual-VIG UBWC4 hardware rotation
+- **Iris VPU2 VideoToolbox hardware decode** (`--iris-vt`: H.264 / HEVC Main / Main10)
+- **Built-in stereo speakers & microphone** (`AdspTrial.efi` + `GaokunAudio.driver` + `GaokunMic.driver`)
+- **8-core Edge scheduler** + EPSS dynamic 3-tier CPU/L3 DVFS governor + daemon E-core pinning + lid/clamshell display standby
+- **WCN6855 `ath11k` Wi-Fi** (auto-join, PHY mode, BPF tap, pre-ready power handover)
+- **HX83121A SPI6 touch**, **Huawei magnetic keyboard cover & trackpad**, **USB-C C0 10 Gbps SuperSpeed**, EC battery reporting, backlight, and hardware buttons
+
+## Cloud Build (GitHub Actions) & Linux Flashing
+
+The workflow [`.github/workflows/build-tablet-image.yml`](.github/workflows/build-tablet-image.yml) runs **all compilation on ARM64 Linux (`ubuntu-24.04-arm`) + iDroid Xcode 27.3** ([`owngoal-dev/xcodebuild-linux-action-arm64`](https://github.com/owngoal-dev/xcodebuild-linux-action-arm64))—zero Xcode compilation on macOS runners:
+
+1. **Stage A (parallel)**:
+   - `efi-linux` (`ubuntu-24.04-arm`): `UniXNU.efi`, `DarwinBoot.efi`, `Gaokun3SlBounce.efi`, `AdspTrial.efi`
+   - `darwin-userspace-idroid` (`ubuntu-24.04-arm` + iDroid): `GaokunAudio.driver`, `GaokunMic.driver`, `libAth11kCore.a`, M9 `NativeAdrenoMetal.bundle`, and all 5 kernel rotation IR3 shaders
+   - `apfs-macos` (`macos-15`, no compilation): fetches Apple 26C91 DMGs via HTTP range (`make images REMOTE=1`), assembles portable `Shared.raw` (`--portable`), and exports only the hash-only `System.vroot` / `GaokunImages.h` / `layout.json` policy
+2. **Stage B (`kernel-idroid` on `ubuntu-24.04-arm` + iDroid)**:
+   - Compiles the `26C91` XNU kernel (`--iris-vt`), validates all ABI/PAC/trustcache bindings, builds the 1 GiB FAT32 `MAC27EFI.img.zst` on Linux (`mtools`), and publishes `MAC27EFI.img.zst`, `gaokun3-esp.tar.zst`, `GaokunAudio.driver.tar.zst`, `GaokunMic.driver.tar.zst`, `flash-gaokun3.sh`, and `SHA256SUMS`.
+
+> **Copyright & security**: `Shared.raw` (Apple macOS system volumes) is never uploaded as a public artifact. Choose `output_mode=efi-only` on public repos, `private-artifact` on a private fork, or `rclone-remote` to your own storage. Admin passwords are read only from repository secret `MACOS_ADMIN_PASSWORD` (or set `no_user=true`).
+
+On the tablet booted into Ubuntu ARM64 (or any Linux host):
+
+```bash
+# Dry-run first to inspect target partitions (MAC27EFI + macOS)
+sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6
+
+# Flash MAC27EFI.img.zst and Shared.raw.zst with SHA-256 verification
+sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --yes
+```
+
+## Local Build (macOS / Linux)
+
+```bash
+# 1. Fetch pinned public upstreams (Linux or macOS)
+make fetch
+
+# 2. Create a portable 64 GiB 26C91 Shared.raw + layout.json (macOS)
+make images REMOTE=1
+python3 tools/make_shared_apfs.py --from-cache --portable --gib 64
+
+# 3. Build EFI set, Mesa, rotation shaders, M9 GPU plugin, Audio/Mic HALs, and 26C91 kernel
+make efi
+make adsp-efi ADSP_FW=/path/to/qcadsp8280.mbn
+make audio-hal
+make mic-hal
+make mesa
+make rotate
+make plugin
+make kernel
+
+# 4. Export ready-to-flash ESP directory (and optional 1 GiB MAC27EFI.img)
+flags="$(tr '\n' ' ' < board/gaokun3/daily.flags | xargs)"
+python3 tools/esp_export.py \
+  --efi-dir .build/efi/pair \
+  --tcblaunch /path/to/legacy/tcblaunch.exe \
+  --speaker-efi .build/efi/adsp/AdspTrial.efi \
+  --microphone \
+  --boot-args "$flags" \
+  --output .build/esp-export
+```
+
+Run `make check` at any time (Linux or macOS) for all 133 offline Python unit tests and 23 ASan/UBSan C/C++ host suites. See [tools/README.md](tools/README.md) and [REPRODUCE.md](REPRODUCE.md) for full details.
 
 ## Repository Layout
 
-- `board/` — SC8280XP board profile, DTS/DTB, A690/MSM tables, kernel patches (`board/gaokun3/patches/`), and board extensions (`board/gaokun3/native/`, `display/`, `osk/`, `package/`, `storage/`)
-- `efi/slbounce/` — Open-source `Gaokun3SlBounce.efi` (BSD-3-Clause) EL1-to-EL2 UEFI driver
-- [Firmware](firmware/README.md) — GPU, Wi-Fi and video images. Supply the ADSP image and legacy `tcblaunch.exe` separately.
-- `efi/adsp/` — Optional per-entry ADSP loader for the built-in speakers
-- `gpu/` — NativeMetal A690 PM4/AIR compatibility layer, kernel GPU bring-up, and display rotation shaders
-- `licenses/` — Third-party upstream license texts
-- `pins/` — Pinned public upstream commits (`sources.lock.toml`) and Apple OS metadata (`apple.lock.toml`)
-- `tools/` — [Build and deployment commands](tools/README.md), including the [Shared.raw image builder](tools/SHARED_APFS.md)
-
-## Quick Start
-
-### 1. Prerequisites
-
-- **macOS host** (Apple Silicon recommended, **full Xcode** with `xcode-select -p` pointing to `/Applications/Xcode.app/Contents/Developer` so `iig` and `migcom` are available, plus Homebrew `brew install llvm dtc meson ninja` and Rust with `rust-src` for NativeMetal) for building the `arm64e` XNU kernel, GPU plugin, and shared APFS container.
-- **Linux or macOS host** with `clang` + `lld-link` can build `Gaokun3SlBounce.efi` standalone.
-- Download the official macOS 27.3 (`26C62`) IPSW (`pins/apple.lock.toml`) and set `UNIXNU_IPSW` (`26C62` and NativeMetal A690 are enabled by default).
-- Download the **legacy** `tcblaunch.exe` from `https://github.com/gaokun3/packages/blob/main/platform/el2/tcblaunch.exe` (newer Windows 11 versions may not work) and place it on the tablet's EFI partition (see `firmware/README.md`).
-
-### 2. Fetch Pinned Upstreams
-
-```bash
-make fetch
-# or inspect pins without cloning:
-python3 tools/fetch.py --dry-run
-```
-
-### 3. Build
-
-Create the shared macOS image before the first kernel build. For a **64 GiB** image, use the command below. Change `64` to another whole number of GiB (minimum 22, default 36). For a raw internal partition, add `--store-guid "$STORE_GUID"` using the target macOS partition’s PARTUUID. See the [image guide](tools/SHARED_APFS.md).
-
-```bash
-python3 tools/make_shared_apfs.py --gib 64
-```
-
-```bash
-make efi-pair   # optional matched Huawei loader set in .build/efi/pair
-make mesa
-make local-nm-rotate
-make plugin     # default M8b plugin
-make kernel     # -> ath11k Wi-Fi core + XNU 26C62 kernel + validated p5 package
-```
-
-For the **M9 + hardware decode + speakers** configuration, replace the last two commands with the [speaker build and export sequence](board/gaokun3/AUDIO.md#构建与安装). Include the [matching video firmware on Data](board/gaokun3/VIDEO.md#构建和启用). Rebuild the GPU bundle after PM4 emitter changes, then rebuild the kernel, GPU addon and trustcache as one set.
-
-Existing working loaders can stay in place. For the optional BIOS 9.01 path, read the [pairing and recovery notes](efi/slbounce/README.md) first.
-
-### 4. Deploy & Inspect Logs
-
-For a [USB-C trial boot](docs/USB-TRIAL-BOOT.md), connect the drive directly to either port. The 64 GiB image booted on both ports under 26C62, and Wi-Fi connected in both tests. Use `python3 tools/build_efi.py --usb` and `gaokun-usb-store=2` on the external EFI only. Keep the internal boot menu unchanged.
-
-For new layouts, use the [ESP export procedure](REPRODUCE.md#4-部署到平板启动参数与在线更新). The maintenance commands below depend on the historical GPT layout and known payload hashes. Set `UBUNTU_IP` to the tablet’s address in Ubuntu. Keep a separate recovery path and verify the selected slot before updating.
-
-```bash
-make deploy IP="$UBUNTU_IP"
-make verify IP="$UBUNTU_IP"
-make logs   IP="$UBUNTU_IP"
-```
-
-For advanced options (variants, `mac-update`, `--skip-wifi`, etc.), see `tools/README.md` or run `--help` on any script in `tools/`.
+- `board/` — SC8280XP board profile, DTS/DTB, A690/MSM tables, consolidated `armcpu`/`display` and XNU patches (`board/gaokun3/patches/`), `daily.flags`, and board drivers (`board/gaokun3/native/`, `display/`, `osk/`, `package/`, `storage/`)
+- `efi/slbounce/` — Open-source `Gaokun3SlBounce.efi` (BSD-3-Clause) EL1-to-EL2 UEFI driver with dual-boot bypass
+- `efi/adsp/` — Per-entry `AdspTrial.efi` ADSP loader for built-in stereo speakers and microphone
+- `firmware/` — Pinned GPU, Wi-Fi, and Iris video firmware ([notes](firmware/README.md))
+- `gpu/` — NativeMetal A690 M9 PM4/AIR compatibility layer, kernel GPU bring-up, and rotation/UBWC4 shaders
+- `pins/` — Pinned public upstream commits (`sources.lock.toml`) and Apple `26C91` metadata (`apple.lock.toml`)
+- `tools/` — Shared local + CI entrypoints ([overview](tools/README.md), [Shared.raw guide](tools/SHARED_APFS.md), [`flash-gaokun3.sh`](tools/flash-gaokun3.sh))
+- `.github/workflows/` — `host.yml` (`ubuntu-24.04-arm` CI checks) and `build-tablet-image.yml` (2-stage cloud image pipeline)
 
 ## License
 
-See [LICENSE](LICENSE), [NOTICE](NOTICE) and file-level SPDX identifiers. The ADSP loader, SlBounce and imported drivers have their own license terms. See the [firmware notes](firmware/README.md) before redistributing a build.
+See [LICENSE](LICENSE), [NOTICE](NOTICE), and file-level SPDX identifiers. Review [firmware/README.md](firmware/README.md) before redistributing any firmware or system image.

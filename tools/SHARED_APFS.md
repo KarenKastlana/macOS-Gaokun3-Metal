@@ -1,17 +1,25 @@
-# 按 GiB 生成 Shared.raw
+# 按 GiB 生成 Shared.raw（macOS 27.3.1 / `26C91`）
 
-在 Mac 上准备好 [26C62 IPSW](../REPRODUCE.md)，首次使用先在仓库根目录执行 `make fetch`。把 IPSW 放到 `.build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw`，或用 `--ipsw` 指定文件路径。
-
-在终端执行以下命令，生成 **64 GiB** 镜像。
+在 Mac 上先在仓库根目录执行 `make fetch`，然后准备 26C91 的 Apple DMG（推荐使用 HTTP Range 按需拉取，无需下载 24 GiB 完整 IPSW）：
 
 ```bash
-python3 tools/make_shared_apfs.py --gib 64
+make images REMOTE=1
 ```
 
-- 改末尾的数字即可换容量，例如 `--gib 48`、`--gib 96`、`--gib 128`。只接受整数 GiB，最小 22，省略时默认 36。四个 APFS 卷共享这份总容量。
-- 默认按提示设置管理员密码。希望首次开机再创建账号时，追加 `--no-user`。
-- 默认输出 `.build/26C62/Shared.raw` 和 `.build/26C62/layout.json`。重新生成会替换同名文件，需要保留旧镜像时请先备份这两个文件。
+（如本地已有 `UniversalMac_27.3.1_26C91_Restore.ipsw`，放到 `.build/ipsw/` 或用 `--ipsw` 指定后运行 `make images` 即可。）
 
-**直接写入内置分区时**，目标 `macOS` 分区的字节数要等于 `GiB × 1,073,741,824`。生成时追加 `--store-guid "$STORE_GUID"`，其中 `STORE_GUID` 是该分区的 GPT PARTUUID。工具不会自动读取平板的分区标识，也不会调整分区大小。更换镜像后按[构建指南第 3 节](../REPRODUCE.md)重新构建配套内核、ADT 和 `System.vroot`。
+## 制作便携式 64 GiB 镜像（推荐，无需手抄 PARTUUID）
 
-**用作[外置试启动盘](../docs/USB-TRIAL-BOOT.md)时**，把完整的 `Shared.raw` 作为文件放在 exFAT 根目录，分区容量要大于镜像大小。保留镜像生成的 `store_guid`，无需指定外置 exFAT 分区的 PARTUUID。64 GiB 镜像已在平板左右两个 USB-C 接口分别启动成功。
+```bash
+python3 tools/make_shared_apfs.py --from-cache --portable --gib 64
+```
+
+- 改末尾数字即可换容量，例如 `--gib 48`、`--gib 96`、`--gib 128`（仅支持整数 GiB，范围 `22..1354`，默认 `36`）。`System`、`Data`、`AppOS`、`SystemOS` 四个 APFS 卷共享这份总容量。
+- `--portable` 启用 **Portable GPT** 模式（`GK3_PORTABLE_GPT=1`）：内核启动时按 `Apple_APFS` 类型 + 精确 `NXSB` 容器 UUID + 分区字节数 + 主备 GPT CRC 安全定位目标分区，无需提前读取或手填平板的 `PARTUUID`。
+- 默认按提示设置管理员密码；希望首次开机再创建账号时追加 `--no-user`；CI/自动化可用 `--password-env MACOS_ADMIN_PASSWORD`。
+- 默认输出 `.build/26C91/Shared.raw` 与 `.build/26C91/layout.json`。重新生成会替换同名文件，需保留旧镜像时请先备份。
+
+## 内置分区与外置试启动说明
+
+- **写入内置分区**：目标 `macOS` 分区字节数必须正好等于 `GiB × 1,073,741,824`，且 GPT 分区类型为 `Apple_APFS`（`7C3457EF-0000-11AA-AA11-00306543ECAC`）。刷入可直接使用 [`tools/flash-gaokun3.sh`](flash-gaokun3.sh)。如需强制绑定到指定分区的 PARTUUID，去掉 `--portable` 并传入 `--store-guid "$STORE_GUID"`。更换镜像后请使用配套的 `layout.json` 重建内核与 `System.vroot`。
+- **外置 USB-C 试启动盘**：把完整 `Shared.raw` 放到外置 exFAT 分区根目录（分区容量大于镜像大小），搭配 `python3 tools/build_efi.py --usb` 与 `gaokun-usb-store=2`，详见 [docs/USB-TRIAL-BOOT.md](../docs/USB-TRIAL-BOOT.md)。
