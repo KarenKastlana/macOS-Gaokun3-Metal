@@ -29,9 +29,10 @@ namespace gaokun::dcvs {
 // curve. The cold HFI table includes off at index 0; never request it.
 constexpr unsigned floorLevel = 1;
 constexpr int warm = 600, warmMid = 625, hot = 650, cool = 550;
-// Policy inactivity threshold (120 ms) before returning to floorLevel.
-// At the 36 ms CP poll cadence, discrete detection takes up to 144 ms before ACK.
-constexpr uint64_t idleUs = 120000;
+// Policy inactivity threshold (350 ms) before returning to floorLevel.
+// Bridges typical 200-300 ms interactive focus/click spacing without cold-dropping
+// to 305 MHz between consecutive clicks, while still returning promptly at idle.
+constexpr uint64_t idleUs = 350000;
 enum Reason : unsigned { Quiet, Hold, Demand, Load, Warm, Cooling, Invalid, Shutdown };
 struct Decision { unsigned level; Reason reason; };
 
@@ -217,7 +218,7 @@ struct Policy {
             if (!settledLow || input) {
                 // Fresh wake from idle/quiet or explicit user input: instant boost.
                 settledLow = false;
-                want = busyPct >= 60 ? 5u : (busyPct >= 25 ? 4u : 2u);
+                want = busyPct >= 60 ? 5u : ((busyPct >= 25 || (input && busyPct >= 15)) ? 4u : 2u);
                 why = Demand;
             } else if (busyPct >= 60) {
                 settledLow = false;
@@ -244,7 +245,16 @@ struct Policy {
             } else if (busyPct >= 52 && level < 6) {
                 want = level + 1u;
                 why = Load;
-            } else if (level == 2 && busyPct >= 30) {
+            } else if (level == 4 && busyPct >= 44) {
+                // Interleaved UI/compositor focus switches sit in 44..51% busy;
+                // at L5 (615/547 MHz) 44% scales to ~39%, well above L5's <32%
+                // demotion threshold so 4 <-> 5 cannot oscillate.
+                want = 5u;
+                why = Load;
+            } else if (level == 2 && busyPct >= 40) {
+                want = 4u;
+                why = Load;
+            } else if (level == 2 && busyPct >= 28) {
                 want = 3u;
                 why = Load;
             } else if (level == 3 && busyPct >= 40) {
