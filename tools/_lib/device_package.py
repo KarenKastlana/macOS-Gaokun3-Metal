@@ -163,9 +163,10 @@ DPU_ROTATE = "gk-dpu-rot"
 VIDEO_FW = "gk-vfw"
 VIDEO_VT = "gk-vt"
 USB_STORE = "gaokun-usb-store"
+USB_SS_MASK = "gk-ssmask"
 GPU_TTBR = "gpu-ttbr"
 LIVE_COVER = "gk-live-cover"
-EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, USB_SS_MASK, LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -210,6 +211,7 @@ def options(raw):
                 or (key == CPUFREQ and v in ("1", "2"))
                 or (key == HANDOFF_RETRY and v in ("2", "3", "4", "5", "6", "7", "8"))
                 or token == USB_STORE + "=2"
+                or (key == USB_SS_MASK and v in ("2", "3"))
                 or token == GPU_TTBR + "=2"
                 or token == GPU_CACHE + "=2"
                 or (key == LIVE_BO and v in FLEX_MODES)
@@ -251,6 +253,11 @@ def options(raw):
     if values.get(VIDEO_VT) == "1":
         require(values.get(VIDEO_FW) == "1", "gk-vt=1 requires gk-vfw=1")
     if values.get(USB_STORE, "0") != "0":
+        if USB_SS_MASK in implied:
+            implied.remove(USB_SS_MASK)
+            values[USB_SS_MASK] = "0"
+        require(values.get(USB_SS_MASK, "0") == "0",
+                "USB boot must keep the firmware USB path (gk-ssmask=0)")
         if ESP_RW in implied:
             implied.remove(ESP_RW)
             values[ESP_RW] = "0"
