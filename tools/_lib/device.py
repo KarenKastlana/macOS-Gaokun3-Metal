@@ -280,6 +280,7 @@ def configure():
             f.write(name + "\n")
         for name in (
             "user-va47.patch",
+            "dev-no-assertions.patch",
             "edge-scheduler.patch",
             "daemon-ecore-pinning.patch",
             "desktop-metal.patch",
