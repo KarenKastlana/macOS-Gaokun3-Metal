@@ -1013,6 +1013,18 @@ static void publishExternalUsbC() {
             releaseClaim();
             continue;
         }
+        // DWC3.1 GRXTHRCFG (0xC10C): UEFI leaves PKTCNTSEL (bit 26, e.g. 0x04f30000) set,
+        // throttling SuperSpeed bulk IN to ~50 MB/s. Clear bit 26 before starting xHCI.
+        const uint32_t preGrx=rw.read(0xc10c);
+        uint32_t postGrx=preGrx;
+        if(ssReady && preGrx!=UINT32_MAX && (preGrx&(1u<<26))) {
+            rw.ptr[0xc10c/4]=preGrx&~(1u<<26);
+            __asm__ volatile("dsb sy":::"memory");
+            postGrx=rw.read(0xc10c);
+        }
+        IOLog("GK3USBC-RX %s grx=%x->%x gsb=%x/%x gtx=%x guctl=%x gfl=%x\n",
+              names[idx],preGrx,postGrx,rw.read(0xc100),rw.read(0xc104),
+              rw.read(0xc108),rw.read(0xc12c),rw.read(0xc630));
         const int rrc=gkusb::externalRoute(idx,extActive,true,extPortIdle,&rw);
         if(rrc!=0) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=smmu(%d) ",pt.name,rrc));
@@ -1062,9 +1074,11 @@ static void publishExternalUsbC() {
                 hc->makeUsable();
                 (void)hc->changePowerStateTo(3);
             }
-            IOLog("GK3USBC-HOST %s started irq=%u smmu=100 phy=%d %s\n",names[idx],pt.irq,phyRc,phyDiag);
-            pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=ok(irq=%u,phy=%d%s%s) ",
-                                 pt.name,pt.irq,phyRc,*phyDiag?",":"",phyDiag));
+            const uint32_t rtGrx=rw.read(0xc10c);
+            IOLog("GK3USBC-HOST %s started irq=%u smmu=100 phy=%d grx=%x->%x(%x) %s\n",
+                  names[idx],pt.irq,phyRc,preGrx,postGrx,rtGrx,phyDiag);
+            pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=ok(irq=%u,phy=%d,grx=%x/%x%s%s) ",
+                                 pt.name,pt.irq,phyRc,preGrx,rtGrx,*phyDiag?",":"",phyDiag));
         } else {
             if(nub) nub->quiesce();
             // Keep the DMA owner pinned until a halted controller and a
