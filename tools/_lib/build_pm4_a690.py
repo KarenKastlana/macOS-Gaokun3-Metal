@@ -1069,6 +1069,8 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "                cntl_val = static_cast<uint32_t>(g_cntl.value);\n"
         "                cntl2_val = 0u;\n"
         "                rb_val = static_cast<uint32_t>(r_cntl.value);\n"
+        "            } else if (z_write) {\n"
+        "                lrz.valid = false;\n"
         "            }\n",
         "sysmem_3d.cpp A690 per-draw GRAS_LRZ_CNTL fold fc_enable + disable_on_wrong_dir",
     )
@@ -1660,6 +1662,55 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "emitter.cpp disable A740 cs_instrlen_wa",
         count=2,
     )
+    # Propagate A6XX clear-depth metadata, reuse flag, and 512B FC cap into GMEM draw states
+    # (gmem_pstate, bin_pstate, sds_pstate) so per-draw fc_dir_match works in GMEM.
+    em = must_replace(
+        em,
+        "uint8_t gmem_lrz_init_prev_dir = 0u;\n",
+        "uint8_t gmem_lrz_init_prev_dir = 0u;\n"
+        "                        uint32_t gmem_lrz_init_clear_depth_bits = 0u;\n"
+        "                        bool gmem_lrz_init_clear_depth_valid = false;\n"
+        "                        const uint32_t gmem_lrz_blk_w = (rp.render_width + 7u) / 8u;\n"
+        "                        const uint32_t gmem_lrz_blk_h = (rp.render_height + 7u) / 8u;\n"
+        "                        const uint32_t gmem_lrz_fc_bytes = (((gmem_lrz_blk_w + 15u) / 16u) * ((gmem_lrz_blk_h + 3u) / 4u) + 7u) / 8u;\n",
+        "emitter.cpp declare gmem_lrz clear-depth metadata + 512B FC cap",
+    )
+    em = must_replace(
+        em,
+        "                            if (ds.load_action == NM_LOAD_ACTION_CLEAR) {\n"
+        "                                gmem_lrz_eligible = true;\n",
+        "                            if (ds.load_action == NM_LOAD_ACTION_CLEAR && gmem_lrz_fc_bytes <= 512u) {\n"
+        "                                gmem_lrz_eligible = true;\n"
+        "                                gmem_lrz_init_clear_depth_bits = ds.clear_value[0];\n"
+        "                                gmem_lrz_init_clear_depth_valid = (ds.clear_value[0] == 0x00000000u || ds.clear_value[0] == 0x3F800000u);\n",
+        "emitter.cpp GMEM clear-pass LRZ metadata",
+    )
+    em = must_replace(
+        em,
+        "                                        gmem_lrz_init_prev_dir = s.prev_dir;\n"
+        "                                        break;\n",
+        "                                        if (gmem_lrz_fc_bytes <= 512u) {\n"
+        "                                            gmem_lrz_init_prev_dir = s.prev_dir;\n"
+        "                                            gmem_lrz_init_clear_depth_bits = s.clear_depth_bits;\n"
+        "                                            gmem_lrz_init_clear_depth_valid = (s.clear_depth_bits == 0x00000000u || s.clear_depth_bits == 0x3F800000u);\n"
+        "                                        } else {\n"
+        "                                            gmem_lrz_eligible = false;\n"
+        "                                            gmem_lrz_is_reuse = false;\n"
+        "                                            gmem_lrz_reuse_slot = -1;\n"
+        "                                        }\n"
+        "                                        break;\n",
+        "emitter.cpp GMEM reuse-pass LRZ metadata",
+    )
+    for st_name in ("gmem_pstate", "bin_pstate", "sds_pstate"):
+        em = must_replace(
+            em,
+            f"{st_name}.lrz.prev_dir = gmem_lrz_init_prev_dir;",
+            f"{st_name}.lrz.prev_dir = gmem_lrz_init_prev_dir;\n"
+            f"                                    {st_name}.lrz.is_reuse = gmem_lrz_is_reuse;\n"
+            f"                                    {st_name}.lrz.clear_depth_bits = gmem_lrz_init_clear_depth_bits;\n"
+            f"                                    {st_name}.lrz.clear_depth_valid = gmem_lrz_init_clear_depth_valid;",
+            f"emitter.cpp propagate LRZ metadata into {st_name}",
+        )
     # Default chip_id to A690 and preserve explicit NM_PM4_EMIT_FLAG_PREFER_GMEM_1X opt-in.
     em = must_replace(
         em,
@@ -1779,9 +1830,34 @@ def run_host_tests(stage_dir: Path, out_dir: Path) -> Path:
         check=True,
     )
     print("[c11] Pure C11 inclusion check of pm4_a740_cabi.h: PASS")
+    lrz_test_src = ROOT / "tests/test_a690_lrz.cpp"
+    if lrz_test_src.is_file():
+        lrz_bin = out_dir / "test_a690_lrz"
+        subprocess.run(
+            [
+                "clang++",
+                "-std=c++20",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                f"-I{stage_dir / 'include'}",
+                f"-I{COMPAT_DIR}",
+                f"-I{UPSTREAM_SCHEMA}",
+                f"-I{stage_dir / 'third_party/mesa-registers'}",
+                f"-I{stage_dir / 'third_party/mesa-registers/generated'}",
+                str(lrz_test_src),
+                str(out_dir / "libpm4_a690.a"),
+                "-o",
+                str(lrz_bin),
+            ],
+            check=True,
+        )
+        subprocess.run([str(lrz_bin)], check=True)
+        print("[lrz-test] tests/test_a690_lrz.cpp: PASS")
     if not TEST_SRC.is_file():
         print("[host-test] skipped (optional tests/pm4_a690_host.cpp not present)")
-        return
+        return None
 
     # 2. Build ASan/UBSan test binary directly from staged sources + tests/pm4_a690_host.cpp.
     asan_dir = out_dir / "obj_asan"
@@ -2182,7 +2258,8 @@ def main() -> None:
         build_library(stage_dir, out_dir, arm64e=True)
     if not args.skip_tests:
         ib_dir = run_host_tests(stage_dir, out_dir)
-        validate_ibs(ib_dir)
+        if ib_dir is not None:
+            validate_ibs(ib_dir)
 
 
 if __name__ == "__main__":
