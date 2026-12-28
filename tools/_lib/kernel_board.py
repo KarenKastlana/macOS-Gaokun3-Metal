@@ -7,6 +7,7 @@ import shutil
 import subprocess as sp
 import sys
 from pathlib import Path
+from toolchain import llvm_tool
 
 import native
 import platform_a690 as a690
@@ -74,9 +75,7 @@ def entry(tree):
     out.mkdir(exist_ok=True, parents=True)
     selected = X / "gaokun3-va" if os.environ.get("GK3_USER_VA47") == "1" else Z
     physical = os.environ.get("GK3_DEVICE") == "1"
-    wake = "-DGK3_DISPLAY_IRQ=" + str(
-        int(physical and os.environ.get("GK3_BUILD_KIND") in ("display-irq", "stable"))
-    )
+    wake = f"-DGK3_DISPLAY_IRQ={int(physical)}"
     if physical:
         selected = X / "gaokun3-device"
     require(
@@ -144,13 +143,11 @@ def entry(tree):
             "-I" + str(p)
             for p in (gen, ring, pm4, a690.GPU, a690.KIT, a690.MMU, a690.QCOM)
         ]
-        if physical and os.environ.get("GK3_BUILD_KIND") in ("stable", "usb-budget"):
-            inc.append("-DGK3_WC_BUDGET=1")
-            if os.environ.get("GK3_BUILD_KIND") == "stable":
-                import nm_kernel
-                nm_kernel.stage(a690.GPU.parent / "nativemetal", gen)
-                inc.extend(("-DGK3_MAIN=1", "-DGK3_NM_KERNEL=1",
-                            "-iquote", str(X / "src/UniXNU/drivers/GopFramebuffer")))
+        if physical:
+            import nm_kernel
+            nm_kernel.stage(a690.GPU.parent / "nativemetal", gen)
+            inc.extend(("-DGK3_WC_BUDGET=1", "-DGK3_MAIN=1", "-DGK3_NM_KERNEL=1",
+                        "-iquote", str(X / "src/UniXNU/drivers/GopFramebuffer")))
         for name, sources in [
             ("Platform", platform),
             (
@@ -187,7 +184,7 @@ def entry(tree):
                 if physical and src.name == "NativeAdrenoPublish.cpp":
                     late = gen / "NativeAdrenoPublish.late.o"
                     run(
-                        "/opt/homebrew/opt/llvm/bin/llvm-objcopy",
+                        llvm_tool("llvm-objcopy"),
                         "--remove-section=__DATA,__mod_init_func",
                         "--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoPublish.cpp",
                         obj,
@@ -197,7 +194,7 @@ def entry(tree):
                 objs.append(obj)
             lib = gen / ("libGaokunA690" + name + ".a")
             run(
-                "/opt/homebrew/opt/llvm/bin/llvm-ar",
+                llvm_tool("llvm-ar"),
                 "--format=darwin",
                 "rcsD",
                 lib,
@@ -275,7 +272,7 @@ def entry(tree):
         [
             "-mgeneral-regs-only",
             f"-DGK3_DEVICE={int(physical)}",
-            f"-DGK3_MAIN={int(physical and os.environ.get('GK3_BUILD_KIND') == 'stable')}",
+            f"-DGK3_MAIN={int(physical)}",
             wake,
             "-DGK3_VERIFIED_VM="
             + str(int(physical or os.environ.get("GK3_VERIFIED_VM") == "1")),
@@ -286,7 +283,7 @@ def entry(tree):
     # ar otherwise keeps obsolete members on a later base build.
     (out / "libGaokunEntry.a").unlink(missing_ok=True)
     run(
-        "/opt/homebrew/opt/llvm/bin/llvm-ar",
+        llvm_tool("llvm-ar"),
         "--format=darwin",
         "rcsD",
         out / "libGaokunEntry.a",
@@ -318,13 +315,13 @@ def display(tree):
     # Keep the 26C5035r family layouts tied to the exact Apple input.
     import tomllib
 
-    version = release_os.BUILD if release_os.ACTIVE else release_os.BETA
+    version = release_os.BUILD
     profile = tomllib.loads(
         (X / f"src/UniXNU/profiles/os/macos-27.3-{version}/profile.toml").read_text()
     )
     for fixture in ("legacy-display", "software-aes"):
         file = f"{fixture}-{version}.json"
-        text = release_os.fixture(fixture) if release_os.ACTIVE else upstream("scripts/" + file)
+        text = release_os.fixture(fixture)
         require(
             json.loads(text)["kernelcache_sha256"]
             == profile["kernel"]["prelink"]["kernelcache_sha256"],
@@ -390,7 +387,7 @@ void native_legacy_display_late_probe(void) {
         repo = "apple-oss-distributions/IONetworkingFamily"
         ensure_source(repo, kernel_src_pins()[repo])
         fn = f"net-ether-{version}.json"
-        (tree / "scripts" / fn).write_text(release_os.fixture("net-ether") if release_os.ACTIVE else upstream("scripts/" + fn))
+        (tree / "scripts" / fn).write_text(release_os.fixture("net-ether"))
         shutil.copyfile(
             Z / "package/GaokunClockEthernet.cpp", out / "GaokunClockEthernet.cpp"
         )

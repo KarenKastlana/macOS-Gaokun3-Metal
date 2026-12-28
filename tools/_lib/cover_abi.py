@@ -7,7 +7,8 @@ import re
 import struct
 
 from d30 import HASH, KERNEL, digest, require
-from device_abi import LLVM, macho, object_symbols, object_vtable
+from device_abi import macho, object_symbols, object_vtable
+from toolchain import llvm_tool
 from kernel_board import kernel_cpp
 from paths import kernel_src_pins, optional_d30_backup
 from rebuild import T
@@ -190,12 +191,8 @@ def header(dest):
     def blob(name):
         return read("git", "-C", sheng, "show", f"{rev}:scripts/{name}")
 
-    spec = json.loads(release_os.fixture("usb-xhci") if release_os.ACTIVE else blob("usb-xhci-26C5035r.json"))
-    require(
-        spec["kernelcache_sha256"]
-        == (release_os.KC if release_os.ACTIVE else "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"),
-        "wrong xHCI kernel",
-    )
+    spec = json.loads(release_os.fixture("usb-xhci"))
+    require(spec["kernelcache_sha256"] == release_os.KC, "wrong xHCI kernel")
     src = blob("build-gop-legacy-display-27.py")
     # Reuse sheng's exact IOService overrides. Tail method names, types and
     # clang ABI discriminators are specific to this macOS build.
@@ -292,24 +289,9 @@ def verify(spec, obj):
     slots = spec["slots"]
     entries = object_vtable(raw, symbols, "__ZTV15GaokunCoverHost", len(slots))
     require(len(slots) == 427 and all(entries), "missing xHCI method")
-    if release_os.ACTIVE:
-        release_os.verify_xhci(spec)
-        body = release_os.symbols()
-        addresses = {n if n.startswith("__ZTV") or n.endswith("gMetaClassE") else n + ".original": v for n, v in body.items()}
-    else:
-        d30_dir = optional_d30_backup()
-        require(d30_dir is not None, "D30-Screen backup required when release_os.ACTIVE is False")
-        prior = d30_dir / KERNEL
-        require(digest(prior) == HASH[KERNEL], "D30 mismatch")
-        original = read(LLVM / "llvm-nm", "--defined-only", prior)
-        addresses = {
-            n: int(addr, 16)
-            for addr, n in re.findall(r"^([a-f0-9]+) A (\S+)$", original, re.MULTILINE)
-        }
-        body = {
-            n: int(addr, 16)
-            for addr, n in re.findall(r"^([a-f0-9]+) [Tt] (\S+)$", original, re.MULTILINE)
-        }
+    release_os.verify_xhci(spec)
+    body = release_os.symbols()
+    addresses = {n if n.startswith("__ZTV") or n.endswith("gMetaClassE") else n + ".original": v for n, v in body.items()}
     slide = int(spec["collection_slide"], 16)
     result = {}
     for index, ((target, disc), (sym, word)) in enumerate(
@@ -336,13 +318,13 @@ def verify(spec, obj):
             addr = int(target, 16) + slide
             require(
                 sym == override
-                and (body.get(original_sym) == addr or (release_os.ACTIVE and index in MMIO32 and original_sym not in body))
+                and (body.get(original_sym) == addr or (index in MMIO32 and original_sym not in body))
                 and any(n == "__ZTV12AppleUSBXHCI" and k == 1 for n, _, k in symbols),
                 f"wrong MP override or base symbol at {index}",
             )
             # -fapple-kext lowers qualified calls through the original vtable.
             asm = read(
-                LLVM / "llvm-objdump", "--macho", "-dr", "--no-show-raw-insn", obj
+                llvm_tool("llvm-objdump"), "--macho", "-dr", "--no-show-raw-insn", obj
             )
             method = asm.split(override + ":", 1)[1].split("\n_", 1)[0]
             offset = hex(16 + 8 * index)
@@ -357,7 +339,7 @@ def verify(spec, obj):
         elif "12AppleUSBXHCI" in sym:
             addr = int(target, 16) + slide
             require(
-                addresses.get(sym + ".original", addr if release_os.ACTIVE else None) == addr,
+                addresses.get(sym + ".original", addr) == addr,
                 f"USB slot {index} source mismatch {sym}",
             )
             result[sym] = addr
@@ -587,7 +569,7 @@ if __name__ == "__main__":
     dest = X / "native" / (X / "native/candidate").read_text().strip()
     kernel = dest / "kernel.macho"
     require(kernel.is_file() and digest(kernel) == dest.name, "invalid candidate")
-    nm = read(LLVM / "llvm-nm", "--defined-only", kernel)
+    nm = read(llvm_tool("llvm-nm"), "--defined-only", kernel)
     verify_final(kernel.read_bytes(), nm, links)
     if "_gaokun_cover_start" in nm:
         from device_package import abi

@@ -1,6 +1,5 @@
-"""Pin the signed GPU bundle and, on shared APFS, the boot-phase helper."""
+"""Stage and validate the signed NativeMetal A690 GPU bundle and shared-APFS boot helper."""
 
-import release_apfs as release_os
 import hashlib
 import itertools
 import json
@@ -14,24 +13,17 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from d30 import HASH, KERNEL, R, digest, require
+import release_apfs as release_os
+from d30 import R, digest, require
 
 BUILD = R / ".build"
 TOOLS = BUILD / "src/UniXNU/scripts"
-PLUGIN = BUILD / "build/adreno-metal-plugin-macos27"
 NM_A690_PLUGIN = BUILD / "nm_a690_plugin"
 NM_RELEASES = BUILD / "nm_a690_releases"
 NAME = "NativeAdrenoMetal.bundle"
-GPU_ONLY = "fdebef805f7604c3ec27ea68f6daff30f38017a825f4491dfbce1996f6c026d1"
 BOOT_NAME = "bootshim/apfs_boot_util"
-LEGACY_BOOT_SHA = "016d407a0c8004ca86e792f691a675d7e7810873043cfc3aec4c83ddabaee69a"
-LEGACY_BOOT_CD = "75b4795804d9cf1ac2498e992dcb4f9acd4fa457"
 BOOT_SHA = "2a5d3d576d873eaa6d615f846718f5fa3d836f1a2c98808d8af48aa89a2b39ae"
 BOOT_CD = "51fefb0e79acd81782e8cbf35d8d084a2f711404"
-CDHASH = {
-    "NativeAdrenoMetal": "aee752a098556b8e2a14813529b68266a0e61523",
-    "libvulkan_freedreno.dylib": "e1451ee22a53318b3438613faeb9a5245f39dfed",
-}
 
 
 def modules(blob):
@@ -47,17 +39,17 @@ def modules(blob):
 def _extract_boot_cd(exe):
     sp.run(["codesign", "--verify", "--strict", exe], check=True)
     facts = sp.check_output(["codesign", "-dvvv", exe], stderr=sp.STDOUT, text=True)
-    require("thin (arm64e)" in facts and "Identifier=org.gaokun3.apfs_boot_util" in facts.splitlines(),
-            "unrecognized APFS boot helper")
+    require(
+        "thin (arm64e)" in facts and "Identifier=org.gaokun3.apfs_boot_util" in facts.splitlines(),
+        "unrecognized APFS boot helper",
+    )
     cd = next((line.split("=", 1)[1] for line in facts.splitlines() if line.startswith("CDHash=")), "")
     require(len(cd) == 40, "missing APFS boot helper CDHash")
     return cd
 
 
 def append_boot_shim(work, addon):
-    # UniXNU build-boot-runtime.py::build_boot_shims, with a shared-volume
-    # check instead of the System-only assumption. Stable relative object path
-    # keeps the linker UUID identical across temporary build directories.
+    """Build and append apfs_boot_util for the 4-volume shared APFS container."""
     exe = work / BOOT_NAME
     exe.parent.mkdir()
     sdk = sp.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
@@ -65,14 +57,16 @@ def append_boot_shim(work, addon):
     src = R / "board/gaokun3/storage/apfs_boot_util.c"
     sp.run([*cc, "-O2", "-Wall", "-Werror", "-c", src, "-o", "boot.o"], cwd=exe.parent, check=True)
     sp.run([*cc, "boot.o", "-framework", "CoreFoundation", "-o", exe.name], cwd=exe.parent, check=True)
-    sp.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
-            "--identifier", "org.gaokun3.apfs_boot_util", exe], check=True)
+    sp.run(
+        ["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.gaokun3.apfs_boot_util", exe],
+        check=True,
+    )
     boot_cd = _extract_boot_cd(exe)
     boot_sha = digest(exe)
     (exe.parent / "boot.o").unlink()
     combined = work / "combined.bin"
-    sp.run([sys.executable, TOOLS / "addon-add-dir.py", addon, combined,
-            "bootshim", exe.parent], check=True)
+    sp.run([sys.executable, TOOLS / "addon-add-dir.py", addon, combined, "bootshim", exe.parent], check=True)
     combined.replace(addon)
     return boot_sha, boot_cd
 
@@ -97,7 +91,7 @@ def _nm_a690_receipt(plugin):
 
 
 def _keep_nm_release(addon, plugin):
-    # Retain the exact signed inputs for independent checks of older slots.
+    """Retain the exact signed inputs keyed by addon digest for reproducible re-validation."""
     dest = NM_RELEASES / digest(addon)
     if dest.is_dir():
         return
@@ -112,8 +106,7 @@ def _keep_nm_release(addon, plugin):
 def _addon_entries(data):
     require(len(data) >= 24, "GPU header")
     magic, count, reserved, total = struct.unpack_from("<8sIIQ", data)
-    require((magic, reserved, total) == (b"NGPUADD2", 0, len(data)) and count in (6, 7),
-            "GPU header")
+    require((magic, reserved, total) == (b"NGPUADD2", 0, len(data)) and count in (6, 7), "GPU header")
     entries = []
     at = 24
     for _ in range(count):
@@ -131,36 +124,27 @@ def _addon_entries(data):
     return entries
 
 
-def validate(addon, trust, base, *, require_shim=False):
+def validate(addon, trust, base, *, require_shim=True):
+    require(base.name == "Release.trustcache", "expected 26C91 Release.trustcache")
     data = addon.read_bytes()
     entries = _addon_entries(data)
     count = len(entries)
     prefix = f"GPUBundles/{NAME}/Contents/"
     seed = "Resources/air-cache.nmpack"
-    # Seven entries can mean either Turnip or A690 with a seed pack. Use
-    # the archived name, even if the local bundle has since been rebuilt.
-    release = base.name == "Release.trustcache"
-    seeded = release and count == 7 and any(key == prefix + seed for key, *_ in entries)
+    seeded = count == 7 and any(key == prefix + seed for key, *_ in entries)
+    require(count == 6 or seeded, "unexpected NativeMetal A690 addon entry count")
     addon_sha = hashlib.sha256(data).hexdigest()
-    nm_a690 = release and (count == 6 or seeded) and addon_sha != GPU_ONLY
-    shared = release and (count == 7 or nm_a690)
-    # Allow exact six-entry artifacts for rollback/verification of older boots.
-    require(shared or (not require_shim and addon_sha == GPU_ONLY), "missing APFS helper or GPU drift")
-    if nm_a690:
-        active_plugin = NM_RELEASES / addon_sha
-        if not active_plugin.is_dir():
-            active_plugin = NM_A690_PLUGIN  # first M4, predating per-addon snapshots
-        receipt = _nm_a690_receipt(active_plugin)
-        require(receipt is not None, "missing NativeMetal A690 release receipt")
-        active_cdhash = {"NativeAdrenoMetal": receipt["cdhash"]}
-    else:
-        active_plugin = PLUGIN
-        active_cdhash = CDHASH
+    active_plugin = NM_RELEASES / addon_sha
+    if not active_plugin.is_dir():
+        active_plugin = NM_A690_PLUGIN
+    receipt = _nm_a690_receipt(active_plugin)
+    require(receipt is not None, "missing NativeMetal A690 release receipt")
+    active_cdhash = {"NativeAdrenoMetal": receipt["cdhash"]}
     names = {
         "Info.plist",
         "_CodeSignature/CodeResources",
         "Resources/gpu-build.json",
-        *("MacOS/" + name for name in active_cdhash),
+        "MacOS/NativeAdrenoMetal",
     }
     if seeded:
         names.add(seed)
@@ -169,12 +153,10 @@ def validate(addon, trust, base, *, require_shim=False):
     for i, (key, mode, size, packed) in enumerate(entries):
         file = key.removeprefix(prefix)
         payload = zlib.decompress(packed)
-        if shared and i == count - 1:
+        if i == count - 1:
             require(key == BOOT_NAME and mode == 0o755 and len(payload) == size, "APFS helper mismatch")
             helper = hashlib.sha256(payload).hexdigest()
-            if not require_shim and helper == LEGACY_BOOT_SHA:
-                boot_cd = LEGACY_BOOT_CD
-            elif helper == BOOT_SHA:
+            if helper == BOOT_SHA:
                 boot_cd = BOOT_CD
             else:
                 with tempfile.NamedTemporaryFile(delete=False) as tf:
@@ -201,65 +183,35 @@ def validate(addon, trust, base, *, require_shim=False):
             )
     require(published and not names, "addon extent")
     old, new = modules(base.read_bytes()), modules(trust.read_bytes())
+    require(base.read_bytes() == release_os.trustcache() and old == new[:-1], "base trust changed")
+    v, _, mod_count = struct.unpack_from("<I16sI", new[-1])
+    hashes = [*active_cdhash.values(), boot_cd]
     require(
-        (digest(base) == HASH[KERNEL + ".trustcache"] if base.name != "Release.trustcache"
-         else base.read_bytes() == release_os.trustcache()) and old == new[:-1],
-        "base trust changed",
-    )
-    v, _, count = struct.unpack_from("<I16sI", new[-1])
-    hashes = list(active_cdhash.values()) + ([boot_cd] if shared else [])
-    require(
-        (v, count) == (2, len(hashes))
-        and new[-1][24:]
-        == b"".join(
-            bytes.fromhex(h) + bytes([2, 0, 0, 0]) for h in sorted(hashes)
-        ),
+        (v, mod_count) == (2, len(hashes))
+        and new[-1][24:] == b"".join(bytes.fromhex(h) + bytes([2, 0, 0, 0]) for h in sorted(hashes)),
         "unexpected additional trust entries",
     )
 
 
 def stage(out):
-    use_nm_a690 = os.environ.get("NATIVE_METAL_A690_DESKTOP") == "1"
-    if use_nm_a690:
-        require(release_os.ACTIVE, "NATIVE_METAL_A690_DESKTOP requires 26C62 release layout")
-        plugin_dir = Path(os.environ.get("GK3_NM_BUNDLE_DIR", NM_A690_PLUGIN)).resolve()
-        receipt = _nm_a690_receipt(plugin_dir)
-        require(receipt is not None, "missing NativeMetal A690 bundle receipt")
-        active_cdhash = {"NativeAdrenoMetal": receipt["cdhash"]}
-    else:
-        plugin_dir = PLUGIN
-        active_cdhash = CDHASH
+    plugin_dir = Path(os.environ.get("GK3_NM_BUNDLE_DIR", NM_A690_PLUGIN)).resolve()
+    receipt = _nm_a690_receipt(plugin_dir)
+    require(receipt is not None, "missing NativeMetal A690 bundle receipt (run `make plugin` first)")
+    cdhash = receipt["cdhash"]
     bundle = plugin_dir / NAME
-    trust = None if use_nm_a690 else json.loads((PLUGIN / "trust.json").read_text())
     contents = bundle / "Contents"
     require(
-        plistlib.loads((contents / "Info.plist").read_bytes())["NSPrincipalClass"]
-        == "NativeAdrenoMetalDevice"
-        and json.loads((contents / "Resources/gpu-build.json").read_text())["target"]
-        == "macos27",
+        plistlib.loads((contents / "Info.plist").read_bytes())["NSPrincipalClass"] == "NativeAdrenoMetalDevice"
+        and json.loads((contents / "Resources/gpu-build.json").read_text())["target"] == "macos27",
         "target",
     )
-    for name, want in active_cdhash.items():
-        image = contents / "MacOS" / name
-        sp.run(["codesign", "--verify", "--strict", image], check=True)
-        facts = sp.check_output(
-            ["codesign", "-dvvv", image], stderr=sp.STDOUT, text=True
-        )
-        require(
-            "thin (arm64e)" in facts
-            and "CDHash=" + want in facts.splitlines()
-            and (use_nm_a690 or trust["turnip_cdhash" if name.endswith("dylib") else "cdhash"] == want),
-            "unrecognized GPU image",
-        )
+    image = contents / "MacOS/NativeAdrenoMetal"
+    sp.run(["codesign", "--verify", "--strict", image], check=True)
+    facts = sp.check_output(["codesign", "-dvvv", image], stderr=sp.STDOUT, text=True)
+    require("thin (arm64e)" in facts and "CDHash=" + cdhash in facts.splitlines(), "unrecognized GPU image")
     out.mkdir(exist_ok=True, parents=True)
-    if release_os.ACTIVE:
-        base = out / "Release.trustcache"
-        base.write_bytes(release_os.trustcache())
-    else:
-        from paths import optional_d30_backup
-        d30 = optional_d30_backup()
-        require(d30 is not None, "legacy non-26C62 build requires a D30-Screen backup")
-        base = d30 / (KERNEL + ".trustcache")
+    base = out / "Release.trustcache"
+    base.write_bytes(release_os.trustcache())
     with tempfile.TemporaryDirectory(dir=out) as t:
         work = Path(t)
         (work / NAME).symlink_to(bundle)
@@ -278,25 +230,13 @@ def stage(out):
             check=True,
             env=dict(os.environ, ADRENO_PLUGIN_DIR=t),
         )
-        if not use_nm_a690:
-            require(digest(addon) == GPU_ONLY, "signed desktop payload drift")
-        boot_cd = None
-        if release_os.ACTIVE:
-            _, boot_cd = append_boot_shim(work, addon)
+        _, boot_cd = append_boot_shim(work, addon)
         sp.run(
-            [
-                sys.executable,
-                TOOLS / "trust-append-module.py",
-                base,
-                cache,
-                *active_cdhash.values(),
-                *([boot_cd] if boot_cd else []),
-            ],
+            [sys.executable, TOOLS / "trust-append-module.py", base, cache, cdhash, boot_cd],
             check=True,
         )
-        if use_nm_a690:
-            _keep_nm_release(addon, plugin_dir)
-        validate(addon, cache, base, require_shim=release_os.ACTIVE)
+        _keep_nm_release(addon, plugin_dir)
+        validate(addon, cache, base, require_shim=True)
         header = work / "DesktopPayload.h"
         header.write_text(
             f"constexpr uint64_t addonLength={addon.stat().st_size};\n"
@@ -306,7 +246,3 @@ def stage(out):
         )
         for file in (addon, cache, header):
             file.replace(out / file.name)
-
-
-if __name__ == "__main__":
-    stage(BUILD / "native")

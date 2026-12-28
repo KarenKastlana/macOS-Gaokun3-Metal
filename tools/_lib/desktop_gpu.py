@@ -45,11 +45,10 @@ def core(ring):
         src = SOURCE / f"NativeAdreno{name}.cpp"
         shutil.copyfile(src, ring / src.name)
     run("git", "apply", "--no-index", GPU / "a690-host16k.patch", cwd=ring)
-    if os.environ.get("GK3_BUILD_KIND") == "stable":
-        shutil.copyfile(
-            R / "board/gaokun3/display/GaokunParallel.h", ring / "GaokunParallel.h"
-        )
-        run("git", "apply", "--no-index", GPU / "parallel-cache.patch", cwd=ring)
+    shutil.copyfile(
+        R / "board/gaokun3/display/GaokunParallel.h", ring / "GaokunParallel.h"
+    )
+    run("git", "apply", "--no-index", GPU / "parallel-cache.patch", cwd=ring)
     # ArmSmmu4KLive uses the newer, sparse page provider. Take its matching
     # pair from the same revision as the ring and use pipa's 650 VM logic.
     for name in ("NativeAdrenoSmmuMemory", "NativeAdrenoSmmuContext"):
@@ -82,10 +81,9 @@ def core(ring):
         )
     )
     require("installCp(" in s, "A650 VM extension point")
-    if os.environ.get("GK3_BUILD_KIND") == "stable":
-        s = s.replace("    NativeAdrenoVm()=default;",
-                      '#include "GaokunLiveVm.inc"\n    NativeAdrenoVm()=default;')
-        require("GaokunLiveVm.inc" in s, "renderer import lookup")
+    s = s.replace("    NativeAdrenoVm()=default;",
+                  '#include "GaokunLiveVm.inc"\n    NativeAdrenoVm()=default;')
+    require("GaokunLiveVm.inc" in s, "renderer import lookup")
     header.write_text(s)
     with (ring / "NativeAdrenoVm.cpp").open("a") as f:
         f.write('\n#include "GaokunFixed.inc"\n')
@@ -108,7 +106,7 @@ def core(ring):
 }
 """,
     )
-    if os.environ.get("GK3_BUILD_KIND") == "stable":
+    if True:
         # These callbacks run inside the original dispatch lock. Invalidate
         # before quarantining even if publishMapped returns via fail().
         hook = 'extern "C" void gaokun_publish_window(bool);\n'
@@ -365,7 +363,7 @@ static bool appTask() {
     require(s.count(refusal) == 1, "refusal path changed")
     s = s.replace(refusal, "    if(refusal) {\n        connection->stop(provider);\n        connection->detach(provider);\n        connection->release();")
     pub.write_text(s + '\n#include "GaokunStats.inc"\n')
-    if os.environ.get("GK3_BUILD_KIND") == "stable":
+    if True:
         # Reuse the installed Turnip legacy manifest format. This patch
         # applies to the staged A690 driver only, after the A2a hooks.
         run("git", "apply", "--no-index", GPU / "cache-scope.patch", cwd=ring)
@@ -1359,18 +1357,16 @@ def accelerator(tree):
         os.environ,
         UNIXNU_XNU_TARGET="macosx",
         UNIXNU_XNU_ARCH="arm64e",
-        UNIXNU_IPSW_BUILD="26C5035r",
+        UNIXNU_IPSW_BUILD=release_os.BUILD,
         UNIXNU_IOS_VERSION="27.0",
     )
     builder = tree / "scripts/build-adreno740-accelerator.py"
-    if release_os.ACTIVE:
-        env["UNIXNU_IPSW_BUILD"] = release_os.BUILD
-        plan = tree / "build/gpu-analysis/ioaccelerator-base-abi-26C62.json"
-        plan.parent.mkdir(parents=True, exist_ok=True)
-        plan.write_text(release_os.fixture("ioaccelerator-base-abi"))
-        text = builder.read_text()
-        builder = builder.with_name("gaokun-accelerator.py")
-        builder.write_text(text.replace(release_os.BETA, release_os.BUILD))
+    plan = tree / "build/gpu-analysis/ioaccelerator-base-abi-26C62.json"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(release_os.fixture("ioaccelerator-base-abi"))
+    text = builder.read_text()
+    builder = builder.with_name("gaokun-accelerator.py")
+    builder.write_text(text.replace(release_os.BETA, release_os.BUILD))
     sp.run(
         [sys.executable, builder],
         env=env,

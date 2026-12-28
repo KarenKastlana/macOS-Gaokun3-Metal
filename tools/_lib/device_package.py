@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess as sp
 import sys
 import tempfile
 import tomllib
@@ -15,26 +16,17 @@ from pathlib import Path
 import desktop_addon
 import osk
 from d30 import HASH, KERNEL, MENU, B, R, digest, require
-from device import LLVM, OUT
-from native_releases import (
-    ORDERED_SMP,
-    RELEASES,
-    STABLE,
-    STARTS,
-    UNIFIED,
-    USB_SURVEYS,
-    VARIANTS,
-)
+from device import OUT
+from toolchain import llvm_tool
+from native_releases import RELEASES, STABLE, STARTS
 from rebuild import OS, C, U, Z, adt_board, expect_board_soc, props
 from stack import read
 
 D31 = KERNEL.replace("kernel-test", "kernel-d31")
 EXTRA = ("", ".adt", ".trustcache", ".vroot")
 BACKUP = "EFI/UniXNU/unixnu.pre-D31.bak"
-TARGETS = [D31 + s for s in EXTRA] + [MENU]
+TARGETS = [D31 + s for s in EXTRA] + [D31 + ".gpuaddon", MENU]
 ENTRY = "macos-27-d31"
-SURVEY_RELEASES = {VARIANTS[k] for k in USB_SURVEYS} | UNIFIED
-ORDERED_RELEASES = {VARIANTS[k] for k in ORDERED_SMP} | UNIFIED
 
 
 KERNEL_SWITCHES = (
@@ -574,6 +566,65 @@ def validate_mp_update(selected):
         )
 
 
+def expand_cpu8_adt(original):
+    """Ensure Gaokun3 ADT has the verified 8-core CPU topology (idempotent)."""
+    from rebuild import X
+
+    sys.path.insert(0, str(U / "scripts"))
+    from unixnu.devicetree import generate, node
+    from unixnu.profiles import merge
+
+    cpus = "/device-tree/cpus"
+    seven = [0, 2, 3, 4, 5, 6, 7]
+    base = props(original)
+    if cpus + "/cpu7" in base:
+        for i in range(8):
+            item = base[cpus + f"/cpu{i}"]
+            require(item["reg"] == (i << 8).to_bytes(4, "little")
+                    and item["cluster-type"] == (b"E" if i < 4 else b"P") + bytes(3)
+                    and item["state"] == (b"waiting\0" if i else b"running\0")
+                    and item["name"] == f"cpu{i}".encode() + b"\0", "invalid 8-core CPU topology")
+        require(base["/device-tree/psci"]["method"] == b"smc\0", "expected PSCI SMC")
+        return original
+    config = tomllib.loads((U / "profiles/os" / ("macos-27.3-" + release_os.BUILD) / "profile.toml").read_text())
+    with tempfile.TemporaryDirectory() as temp:
+        dtb = Path(temp) / "cpu8.dtb"
+        sp.run(["dtc", "-I", "dts", "-O", "dtb", "-o", dtb,
+                "-i", R / "board/gaokun3/dts",
+                "-i", X / "src/Gaokun3-UniXNU/UniXNU-sc8280xp-common/dts", "-"],
+               input=b'/include/ "gaokun3.dts"\n&cpu1 { status = "okay"; };\n', check=True)
+        full = props(generate(dtb, merge(config, adt_board(release_os.BUILD)),
+                              unique_chip_id="1", trust=True, addon=True, root_policies=True))
+
+    def group(tree, order):
+        rows = []
+        for i, affinity in enumerate(order):
+            leaf = f"cpu{i}"
+            item = tree[cpus + "/" + leaf]
+            require(item["reg"] == (affinity << 8).to_bytes(4, "little")
+                    and item["cluster-type"] == (b"E" if affinity < 4 else b"P") + bytes(3)
+                    and item["state"] == (b"waiting\0" if i else b"running\0")
+                    and item["name"] == leaf.encode() + b"\0", "invalid CPU topology")
+            rows.append(node(leaf, [(k, v) for k, v in item.items() if k != "name"]))
+        return node("cpus", children=rows)
+
+    for i, physical in enumerate(seven):
+        a, b = [dict(tree[cpus + "/cpu" + str(n)]) for tree, n in ((base, i), (full, physical))]
+        a["name"] = b["name"]
+        require(a == b, "baseline CPU changed")
+    expected = dict(full[cpus + "/cpu2"], name=b"cpu1\0", reg=(256).to_bytes(4, "little"))
+    require(full[cpus + "/cpu1"] == expected, "unexpected cpu@100 description")
+    old, new = group(base, seven), group(full, range(8))
+    require(original.count(old) == 1 and base["/device-tree/psci"]["method"] == b"smc\0",
+            "expected one original seven-core CPU group with SMC")
+    output = original.replace(old, new)
+    verify = dict(base)
+    verify.update({k: v for k, v in full.items() if k.startswith(cpus + "/")})
+    require(props(output) == verify and (len(output) + 4095) // 4096 == (len(original) + 4095) // 4096,
+            "unrelated ADT drift or boot payload moved")
+    return output
+
+
 def usb_memory_adt(original, node):
     """Add the same loader tables as the Gaokun3 16 GiB daily boot tree.
 
@@ -789,8 +840,7 @@ def requires_mp_probe(selected):
 
 
 def menu(release=STABLE, *, single=False, flags=""):
-    require(not flags or release in UNIFIED, "runtime options require unified kernel")
-    require(release in RELEASES, "unknown release")
+    require(release == STABLE, "unknown release")
     text = (B / "D30-Screen.toml").read_bytes()
     require(hashlib.sha256(text).hexdigest() == HASH[MENU], "invalid D30 menu")
     old = tomllib.loads(text.decode())
@@ -808,61 +858,38 @@ def menu(release=STABLE, *, single=False, flags=""):
         "touch-pointer",
         "gaokun-a690",
         "gaokun-panic-wait",
+        "gaokun-cpu-metal",
+        "cpu-metal-jit",
     }
     args = [
         a for a in old["entry"][0]["args"].split() if a.partition("=")[0] not in skip
     ]
-    args.extend(["gaokun-native=1", "gaokun-cpu-metal=1", "gaokun-timer-check=1"])
-    if release.startswith(("D32", "D33", "D34", "D35", "D36", "D37", "D38", "D39")):
-        args.append("gaokun-a690-cold=1")
-    if release.startswith(("D33", "D34", "D35", "D36", "D37", "D38", "D39")):
-        args[args.index("gaokun3-cpufreq=0")] = "gaokun3-cpufreq=1"
-        args.append("gaokun-touch=1")
-        if release == "D33.1":
-            args[args.index("offline-legacy-unit-scale=2")] = (
-                "offline-legacy-unit-scale=1"
-            )
-    if release.startswith(("D34", "D35", "D36", "D37", "D38", "D39")):
-        args = [
-            a
-            for a in args
-            if a.partition("=")[0] not in ("gaokun-cpu-metal", "cpu-metal-jit")
-        ]
-        args.append("gpu-addon=1")
-        if release.startswith(("D34.", "D35", "D36", "D37", "D38", "D39")):
-            require("vsync-fixed=1" in args, "unrecognized display timing")
-            args[args.index("vsync=120")] = "vsync=60"
-            args.extend(["fb-half=2", "gaokun-present-fence=1"])
-        if release in SURVEY_RELEASES:
-            args.append("gaokun-usb-survey=1")
-        if release in UNIFIED:
+    require("vsync-fixed=1" in args, "unrecognized display timing")
+    args[args.index("gaokun3-cpufreq=0")] = "gaokun3-cpufreq=1"
+    args[args.index("vsync=120")] = "vsync=60"
+    args.extend([
+        "gaokun-native=1",
+        "gaokun-timer-check=1",
+        "gaokun-a690-cold=1",
+        "gaokun-touch=1",
+        "gpu-addon=1",
+        "fb-half=2",
+        "gaokun-present-fence=1",
+        "gaokun-usb-survey=1",
+    ])
+    if True:
+        if True:
             board = {"legacy-hw-color": "1", "gaokun-wc-budget": "1"}
             selected = effective(flags)
-            require(release == STABLE or not set(EXPERIMENTS).intersection(selected),
-                    "experiment requires mainline D39")
-            require(GPU_FENCE not in selected or release == STABLE, "A2a requires mainline D39")
-            require(GPU_STATS not in selected or release == STABLE, "A1 requires mainline D39")
-            require(GPU_DCVS not in selected or release == STABLE, "DCVS requires mainline D39")
-            require(GPU_CACHE not in selected or release == STABLE, "A2b requires mainline D39")
-            require(WIFI_PROBE not in selected or release == STABLE, "Wi-Fi W1 requires mainline D39")
-            require(
-                OSK not in selected or release == STABLE, "OSK requires mainline D39"
-            )
             if requires_mp_probe(selected):
-                require(release == "D39", "MP probe requires D39")
                 require(
                     MASKED_BSD not in selected and selected.get(PMAP_SLICE) != "1",
                     "MP comparisons use baseline XNU checks",
                 )
-            if PMAP_SLICE in selected:
-                require(
-                    release == "D39", "pmap slicing requires a compatible D39 kernel"
-                )
             if MASKED_BSD in selected:
                 require(
-                    release == "D39"
-                    and D30_MASKED_BSD in old["entry"][0]["args"].split(),
-                    "late interrupt timeout requires D39 and the pinned D30 value",
+                    D30_MASKED_BSD in old["entry"][0]["args"].split(),
+                    "late interrupt timeout requires the pinned D30 value",
                 )
             require(
                 release != "D37" or not set(selected).intersection(PARALLEL_SWITCHES),
@@ -952,34 +979,21 @@ args = "{" ".join(args)}"
         and cfg == old,
         "D30 changed",
     )
-    if single or release.startswith(
-        ("D32", "D33", "D34", "D35", "D36", "D37", "D38", "D39")
-    ):
-        if release.startswith("D33"):
-            new = new.replace(b"Native / Log", b"Touch / EPSS / A690")
-        if release.startswith(("D34", "D35", "D36", "D37", "D38", "D39")):
-            new = new.replace(b"Native / Log", b"A690 Metal / Touch")
-        if release.startswith("D32"):
-            new = new.replace(b"Native / Log", b"A690 Cold / Log")
-        if release in SURVEY_RELEASES:
-            new = new.replace(
-                b"A690 Metal / Touch",
-                b"Gaokun3" if release in UNIFIED else b"USB Survey",
-            )
-        before = new.split(b"[[entry]]", 1)[0].replace(
-            b'default = "macos-27-nvme"', f'default = "{ENTRY}"'.encode()
-        )
-        new = before + b"[[entry]]" + new.rsplit(b"[[entry]]", 1)[1]
-        one = tomllib.loads(new.decode())
-        require(
-            len(one["entry"]) == 1
-            and one["entry"][0]["id"] == one["boot"]["default"] == ENTRY,
-            "single entry",
-        )
+    new = new.replace(b"Native / Log", b"Gaokun3")
+    before = new.split(b"[[entry]]", 1)[0].replace(
+        b'default = "macos-27-nvme"', f'default = "{ENTRY}"'.encode()
+    )
+    new = before + b"[[entry]]" + new.rsplit(b"[[entry]]", 1)[1]
+    one = tomllib.loads(new.decode())
+    require(
+        len(one["entry"]) == 1
+        and one["entry"][0]["id"] == one["boot"]["default"] == ENTRY,
+        "single entry",
+    )
     return new
 
 
-def adt(path, desktop=False, *, build=release_os.BETA, legacy=False):
+def adt(path, desktop=True, *, build=release_os.BUILD, legacy=False):
     sys.path.insert(0, str(U / "scripts"))
     from unixnu.devicetree import generate
     from unixnu.profiles import merge
@@ -1032,7 +1046,7 @@ def abi(folder):
         and report["page_bytes"] == 16384,
         "candidate mismatch",
     )
-    nm = read(LLVM / "llvm-nm", "--defined-only", binary)
+    nm = read(llvm_tool("llvm-nm"), "--defined-only", binary)
     exports = {}
     for addr, kind, name in re.findall(
         r"^([a-f0-9]+) ([AST]) (\S+)$", nm, re.MULTILINE
@@ -1174,238 +1188,196 @@ def abi(folder):
     }
     require(len(matches) == 1, "ambiguous or unrecognized physical kernel")
     release = matches.pop()
-    require(unified == (release in UNIFIED), "mainline identity mismatch")
-    if unified:
+    require(unified and release == STABLE, "mainline identity mismatch")
+    for symbol in (
+        "_gaokun_cover_start",
+        "_gaokun_backlight_probe",
+        "_gaokun_ec_battery_probe",
+        "_gaokun_buttons_probe",
+        "_gaokun_rtc_stats",
+        "_gaokun_usb_checkpoint",
+        "__ZTV14GaokunBoardHid",
+        "__ZTV15GaokunCoverHost",
+    ):
+        require(symbol in nm, "unlinked hardware module " + symbol)
+    require(
+        "_gaokun_cover_input_stats" in nm
+        and b"PAD seen=" in contents
+        and b"scope=mp" in contents
+        and b"gaokun-mp-events" in contents
+        and b"spurious=%u fallback=%u unhandled=%u" in contents
+        and "_wn8030_pointer_report_at" in nm,
+        "incomplete macOS cover input",
+    )
+    for symbol in (
+        "_native_legacy_swapstat",
+        "_native_legacy_formats",
+        "_native_legacy_rej_reason",
+        "_gk_display_submit",
+        "_gkScanout",
+        "_gaokun_wallpaper_denied",
+        "_gaokun_wallpaper_exit",
+    ):
+        require(symbol in nm, "missing display diagnostic " + symbol)
+    # Historical D39 installs stay verifiable for preflight/rollback.
+    # The new bridge markers are mandatory only for the current local
+    # candidate (and for an install of that same payload).
+    candidate = OUT / "candidate"
+    if candidate.exists() and folder.name == candidate.read_text().strip():
         for symbol in (
-            "_gaokun_cover_start",
-            "_gaokun_backlight_probe",
-            "_gaokun_ec_battery_probe",
-            "_gaokun_buttons_probe",
-            "_gaokun_rtc_stats",
-            "_gaokun_usb_checkpoint",
-            "__ZTV14GaokunBoardHid",
-            "__ZTV15GaokunCoverHost",
+            "_gaokun_display_sample",
+            "_gaokun_display_watch_ready",
+            "_gaokun_display_arm_gate",
+            "_gaokun_display_gate_released",
+            "_gaokun_frame_trace_enable",
+            "_gaokun_frame_trace_submit",
+            "_gaokun_frame_trace_fence",
+            "_gaokun_frame_trace_copy",
+            "_gaokun_frame_trace_sample",
         ):
-            require(symbol in nm, "unlinked hardware module " + symbol)
-        if release == STABLE:
-            require(
-                "_gaokun_cover_input_stats" in nm
-                and b"PAD seen=" in contents
-                and b"scope=mp" in contents
-                and b"gaokun-mp-events" in contents
-                and b"spurious=%u fallback=%u unhandled=%u" in contents
-                and "_wn8030_pointer_report_at" in nm,
-                "incomplete macOS cover input",
-            )
-            for symbol in (
-                "_native_legacy_swapstat",
-                "_native_legacy_formats",
-                "_native_legacy_rej_reason",
-                "_gk_display_submit",
-                "_gkScanout",
-                "_gaokun_wallpaper_denied",
-                "_gaokun_wallpaper_exit",
-            ):
-                require(symbol in nm, "missing display diagnostic " + symbol)
-            # Historical D39 installs stay verifiable for preflight/rollback.
-            # The new bridge markers are mandatory only for the current local
-            # candidate (and for an install of that same payload).
-            candidate = OUT / "candidate"
-            if candidate.exists() and folder.name == candidate.read_text().strip():
-                for symbol in (
-                    "_gaokun_display_sample",
-                    "_gaokun_display_watch_ready",
-                    "_gaokun_display_arm_gate",
-                    "_gaokun_display_gate_released",
-                    "_gaokun_frame_trace_enable",
-                    "_gaokun_frame_trace_submit",
-                    "_gaokun_frame_trace_fence",
-                    "_gaokun_frame_trace_copy",
-                    "_gaokun_frame_trace_sample",
-                ):
-                    require(symbol in nm, "missing display diagnostic " + symbol)
-                require(
-                    DISPLAY_IRQ.encode() + b"\0" in contents and b"panelArms=" in contents
-                    and b"hardware display wake unavailable" not in contents,
-                    "incomplete D39 display IRQ path",
-                )
-                require(
-                    FRAME_TRACE.encode() + b"\0" in contents
-                    and b"FT0 on=1 acc=%u complete=%u partial=%u evict=%u" in contents
-                    and b"FT2 unavailable complete=0" in contents
-                    and b"FT1 rej=%u,%u wrap=%u skip=%u eP=%u ord=%u" in contents
-                    and b"FT2 p50=%u p95=%u p99=%u max=%u" in contents
-                    and b"gaokun_frame_trace_submit" in contents,
-                    "missing FrameTrace bridge",
-                )
-                # -O2 folds constant append() literals into immediate stores,
-                # so require linked row buffers and policy tokens; the host
-                # test asserts the exact rendered A0 text.
-                require(
-                    AUDIO_SURVEY.encode() + b"\0" in contents
-                    and b"\x00unstarted\x00" in contents
-                    and b"\x00usbc\x00" in contents
-                    and b"\x00survey\x00conflict\x00" in contents
-                    and "audioRows" in nm,
-                    "missing audio survey admission row",
-                )
-                require(
-                    b"gaokun-wifi-qmi\x00" in contents
-                    and b"gaokun-wifi-scan\x00" in contents
-                    and "gRefusalRow" in nm
-                    and "gBridgeRefused" in nm,
-                    "missing W4/W5 refusal gate",
-                )
-        if release in ("D38", "D39"):
-            require(
-                "_gaokun_parallel_run" in nm
-                and b"PAR mask=" in contents
-                and b"MEM calls=" in contents,
-                "missing work pool",
-            )
-            for key in PARALLEL_SWITCHES:
-                require(key.encode() + b"\0" in contents, "missing work switch " + key)
-        for key in KERNEL_SWITCHES:
-            require(key.encode() + b"\0" in contents, "missing board switch " + key)
+            require(symbol in nm, "missing display diagnostic " + symbol)
         require(
-            b"survey end released=%u" in contents and b"FENCE waits=" in contents,
-            "mainline telemetry",
-        )
-    if release.startswith(("D32", "D33", "D34", "D35", "D36", "D37", "D38", "D39")):
-        for symbol in (
-            "_gaokun_mount_summary",
-            "_gaokun_wait_boot_media",
-            "_gaokun_gpu_launch",
-            "armcpu_gaokun_gpu_reserve",
-            "_gaokun_gpu_log",
-            "startHardware",
-            "voteRsc",
-            "ArmSmmu4KAttachStreams",
-            "A690GmuColdStart",
-            "startCp",
-        ):
-            require(symbol in nm, "missing cold start dependency " + symbol)
-        require(
-            b"gaokun-a690-cold" in contents
-            and b"submitted=%u completed=%u init=" in contents,
-            "no physical reporting",
-        )
-        if release.startswith(("D33", "D34", "D35", "D36", "D37", "D38", "D39")):
-            require(
-                touch
-                and b"gaokun3-cpufreq" in contents
-                and b"gaokun-touch" in contents,
-                "missing input or EPSS",
-            )
-    elif release == "D31.1":
-        for symbol in ("_gaokun_mount_summary", "_gaokun_wait_boot_media"):
-            require(symbol in nm, "missing boot volume dependency " + symbol)
-    if release == "D34.4":
-        require(
-            "_gaokun_display_sample" in nm
-            and b"gaokun-display-irq" in contents
-            and b"panelArms=" in contents
+            DISPLAY_IRQ.encode() + b"\0" in contents and b"panelArms=" in contents
             and b"hardware display wake unavailable" not in contents,
-            "incomplete display IRQ path",
-        )
-    if release in SURVEY_RELEASES:
-        require(
-            "_gaokun_usb_start" in nm
-            and b"GK3USB " in contents
-            and b"portsc=%x" in contents,
-            "USB survey not linked",
+            "incomplete D39 display IRQ path",
         )
         require(
-            unified
-            or ("_gaokun_cover_start" not in nm and "GaokunCoverHost" not in nm),
-            "survey has an active host",
+            FRAME_TRACE.encode() + b"\0" in contents
+            and b"FT0 on=1 acc=%u complete=%u partial=%u evict=%u" in contents
+            and b"FT2 unavailable complete=0" in contents
+            and b"FT1 rej=%u,%u wrap=%u skip=%u eP=%u ord=%u" in contents
+            and b"FT2 p50=%u p95=%u p99=%u max=%u" in contents
+            and b"gaokun_frame_trace_submit" in contents,
+            "missing FrameTrace bridge",
         )
-    if release in ORDERED_RELEASES:
+        # -O2 folds constant append() literals into immediate stores,
+        # so require linked row buffers and policy tokens; the host
+        # test asserts the exact rendered A0 text.
         require(
-            "_gaokun_wait_for_cpu_online" in nm
-            and b"GK3SMP: cpu=%u online" in contents,
-            "ordered startup not linked",
+            AUDIO_SURVEY.encode() + b"\0" in contents
+            and b"\x00unstarted\x00" in contents
+            and b"\x00usbc\x00" in contents
+            and b"\x00survey\x00conflict\x00" in contents
+            and "audioRows" in nm,
+            "missing audio survey admission row",
         )
-    if release == VARIANTS["usb-report"]:
         require(
-            "_gaokun_usb_checkpoint" in nm
-            and b"survey end released=%u" in contents
-            and b"WC budget sharedMiB=" not in contents,
-            "D36.3 must only add buffered USB reporting to D36.1",
+            b"gaokun-wifi-qmi\x00" in contents
+            and b"gaokun-wifi-scan\x00" in contents
+            and "gRefusalRow" in nm
+            and "gBridgeRefused" in nm,
+            "missing W4/W5 refusal gate",
         )
-    if release in UNIFIED or release == VARIANTS["usb-budget"]:
+    require(
+        "_gaokun_parallel_run" in nm
+        and b"PAR mask=" in contents
+        and b"MEM calls=" in contents,
+        "missing work pool",
+    )
+    for key in PARALLEL_SWITCHES:
+        require(key.encode() + b"\0" in contents, "missing work switch " + key)
+    for key in KERNEL_SWITCHES:
+        require(key.encode() + b"\0" in contents, "missing board switch " + key)
+    require(
+        b"survey end released=%u" in contents and b"FENCE waits=" in contents,
+        "mainline telemetry",
+    )
+    for symbol in (
+        "_gaokun_mount_summary",
+        "_gaokun_wait_boot_media",
+        "_gaokun_gpu_launch",
+        "armcpu_gaokun_gpu_reserve",
+        "_gaokun_gpu_log",
+        "startHardware",
+        "voteRsc",
+        "ArmSmmu4KAttachStreams",
+        "A690GmuColdStart",
+        "startCp",
+    ):
+        require(symbol in nm, "missing cold start dependency " + symbol)
+    require(
+        b"gaokun-a690-cold" in contents
+        and b"submitted=%u completed=%u init=" in contents,
+        "no physical reporting",
+    )
+    require(
+        touch
+        and b"gaokun3-cpufreq" in contents
+        and b"gaokun-touch" in contents,
+        "missing input or EPSS",
+    )
+    require(
+        "_gaokun_usb_start" in nm
+        and b"GK3USB " in contents
+        and b"portsc=%x" in contents,
+        "USB survey not linked",
+    )
+    require(
+        "_gaokun_wait_for_cpu_online" in nm
+        and b"GK3SMP: cpu=%u online" in contents,
+        "ordered startup not linked",
+    )
+    require(
+        b"WC budget sharedMiB=" in contents and b"poolPeak=" in contents,
+        "shared VA budget or pool telemetry missing",
+    )
+    require(
+        b"DigitizerCollectionDispatch" in contents
+        and b"GK3Touch: bus=" in contents
+        and b"displayUUID" in contents,
+        "missing digitizer bridge",
+    )
+    spi_stack = TOUCH_SPI.encode() + b"\0" in contents
+    require(("_gk_hx_decode" in nm) == spi_stack, "wrong SPI transport")
+    if spi_stack:
         require(
-            b"WC budget sharedMiB=" in contents and b"poolPeak=" in contents,
-            "shared VA budget or pool telemetry missing",
+            "_himax_probe" in nm and "_hx_track_contacts" in nm,
+            "SPI stack incomplete",
         )
-    if release.startswith("D35") or release in UNIFIED:
-        require(
-            b"DigitizerCollectionDispatch" in contents
-            and b"GK3Touch: bus=" in contents
-            and b"displayUUID" in contents,
-            "missing digitizer bridge",
-        )
-        spi_stack = release == "D35.1" or (release == STABLE and TOUCH_SPI.encode()+b"\0" in contents)
-        require(("_gk_hx_decode" in nm) == spi_stack, "wrong SPI transport")
-        if spi_stack:
-            require(
-                "_himax_probe" in nm and "_hx_track_contacts" in nm,
-                "SPI stack incomplete",
-            )
-    if release == "D34.3" or release in VARIANTS.values() or release in UNIFIED:
-        for marker in (
-            b"GK3SMP: controller attached",
-            b"GK3SMP: scheduler ready",
-            b"GK3Power: installed=",
-            b"notify-complete",
-        ):
-            require(
-                marker in contents, "missing platform checkpoint " + marker.decode()
-            )
-        for symbol in ("_gaokun_power_install", "_gaokun_log_transition"):
-            require(symbol in nm, "missing platform hook " + symbol)
-    if (
-        release in ("D34.2", "D34.3")
-        or release in VARIANTS.values()
-        or release in UNIFIED
+    for marker in (
+        b"GK3SMP: controller attached",
+        b"GK3SMP: scheduler ready",
+        b"GK3Power: installed=",
+        b"notify-complete",
     ):
         require(
-            b"ASID readback CB0=%u CB1=%u" in contents
-            and b"ASID mismatch lease=" in contents,
-            "missing board ASID checks",
+            marker in contents, "missing platform checkpoint " + marker.decode()
         )
-    if release.startswith(("D34.", "D35", "D36", "D37", "D38", "D39")):
-        for symbol in (
-            "_gaokun_await_flush",
-            "_gaokun_flush_epoch",
-            "_gk_present",
-            "_gaokun_desktop_live",
-        ):
-            require(symbol in nm, "missing D34.1 dependency " + symbol)
-        require(
-            b"gaokun-present-fence" in contents and b"fb-half" in contents,
-            "display flags absent",
-        )
-    if release.startswith(("D34", "D35", "D36", "D37", "D38", "D39")):
-        for symbol in (
-            "_native_adreno_accelerator_allocate",
-            "_native_adreno_publish",
-            "_gaokun_gpu_sample",
-            "NativeAdrenoVm9installCp",
-            "AGXDeviceUserClient",
-        ):
-            require(symbol in nm, "missing hardware desktop interface " + symbol)
-        require(
-            "_gaokun_cpu_metal_probe" not in nm
-            and b"NativeAdrenoMetalDevice" in contents
-            and b"cpu-metal-jit" not in contents
-            # The base UniXNU XNU has the NativeSandboxGrantProcess property
-            # reader. The physical driver neither sets it nor issues a grant.
-            and b"NativeSandboxGrant\x00" not in contents,
-            "wrong GPU provider or policy",
-        )
-    else:
-        require("_gaokun_cpu_metal_probe" in nm, "missing original software provider")
+    for symbol in ("_gaokun_power_install", "_gaokun_log_transition"):
+        require(symbol in nm, "missing platform hook " + symbol)
+    require(
+        b"ASID readback CB0=%u CB1=%u" in contents
+        and b"ASID mismatch lease=" in contents,
+        "missing board ASID checks",
+    )
+    for symbol in (
+        "_gaokun_await_flush",
+        "_gaokun_flush_epoch",
+        "_gk_present",
+        "_gaokun_desktop_live",
+    ):
+        require(symbol in nm, "missing display dependency " + symbol)
+    require(
+        b"gaokun-present-fence" in contents and b"fb-half" in contents,
+        "display flags absent",
+    )
+    for symbol in (
+        "_native_adreno_accelerator_allocate",
+        "_native_adreno_publish",
+        "_gaokun_gpu_sample",
+        "NativeAdrenoVm9installCp",
+        "AGXDeviceUserClient",
+    ):
+        require(symbol in nm, "missing hardware desktop interface " + symbol)
+    require(
+        "_gaokun_cpu_metal_probe" not in nm
+        and b"NativeAdrenoMetalDevice" in contents
+        and b"cpu-metal-jit" not in contents
+        # The base UniXNU XNU has the NativeSandboxGrantProcess property
+        # reader. The physical driver neither sets it nor issues a grant.
+        and b"NativeSandboxGrant\x00" not in contents,
+        "wrong GPU provider or policy",
+    )
     root = (folder / "System.vroot").read_bytes()
     require(
         struct.unpack_from("<8sQQQ", root) == (b"VROOTB01", 1, 3, len(root))
@@ -1450,37 +1422,31 @@ def package(*, installed=False, reference=None):
     if original is not None:
         for path, h in HASH.items():
             require(digest(original / path) == h, "invalid backup " + path)
-    desktop = release.startswith(("D34", "D35", "D36", "D37", "D38", "D39"))
-    targets = TARGETS + ([D31 + ".gpuaddon"] if desktop else [])
+    targets = TARGETS
     report = json.loads((folder / "device.json").read_text())
     build = report["build"]
     # Revalidate an old slot against its original contract, even during rollback.
     legacy = "product_soc_name" not in report["board_adt"]
     expected_soc = adt_board(build, legacy=legacy)["adt"]["product"]["string"].get("product-soc-name")
     require(report["board_adt"].get("product_soc_name") == expected_soc, "incorrect board SoC name")
-    if build == release_os.BUILD:
-        base = folder / "Release.trustcache"
-    else:
-        require(original is not None, "D30-Screen backup required for legacy beta builds")
-        base = original / (KERNEL + ".trustcache")
+    base = folder / "Release.trustcache"
     orig_adt = (original / (KERNEL + ".adt")) if original is not None else None
-    trust = folder / "Desktop.trustcache" if desktop else base
-    if desktop:
-        addon = folder / "Desktop.gpuaddon"
-        if b"ATH end=" in (folder / "kernel.macho").read_bytes():
-            from wifi import services
-            services.validate(folder, folder / "kernel.macho")
-        desktop_addon.validate(addon, trust, base)
-        if (folder / osk.TRUST).exists() or osk.MARKER in (
-            folder / "kernel.macho"
-        ).read_bytes():
-            osk.validate_cache(
-                folder, (folder / "kernel.macho").read_bytes(), installed=installed
-            )
-        require(
-            bytes.fromhex(digest(addon)) in (folder / "kernel.macho").read_bytes(),
-            "unbound GPU addon",
+    trust = folder / "Desktop.trustcache"
+    addon = folder / "Desktop.gpuaddon"
+    if b"ATH end=" in (folder / "kernel.macho").read_bytes():
+        from wifi import services
+        services.validate(folder, folder / "kernel.macho")
+    desktop_addon.validate(addon, trust, base)
+    if (folder / osk.TRUST).exists() or osk.MARKER in (
+        folder / "kernel.macho"
+    ).read_bytes():
+        osk.validate_cache(
+            folder, (folder / "kernel.macho").read_bytes(), installed=installed
         )
+    require(
+        bytes.fromhex(digest(addon)) in (folder / "kernel.macho").read_bytes(),
+        "unbound GPU addon",
+    )
     dest = OUT / "packages" / name
     dest.parent.mkdir(exist_ok=True)
     if not dest.exists():
@@ -1491,10 +1457,9 @@ def package(*, installed=False, reference=None):
             shutil.copyfile(folder / "kernel.macho", tree / D31)
             shutil.copyfile(folder / "System.vroot", tree / (D31 + ".vroot"))
             shutil.copyfile(trust, tree / (D31 + ".trustcache"))
-            if desktop:
-                shutil.copyfile(addon, tree / (D31 + ".gpuaddon"))
+            shutil.copyfile(addon, tree / (D31 + ".gpuaddon"))
             (tree / (D31 + ".adt")).write_bytes(
-                adt(orig_adt, desktop, build=build, legacy=legacy)
+                adt(orig_adt, True, build=build, legacy=legacy)
             )
             (tree / MENU).write_bytes(menu(release))
             hashes = {path: digest(tree / path) for path in targets}
@@ -1505,12 +1470,12 @@ def package(*, installed=False, reference=None):
         manifest == {p: digest(dest / p) for p in targets}
         and manifest[D31] == name
         and manifest[D31 + ".trustcache"] == digest(trust)
-        and (not desktop or manifest[D31 + ".gpuaddon"] == digest(addon))
+        and manifest[D31 + ".gpuaddon"] == digest(addon)
         and manifest[D31 + ".vroot"] == digest(folder / "System.vroot")
         and (dest / MENU).read_bytes() == menu(release),
         "package drift",
     )
-    expected = props(adt(orig_adt, desktop, build=build, legacy=legacy))
+    expected = props(adt(orig_adt, True, build=build, legacy=legacy))
     got = props((dest / (D31 + ".adt")).read_bytes())
     for d in (expected, got):
         require(len(d["/device-tree/chosen"].pop("random-seed")) == 256, "random seed")

@@ -17,14 +17,14 @@ from wifi import port, services
 import rebuild
 from d30 import R, digest, require
 from device_abi import bindings, make_transport
-from native_releases import ORDERED_SMP, USB_SURVEYS, VARIANTS
+from native_releases import STABLE
 from stack import M, X, ensure_source, read, run
+from toolchain import llvm_tool
 
 BOARD = R / "board/gaokun3"
 OUT = X / "native"
 STAGE = X / "gaokun3-device"
 SOURCE = BOARD / "native"
-LLVM = Path("/opt/homebrew/opt/llvm/bin")
 
 
 def compile_readiness(tree, out, cc, includes):
@@ -68,20 +68,17 @@ def compile_readiness(tree, out, cc, includes):
 
 def modules(tree, out, cc):
     """Build all physical components using the current XNU compilation database."""
-    kind = os.environ.get("GK3_BUILD_KIND", "stable")
-    digitizer = kind in ("stable", "digitizer", "spi")
-    usb = kind in USB_SURVEYS
     includes = [
-        f"-DGK3_SHARED_APFS={int(rebuild.release.ACTIVE)}",
-        f"-DGK3_USB={int(usb)}",
-        f"-DGK3_USB_REPORT={int(kind in ('stable', 'usb-report'))}",
-        f"-DGK3_MAIN={int(kind == 'stable')}",
-        f"-DGK3_USB_HOST={int(kind == 'stable')}",
+        "-DGK3_SHARED_APFS=1",
+        "-DGK3_USB=1",
+        "-DGK3_USB_REPORT=1",
+        "-DGK3_MAIN=1",
+        "-DGK3_USB_HOST=1",
         f'-DGK3_OS_BUILD="{rebuild.BUILD}"',
-        f'-DGK3_RELEASE="{VARIANTS[kind]}"',
-        f"-DGK3_NATIVE_TOUCH={int(digitizer)}",
-        f"-DGK3_SPI={int(kind in ('spi','stable'))}",
-        f"-DGK3_DISPLAY_IRQ={int(kind in ('display-irq', 'stable'))}",
+        f'-DGK3_RELEASE="{STABLE}"',
+        "-DGK3_NATIVE_TOUCH=1",
+        "-DGK3_SPI=1",
+        "-DGK3_DISPLAY_IRQ=1",
         f"-I{SOURCE}/Himax",
         f"-I{SOURCE}",
         f"-I{BOARD}/display",
@@ -102,7 +99,7 @@ def modules(tree, out, cc):
             return obj
         result = out / (src.stem + ".late.o")
         run(
-            LLVM / "llvm-objcopy",
+            llvm_tool("llvm-objcopy"),
             "--remove-section=__DATA,__mod_init_func",
             "--globalize-symbol=__GLOBAL__sub_I_" + src.name,
             obj,
@@ -123,7 +120,7 @@ def modules(tree, out, cc):
     board_hid = None
     hid_sensors = None
     slpi_als = None
-    if kind == "stable":
+    if True:
         extra.extend(port.objects(tree, out, cc, includes))
         # FrameTrace bridge: only the unified stable kernel has GK3_MAIN and
         # receives the GPU/GOP observation hooks.  Default-off boot-arg.
@@ -177,7 +174,7 @@ def modules(tree, out, cc):
         wifi_test = R / "tests/wifi_w2_compile.cpp"
         if wifi_test.is_file():
             cc(tree, wifi_test, out / "wifi_w2_compile.o", includes)
-            w2_symbols = read(LLVM / "llvm-nm", "-C", "--defined-only", out / "wifi_w2_compile.o")
+            w2_symbols = read(llvm_tool("llvm-nm"), "-C", "--defined-only", out / "wifi_w2_compile.o")
             for operation in ("attachWifi", "detachWifi"):
                 require("GaokunWifi::Smmu::" + operation + "<" in w2_symbols,
                         "W2 kernel contract did not instantiate " + operation)
@@ -252,18 +249,15 @@ def modules(tree, out, cc):
         )
         extra.extend([board_hid, host])
         cover_links = cover_abi.verify(spec, out / "GaokunCover.o")
-    if usb:
-        extra.append(compile_obj(SOURCE / "GaokunUsb.cpp"))
-    if digitizer:
-        import native_touch
+    extra.append(compile_obj(SOURCE / "GaokunUsb.cpp"))
+    import native_touch
 
-        native_touch.digitizer(out)
-        if kind in ("spi", "stable"):
-            sources = native_touch.himax(out) + [
-                SOURCE / "Himax/HimaxFrame.c",
-                SOURCE / "Himax/GaokunSpi.cpp",
-            ]
-            extra.extend(compile_obj(src) for src in sources)
+    native_touch.digitizer(out)
+    sources = native_touch.himax(out) + [
+        SOURCE / "Himax/HimaxFrame.c",
+        SOURCE / "Himax/GaokunSpi.cpp",
+    ]
+    extra.extend(compile_obj(src) for src in sources)
     driver = compile_obj(SOURCE / "GaokunNvme.cpp", True)
     metal = desktop_gpu.accelerator(tree)
     make_transport(out)
@@ -354,10 +348,9 @@ def configure(*, assertions=False):
     shutil.copytree(
         BOARD, STAGE, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".cache")
     )
-    if rebuild.release.ACTIVE:
-        rebuild.release.profile()
-        board = STAGE / "board.toml"
-        board.write_text(board.read_text().replace(rebuild.release.BETA, rebuild.BUILD))
+    rebuild.release.profile()
+    board = STAGE / "board.toml"
+    board.write_text(board.read_text().replace(rebuild.release.BETA, rebuild.BUILD))
     cfg = STAGE / "configs/gaokun3_macos_defconfig"
     cfg.write_text(
         cfg.read_text().replace(
@@ -370,33 +363,28 @@ def configure(*, assertions=False):
         X / "src/UniXNU-pipa-macos27/patches/xnu-12377" / public, patches / public
     )
     with (patches / "series").open("a") as f:
-        if rebuild.release.ACTIVE:
-            name = "opd2404-launch-constraint-26c62.patch"
-            (patches / name).write_text(rebuild.release.source("patches/xnu/" + name) + "\n")
+        name = "opd2404-launch-constraint-26c62.patch"
+        (patches / name).write_text(rebuild.release.source("patches/xnu/" + name) + "\n")
+        f.write(name + "\n")
+        for name in (*xnu_base_patches(assertions=assertions), "ordered-online.patch"):
             f.write(name + "\n")
-        for name in xnu_base_patches(assertions=assertions):
-            f.write(name + "\n")
-        if os.environ.get("GK3_BUILD_KIND") in ORDERED_SMP:
-            f.write("ordered-online.patch\n")
-        if os.environ.get("GK3_BUILD_KIND") == "stable":
-            # Ship the same CPU admission policy that the host tests compile.
-            # Add the includes to the isolated XNU tree, never the source pin.
-            extra = patches / "cpu8.patch"
-            with extra.open("a") as output:
-                for leaf in ("GaokunCpu8.h", "GaokunCpu8.inc"):
-                    lines = (SOURCE / leaf).read_text().splitlines()
-                    path = "osfmk/arm64/" + leaf
-                    output.write(f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
-                                 f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n")
-                    output.writelines("+" + line + "\n" for line in lines)
-            f.write("cpu8.patch\n")
-            f.write("pmap-slice.patch\n")
-            f.write("login-osk.patch\nwifi-service.patch\nwifi-association-event.patch\n")
-        if rebuild.release.ACTIVE:
-            f.write("shared-apfs-firmlinks.patch\nshared-apfs-bootshim.patch\n")
-            # The Darwin 26 libsystem_kernel stub stores x0/x1 back into
-            # fildes even after a successful copyout (UniXNU f7ea553).
-            f.write("upstream-darwin26-pipe2-retval.patch\n")
+        # Ship the same CPU admission policy that the host tests compile.
+        # Add the includes to the isolated XNU tree, never the source pin.
+        extra = patches / "cpu8.patch"
+        with extra.open("a") as output:
+            for leaf in ("GaokunCpu8.h", "GaokunCpu8.inc"):
+                lines = (SOURCE / leaf).read_text().splitlines()
+                path = "osfmk/arm64/" + leaf
+                output.write(f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+                             f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n")
+                output.writelines("+" + line + "\n" for line in lines)
+        f.write("cpu8.patch\n")
+        f.write("pmap-slice.patch\n")
+        f.write("login-osk.patch\nwifi-service.patch\nwifi-association-event.patch\n")
+        f.write("shared-apfs-firmlinks.patch\nshared-apfs-bootshim.patch\n")
+        # The Darwin 26 libsystem_kernel stub stores x0/x1 back into
+        # fildes even after a successful copyout (UniXNU f7ea553).
+        f.write("upstream-darwin26-pipe2-retval.patch\n")
     rebuild.Z = STAGE
     rebuild.OS = tomllib.loads(
         (rebuild.U / "profiles/os" / rebuild.BASE / "profile.toml").read_text()
@@ -420,13 +408,11 @@ def configure(*, assertions=False):
     )
 
 
-def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False, system_keychain=False, assertions=False):
-    require(not system_keychain or (kind == "stable" and rebuild.BUILD == "26C62"),
-            "system Keychain development requires stable 26C62")
+def build(*, iris_vt=True, iris_arp_check=False, iris_avc=False, system_keychain=False, assertions=False):
+    os.environ["GK3_BUILD_KIND"] = "stable"
     os.environ.pop("GK3_SYSTEM_KEYCHAIN", None)
-    require(not iris_vt or kind=="stable", "the optional decoder host requires the full board")
-    os.environ["GK3_BUILD_KIND"] = kind
-    # Construct the clean board before forwarding explicit feature switches.
+    # Construct the clean board first, then pass only this invocation's
+    # explicit feature switches to the subordinate kernel compilation.
     os.environ.pop("GK3_IRIS_VT", None)
     os.environ.pop("GK3_IRIS_ARP_TRIAL", None)
     os.environ.pop("GK3_IRIS_AVC", None)
@@ -443,9 +429,8 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
     rebuild.configure()
     native_volumes.build()
     desktop_addon.stage(OUT)
-    if kind == "stable":
-        osk.build_cache(OUT)
-        services.stage(OUT)
+    osk.build_cache(OUT)
+    services.stage(OUT)
     baseline = OUT / "previous"
     active = rebuild.KERNEL.parent
     require(not baseline.exists(), "previous build in progress")
@@ -455,18 +440,17 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
     try:
         rebuild.kernel(prepared=True, assertions=assertions)
         report = rebuild.inspect_kernel(assertions=assertions)
-        syms = read(LLVM / "llvm-nm", "-C", "--defined-only", rebuild.KERNEL)
+        syms = read(llvm_tool("llvm-nm"), "-C", "--defined-only", rebuild.KERNEL)
         if system_keychain:
             for hook in ("_native_aks_call_detail", "_native_aks_per_user_not_found",
                          "_native_aks_soft_screen_lock"):
                 require(any(line.endswith(" " + hook) for line in syms.splitlines()),
                         "missing AKS board hook " + hook)
-        if kind == "stable":
-            import cdsp as cdsp_build
-            cdsp_build.verify_symbols(syms)
-            for prefix in ("_Iris", "_ArmSmmu4K"):
-                for op in ("CheckFaultedStreams", "AttachStreams", "ObserveStreams", "FaultStreams"):
-                    require(prefix+op in syms, f"missing separate SMMU implementation {prefix}{op}")
+        import cdsp as cdsp_build
+        cdsp_build.verify_symbols(syms)
+        for prefix in ("_Iris", "_ArmSmmu4K"):
+            for op in ("CheckFaultedStreams", "AttachStreams", "ObserveStreams", "FaultStreams"):
+                require(prefix+op in syms, f"missing separate SMMU implementation {prefix}{op}")
         for name in (
             "_gaokun_ath_report", "_nw_wifi_start", "_sheng_wifi_net_start",
             "_gaokun_wifi_w1_probe",
@@ -475,7 +459,7 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
             "_gaokun_wifi_smmu_attach_raw",
             "_gaokun_wifi_smmu_status",
         ):
-            require((name in syms) == (kind == "stable"), "unexpected Wi-Fi linkage " + name)
+            require(name in syms, "missing Wi-Fi linkage " + name)
         require(("_qcom_iris_encoder_" in syms)==iris_avc, "unexpected Iris encoder linkage")
         for op in ("_qcom_iris_encoder_start_input", "_qcom_iris_encoder_drain",
                    "_gaokun_avc_info_read", "_gk_avc_acquire", "_gk_avc_release"):
@@ -484,8 +468,8 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
         for name in ("_gaokun_vt_info_read", "_gaokun_vt_boot_start", "_vt_paravirt_attach", "_gk_iris_reply"):
             require((name in syms)==iris_vt, "mismatched opt-in Iris host " + name)
         for op in ("attachWifi", "detachWifi"):
-            require(("GaokunWifi::Smmu::" + op in syms) == (kind == "stable"),
-                    "unexpected W2 SMMU linkage " + op)
+            require("GaokunWifi::Smmu::" + op in syms,
+                    "missing W2 SMMU linkage " + op)
         for name in (
             "gaokun_isa_emu_sleh",
             "gaokun_log_putc",
@@ -536,16 +520,14 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
             "Desktop.trustcache",
         ):
             shutil.copyfile(OUT / n, dest / n)
-        if rebuild.release.ACTIVE:
-            shutil.copyfile(OUT / "Release.trustcache", dest / "Release.trustcache")
-            shutil.copyfile(rebuild.release.ROOT / "layout.json", dest / "layout.json")
-        if kind == "stable":
-            for n in (osk.EXE, osk.PLIST, osk.TRUST, *services.FILES):
-                if (dest / n).exists():
-                    require(digest(dest / n) == digest(OUT / n), "OSK artifact drift")
-                else:
-                    shutil.copyfile(OUT / n, dest / n)
-            services.validate(dest, dest / "kernel.macho")
+        shutil.copyfile(OUT / "Release.trustcache", dest / "Release.trustcache")
+        shutil.copyfile(rebuild.release.ROOT / "layout.json", dest / "layout.json")
+        for n in (osk.EXE, osk.PLIST, osk.TRUST, *services.FILES):
+            if (dest / n).exists():
+                require(digest(dest / n) == digest(OUT / n), "OSK artifact drift")
+            else:
+                shutil.copyfile(OUT / n, dest / n)
+        services.validate(dest, dest / "kernel.macho")
         shutil.copyfile(
             rebuild.S / "tree/build/gaokun3/StorageAddresses.S",
             dest / "StorageAddresses.S",
@@ -560,7 +542,7 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
     require(ref is None or digest(rebuild.KERNEL) == ref, "old kernel changed")
     report["previous_sha256"] = ref
     # Exact p9 geometry accepted by the linked GaokunNvmeGpt.h driver.
-    report["data_sectors"] = [rebuild.release.SECTORS] if rebuild.release.ACTIVE else [67108864, 223094784]
+    report["data_sectors"] = [rebuild.release.SECTORS]
     (dest / "device.json").write_text(json.dumps(report, indent=2) + "\n")
     # Verify the exact new fileset before promotion. A failed ABI or
     # packaging check must leave the last good candidate selectable.
@@ -570,10 +552,8 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
     release = tomllib.loads((root / "EFI/UniXNU/unixnu.toml").read_text())["entry"][0][
         "title"
     ]
-    require(" - " + VARIANTS[kind] + " " in release, "build variant mismatch")
-    marker = OUT / ("candidate" if kind == "stable" else "candidate-" + kind)
-    if system_keychain:
-        marker = OUT / "candidate-system-keychain"
+    require(" - " + STABLE + " " in release, "build variant mismatch")
+    marker = OUT / ("candidate-system-keychain" if system_keychain else "candidate")
     if assertions:
         marker = OUT / (marker.name + "-assertions")
     if system_keychain or assertions:
@@ -585,7 +565,6 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=VARIANTS, default="stable")
     parser.add_argument("--iris-vt", action="store_true")
     parser.add_argument("--iris-avc", action="store_true")
     parser.add_argument("--iris-arp-check", action="store_true")
@@ -593,7 +572,6 @@ if __name__ == "__main__":
     parser.add_argument("--assertions", action="store_true")
     args = parser.parse_args()
     build(
-        args.variant,
         iris_vt=args.iris_vt, iris_arp_check=args.iris_arp_check, iris_avc=args.iris_avc,
         system_keychain=args.system_keychain,
         assertions=args.assertions,

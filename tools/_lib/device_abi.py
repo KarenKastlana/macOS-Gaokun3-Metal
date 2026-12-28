@@ -6,11 +6,10 @@ import re
 import struct
 from pathlib import Path
 
-from d30 import HASH, digest, require
-from paths import kernel_src_pins, optional_d30_backup
+from d30 import require
+from paths import kernel_src_pins
 from stack import R, X, read, run
-
-LLVM = Path("/opt/homebrew/opt/llvm/bin")
+from toolchain import llvm_tool
 
 
 def bindings(
@@ -26,22 +25,8 @@ def bindings(
     hid_sensors=None,
     slpi_als=None,
 ):
-    nm = LLVM / "llvm-nm"
-    if release_os.ACTIVE:
-        prior = ""
-        symbols = release_os.symbols()
-    else:
-        ref = "EFI/UniXNU/Payloads/kernel-test.macho"
-        d30 = optional_d30_backup()
-        require(d30 is not None, "legacy non-26C62 build requires a D30-Screen backup")
-        original = d30 / ref
-        require(digest(original) == HASH[ref], "D30 changed")
-        prior = read(nm, "--defined-only", original)
-        current = prior if candidate is None else read(nm, "--defined-only", candidate)
-        symbols = {
-            n: int(v, 16)
-            for v, n in re.findall(r"^([a-f0-9]+) [TS] (\S+)$", current, re.MULTILINE)
-        }
+    nm = llvm_tool("llvm-nm")
+    symbols = release_os.symbols()
     stubs = []
     addresses = []
     imports = {
@@ -76,17 +61,17 @@ def bindings(
         )
         imports.update(iogpu)
     if hid is not None:
-        verify_hid(hid, prior)
+        verify_hid(hid)
         if any(n == "__ZTV9GaokunPen" for n, _, _ in object_symbols(hid.read_bytes())):
-            verify_hid(hid, prior, "__ZTV9GaokunPen")
+            verify_hid(hid, "__ZTV9GaokunPen")
         imports.update(
             x for x in read(nm, "-u", "-j", hid).split() if "IOHIDDevice" in x
         )
     if board_hid:
         import cover_abi
 
-        verify_hid(out / "GaokunBoardHid.o", prior, "__ZTV14GaokunBoardHid")
-        verify_hid(out / "GaokunBoardHid.o", prior, "__ZTV14GaokunTrackpad")
+        verify_hid(out / "GaokunBoardHid.o", "__ZTV14GaokunBoardHid")
+        verify_hid(out / "GaokunBoardHid.o", "__ZTV14GaokunTrackpad")
         native = set(read(nm, "-u", "-j", board_hid).split())
         imports.update(x for x in native if "11IOHIDDevice" in x)
         cover.update(cover_abi.pipe_symbols(native, symbols))
@@ -101,12 +86,12 @@ def bindings(
         hid_event_objs = []
         if hid_sensors is not None:
             verify_hid_event_service(
-                out / "GaokunHidSensors.o", prior, "__ZTV15GaokunHidSensor"
+                out / "GaokunHidSensors.o", "__ZTV15GaokunHidSensor"
             )
             hid_event_objs.append(hid_sensors)
         if slpi_als is not None:
             verify_hid_event_service(
-                out / "GaokunSlpiAls.o", prior, "__ZTV16GaokunSlpiAlsHid"
+                out / "GaokunSlpiAls.o", "__ZTV16GaokunSlpiAlsHid"
             )
             hid_event_objs.append(slpi_als)
         sensor_undef = set()
@@ -136,18 +121,11 @@ def bindings(
             or name.startswith("__ZTV")
         )
         target = name if data else name + ".original"
-        m = re.search(r"^([a-f0-9]+) A " + re.escape(target) + "$", prior, re.MULTILINE)
         if cover and name in cover:
             address = cover[name]
-        elif release_os.ACTIVE:
+        else:
             require(name in symbols, "missing release ABI " + name)
             address = symbols[name]
-        else:
-            require(
-                m and int(m[1], 16) == symbols.get(name),
-                "missing matching kernel ABI " + name,
-            )
-            address = int(m[1], 16)
         require(not re.search(r"(?:Device|Service)D[01]Ev$", name), "abstract destructor")
         addresses.append(f".globl {target}\n.set {target}, 0x{address:x}\n")
         if not data:
@@ -258,15 +236,9 @@ def make_transport(out):
     )
 
 
-def verify_hid(obj, prior, vtable="__ZTV11GaokunTouch"):
-    spec = json.loads(release_os.fixture("hid-device") if release_os.ACTIVE else
-        (X / "src/UniXNU-sheng/scripts/hid-device-26C5035r.json").read_text()
-    )
-    require(
-        spec["kernelcache_sha256"]
-        == (release_os.KC if release_os.ACTIVE else "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"),
-        "HID kernel mismatch",
-    )
+def verify_hid(obj, vtable="__ZTV11GaokunTouch"):
+    spec = json.loads(release_os.fixture("hid-device"))
+    require(spec["kernelcache_sha256"] == release_os.KC, "HID kernel mismatch")
     slots = spec["slots"]
     blob = obj.read_bytes()
     require(
@@ -275,10 +247,6 @@ def verify_hid(obj, prior, vtable="__ZTV11GaokunTouch"):
     )
     entries = object_vtable(blob, object_symbols(blob), vtable, len(slots))
     require(len(entries) == len(slots) and all(entries), "truncated touch vtable")
-    symbols = {
-        s: int(addr, 16)
-        for addr, s in re.findall(r"^([a-f0-9]+) A (\S+)$", prior, re.MULTILINE)
-    }
     for index, ((target, disc), (name, word)) in enumerate(
         zip(slots, entries, strict=True)
     ):
@@ -291,28 +259,16 @@ def verify_hid(obj, prior, vtable="__ZTV11GaokunTouch"):
         )
         if "11IOHIDDevice" in name:
             require(
-                (release_os.symbols().get(name) if release_os.ACTIVE else symbols.get(name + ".original"))
+                release_os.symbols().get(name)
                 == int(target, 16) + int(spec["collection_slide"], 16),
                 f"touch HID slot {index} binding {name}",
             )
     print("Gaokun HID verified", len(entries), "slots")
 
 
-def verify_hid_event_service(obj, prior, vtable="__ZTV15GaokunHidSensor"):
-    spec = json.loads(
-        release_os.fixture("hid-event-service")
-        if release_os.ACTIVE
-        else release_os.source("scripts/hid-event-service-26C5035r.json")
-    )
-    require(
-        spec["kernelcache_sha256"]
-        == (
-            release_os.KC
-            if release_os.ACTIVE
-            else "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
-        ),
-        "HID event service kernel mismatch",
-    )
+def verify_hid_event_service(obj, vtable="__ZTV15GaokunHidSensor"):
+    spec = json.loads(release_os.fixture("hid-event-service"))
+    require(spec["kernelcache_sha256"] == release_os.KC, "HID event service kernel mismatch")
     slots = spec["slots"]
     blob = obj.read_bytes()
     require(
@@ -321,10 +277,7 @@ def verify_hid_event_service(obj, prior, vtable="__ZTV15GaokunHidSensor"):
     )
     entries = object_vtable(blob, object_symbols(blob), vtable, len(slots))
     require(len(entries) == len(slots) and all(entries), "truncated HID event service vtable")
-    symbols = {
-        s: int(addr, 16)
-        for addr, s in re.findall(r"^([a-f0-9]+) A (\S+)$", prior, re.MULTILINE)
-    }
+    rel_syms = release_os.symbols()
     slide = int(spec["collection_slide"], 16)
     for index, ((target, disc), (name, word)) in enumerate(
         zip(slots, entries, strict=True)
@@ -338,29 +291,22 @@ def verify_hid_event_service(obj, prior, vtable="__ZTV15GaokunHidSensor"):
         )
         if "17IOHIDEventService" in name:
             require(
-                (
-                    release_os.symbols().get(name)
-                    if release_os.ACTIVE
-                    else symbols.get(name + ".original")
-                )
-                == int(target, 16) + slide,
+                rel_syms.get(name) == int(target, 16) + slide,
                 f"HID event service slot {index} binding {name}",
             )
-    if release_os.ACTIVE:
-        rel_syms = release_os.symbols()
-        for sym in (
-            "__ZN10IOHIDEvent16temperatureEventEyij",
-            "__ZN10IOHIDEvent10powerEventEyxjjj",
-        ):
-            require(
-                sym in spec.get("bindings", {})
-                and rel_syms.get(sym) == int(spec["bindings"][sym], 16) + slide,
-                f"HID event binding {sym}",
-            )
-        if vtable == "__ZTV16GaokunSlpiAlsHid":
-            als_sym = "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj"
-            require(
-                rel_syms.get(als_sym) == 0xFFFFFE000AB6F638 + slide,
-                f"HID event binding {als_sym}",
-            )
+    for sym in (
+        "__ZN10IOHIDEvent16temperatureEventEyij",
+        "__ZN10IOHIDEvent10powerEventEyxjjj",
+    ):
+        require(
+            sym in spec.get("bindings", {})
+            and rel_syms.get(sym) == int(spec["bindings"][sym], 16) + slide,
+            f"HID event binding {sym}",
+        )
+    if vtable == "__ZTV16GaokunSlpiAlsHid":
+        als_sym = "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj"
+        require(
+            rel_syms.get(als_sym) == 0xFFFFFE000AB6F638 + slide,
+            f"HID event binding {als_sym}",
+        )
     print("Gaokun HID event service verified", len(entries), "slots")

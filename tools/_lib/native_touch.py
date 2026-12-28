@@ -2,6 +2,7 @@
 
 from paths import kernel_src_pins
 import hashlib
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -12,11 +13,19 @@ from stack import X, read, run
 PIANO = "https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/db63836ae7da5cd70731462f93905010d8fcd364/package/PianoTouch/"
 LINUX = "https://raw.githubusercontent.com/gaokun3-dev/linux/63f4921e1189c5f6b5686feb732efdaf31d4b557/drivers/input/touchscreen/"
 
+INPUTS = {
+    "TouchScreenHid.h": (PIANO, "cd7cdb0a0ac40bbba339d4d80b4fba48fef82a657f9fc4feaf95a0299d754a41"),
+    "TouchNative.h": (PIANO, "c282ef8f7837bf8a73b3371872e785b60fe91c6a84e15e05bc4905395baa3070"),
+    "hx-algo.c": (LINUX, "06482ae81f06716b3a6795e4528d8626e4b1e6678f0f294dee72039975bfa39d"),
+    "hx-algo.h": (LINUX, "2b9050e46cca91e65595f8ba9cd9a32e10e99efd6abaa895bc65eb792fcc5330"),
+}
 
-def pinned(directory, base, name, digest):
-    path = directory / name
-    if not path.exists():
-        directory.mkdir(parents=True, exist_ok=True)
+
+def pinned(name, *, fetch=False):
+    base, digest = INPUTS[name]
+    path = X / ("touchref/package/PianoTouch" if base == PIANO else "linux/himax") / name
+    if fetch and not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
         req = urllib.request.Request(base + name, headers={"User-Agent": "gaokun3-macos-build/1.0"})
         for attempt in range(6):
             try:
@@ -24,37 +33,33 @@ def pinned(directory, base, name, digest):
                     data = stream.read(200000)
                 break
             except (urllib.error.URLError, TimeoutError) as exc:
-                if attempt == 5 or (isinstance(exc, urllib.error.HTTPError)
-                                    and exc.code not in (408, 429) and exc.code < 500):
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                    if exc.code not in (408, 429) and exc.code < 500:
+                        raise
+                if attempt == 5:
                     raise
                 time.sleep(1.5 * (attempt + 1))
         require(hashlib.sha256(data).hexdigest() == digest, "unexpected input " + name)
-        path.write_bytes(data)
+        with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+            tmp.write(data)
+            tmp.flush()
+            path.hardlink_to(tmp.name)
+    require(path.is_file() and not path.is_symlink(), f"missing {name}, run make fetch")
     data = path.read_bytes()
     require(hashlib.sha256(data).hexdigest() == digest, "touch source changed " + name)
     return data.decode()
 
 
 def digitizer(out):
-    d = X / "touchref/package/PianoTouch"
-    screen = pinned(
-        d,
-        PIANO,
-        "TouchScreenHid.h",
-        "cd7cdb0a0ac40bbba339d4d80b4fba48fef82a657f9fc4feaf95a0299d754a41",
-    )
+    screen = pinned("TouchScreenHid.h")
     (out / "TouchScreenHid.h").write_text(
         screen.replace(
             "kScreenPhysW = 2368, kScreenPhysH = 1581",
             "kScreenPhysW = 2660, kScreenPhysH = 1663",
         )
     )
-    s = pinned(
-        d,
-        PIANO,
-        "TouchNative.h",
-        "c282ef8f7837bf8a73b3371872e785b60fe91c6a84e15e05bc4905395baa3070",
-    )
+    s = pinned("TouchNative.h")
     # Keep the original HID slot lifetime, cancellation, and delivery state.
     # Himax contacts are already tracked and rotated by the board.
     s = s.replace('#include "TouchTrack.h"', "").replace(
@@ -70,19 +75,8 @@ def digitizer(out):
 
 
 def himax(out, *, linux_reference=False):
-    d = X / "linux/himax"
-    source = pinned(
-        d,
-        LINUX,
-        "hx-algo.c",
-        "06482ae81f06716b3a6795e4528d8626e4b1e6678f0f294dee72039975bfa39d",
-    )
-    header = pinned(
-        d,
-        LINUX,
-        "hx-algo.h",
-        "2b9050e46cca91e65595f8ba9cd9a32e10e99efd6abaa895bc65eb792fcc5330",
-    )
+    source = pinned("hx-algo.c")
+    header = pinned("hx-algo.h")
     (out / "hx-algo.h").write_text(
         header.replace(
             "#include <linux/input/mt.h>", '#include "HimaxCompat.h"'

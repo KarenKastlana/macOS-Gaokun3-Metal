@@ -20,8 +20,7 @@ with tempfile.TemporaryDirectory() as _work:
     _layout = Path(_work) / "layout.json"
     _vols = {k: str(uuid.uuid4()) for k in ("os", "data", "app", "systemos", "container")}
     _layout.write_text(json.dumps(dict(_vols, bytes=4096)))
-    with mock.patch.dict(os.environ, GK3_OS="26C62", GK3_APFS_LAYOUT=str(_layout)):
-        import device_install as install_mod
+    with mock.patch.dict(os.environ, GK3_OS="26C91", GK3_APFS_LAYOUT=str(_layout)):
         import device_package as package
 
 
@@ -278,8 +277,7 @@ class TestEpssPackagingAndWakeup(unittest.TestCase):
                 self.assertEqual(actual_map, args)
                 self.assertEqual(actual_map.get("gkfq"), expect_gkfq)
                 self.assertNotIn("gaokun3-cpufreq", actual_map)
-                # Confirm device_install imported CPUFREQ cleanly.
-                self.assertEqual(install_mod.CPUFREQ, "gkfq")
+                self.assertEqual(package.CPUFREQ, "gkfq")
 
     def test_gaokun_perf_panel_off_early_wakeup_under_asan(self):
         """Compile real GaokunPerf.cpp under ASan/UBSan and verify panel-off early wakeup & standby cap."""
