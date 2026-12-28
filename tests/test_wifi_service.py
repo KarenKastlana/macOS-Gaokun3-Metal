@@ -195,11 +195,18 @@ static void fill_result(scan_result &r, const nw_bss_info &b, uint32_t) { r.freq
 static void disconnect_user() { ++gDisconnects; }
 static void nw_wifi_power(bool on) { ++gPowerCalls; gLastPowerArg = on ? 1 : 0; gRawState = on ? NW_STA_IDLE : NW_STA_OFF; }
 static void sheng_wifi_wake() { ++gWakes; }
-static bool sheng_ethernet_wifi_attach(int, int, int) { return true; }
+static bool sheng_ethernet_wifi_attach(int, int, int);
 static int sheng_ethernet_ifnet() { return 1; }
 static void IOSleep(int) {}
-static void lck_mtx_lock(int &) {}
-static void lck_mtx_unlock(int &) {}
+static int gLockDepth = 0, gLockAcquires = 0;
+static void (*gDuringAttachHook)() = nullptr;
+static void lck_mtx_lock(int &) { assert(gLockDepth == 0); ++gLockDepth; ++gLockAcquires; }
+static void lck_mtx_unlock(int &) { assert(gLockDepth == 1); --gLockDepth; }
+static bool sheng_ethernet_wifi_attach(int, int, int) {
+    assert(gLockDepth == 0);
+    if (gDuringAttachHook) gDuringAttachHook();
+    return true;
+}
 
 static int handle_power(apple80211req &rq) {
     switch (kPower) {
@@ -232,7 +239,9 @@ static void run_attach_handover() {
 }
 static void reset_counts() {
     gDisconnects = gPowerCalls = gWakes = gEvents = gLastEvent = gScanCacheEvents = gScanDoneEvents = 0;
+    gLockAcquires = 0;
     gLastPowerArg = -1;
+    gDuringAttachHook = nullptr;
 }
 int main() {
     // 1. Power idempotency checks.
@@ -354,17 +363,59 @@ int main() {
     st.freq_mhz = 5745;
     assert(handle_phy(st, dummy) == 0 && gCopyOutWords[2] == 0x2u);
 
-    // 9. Deferred pre-ready power-off handover at attach: applies gPower=false before auto-join.
+    // 9. Deferred pre-ready power handover at attach (both directions + gLock serialization):
+    // 9a. Pre-ready power-off only -> applies gPower=false before auto-join.
     reset_counts(); gUserJoin = false; gLivePowerSet = false; gPower = true; gRawState = NW_STA_IDLE;
     gPreReadyConsumeIdx = 0; gPreReadyConsumeQueue[0] = 0; gPreReadyConsumeQueue[1] = -1;
     run_attach_handover();
-    assert(gIf == 1 && !gPower && gUserJoin && gPowerCalls == 1 && gLastPowerArg == 0 && gWakes == 1 && gRawState == NW_STA_OFF);
+    assert(gIf == 1 && !gPower && gUserJoin && gPowerCalls == 1 && gLastPowerArg == 0 && gWakes == 1 && gRawState == NW_STA_OFF && gLockDepth == 0 && gLockAcquires == 2);
 
-    // Pre-ready power-on followed by late pre-ready power-off during attach loop still applies power-off.
+    // 9b. ON -> OFF during attach loop applies power-off once without cycling initial ON radio.
     reset_counts(); gUserJoin = false; gLivePowerSet = false; gPower = true; gRawState = NW_STA_IDLE;
     gPreReadyConsumeIdx = 0; gPreReadyConsumeQueue[0] = 1; gPreReadyConsumeQueue[1] = 0;
     run_attach_handover();
-    assert(!gPower && gUserJoin && gPowerCalls == 1 && gLastPowerArg == 0 && gRawState == NW_STA_OFF);
+    assert(!gPower && gUserJoin && gPowerCalls == 1 && gLastPowerArg == 0 && gRawState == NW_STA_OFF && gLockDepth == 0);
+
+    // 9c. OFF -> ON during attach loop restores radio back ON (reversing queued requests).
+    reset_counts(); gUserJoin = false; gLivePowerSet = false; gPower = true; gRawState = NW_STA_IDLE;
+    gPreReadyConsumeIdx = 0; gPreReadyConsumeQueue[0] = 0; gPreReadyConsumeQueue[1] = 1;
+    run_attach_handover();
+    assert(gPreReadyConsumeIdx == 2 && !gLivePowerSet && gPower && gUserJoin &&
+           gPowerCalls == 2 && gLastPowerArg == 1 && gWakes == 2 && gRawState == NW_STA_IDLE && gLockDepth == 0);
+
+    // 9d. ON -> ON on already-on radio never cycles nw_wifi_power().
+    reset_counts(); gUserJoin = false; gLivePowerSet = false; gPower = true; gRawState = NW_STA_IDLE;
+    gPreReadyConsumeIdx = 0; gPreReadyConsumeQueue[0] = 1; gPreReadyConsumeQueue[1] = 1;
+    run_attach_handover();
+    assert(gPower && gPowerCalls == 0 && gRawState == NW_STA_IDLE && gLockDepth == 0);
+
+    // 9e. OFF -> OFF never double-toggles an already-off radio.
+    reset_counts(); gUserJoin = false; gLivePowerSet = false; gPower = true; gRawState = NW_STA_IDLE;
+    gPreReadyConsumeIdx = 0; gPreReadyConsumeQueue[0] = 0; gPreReadyConsumeQueue[1] = 0;
+    run_attach_handover();
+    assert(!gPower && gPowerCalls == 1 && gLastPowerArg == 0 && gRawState == NW_STA_OFF && gLockDepth == 0);
+
+    // 9f. Live kPower SET(1) during attachment takes gLock and wins over a stale queued pre-ready OFF.
+    reset_counts(); gUserJoin = false; gLivePowerSet = false; gPower = true; gRawState = NW_STA_IDLE;
+    gPreReadyConsumeIdx = 0; gPreReadyConsumeQueue[0] = 0; gPreReadyConsumeQueue[1] = 0;
+    gDuringAttachHook = []() {
+        apple80211req onRq{1, false, 24};
+        assert(handle_power(onRq) == 0);
+    };
+    run_attach_handover();
+    assert(gLivePowerSet && gPower && gLastPowerArg == 1 && gPowerCalls == 2 && gRawState == NW_STA_IDLE &&
+           gPreReadyConsumeIdx == 2 && gLockDepth == 0 && gLockAcquires == 3);
+
+    // 9g. Live kPower SET(0) during attachment takes gLock and wins over a stale queued pre-ready ON.
+    reset_counts(); gUserJoin = false; gLivePowerSet = false; gPower = true; gRawState = NW_STA_IDLE;
+    gPreReadyConsumeIdx = 0; gPreReadyConsumeQueue[0] = 1; gPreReadyConsumeQueue[1] = 1;
+    gDuringAttachHook = []() {
+        apple80211req offRq{0, false, 24};
+        assert(handle_power(offRq) == 0);
+    };
+    run_attach_handover();
+    assert(gLivePowerSet && !gPower && gLastPowerArg == 0 && gPowerCalls == 1 && gRawState == NW_STA_OFF &&
+           gPreReadyConsumeIdx == 2 && gLockDepth == 0 && gLockAcquires == 3);
     return 0;
 }
 """
