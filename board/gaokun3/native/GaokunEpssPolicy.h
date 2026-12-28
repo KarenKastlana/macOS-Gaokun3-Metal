@@ -27,6 +27,7 @@ constexpr uint32_t kFrame120OverUs       = 7200u;
 constexpr uint32_t kFrame60TargetUs      = 11500u;
 constexpr uint32_t kFrame60OverUs        = 14500u;
 constexpr uint32_t kCalmFrameCount       = 4u;
+constexpr uint32_t kBurstReleaseFrames   = 4u;
 
 constexpr uint64_t kInputBoostHoldMs     = 150u;
 constexpr uint64_t kUnblankBoostHoldMs   = 600u;
@@ -35,6 +36,7 @@ constexpr uint64_t kLoadBoostHoldMs      = 500u;
 constexpr uint64_t kNormalCooldownMs     = 1200u;
 constexpr uint64_t kQuietFrameIdleMs     = 100u;
 constexpr uint64_t kQuietStepDecayMs     = 60u;
+constexpr uint64_t kUnmeasuredStepDecayMs = 120u;
 
 // Progressive joint CPU/GPU thermal cap thresholds (0.1 C) with 2.5 C release hysteresis.
 constexpr uint32_t kThermCap4Enter       = 610u; // >= 61.0 C -> cap Gear 4
@@ -54,8 +56,11 @@ constexpr uint32_t kGpuYieldTempExit     = 555u; // 55.5 C
 constexpr uint32_t kGpuYieldFlushMaxUs   = 2500u;
 constexpr uint32_t kGpuYieldFlushRelease = 3500u;
 
-// Hardware LMh anti-windup delta (kHz).
+// Hardware LMh anti-windup delta (kHz) and latched backoff cooldown (ms).
 constexpr uint32_t kLmhGapKHz            = 100000u;
+constexpr uint64_t kLmhHoldMs            = 1000u;
+constexpr uint64_t kLmhMaxHoldMs         = 4000u;
+constexpr uint64_t kLmhProbeWindowMs     = 200u;
 
 // Measured via host_statistics(HOST_CPU_LOAD_INFO) across all 8 cores (0..1000).
 // True desktop idle on SC8280XP measures ~67-80 permille; 1 full core adds +125.
@@ -179,13 +184,19 @@ struct Governor {
     bool wasPanelOff = false;
     bool standbyBoost = false;
     bool gpuYield = false;
+    bool lmhLatched = false;
+    bool lmhHasPriorHold = false;
     uint32_t lastInputSeq = 0;
     uint32_t calmFrames = 0;
+    uint32_t burstSubTargetFrames = 0;
     uint64_t inputUntilMs = 0;
     uint64_t boostUntilMs = 0;
     uint64_t normalUntilMs = 0;
     uint64_t standbyUntilMs = 0;
+    uint64_t lmhHoldUntilMs = 0;
+    uint64_t lmhHoldDurationMs = kLmhHoldMs;
     uint64_t lastFrameMs = 0;
+    uint64_t lastMeasuredFrameMs = 0;
     uint64_t lastDecayMs = 0;
     unsigned thermalCap = kBurstGear;
     unsigned currentTier = kForegroundGear;
@@ -204,6 +215,7 @@ struct Governor {
             initialized = true;
             lastInputSeq = s.inputSeq;
             lastFrameMs = s.nowMs;
+            lastMeasuredFrameMs = s.nowMs;
             lastDecayMs = s.nowMs;
             boostUntilMs = s.nowMs + 1500u;
             normalUntilMs = boostUntilMs + kNormalCooldownMs;
@@ -234,9 +246,14 @@ struct Governor {
         if (sensorBad) {
             currentTier = kQuietGear;
             calmFrames = 0;
+            burstSubTargetFrames = 0;
             standbyBoost = false;
             standbyUntilMs = 0;
             gpuYield = false;
+            lmhLatched = false;
+            lmhHasPriorHold = false;
+            lmhHoldUntilMs = 0;
+            lmhHoldDurationMs = kLmhHoldMs;
             return {kQuietGear, 7u, kQuietGear, false, true, false, false};
         }
 
@@ -249,8 +266,31 @@ struct Governor {
             gpuYield = false;
         }
 
-        const bool lmhLimited = (s.observedBigKHz > 0u &&
-                                 s.requestedBigKHz > s.observedBigKHz + kLmhGapKHz);
+        // Hardware LMh anti-windup: latch the G4 cap for a bounded hold with
+        // exponential backoff (1 s -> 2 s -> 4 s) before probing G5 again,
+        // preventing 5 <-> 4 oscillation when hardware throttle persists.
+        const bool lmhGap = (s.observedBigKHz > 0u &&
+                             s.requestedBigKHz > s.observedBigKHz + kLmhGapKHz);
+        if (lmhGap) {
+            if (!lmhLatched) {
+                if (lmhHasPriorHold && s.nowMs <= lmhHoldUntilMs + kLmhProbeWindowMs) {
+                    const uint64_t next = lmhHoldDurationMs * 2u;
+                    lmhHoldDurationMs = next > kLmhMaxHoldMs ? kLmhMaxHoldMs : next;
+                } else {
+                    lmhHoldDurationMs = kLmhHoldMs;
+                }
+                lmhLatched = true;
+                lmhHasPriorHold = true;
+            }
+            extend(lmhHoldUntilMs, s.nowMs + lmhHoldDurationMs);
+        } else if (lmhLatched && s.nowMs >= lmhHoldUntilMs) {
+            lmhLatched = false;
+        } else if (!lmhLatched && lmhHasPriorHold && s.nowMs > lmhHoldUntilMs + kLmhProbeWindowMs) {
+            lmhHasPriorHold = false;
+            lmhHoldUntilMs = 0;
+            lmhHoldDurationMs = kLmhHoldMs;
+        }
+        const bool lmhLimited = lmhGap || lmhLatched;
 
         unsigned effCap = thermalCap;
         if (gpuYield && effCap > kNormalGear) effCap = kNormalGear;
@@ -268,6 +308,11 @@ struct Governor {
             boostUntilMs = s.nowMs;
             normalUntilMs = s.nowMs;
             calmFrames = 0;
+            burstSubTargetFrames = 0;
+            lmhLatched = false;
+            lmhHasPriorHold = false;
+            lmhHoldUntilMs = 0;
+            lmhHoldDurationMs = kLmhHoldMs;
             if (s.busyPermille >= kStandbyBusyPermille) {
                 standbyBoost = true;
                 extend(standbyUntilMs, s.nowMs + kStandbyHoldMs);
@@ -287,50 +332,77 @@ struct Governor {
             extend(boostUntilMs, s.nowMs + kUnblankBoostHoldMs);
             extend(normalUntilMs, s.nowMs + kUnblankBoostHoldMs + kNormalCooldownMs);
             calmFrames = 0;
+            burstSubTargetFrames = 0;
         }
 
         if (newInput) {
             extend(inputUntilMs, s.nowMs + kInputBoostHoldMs);
             extend(normalUntilMs, s.nowMs + kNormalCooldownMs);
             calmFrames = 0;
+            burstSubTargetFrames = 0;
         }
         if (s.mediaBoost) {
             extend(boostUntilMs, s.nowMs + 180u);
             extend(normalUntilMs, s.nowMs + kNormalCooldownMs);
             calmFrames = 0;
+            burstSubTargetFrames = 0;
         }
 
         unsigned frameWant = 0u;
         bool calmStepDown = false;
+        bool burstRelease = false;
         if (s.frameDelta > 0u) {
             lastFrameMs = s.nowMs;
             const bool is120 = (s.lastGapUs > 0u && s.lastGapUs <= kFrame120GapMaxUs);
             const uint32_t targetUs = is120 ? kFrame120TargetUs : kFrame60TargetUs;
             const uint32_t overUs   = is120 ? kFrame120OverUs   : kFrame60OverUs;
-            if (s.lastFrameCostUs >= overUs) {
-                frameWant = currentTier + 2u > kBurstGear ? kBurstGear : currentTier + 2u;
-                if (frameWant < kForegroundGear) frameWant = kForegroundGear;
-                extend(boostUntilMs, s.nowMs + kFrameBoostHoldMs);
-                extend(normalUntilMs, s.nowMs + kFrameBoostHoldMs + kNormalCooldownMs);
-                calmFrames = 0;
-            } else if (s.lastFrameCostUs >= targetUs) {
-                frameWant = currentTier + 1u > kBurstGear ? kBurstGear : currentTier + 1u;
-                if (frameWant < kNormalGear) frameWant = kNormalGear;
-                extend(normalUntilMs, s.nowMs + 600u);
-                calmFrames = 0;
-            } else if (s.lastFrameCostUs > 0u && s.lastFrameCostUs < (targetUs * 60u) / 100u) {
-                if (++calmFrames >= kCalmFrameCount) {
+            if (s.lastFrameCostUs > 0u) {
+                lastMeasuredFrameMs = s.nowMs;
+                if (s.lastFrameCostUs >= overUs) {
+                    frameWant = currentTier + 2u > kBurstGear ? kBurstGear : currentTier + 2u;
+                    if (frameWant < kForegroundGear) frameWant = kForegroundGear;
+                    extend(boostUntilMs, s.nowMs + kFrameBoostHoldMs);
+                    extend(normalUntilMs, s.nowMs + kFrameBoostHoldMs + kNormalCooldownMs);
                     calmFrames = 0;
-                    calmStepDown = true;
+                    burstSubTargetFrames = 0;
+                } else if (s.lastFrameCostUs >= targetUs) {
+                    frameWant = currentTier + 1u > kBurstGear ? kBurstGear : currentTier + 1u;
+                    if (frameWant < kNormalGear) frameWant = kNormalGear;
+                    extend(normalUntilMs, s.nowMs + 600u);
+                    calmFrames = 0;
+                    burstSubTargetFrames = 0;
+                } else {
+                    // Measured frame met deadline (< targetUs): arm burst release
+                    // (G5 -> G4) even in the 60%..100% mid-band, while holding
+                    // sustainable gears (<= G4) unless firmly calm (< 60% target).
+                    if (currentTier == kBurstGear) {
+                        if (++burstSubTargetFrames >= kBurstReleaseFrames) {
+                            burstSubTargetFrames = 0;
+                            burstRelease = true;
+                        }
+                    } else {
+                        burstSubTargetFrames = 0;
+                    }
+                    if (s.lastFrameCostUs < (targetUs * 60u) / 100u) {
+                        if (++calmFrames >= kCalmFrameCount) {
+                            calmFrames = 0;
+                            calmStepDown = true;
+                        }
+                    } else {
+                        calmFrames = 0;
+                    }
                 }
-            } else if (s.frameDelta >= 3u) {
-                // Active compositor burst without per-frame cost telemetry (e.g. legacy swap counter).
-                frameWant = kForegroundGear;
-                extend(boostUntilMs, s.nowMs + kFrameBoostHoldMs);
-                extend(normalUntilMs, s.nowMs + kFrameBoostHoldMs + kNormalCooldownMs);
-                calmFrames = 0;
             } else {
+                // Unmeasured swap tick (cost==0, e.g. legacy swaps without fresh
+                // frameCount): do NOT refresh lastMeasuredFrameMs so bounded decay
+                // still steps down from burst/high gears once demand subsides.
                 calmFrames = 0;
+                burstSubTargetFrames = 0;
+                if (s.frameDelta >= 3u) {
+                    frameWant = kForegroundGear;
+                    extend(boostUntilMs, s.nowMs + kFrameBoostHoldMs);
+                    extend(normalUntilMs, s.nowMs + kFrameBoostHoldMs + kNormalCooldownMs);
+                }
             }
         }
 
@@ -358,17 +430,26 @@ struct Governor {
         if (busyWant > want) want = busyWant;
 
         // Asymmetric slow step-down: never cliff-drop from high gear in one tick.
-        // While frames are arriving, step down only after kCalmFrameCount calm frames;
-        // once frames go quiet (>= kQuietFrameIdleMs), decay 1 gear per kQuietStepDecayMs.
+        // - Calm measured frames (<60% target) step down 1 gear per kCalmFrameCount frames.
+        // - Mid-band measured frames (<100% target) hold sustainable gears (<= G4)
+        //   but release Burst (G5 -> G4) after kBurstReleaseFrames sub-target frames.
+        // - Quiet frames (>= kQuietFrameIdleMs without any frame) decay per kQuietStepDecayMs.
+        // - Unmeasured frames (cost==0) decay on bounded kUnmeasuredStepDecayMs cadence.
         if (want < currentTier) {
             const bool quietFrames = (s.nowMs >= lastFrameMs + kQuietFrameIdleMs);
+            const bool unmeasuredFrames = (s.nowMs >= lastMeasuredFrameMs + kQuietFrameIdleMs);
             if (calmStepDown) {
                 const unsigned stepped = currentTier > kLightGear ? currentTier - 1u : kLightGear;
                 want = stepped > want ? stepped : want;
                 lastDecayMs = s.nowMs;
+            } else if (burstRelease && currentTier == kBurstGear) {
+                want = kForegroundGear > want ? kForegroundGear : want;
+                lastDecayMs = s.nowMs;
             } else if (quietFrames && s.nowMs >= lastDecayMs + kQuietStepDecayMs) {
-                const unsigned stepped = currentTier > want ? currentTier - 1u : want;
-                want = stepped;
+                want = currentTier - 1u;
+                lastDecayMs = s.nowMs;
+            } else if (unmeasuredFrames && s.nowMs >= lastDecayMs + kUnmeasuredStepDecayMs) {
+                want = currentTier - 1u;
                 lastDecayMs = s.nowMs;
             } else {
                 want = currentTier;

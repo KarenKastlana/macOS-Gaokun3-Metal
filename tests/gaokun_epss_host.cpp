@@ -180,6 +180,77 @@ void testProgressiveJointThermalAndGpuYield() {
     assert(d.tier == gkepss::kQuietGear && d.mode == 7u && d.sensorBad);
 }
 
+void testLmhSustainedClampBackoffAndRelease() {
+    gkepss::Governor gov{};
+    // Reproducer: start at G4, 43 C, 500 permille busy, observed big clamped at 2,400,000 kHz,
+    // feeding previous decision back as requested clock (G4=2,400,000 / G5=2,688,000).
+    uint64_t t = 1000;
+    unsigned prevTier = gkepss::kForegroundGear;
+    unsigned changes = 0;
+    uint32_t reqBig = 2400000u;
+    for (unsigned poll = 0; poll < 100u; ++poll) {
+        gkepss::Sample s{t, 430, 0, 0, 500, false, false};
+        s.observedBigKHz = 2400000u;
+        s.requestedBigKHz = reqBig;
+        auto d = gov.step(s);
+        if (d.tier != prevTier) ++changes;
+        prevTier = d.tier;
+        reqBig = (d.tier == gkepss::kBurstGear) ? 2688000u : 2400000u;
+        t += gov.pollIntervalMs(false, false);
+    }
+    // Must latch G4 with exponential backoff instead of 100 oscillations in 100 polls!
+    assert(changes <= 6u);
+    assert(prevTier == gkepss::kForegroundGear);
+
+    // Once hardware LMh lifts (observedBig follows requestedBig), the next recovery
+    // probe cleanly re-enters G5 and stays there with zero further drops.
+    bool recoveredG5 = false;
+    for (unsigned poll = 0; poll < 250u; ++poll) {
+        gkepss::Sample s{t, 430, 0, 0, 500, false, false};
+        s.observedBigKHz = reqBig; // hardware no longer throttling
+        s.requestedBigKHz = reqBig;
+        auto d = gov.step(s);
+        reqBig = (d.tier == gkepss::kBurstGear) ? 2688000u : 2400000u;
+        if (d.tier == gkepss::kBurstGear && !d.lmhLimited) recoveredG5 = true;
+        if (recoveredG5) assert(d.tier == gkepss::kBurstGear && !d.lmhLimited);
+        t += gov.pollIntervalMs(false, false);
+    }
+    assert(recoveredG5);
+}
+
+void testPostBurstDecayUnmeasuredAndMidBandFrames() {
+    auto runAfterBurst = [](uint32_t frameCostUs) -> unsigned {
+        gkepss::Governor gov{};
+        uint64_t t = 1000;
+        // 500 permille CPU burst lifts governor to Burst (G5).
+        for (int i = 0; i < 5; ++i) {
+            auto d = gov.step({t, 430, 0, 0, 500, false, false});
+            assert(d.tier == gkepss::kBurstGear);
+            t += 20;
+        }
+        // Switch to 50 permille busy, 2 frames / 20 ms, gap 8,333 us, no new input, for 10 s.
+        unsigned tier = gov.currentTier;
+        for (int i = 0; i < 500; ++i) {
+            gkepss::Sample s{t, 430, 0, 2, 50, false, false};
+            s.lastFrameCostUs = frameCostUs;
+            s.lastGapUs = 8333u;
+            tier = gov.step(s).tier;
+            t += 20;
+        }
+        return tier;
+    };
+
+    // 1. Unmeasured frames (cost==0, legacy swaps): MUST decay boundedly to G1, never pin G5!
+    assert(runAfterBurst(0u) == gkepss::kLightGear);
+
+    // 2. Intermediate-band frames (4,000 us < 5,800 us 120 Hz target): MUST release Burst G5
+    //    down to sustainable Foreground G4 instead of pinning G5 indefinitely!
+    assert(runAfterBurst(4000u) == gkepss::kForegroundGear);
+
+    // 3. Calm frames (1,000 us < 3,480 us): decays all the way down to G1.
+    assert(runAfterBurst(1000u) == gkepss::kLightGear);
+}
+
 void testPanelOffStandbyMediaAndStaticPin() {
     gkepss::Governor gov{};
     auto d = gov.step({1000, 400, 1, 5, 100, false, false});
@@ -237,7 +308,9 @@ int main() {
     testBootAndSmoothQuietDecay();
     testInputPreBoostAnd120HzFrameDeadline();
     testProgressiveJointThermalAndGpuYield();
+    testLmhSustainedClampBackoffAndRelease();
+    testPostBurstDecayUnmeasuredAndMidBandFrames();
     testPanelOffStandbyMediaAndStaticPin();
-    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh anti-windup, standby, staticPin)");
+    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh backoff/release, unmeasured/mid-band decay, standby, staticPin)");
     return 0;
 }
