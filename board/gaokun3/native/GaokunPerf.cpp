@@ -21,8 +21,13 @@ extern "C" {
 void gaokun_perf_start(void);
 void gaokun_input_activity(void);
 void gaokun_perf_set_panel_off(bool);
+void gaokun_perf_notify_media_burst(unsigned);
 void gaokun_frame_timing(uint64_t,uint64_t,uint64_t);
 void gaokun_perf_sample(char (*)[96]);
+__attribute__((weak)) void gaokun_dcvs_thermal_state(unsigned *level,unsigned *tempDeciC) {
+    if (level) *level=0u;
+    if (tempDeciC) *tempDeciC=0u;
+}
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
 int gaokun_cpu8_online(void);
@@ -43,9 +48,9 @@ uint64_t toUs(uint64_t ticks) {
     return ns/1000;
 }
 uint64_t lastInput,pendingInput,frameCount,flushSum,copySum,lastFrame;
-uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows;
+uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows,mediaBoostUntilMs;
 uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
-uint32_t inputSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState;
+uint32_t inputSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,activeGear;
 uint64_t nowMs() {
     uint64_t ns=0;
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
@@ -58,15 +63,18 @@ void wakeEpss() {
             thread_wakeup(event_t(&epssWakePending));
     }
 }
-void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,bool expectedPanelOff) {
+void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,uint64_t expectedFrame,bool expectedPanelOff) {
     if (!allowEarly) {
         IOSleep(ms);
         return;
     }
-    auto wakeNeeded=[expectedInput,expectedPanelOff]() -> bool {
+    auto wakeNeeded=[expectedInput,expectedFrame,expectedPanelOff]() -> bool {
         const bool curOff=load(panelOffState)!=0u;
         if (curOff!=expectedPanelOff) return true;
         if (!curOff && load(inputSeq)!=expectedInput) return true;
+        if (!curOff && load(frameCount)!=expectedFrame &&
+            gkepss::Governor::isHeavyFrame(uint32_t(toUs(load(lastFlush)+load(lastCopy))),uint32_t(toUs(load(lastGap)))))
+            return true;
         return __atomic_load_n(&epssWakePending,__ATOMIC_ACQUIRE)!=0u;
     };
     __atomic_store_n(&epssWakePending,0u,__ATOMIC_RELEASE);
@@ -139,24 +147,16 @@ struct Domain : gkepss::Table {
     }
 };
 Domain little{},big{},l3{};
-struct Target {unsigned e,p,l;};
-constexpr Target policy[]={
-    {1113600,1286400,1267200}, // idle / temperature limit
-    {1670400,1747200,1689600}, // normal
-    {2112000,2400000,1689600}  // foreground
-};
-bool apply(const Target &t) {
-    const int e=little.slot(t.e),p=big.slot(t.p),l=l3.slot(t.l);
-    if (e<0 || p<0 || l<0) return false;
+bool apply(const gkepss::GearTarget &t) {
     // Preserve the firmware's L3 floor. Raise L3 before changing the
     // domains, and lower our own request only after both CPUs acknowledge.
-    const unsigned next=unsigned(l)>l3.original[0]?unsigned(l):l3.original[0];
+    const unsigned next=t.lSlot>l3.original[0]?t.lSlot:l3.original[0];
     const unsigned old=epss.read(0x90);
     if (old>=l3.count || (next>old && !l3.set(next))) return false;
-    if (!little.set(unsigned(e)) || !big.set(unsigned(p))) return false;
+    if (!little.set(t.eSlot) || !big.set(t.pSlot)) return false;
     if (next<old && !l3.set(next)) return false;
-    store(requested[0],t.e);
-    store(requested[1],t.p);
+    store(requested[0],t.eKHz);
+    store(requested[1],t.pKHz);
     store(cacheKHz,l3.level[next]);
     return true;
 }
@@ -178,16 +178,17 @@ void run(void *,wait_result_t) {
         return;
     }
     store(perCpu,(little.lanes==4?1u:0u)|(big.lanes==4?2u:0u));
-    IOLog("GK3EPSS: original kHz=%u/%u L3=%u per-core=%x\n",
-        little.level[little.original[0]],big.level[big.original[0]],l3.level[l3.original[0]],load(perCpu));
-    for (const auto &t:policy) {
-        if (little.slot(t.e)<0 || big.slot(t.p)<0 || l3.slot(t.l)<0) {
-            store(mode,9u);
-            IOLog("GK3EPSS: requested OPP missing %u/%u/%u\n",t.e,t.p,t.l);
-            thread_terminate(current_thread());
-            return;
-        }
+    gkepss::PerfLadder ladder{};
+    if (!ladder.build(little,big,l3)) {
+        store(mode,9u);
+        IOLog("GK3EPSS: unable to build 6-gear ladder counts=%u/%u/%u\n",little.count,big.count,l3.count);
+        thread_terminate(current_thread());
+        return;
     }
+    IOLog("GK3EPSS: original kHz=%u/%u L3=%u per-core=%x G0=%u/%u G3=%u/%u G4=%u/%u G5=%u/%u\n",
+        little.level[little.original[0]],big.level[big.original[0]],l3.level[l3.original[0]],load(perCpu),
+        ladder.gear[0].eKHz,ladder.gear[0].pKHz,ladder.gear[3].eKHz,ladder.gear[3].pKHz,
+        ladder.gear[4].eKHz,ladder.gear[4].pKHz,ladder.gear[5].eKHz,ladder.gear[5].pKHz);
     bool changed=false;
     unsigned selected=UINT32_MAX;
     const bool staticPin=(load(epssPolicyMode)==2u);
@@ -212,9 +213,15 @@ void run(void *,wait_result_t) {
             store(observed[i],v==UINT32_MAX?0u:(v&255)*19200u);
         }
         const uint32_t curInput=load(inputSeq);
-        const uint64_t curFrames=load(frameCount)+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
+        const uint64_t rawFrameSeq=load(frameCount);
+        const uint64_t curFrames=rawFrameSeq+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
         const uint32_t frameDelta=curFrames>=prevFrames?uint32_t(curFrames-prevFrames):0u;
         prevFrames=curFrames;
+        const uint32_t flushUs=uint32_t(toUs(load(lastFlush)));
+        const uint32_t copyUs=uint32_t(toUs(load(lastCopy)));
+        const uint32_t gapUs=uint32_t(toUs(load(lastGap)));
+        unsigned gpuLevel=0u,gpuTemp=0u;
+        gaokun_dcvs_thermal_state(&gpuLevel,&gpuTemp);
         uint32_t curBusy=cpuSampler.lastBusyPermille;
         host_cpu_load_info_data_t cpuInfo{};
         mach_msg_type_number_t cpuCnt=HOST_CPU_LOAD_INFO_COUNT;
@@ -227,11 +234,17 @@ void run(void *,wait_result_t) {
             });
         }
         const bool panelOff=load(panelOffState)!=0u;
-        const gkepss::Sample sample{tMs,temp,curInput,frameDelta,curBusy,panelOff,staticPin};
+        const bool mediaBoost=(tMs<load(mediaBoostUntilMs));
+        const gkepss::Sample sample{
+            tMs,temp,curInput,frameDelta,curBusy,panelOff,staticPin,
+            flushUs+copyUs,flushUs,gapUs,gpuTemp,gpuLevel,
+            load(observed[1]),load(requested[1]),mediaBoost
+        };
         const gkepss::Decision dec=gov.step(sample);
+        store(activeGear,dec.tier);
         bool switched=false;
         if (dec.tier!=selected && (temp || changed)) {
-            if (!apply(policy[dec.tier])) {
+            if (!apply(ladder.gear[dec.tier])) {
                 little.restore(); big.restore(); l3.restore();
                 store(mode,10u);
                 IOLog("GK3EPSS: vote readback failed, restored previous requests\n");
@@ -249,19 +262,21 @@ void run(void *,wait_result_t) {
             publishPending=false;
             nextPropMs=tMs+2000ULL;
             if (auto *plat=IOService::getPlatform()) {
-                char info[160];
+                char info[192];
                 snprintf(info,sizeof info,
-                         "mode=%u tier=%u req=%u/%u obs=%u/%u L3=%u temp=%u busy=%u off=%u sw=%u wakes=%u",
-                         dec.mode,dec.tier,load(requested[0]),load(requested[1]),
+                         "mode=%u tier=%u cap=%u yld=%u lmh=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u off=%u sw=%u wakes=%u",
+                         dec.mode,dec.tier,dec.thermalCap,dec.gpuYield?1u:0u,dec.lmhLimited?1u:0u,
+                         load(requested[0]),load(requested[1]),
                          load(observed[0]),load(observed[1]),load(cacheKHz),
-                         temp,curBusy,panelOff?1u:0u,load(epssSwitches),load(epssWakes));
+                         temp,gpuTemp,curBusy,panelOff?1u:0u,load(epssSwitches),load(epssWakes));
                 if (auto *s=OSString::withCString(info)) {
                     plat->setProperty("GaokunEpss",s);
                     s->release();
                 }
             }
         }
-        sleepOrWake(100u,gov.allowEarlyWake(staticPin,panelOff),curInput,panelOff);
+        sleepOrWake(gov.pollIntervalMs(staticPin,panelOff),gov.allowEarlyWake(staticPin,panelOff),
+                    curInput,rawFrameSeq,panelOff);
     }
     thread_terminate(current_thread());
 }
@@ -314,12 +329,18 @@ extern "C" void gaokun_perf_set_panel_off(bool off) {
     if (__atomic_exchange_n(&panelOffState,next,__ATOMIC_ACQ_REL)!=next)
         wakeEpss();
 }
+extern "C" void gaokun_perf_notify_media_burst(unsigned durationMs) {
+    const uint64_t until=nowMs()+(durationMs>2000u?2000u:durationMs);
+    uint64_t cur=load(mediaBoostUntilMs);
+    while (until>cur && !__atomic_compare_exchange_n(&mediaBoostUntilMs,&cur,until,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
+    if (!load(panelOffState) && load(activeGear)<gkepss::kForegroundGear) wakeEpss();
+}
 extern "C" void gaokun_input_activity(void) {
     uint64_t now=mach_absolute_time(),none=0;
     store(lastInput,now);
     __atomic_fetch_add(&inputSeq,1u,__ATOMIC_RELEASE);
     __atomic_compare_exchange_n(&pendingInput,&none,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
-    if (!load(panelOffState)) wakeEpss();
+    if (!load(panelOffState) && load(activeGear)<gkepss::kForegroundGear) wakeEpss();
 #if GK3_MAIN
     gaokun_dcvs_notify_input();
 #endif
@@ -327,12 +348,17 @@ extern "C" void gaokun_input_activity(void) {
 extern "C" void gaokun_frame_timing(uint64_t start,uint64_t before,uint64_t done) {
     if (done<before || before<start) return;
     auto prior=__atomic_exchange_n(&lastFrame,done,__ATOMIC_ACQ_REL);
-    if (prior && done>=prior) store(lastGap,done-prior);
+    const uint64_t gap=(prior && done>=prior)?(done-prior):0ULL;
+    if (gap) store(lastGap,gap);
     store(lastFlush,before-start);
     store(lastCopy,done-before);
     __atomic_fetch_add(&copySum,done-before,__ATOMIC_RELAXED);
     __atomic_fetch_add(&flushSum,before-start,__ATOMIC_RELAXED);
     __atomic_fetch_add(&frameCount,1ULL,__ATOMIC_RELEASE);
+    if (!load(panelOffState) && load(activeGear)<gkepss::kForegroundGear &&
+        gkepss::Governor::isHeavyFrame(uint32_t(toUs(done-start)),uint32_t(toUs(gap)))) {
+        wakeEpss();
+    }
     // A subsequent present is an upper-level cadence measurement only.
     // Do not associate input with a frame that was already being copied.
     uint64_t pending=load(pendingInput);
