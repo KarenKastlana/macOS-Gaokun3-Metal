@@ -12,6 +12,9 @@
 #include <libkern/crypto/sha2.h>
 #include "GaokunImages.h"
 namespace GkImages {
+#ifdef GK3_LAYOUT_BINDING
+__attribute__((used)) extern const char layoutBinding[] = GK3_LAYOUT_BINDING;
+#endif
 const uint8_t *loadPolicy();
 static const uint8_t *payload(const char *key,uint64_t expected,const uint8_t *hash) {
     IORegistryEntry *entry = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
@@ -56,6 +59,9 @@ static const uint8_t *payload(const char *key,uint64_t expected,const uint8_t *h
     return bytes;
 }
 const uint8_t *loadPolicy() {
+#ifdef GK3_LAYOUT_BINDING
+    if (!layoutBinding[0]) return nullptr;
+#endif
     auto *p=payload("RootPolicies",prefix+hashBytes,policyDigest);
     return p?p+prefix:nullptr;
 }

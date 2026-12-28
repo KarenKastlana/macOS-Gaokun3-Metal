@@ -34,6 +34,7 @@ KEYS = (
     "IMAGE_DEFAULT_PASSWORD",
     "IMAGE_OUTPUT_MODE",
     "TCBLAUNCH_URL",
+    "TCBLAUNCH_SHA256",
 )
 
 # Mapping from env key to GitHub Actions job output name (password intentionally excluded).
@@ -44,6 +45,7 @@ GITHUB_OUTPUT_KEYS = {
     "IMAGE_NO_USER": "no_user",
     "IMAGE_OUTPUT_MODE": "output_mode",
     "TCBLAUNCH_URL": "tcblaunch_url",
+    "TCBLAUNCH_SHA256": "tcblaunch_sha256",
 }
 
 INHERIT_SENTINELS = frozenset({"", "inherit"})
@@ -138,6 +140,11 @@ def validate_config(raw: dict[str, str]) -> dict[str, str]:
         if not url.startswith("https://"):
             raise ValueError(f"{url_key} must start with https://, got {url!r}")
         out[url_key] = url
+
+    tcblaunch_sha = _check_single_line("TCBLAUNCH_SHA256", raw["TCBLAUNCH_SHA256"].strip()).lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", tcblaunch_sha):
+        raise ValueError(f"TCBLAUNCH_SHA256 must be a 64-character hex SHA-256 digest, got {tcblaunch_sha!r}")
+    out["TCBLAUNCH_SHA256"] = tcblaunch_sha
 
     return out
 

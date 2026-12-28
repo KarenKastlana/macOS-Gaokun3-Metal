@@ -68,6 +68,7 @@ jobs:
       no_user: ${{ steps.resolve.outputs.no_user }}
       output_mode: ${{ steps.resolve.outputs.output_mode }}
       tcblaunch_url: ${{ steps.resolve.outputs.tcblaunch_url }}
+      tcblaunch_sha256: ${{ steps.resolve.outputs.tcblaunch_sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -118,7 +119,7 @@ jobs:
         run: make adsp-efi
 
       - name: Upload Linux-built EFI pair
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: efi-pair-stage-${{ github.run_id }}
           path: |
@@ -130,7 +131,7 @@ jobs:
           retention-days: 1
 
       - name: Upload AdspTrial.efi
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: efi-adsp-stage-${{ github.run_id }}
           path: .build/efi/adsp/AdspTrial.efi
@@ -204,7 +205,7 @@ jobs:
 
       - name: iDroid pass 1 — build Audio/Mic HAL, ath11k raw objects, and export MacOSX27.3.sdk
         id: idroid
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef # v1
         with:
           enable-network: "true"
           mount-workspace: "true"
@@ -311,7 +312,7 @@ jobs:
           ls -lh "$out"
 
       - name: Upload Stage A Darwin userspace + M9 GPU + Wi-Fi bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: darwin-userspace-stage-${{ github.run_id }}
           path: |
@@ -336,9 +337,6 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
-      MACOS_ADMIN_PASSWORD: ${{ secrets.MACOS_ADMIN_PASSWORD }}
-      RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
-      RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
       CFG_SIZE_GIB: ${{ needs.config.outputs.size_gib }}
       CFG_USERNAME: ${{ needs.config.outputs.username }}
       CFG_REAL_NAME: ${{ needs.config.outputs.real_name }}
@@ -346,6 +344,9 @@ jobs:
       CFG_OUTPUT_MODE: ${{ needs.config.outputs.output_mode }}
     steps:
       - name: Enforce repository visibility and credential policy
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
         run: |
           set -euo pipefail
           if [ "$CFG_OUTPUT_MODE" = "private-artifact" ] && [ "${{ github.event.repository.private }}" != "true" ]; then
@@ -386,12 +387,14 @@ jobs:
           python3 -m pip install --quiet cryptography
 
       - name: Download built Audio & Mic HAL bundles for pre-installation on Data
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: darwin-userspace-stage-${{ github.run_id }}
           path: .build/userspace-in
 
       - name: Fetch 26C91 Apple DMGs via HTTP range and assemble ready-to-boot Shared.raw
+        env:
+          MACOS_ADMIN_PASSWORD: ${{ secrets.MACOS_ADMIN_PASSWORD }}
         run: |
           set -euo pipefail
           mkdir -p .build/idroid-audio-out
@@ -434,7 +437,7 @@ jobs:
           ls -lh .build/apfs-stage
 
       - name: Upload Stage A APFS policy + kernelcache stage for kernel-idroid
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apfs-policy-stage-${{ github.run_id }}
           path: .build/apfs-stage
@@ -443,13 +446,16 @@ jobs:
 
       - name: Compress and split Shared.raw for private artifact or rclone upload
         if: needs.config.outputs.output_mode == 'private-artifact' || needs.config.outputs.output_mode == 'rclone-remote'
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
         run: |
           set -euo pipefail
           mkdir -p .build/image-out
           rm -f .build/gaokun3/ipsw/26C91/*.dmg
           zstd -T0 -3 .build/26C91/Shared.raw -o .build/image-out/Shared.raw.zst
           rm -f .build/26C91/Shared.raw
-          shasum -a 256 .build/image-out/Shared.raw.zst > .build/image-out/Shared.raw.zst.sha256
+          (cd .build/image-out && shasum -a 256 Shared.raw.zst > Shared.raw.zst.sha256)
           if [ "$CFG_OUTPUT_MODE" = "private-artifact" ]; then
             split -b 3072m .build/image-out/Shared.raw.zst .build/image-out/Shared.raw.zst.part-
             rm -f .build/image-out/Shared.raw.zst
@@ -464,7 +470,7 @@ jobs:
 
       - name: Upload split Shared.raw.zst parts (private repo only)
         if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gaokun3-26C91-shared-apfs-${{ github.run_id }}
           path: .build/image-out/*
@@ -479,10 +485,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
-      RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
-      RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
       CFG_OUTPUT_MODE: ${{ needs.config.outputs.output_mode }}
       CFG_TCBLAUNCH_URL: ${{ needs.config.outputs.tcblaunch_url }}
+      CFG_TCBLAUNCH_SHA256: ${{ needs.config.outputs.tcblaunch_sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -498,12 +503,12 @@ jobs:
           fi
 
       - name: Download Stage A artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: "*-stage-${{ github.run_id }}"
           path: .build/stage-in
 
-      - name: Restore Stage A artifacts and fetch pinned kernel sources on Linux host
+      - name: Restore Stage A artifacts, verify tcblaunch.exe, and fetch pinned kernel sources on Linux host
         run: |
           set -euo pipefail
           mkdir -p .build/efi/pair .build/efi/adsp .build/nm_a690_plugin \
@@ -524,14 +529,18 @@ jobs:
           cp "$ap/layout.json" "$ap/manifest.json" .build/26C91/
           cp "$ap/GaokunImages.h" "$ap/System.vroot" "$ap/roots.json" .build/native/
 
+          # Fetch and SHA-256-verify legacy tcblaunch.exe before entering iDroid
+          curl -fLsS "$CFG_TCBLAUNCH_URL" -o .build/tcblaunch.exe
+          echo "${CFG_TCBLAUNCH_SHA256}  .build/tcblaunch.exe" | sha256sum -c -
+
           # Fetch all pinned git repos & UniXNU submodules on Linux host (fast)
           make fetch
           PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py --fetch
           python3 -B tools/_lib/idroid_darwin_tools.py --out .build/idroid-stage/darwin-tools
 
-      - name: Build 26C91 XNU kernel and boot package inside iDroid Xcode 27.3
+      - name: Build 26C91 XNU kernel and export signed ESP inside iDroid Xcode 27.3
         id: idroid
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef # v1
         with:
           enable-network: "true"
           mount-workspace: "true"
@@ -544,31 +553,41 @@ jobs:
             export GK3_PRESTAGED_VOLUMES=1
             export GK3_PRESTAGED_ROTATE=1
             python3 -B tools/build_kernel.py --skip-wifi
+            esp_guid="$(python3 -c 'import json; print(json.load(open(".build/26C91/layout.json"))["esp_guid"])')"
+            rm -rf .build/esp-export
+            python3 -B tools/esp_export.py \
+              --efi-dir .build/efi/pair \
+              --tcblaunch .build/tcblaunch.exe \
+              --esp-partuuid "$esp_guid" \
+              --output .build/esp-export
 
       - name: Cleanup iDroid mounts
         if: always() && steps.idroid.outputs.cleanup != ''
         run: bash "${{ steps.idroid.outputs.cleanup }}"
 
-      - name: Export ESP directory and build ready-to-flash MAC27EFI.img on Linux
+      - name: Verify exported ESP manifest and build ready-to-flash MAC27EFI.img on Linux
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
         run: |
           set -euo pipefail
-          curl -fLsS "$CFG_TCBLAUNCH_URL" -o .build/tcblaunch.exe
-          esp_guid="$(python3 -c 'import json; print(json.load(open(".build/26C91/layout.json"))["esp_guid"])')"
-          python3 -B tools/esp_export.py \
-            --efi-dir .build/efi/pair \
-            --tcblaunch .build/tcblaunch.exe \
-            --esp-partuuid "$esp_guid" \
-            --output .build/esp-export
+          (cd .build/esp-export && sha256sum -c SHA256SUMS)
           mkdir -p .build/release-out
           cp .build/26C91/layout.json .build/26C91/manifest.json .build/release-out/
           tar -C .build -cf - esp-export | zstd -T0 -9 -o .build/release-out/gaokun3-esp.tar.zst
           python3 -B - <<'PY'
           import json, pathlib, sys
           sys.path.insert(0, "tools/_lib")
-          import esp_fat
+          import esp_fat, release_apfs
+          tree = pathlib.Path(".build/esp-export")
           layout = json.loads(pathlib.Path(".build/26C91/layout.json").read_text())
+          entry = esp_fat.boot_entry((tree / "EFI/UniXNU/unixnu.toml").read_bytes())
+          assert entry["type"] == "efi" and entry["path"] == "Payloads/AdspTrial.efi", entry
+          kernel = tree / "EFI/UniXNU/Payloads/kernel-rw2.macho"
+          binding = release_apfs.binding(layout).encode("ascii")
+          assert binding in kernel.read_bytes(), f"missing layout binding {binding!r} in {kernel}"
           esp_fat.build_image(
-              pathlib.Path(".build/esp-export"),
+              tree,
               pathlib.Path(".build/MAC27EFI.img"),
               layout,
               2048,
@@ -592,7 +611,7 @@ jobs:
           fi
 
       - name: Upload ESP + Audio/Mic HAL + flash-gaokun3.sh (safe for all repos)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gaokun3-26C91-esp-${{ github.run_id }}
           path: .build/release-out/*
