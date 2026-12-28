@@ -28,8 +28,8 @@ namespace gaokun::dcvs {
 // Board-local trial limits, in tenths of a degree. Not the A740 thermal
 // curve. The cold HFI table includes off at index 0; never request it.
 constexpr unsigned floorLevel = 1;
-constexpr int warm = 600, hot = 650, cool = 550;
-constexpr uint64_t idleUs = 400000;
+constexpr int warm = 600, warmMid = 625, hot = 650, cool = 550;
+constexpr uint64_t idleUs = 120000;
 enum Reason : unsigned { Quiet, Hold, Demand, Load, Warm, Cooling, Invalid, Shutdown };
 struct Decision { unsigned level; Reason reason; };
 
@@ -172,24 +172,48 @@ struct Policy {
             lowSamples = 0;
             return {floorLevel, Quiet};
         }
-        if (peak >= warm) {
+        // Progressive thermal cap: >=62.5 C caps at Level 3 (500 MHz),
+        // >=60.0 C caps at Level 4 (547 MHz). Never bump upward while warm.
+        unsigned cap = 6u;
+        if (peak >= warmMid) cap = 3u;
+        else if (peak >= warm) cap = 4u;
+        if (level > cap) {
             lowSamples = 0;
-            return {submitted || level > 4 ? 4u : level, Warm};
+            return {cap, Warm};
         }
-        // A short gap in compositing can span a 50 ms sampling interval.
-        // Count quiet samples too, so a low-rate animation cannot hold a
-        // high vote indefinitely by submitting on every other interval.
-        const bool low = (level == 6 && busyPct < 45) || (level == 5 && busyPct < 20);
+        // Full-ladder asymmetric step-down (6->5->4->3->2->1) so low-busy
+        // desktop animations (cursor blink, status bar) never hover at Level 4.
+        const bool low = (level == 6 && busyPct < 42) ||
+                         (level == 5 && busyPct < 32) ||
+                         (level == 4 && busyPct < 24) ||
+                         (level == 3 && busyPct < 18) ||
+                         (level == 2 && busyPct < 12);
         lowSamples = low ? lowSamples + 1 : 0;
-        if (lowSamples == 3) {
+        if (lowSamples >= 3) {
             lowSamples = 0;
-            return {level - 1, Load};
+            return {level > 2 ? level - 1 : floorLevel, Load};
         }
-        if (!submitted) return {level, Hold};
-        if (level == floorLevel) return {busyPct >= 60 ? 5u : 4u, Demand};
-        if (level < 6 && busyPct >= 60) return {6, Load};
-        if (level == 4 && busyPct >= 35) return {5, Load};
-        return {level, Hold};
+        if (!submitted) return {level, peak >= warm && level == cap ? Warm : Hold};
+        unsigned want = level;
+        Reason why = Hold;
+        if (level == floorLevel) {
+            want = busyPct >= 60 ? 5u : (busyPct >= 25 ? 4u : 2u);
+            why = Demand;
+        } else if (busyPct >= 75 && level < 6) {
+            want = level + 2u > 6u ? 6u : level + 2u;
+            why = Load;
+        } else if (busyPct >= 52 && level < 6) {
+            want = level + 1u;
+            why = Load;
+        } else if (level == 2 && busyPct >= 30) {
+            want = 3u;
+            why = Load;
+        } else if (level == 3 && busyPct >= 40) {
+            want = 4u;
+            why = Load;
+        }
+        if (want > cap) return {cap, Warm};
+        return {want, why};
     }
 };
 } // namespace gaokun::dcvs

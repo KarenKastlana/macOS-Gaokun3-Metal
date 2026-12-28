@@ -102,10 +102,11 @@ int main() {
     Policy policy{};
     assert(policy.step(1,50000,false,99,255,410,true).level==1);
     assert(policy.step(1,100000,true,30,255,410,true).level==4);
-    assert(policy.step(4,150000,true,35,255,410,true).level==5);
+    assert(policy.step(4,150000,true,52,255,410,true).level==5);
     assert(policy.step(5,200000,true,75,255,410,true).level==6);
     assert(policy.step(6,250000,true,75,255,warm,true).level==4);
-    assert(policy.step(4,300000,true,75,255,hot,true).level==1);
+    assert(policy.step(4,270000,true,75,255,warmMid,true).level==3);
+    assert(policy.step(3,300000,true,75,255,hot,true).level==1);
     assert(policy.step(1,350000,true,75,255,cool+1,true).level==1);
     assert(policy.step(1,400000,true,75,255,cool,true).level==5);
     assert(policy.step(5,450000,true,75,254,420,true).reason==Invalid);
@@ -115,24 +116,33 @@ int main() {
     assert(policy.step(1,550000,true,60,255,420,true).level==5);
     assert(policy.step(5,550000+idleUs,false,75,255,420,true).level==1);
 
+    // Full 6-level ladder: micro-load wakes to Level 2 (410 MHz), progressive step-up,
+    // full step-down 6->5->4->3->2->1 without hovering at Level 4, and Warm non-escalation.
     Policy burst{};
     uint64_t now=0;
     unsigned level=1;
     auto tick=[&](unsigned busy, bool demand=true, int temp=410) {
-        now+=50000;
+        now+=32000;
         level=burst.step(level,now,demand,busy,255,temp,true).level;
         return level;
     };
-    assert(tick(10)==4 && tick(60)==6);
-    assert(tick(44)==6 && tick(44)==6 && tick(45)==6);
+    // Micro-submit (<25% busy) wakes to Level 2 (410 MHz), not Level 4 (547 MHz).
+    assert(tick(10)==2 && tick(30)==3 && tick(40)==4 && tick(75)==6);
+    // Asymmetric step-down: 3 consecutive low samples per tier across ALL levels 6->5->4->3->2->1.
+    assert(tick(41)==6 && tick(41)==6 && tick(42)==6); // reset at boundary 42%
     assert(tick(10)==6 && tick(10)==6 && tick(10)==5);
-    assert(tick(19)==5 && tick(19)==5 && tick(20)==5);
-    assert(tick(0)==5 && tick(0)==5 && tick(0)==4);
-    assert(tick(70)==6 && tick(0)==6 && tick(0)==6);
-    assert(tick(0,false)==5 && tick(0)==5);
-    assert(tick(0,false)==5 && tick(0)==4);
-    assert(tick(70)==6 && tick(0,false)==6);
-    assert(tick(0,false,warm)==4 && tick(95,true,warm)==4);
+    assert(tick(31)==5 && tick(31)==5 && tick(32)==5); // reset at boundary 32%
+    assert(tick(10)==5 && tick(10)==5 && tick(10)==4);
+    // Regression: blinking cursor submitting every 32 ms (< idleUs) at 5% busy
+    // must step all the way down 4 -> 3 -> 2 -> 1 (no Level 4 hover dead-zone!).
+    assert(tick(5)==4 && tick(5)==4 && tick(5)==3);
+    assert(tick(5)==3 && tick(5)==3 && tick(5)==2);
+    assert(tick(5)==2 && tick(5)==2 && tick(5)==1);
+    // Regression: Warm (60.0 C) must NEVER bump Level 2 upward to Level 4 on light submit!
+    assert(tick(10)==2);
+    assert(tick(10,true,warm)==2);
+    assert(tick(95,true,warm)==4); // heavy submit clamped at Warm cap 4
+    assert(tick(95,true,warmMid)==3); // 62.5 C caps at Level 3
     assert(tick(95,true,hot)==1 && tick(95,true,cool+1)==1);
     assert(tick(95,false,cool)==1 && tick(95)==5 && tick(95)==6);
     assert(burst.step(level,now+idleUs-1,false,99,255,410,true).level==6);

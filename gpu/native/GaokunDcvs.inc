@@ -12,6 +12,7 @@ extern "C" void gaokun_dcvs_notify_input(void);
 extern "C" void gaokun_dcvs_notify_submit(void);
 
 extern "C" int gaokun_dcvs_read(char *,size_t);
+extern "C" void gaokun_dcvs_thermal_state(unsigned *,unsigned *);
 
 namespace gaokun::dcvs {
 enum Stage : unsigned { Sampling, Running, Retired, Failed };
@@ -222,7 +223,11 @@ static unsigned sample(Platform &p,char (*rows)[96],unsigned rc,unsigned mask,
         const bool ready=start.observe(usable && loadPct(last,cur,busy,checkCp),cur.c.busy>last.c.busy);
         last=usable?cur:Reading{};
         if(ready && !get(st.stop)) {
-            if(!dcvsBudget(p.rsc,*p.device,6)) {
+            bool budgetOk=true;
+            for(unsigned lv=floorLevel;lv<=6u;++lv) {
+                if(!dcvsBudget(p.rsc,*p.device,lv)) {budgetOk=false;break;}
+            }
+            if(!budgetOk) {
                 put(st.error,102);put(st.stage,Failed);
             } else {
                 put(st.current,floorLevel);put(st.high,floorLevel);
@@ -252,6 +257,13 @@ extern "C" void gaokun_dcvs_notify_input(void) {
 extern "C" void gaokun_dcvs_notify_submit(void) {
     using namespace gaokun::dcvs;
     wakeWorker();
+}
+
+extern "C" void gaokun_dcvs_thermal_state(unsigned *level,unsigned *tempDeciC) {
+    using namespace gaokun::dcvs;
+    const bool running=(get(st.stage)==Running);
+    if(level)*level=running?get(st.current):0u;
+    if(tempDeciC)*tempDeciC=running?get(st.temperature):0u;
 }
 
 extern "C" int gaokun_dcvs_read(char *text,size_t bytes) {
