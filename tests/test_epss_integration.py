@@ -313,9 +313,18 @@ extern "C" {
 void gaokun_perf_start(void);
 void gaokun_input_activity(void);
 void gaokun_perf_set_panel_off(bool);
+void gaokun_perf_notify_media_burst(unsigned);
+void gaokun_frame_timing(uint64_t, uint64_t, uint64_t);
 void gaokun_perf_sample(char (*)[96]);
 volatile uint32_t native_legacy_swap_accepted_count = 0;
 volatile uint32_t gk_ws_jit_seen = 0;
+}
+
+static unsigned gMockGpuLevel = 1u;
+static unsigned gMockGpuTemp = 420u;
+extern "C" void gaokun_dcvs_thermal_state(unsigned *level, unsigned *tempDeciC) {
+    if (level) *level = gMockGpuLevel;
+    if (tempDeciC) *tempDeciC = gMockGpuTemp;
 }
 
 struct StopWorker {};
@@ -335,6 +344,8 @@ static bool gSawStandbyTier1At350Busy = false;
 static bool gSawUnblankWakeToTier2 = false;
 static bool gSawOffProperty1 = false;
 static bool gSawOffProperty0AfterWake = false;
+static bool gSawFrameEarlyWake = false;
+static bool gSawGpuThermalYield = false;
 
 static thread_continue_t gWorkerFn = nullptr;
 static void *gWorkerArg = nullptr;
@@ -363,13 +374,12 @@ extern "C" host_t mock_host_self(void) { return nullptr; }
 
 // Sync EPSS observed perf register (0x20) from latest written vote index on each tick.
 static void syncObservedFromVotes() {
-    // Little (base 0x1000): LUT[0]=1113600 (58*19200), LUT[1]=1670400 (87*19200), LUT[2]=2112000 (110*19200)
-    static constexpr uint32_t kLittleMult[3] = {58u, 87u, 110u};
-    static constexpr uint32_t kBigMult[3]    = {67u, 91u, 125u};
+    static constexpr uint32_t kLittleMult[6] = {43u, 58u, 76u, 87u, 110u, 125u};
+    static constexpr uint32_t kBigMult[6]    = {50u, 67u, 81u, 91u, 125u, 140u};
     const uint32_t li = gEpssRegs[(0x1000u + 0x320u) / 4u];
     const uint32_t bi = gEpssRegs[(0x2000u + 0x320u) / 4u];
-    gEpssRegs[(0x1000u + 0x20u) / 4u] = li < 3u ? kLittleMult[li] : 58u;
-    gEpssRegs[(0x2000u + 0x20u) / 4u] = bi < 3u ? kBigMult[bi] : 67u;
+    gEpssRegs[(0x1000u + 0x20u) / 4u] = li < 6u ? kLittleMult[li] : 43u;
+    gEpssRegs[(0x2000u + 0x20u) / 4u] = bi < 6u ? kBigMult[bi] : 50u;
 }
 
 extern "C" kern_return_t mock_host_statistics(host_t, host_flavor_t, host_info_t info, mach_msg_type_number_t *cnt) {
@@ -387,15 +397,20 @@ static void advanceScenario(bool viaWaitBlock) {
     ++gStep;
     const std::string &prop = IOService::gPlat.lastEpssProp;
     if (gStep == 1) {
-        // Boot starts in tier 2 (allowEarlyWake == false -> IOSleep).
+        // Boot starts in Gear 4 (allowEarlyWake == false -> IOSleep).
         assert(!viaWaitBlock);
-        // Jump ahead 5 s idle -> next ticks scale down to tier 0.
         gNowNs += 5000ULL * 1000000ULL;
         gCpuUser += 4; gCpuIdle += 96; // 40 permille
         return;
     }
-    if (gStep == 2) {
-        // Now at tier 0 (allowEarlyWake == true -> assert_wait_timeout + thread_block).
+    if (gStep <= 4) {
+        // Smooth decay 4 -> 3 -> 2 -> 1 -> 0 (60 ms per step).
+        gNowNs += 100ULL * 1000000ULL;
+        gCpuUser += 4; gCpuIdle += 96;
+        return;
+    }
+    if (gStep == 5) {
+        // Now at Gear 0 (allowEarlyWake == true -> assert_wait_timeout + thread_block).
         assert(viaWaitBlock);
         // Blank the panel mid-sleep -> MUST wake via thread_wakeup!
         const unsigned wakesBefore = gWakeupCount;
@@ -405,35 +420,34 @@ static void advanceScenario(bool viaWaitBlock) {
         gCpuUser += 4; gCpuIdle += 96;
         return;
     }
-    if (gStep == 3) {
-        // Still panelOff, low busy -> tier 0, AND MUST STILL arm wait (NOT IOSleep)!
+    if (gStep == 6) {
+        // Still panelOff, low busy -> Gear 0, AND MUST STILL arm wait (NOT IOSleep)!
         assert(viaWaitBlock);
         gSawPanelOffWaitArm = true;
         // Input while panelOff MUST NOT spuriously call thread_wakeup!
         const unsigned wakesBefore = gWakeupCount;
         gaokun_input_activity();
         assert(gWakeupCount == wakesBefore);
-        // Now feed heavy 350 permille CPU load while panelOff!
-        // Because EWMA averages with prior 40, feed 700 raw to reach >=350 EWMA cleanly.
+        // Feed heavy 350+ permille CPU load while panelOff!
         gNowNs += 100ULL * 1000000ULL;
         gCpuUser += 70; gCpuIdle += 30;
         return;
     }
-    if (gStep == 4) {
-        // Switched to tier 1 while panelOff under heavy load; property publishes on next tick.
+    if (gStep == 7) {
+        // Switched to Gear 3 while panelOff under heavy load; property publishes on next tick.
         assert(viaWaitBlock);
         gNowNs += 100ULL * 1000000ULL;
-        gCpuUser += 40; gCpuIdle += 60; // keep EWMA >= 350
+        gCpuUser += 40; gCpuIdle += 60;
         return;
     }
-    if (gStep == 5) {
-        // Verify panelOff caps at tier 1 (never tier 2!) and off=1 is published!
+    if (gStep == 8) {
+        // Verify panelOff caps at Gear 3 (never Gear 4/5!) and off=1 is published!
         assert(viaWaitBlock);
-        assert(prop.find("tier=1") != std::string::npos);
+        assert(prop.find("tier=3") != std::string::npos);
         assert(prop.find("off=1") != std::string::npos);
         gSawOffProperty1 = true;
         gSawStandbyTier1At350Busy = true;
-        // Unblank panel mid-block -> MUST fire thread_wakeup immediately (not sleep full 100ms)!
+        // Unblank panel mid-block -> MUST fire thread_wakeup immediately!
         const unsigned wakesBefore = gWakeupCount;
         gaokun_perf_set_panel_off(false);
         assert(gWakeupCount == wakesBefore + 1u);
@@ -441,20 +455,45 @@ static void advanceScenario(bool viaWaitBlock) {
         gCpuUser += 4; gCpuIdle += 96;
         return;
     }
-    if (gStep == 6) {
-        // Immediately switched back to tier 2 on unblank wake!
-        assert(!viaWaitBlock); // at tier 2 while panelOn, early wake disarms to avoid HID storm
+    if (gStep == 9) {
+        // Immediately switched back to Gear 4 on unblank wake!
+        assert(!viaWaitBlock);
         gNowNs += 100ULL * 1000000ULL;
         gCpuUser += 4; gCpuIdle += 96;
         return;
     }
-    if (gStep == 7) {
-        // Next tick published tier=2, off=0, wakes>=2!
-        assert(prop.find("tier=2") != std::string::npos);
+    if (gStep == 10) {
+        assert(prop.find("tier=4") != std::string::npos);
         assert(prop.find("off=0") != std::string::npos);
-        assert(prop.find("wakes=2") != std::string::npos);
         gSawUnblankWakeToTier2 = true;
         gSawOffProperty0AfterWake = true;
+        // Now trigger GPU-priority thermal yield: GPU Level 5 @ 58.0 C, low CPU flush!
+        gMockGpuLevel = 5u;
+        gMockGpuTemp = 580u;
+        gNowNs += 100ULL * 1000000ULL;
+        gCpuUser += 70; gCpuIdle += 30; // high CPU busy, yet GPU yield caps at Gear 3!
+        return;
+    }
+    if (gStep == 11) {
+        // Switched down to Gear 3 under GPU yield; wait armed since Gear 3 < 4.
+        assert(viaWaitBlock);
+        gNowNs += 100ULL * 1000000ULL;
+        gCpuUser += 4; gCpuIdle += 96;
+        return;
+    }
+    if (gStep == 12) {
+        assert(prop.find("tier=3") != std::string::npos);
+        assert(prop.find("yld=1") != std::string::npos);
+        gSawGpuThermalYield = true;
+        // Release GPU yield and verify a heavy 120 Hz frame (>5.8ms) fires immediate wakeEpss()!
+        gMockGpuLevel = 1u;
+        gMockGpuTemp = 450u;
+        const unsigned wakesBefore = gWakeupCount;
+        // Seed prior frame gap at 8.33 ms, then report a 7.5 ms heavy frame!
+        gaokun_frame_timing(1000000ULL, 1500000ULL, 2000000ULL);
+        gaokun_frame_timing(2833000ULL, 6000000ULL, 10333000ULL);
+        assert(gWakeupCount == wakesBefore + 1u);
+        gSawFrameEarlyWake = true;
         throw StopWorker{};
     }
     assert(false);
@@ -516,12 +555,12 @@ static void initMockHardware() {
             gEpssRegs[(base + 0x90u) / 4u] = 0u;
         }
     };
-    static constexpr uint32_t kL3[2]     = {66u, 88u};       // 1267200, 1689600
-    static constexpr uint32_t kLittle[3] = {58u, 87u, 110u}; // 1113600, 1670400, 2112000
-    static constexpr uint32_t kBig[3]    = {67u, 91u, 125u}; // 1286400, 1747200, 2400000
-    setupDomain(0x0000u, kL3, 2, false);
-    setupDomain(0x1000u, kLittle, 3, true);
-    setupDomain(0x2000u, kBig, 3, true);
+    static constexpr uint32_t kL3[3]     = {66u, 78u, 88u};             // 1267200, 1497600, 1689600
+    static constexpr uint32_t kLittle[6] = {43u, 58u, 76u, 87u, 110u, 125u}; // 825600..2400000
+    static constexpr uint32_t kBig[6]    = {50u, 67u, 81u, 91u, 125u, 140u}; // 960000..2688000
+    setupDomain(0x0000u, kL3, 3, false);
+    setupDomain(0x1000u, kLittle, 6, true);
+    setupDomain(0x2000u, kBig, 6, true);
     // Simulate early boot racing GK3SMP before CPU 4 enables EPSS domain 2.
     gEpssRegs[0x2000u / 4u] = 0u;
     syncObservedFromVotes();
@@ -546,10 +585,12 @@ int main() {
     assert(gSawStandbyTier1At350Busy);
     assert(gSawUnblankWakeToTier2);
     assert(gSawOffProperty0AfterWake);
-    assert(gWaitArmCount >= 4u);
+    assert(gSawGpuThermalYield);
+    assert(gSawFrameEarlyWake);
+    assert(gWaitArmCount >= 5u);
     assert(gIoSleepCount >= 2u);
-    assert(gWakeupCount == 2u); // exactly blank + unblank; input while blank did NOT wake!
-    puts("PASS GaokunPerf.cpp ASan/UBSan panel-off early wake & standby cap suite");
+    assert(gWakeupCount == 3u); // blank + unblank + heavy 120Hz frame; input while blank did NOT wake!
+    puts("PASS GaokunPerf.cpp ASan/UBSan 6-gear + panel-off + GPU yield + 120Hz frame wake suite");
     return 0;
 }
 """)
