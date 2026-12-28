@@ -388,6 +388,7 @@ static bool appTask() {
             1,
         )
         pub.write_text(
+            '#include "GaokunPerProcPace.h"\n'
             'extern "C" void gaokun_display_gate_released(void);\n'
             'extern "C" unsigned gaokun_scan_waiter;\n'
             'extern "C" bool gaokun_wait_rotation(unsigned *,unsigned,unsigned);\n' + code
@@ -643,6 +644,45 @@ static bool appTask() {
         )
         require(close_old in pc, "Publish.cpp clientClose block changed")
         pc = pc.replace(close_old, close_new, 1)
+        pace_old = (
+            "        if(connection->live_ && !connection->draining_ && (method==NativeAdrenoMethodSubmit ||\n"
+            "           method==gkcache::method || method==gkcache::flexMethod))\n"
+            "            gkcache::beforeSubmit();"
+        )
+        pace_new = (
+            "        if(connection->live_ && !connection->draining_ && (method==NativeAdrenoMethodSubmit ||\n"
+            "           method==gkcache::method || method==gkcache::flexMethod)) {\n"
+            "            if(connection->perProc_ && g.ring && g.submit && g.clock.now_us) {\n"
+            "                (void)gkpace::throttleForeign(\n"
+            "                    [&]() {return g.clock.now_us(g.clock.cookie);},\n"
+            "                    [&](uint32_t &epoch) {\n"
+            "                        if(!connection->live_ || connection->draining_ ||\n"
+            "                           g.ring->poisoned() || g.submit->poisoned() ||\n"
+            "                           (g.vm && g.vm->poisoned()))return false;\n"
+            "                        gkcache::beforeSubmit();\n"
+            "                        if(!connection->live_ || connection->draining_ ||\n"
+            "                           g.ring->poisoned() || g.submit->poisoned() ||\n"
+            "                           (g.vm && g.vm->poisoned()))return false;\n"
+            "                        epoch=gaokun_flush_epoch();\n"
+            "                        uint32_t done=0;\n"
+            "                        if(g.ring->fenceValue(&done)!=kIOReturnSuccess)return false;\n"
+            "                        return gkpace::ringBusy(done,g.ring->lastSubmitted());\n"
+            "                    },\n"
+            "                    [&](uint32_t epoch,uint32_t left) {\n"
+            "                        IOLockUnlock(g.lock);\n"
+            "                        gaokun_display_gate_released();\n"
+            "                        const bool slept=gaokun_await_flush(epoch,left);\n"
+            "                        if(slept && __atomic_load_n(&gaokun_scan_waiter,__ATOMIC_ACQUIRE))\n"
+            "                            (void)gaokun_wait_rotation(&gaokun_scan_waiter,1u,1000u);\n"
+            "                        IOLockLock(g.lock);\n"
+            "                        return slept;\n"
+            "                    });\n"
+            "            } else gkcache::beforeSubmit();\n"
+            "        }"
+        )
+        require(pc.count(pace_old) == 1, "Publish.cpp beforeSubmit anchor changed")
+        pc = pc.replace(pace_old, pace_new, 1)
+
         pub.write_text(pc)
     if os.environ.get("A740_PORT_VM") == "1":
         # Base port experiment: Adreno740 VM/Memory/ABI group replaces the A650-derived copies; callers adapt below.
