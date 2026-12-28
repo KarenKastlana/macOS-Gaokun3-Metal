@@ -1369,6 +1369,17 @@ def report_ws_compute_blur(src: Path) -> None:
     marker = '        fprintf(fp, "  GK_M9:'
     report = ('        fprintf(fp, "  GK_BLUR: enabled=%u img=%u ok=%u other=%u\\n", '
               'gGkCvBlur[0].load(), gGkCvBlur[1].load(), gGkCvBlur[2].load(), gGkCvBlur[3].load());\n')
+    # Adreno 690 (A6XX Gen4) lacks supports_uav_ubwc (Mesa tu_image.cc:349-359).
+    # Under --ws-compute-blur, QuartzCore binds WindowServer private-usage 0x10005u
+    # FP16 backdrop textures as writable compute outputs (stib), which faults A690
+    # UBWC Flag cache (mid=5 wr=1 far=0). Exclude 0x10005u from UBWC while keeping
+    # all other M9 private 2D color UBWC targets enabled.
+    text = must_replace(
+        text,
+        "gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc())",
+        "(desc.usage != 0x10005u && gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc()))",
+        "A690 --ws-compute-blur exclude 0x10005u from UBWC (no supports_uav_ubwc)",
+    )
     path.write_text(must_replace(text, marker, report + marker, "WindowServer compute blur report"))
 
 

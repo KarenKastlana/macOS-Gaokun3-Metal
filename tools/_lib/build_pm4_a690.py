@@ -802,6 +802,28 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "st = emit_reg32(SP_UPDATE_CNTL(A6XX, .gfx_bindless = 0x1Fu));",
         "ib_writer.cpp gfx_bindless 5-bit mask",
     )
+    # A6XX Gen4 LPAC (Mesa tu_shader.cc:1992-2033) requires HLSQ_CS_CTRL_REG1 (0xB9D0)
+    # for SHARED_SIZE/CONSTANTRAMMODE and SP_CS_CONST_CONFIG_0 (0xB997) for WGID/WGSIZE/WGOFFSET/LOCALID.
+    ib_cpp = must_replace(
+        ib_cpp,
+        "bunch[20] = {",
+        "bunch[22] = {",
+        "A690 compute register count",
+    )
+    ib_cpp = must_replace(
+        ib_cpp,
+        "        {cs_cntl_1.reg, static_cast<uint32_t>(cs_cntl_1.value)},",
+        "        {cs_cntl_1.reg, static_cast<uint32_t>(cs_cntl_1.value)},\n"
+        "        {0xb9d0u, static_cast<uint32_t>(cs_cntl_1.value) & 0x7fu},\n"
+        "        {0xb997u, static_cast<uint32_t>(cs_wie_0.value)},",
+        "A690 HLSQ_CS_CTRL_REG1 (0xB9D0) and SP_CS_CONST_CONFIG_0 (0xB997)",
+    )
+    ib_cpp = must_replace(
+        ib_cpp,
+        "emit_context_reg_bunch(bunch, 20)",
+        "emit_context_reg_bunch(bunch, 22)",
+        "A690 compute register emission count",
+    )
     ib_cpp_path.write_text(ib_cpp, encoding="utf-8")
 
     # 4. Patch `src/sysmem_3d.cpp`: enforce 5 bindless slots max on A690.
@@ -840,8 +862,11 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     sys3d = must_replace(
         sys3d,
         "    return writer.emit_reg32(SP_UPDATE_CNTL(A6XX, .cs_bindless = 0xFFu));",
-        "    return writer.emit_reg32(SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu));",
-        "sysmem_3d.cpp cs_bindless 5-bit mask",
+        "    st = writer.emit_reg32(SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu));\n"
+        "    if (st != NM_EMIT_OK) return st;\n"
+        "    const uint32_t inv_bl = 1u;\n"
+        "    return writer.emit_pkt4(0xA9C0u, &inv_bl, 1u);",
+        "sysmem_3d.cpp cs_bindless 5-bit mask + A6XX SP_CS_BINDLESS_INVALIDATE",
     )
     # Track active UBWC4 color attachments in IbWriter so A6XX RB_RENDER_CNTL (0x8801)
     # sets FLAG_MRTS [23:16] & CCUSINGLECACHELINESIZE(2) [5:3] across pass begin + PSO binds.
@@ -894,6 +919,13 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "FLUSH_PER_OVERLAP_AND_OVERWRITE;",
         "sysmem_3d.cpp Gen6 raster-order pass state",
         count=2,
+    )
+    sys3d = must_replace(
+        sys3d,
+        "NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {\n",
+        "NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {\n"
+        "    if (!writer.sysmem_fast_chain()) { writer.set_a690_rb_render_flag_mrts(0u); }\n",
+        "sysmem_3d.cpp clear FLAG_MRTS on end",
     )
     sys3d_path.write_text(sys3d, encoding="utf-8")
 
@@ -986,7 +1018,7 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "    );",
         "    uint8_t a690_flag_mrts = 0u;\n"
         "    for (uint32_t i = 0; i < rp.color_count && i < 8u; ++i) {\n"
-        "        if (rp.colors[i].pixel_format != NM_FMT_NONE && rp.colors[i].layout == NM_LAYOUT_UBWC_4) {\n"
+        "        if (rp.colors[i].pixel_format != NM_FMT_NONE && rp.colors[i].layout == NM_LAYOUT_UBWC_4 && rp.colors[i].va != 0ULL) {\n"
         "            a690_flag_mrts |= static_cast<uint8_t>(1u << i);\n"
         "        }\n"
         "    }\n"
@@ -1424,30 +1456,20 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "emitter.cpp A690 sparse linear load/store policy",
     )
     # Propagate A690 UBWC4 FLAG_MRTS into GMEM body_scratch so per-draw PSO binds preserve it.
-    em = must_replace(
-        em,
-        "                            body_scratch.clear_dirty_domains();\n",
-        "                            body_scratch.clear_dirty_domains();\n"
-        "                            {\n"
-        "                                uint8_t a690_gm_mrts = 0u;\n"
-        "                                for (uint32_t k = 0; k < rp.color_count && k < 8u; ++k) {\n"
-        "                                    if (rp.colors[k].pixel_format != NM_FMT_NONE &&\n"
-        "                                        rp.colors[k].layout == NM_LAYOUT_UBWC_4) {\n"
-        "                                        a690_gm_mrts |= static_cast<uint8_t>(1u << k);\n"
-        "                                    }\n"
-        "                                }\n"
-        "                                body_scratch.set_a690_rb_render_flag_mrts(a690_gm_mrts);\n"
-        "                            }\n",
-        "emitter.cpp propagate FLAG_MRTS into GMEM body_scratch",
-    )
-    # Disable A740 instr_cache_size=127 errata workaround on A690 (2 sites: direct & indirect CS).
-    em = must_replace(
-        em,
-        "const bool cs_instrlen_wa = (writer.compute_state().instrlen > 127u);",
-        "const bool cs_instrlen_wa = false; /* A740-only errata disabled on A690 */",
-        "emitter.cpp disable A740 cs_instrlen_wa",
-        count=2,
-    )
+    for anchor, dst, pre in (
+        ("body_scratch.clear_dirty_domains();", "body_scratch", "preamble_scratch"),
+        ("p2_pstate.color_count = cand_rp.color_count;", "cand_seam_p2_w", "cand_pre_w"),
+    ):
+        em = must_replace(
+            em,
+            anchor,
+            anchor + "\n"
+            f"                            {dst}.set_a690_rb_render_flag_mrts({pre}.a690_rb_render_flag_mrts());",
+            f"emitter.cpp inherit validated GMEM FLAG_MRTS for {dst}",
+        )
+    # A690 (A6XX Gen4) has instr_cache_size=127 (Mesa freedreno_devices.py:210-223, 634-648;
+    # tu_cmd_buffer.cc:8572-8599 applies to all generations). Keep upstream cs_instrlen_wa
+    # (instrlen > 127u) enabled for large compute kernels (e.g. QuartzCore compute_simd_blur_27=264).
     # Default chip_id to A690 and preserve explicit NM_PM4_EMIT_FLAG_PREFER_GMEM_1X opt-in.
     em = must_replace(
         em,
@@ -1469,6 +1491,16 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu)",
         "emitter.cpp cs_bindless 5-bit mask",
         count=2,
+    )
+    em = must_replace(
+        em,
+        "const auto upd = SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu);\n"
+        "                    st = writer.emit_reg32(upd);",
+        "const auto upd = SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu);\n"
+        "                    st = writer.emit_reg32(upd);\n"
+        "                    if (st == NM_EMIT_OK) { const uint32_t inv_bl = 1u; st = writer.emit_pkt4(0xA9C0u, &inv_bl, 1u); }",
+        "emitter.cpp A6XX SP_CS_BINDLESS_INVALIDATE",
+        count=1,
     )
     # A690 (A6XX) lacks A7XX_TPL1_A2D_BLT_CNTL (0xB2D2) TEX_IMG_BUFFER / start_offset_texels;
     # default sDisableB2tUnalignedA2d=true so non-64B B2T uses 4B CP_MEMCPY instead of truncated 64B pitch.
@@ -1911,7 +1943,9 @@ def validate_ibs(ib_dir: Path) -> None:
     required_regs = {
         0x8E07: "RB_CCU_CNTL (A6XX SYSMEM)",
         0xB990: "SP_CS_NDRANGE_0 (A6XX offset)",
+        0xB997: "SP_CS_CONST_CONFIG_0 (A690)",
         0xB998: "SP_CS_WGE_CNTL (A6XX offset)",
+        0xB9D0: "HLSQ_CS_CTRL_REG1 (A690)",
         0xBB08: "SP_UPDATE_CNTL (A6XX offset)",
         0xA9E8: "SP_CS_BINDLESS_BASE[0]",
         0xB9C0: "HLSQ_CS_BINDLESS_BASE[0] mirror",
