@@ -441,7 +441,7 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
         "                    unsafe { nm_pm4_a690_set_event_scratch_va(ev_va); }\n"
         "                }\n"
         "                static LRZ_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();\n"
-        "                let lrz_disabled = is_a690 || *LRZ_DISABLED.get_or_init(|| {\n"
+        "                let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {\n"
         "                    matches!(std::env::var(\"NATIVE_METAL_DISABLE_LRZ\").as_deref(), Ok(v) if !v.is_empty() && v != \"0\")\n"
         "                });\n"
         "                if !lrz_disabled {\n",
