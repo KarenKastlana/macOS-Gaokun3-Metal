@@ -4,7 +4,7 @@
 
 > 建议保留平板原有 Windows 分区（`p1`–`p4`）以及一份可启动的 Ubuntu ARM64 救援系统，以便出故障时回退并读取 `GK3LOG.BIN` 持久日志。
 
-默认配置**开箱即用**，不再区分 M8b / M9 或拆分手写音视频开关：默认即包含 **M9 GPU（GMEM + 私有 UBWC4 + 120 Hz 双 VIG 旋转）**、**Iris VideoToolbox 硬解（`--iris-vt`）**、**内置双扬声器 + 内置麦克风**、**8 核 Edge + EPSS 动态调频**、**合盖息屏**、**WCN6855 Wi-Fi**、**SPI6 触屏**、**磁吸键盘盖/触控板**与 **USB-C C0 10 Gbps**，并启用 **Portable GPT 模式**（无需手抄任何平板 `PARTUUID`）。
+默认配置**开箱即用**，所有已验证功能直接内置启用，无需任何开关参数：默认即包含 **M9 GPU（GMEM + 私有 UBWC4 + 120 Hz 双 VIG 旋转）**、**Iris VideoToolbox 视频硬解**、**内置双扬声器 + 内置麦克风**、**8 核 Edge + EPSS 动态调频**、**合盖息屏**、**WCN6855 Wi-Fi**、**SPI6 触屏**、**磁吸键盘盖/触控板**、**USB-C C0 10 Gbps** 与 **内置便携式 GPT 识别**（无需手抄任何平板 `PARTUUID`）。
 
 ---
 
@@ -12,10 +12,10 @@
 
 本分支的 [`.github/workflows/build-tablet-image.yml`](.github/workflows/build-tablet-image.yml) 已将**全部编译任务迁至 ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3**：
 
-- **`efi-linux`（`ubuntu-24.04-arm`）**：编译 `UniXNU.efi`、`DarwinBoot.efi`、`Gaokun3SlBounce.efi`、`AdspTrial.efi`。
+- **`efi-linux`（`ubuntu-24.04-arm`）**：编译 `UniXNU.efi`、`DarwinBoot.efi`、`Gaokun3SlBounce.efi`、`AdspTrial.efi`（读取仓库内置 `firmware/qcadsp8280.mbn`）。
 - **`darwin-userspace-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译并签名 `GaokunAudio.driver`、`GaokunMic.driver`、`libAth11kCore.a`、M9 `NativeAdrenoMetal.bundle`，并在原生 Linux 上编译校验全部 5 份内核旋转 IR3 着色器。
-- **`apfs-macos`（`macos-15`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作便携式 4 卷共享 APFS 镜像 `Shared.raw`（`--portable`），仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
-- **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译 `26C91` XNU 内核（默认 `--iris-vt`）、校验全部符号/ABI/PAC/trustcache，随后在 Linux 用 `mtools` 直接生成 1 GiB FAT32 `MAC27EFI.img.zst` 并打包发布。
+- **`apfs-macos`（`macos-15`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作四卷共享 APFS 镜像 `Shared.raw`，自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
+- **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译 `26C91` XNU 内核、校验全部符号/ABI/PAC/trustcache，随后在 Linux 用 `mtools` 直接生成 1 GiB FAT32 `MAC27EFI.img.zst` 并打包发布。
 
 ### 1. 配置 `build.env` 并触发云端构建
 
@@ -64,20 +64,90 @@
    ```
    仅更新内核/EFI 时可只传 `--esp-dev`（无需重写 `Shared.raw`）。
 
-### 3. 首次进入 macOS 后安装音视频驱动载荷
+### 3. 首次进入 macOS 说明（已预装，无需手工拷贝）
 
-进入 macOS 桌面后，将以下组件放入系统 Data 卷即可启用完整扬声器、麦克风与 Iris 视频硬解：
+通过 `build-tablet-image.yml` 或本地 `make shared-apfs` 生成的 `Shared.raw` **已经将以下运行时组件以 `root:wheel` 权限预装进了 `Data` 卷**，首次开机即生效：
+- `/Library/Audio/Plug-Ins/HAL/GaokunAudio.driver`（双扬声器 CoreAudio HAL）
+- `/Library/Audio/Plug-Ins/HAL/GaokunMic.driver`（内置麦克风 CoreAudio HAL）
+- `/private/var/db/gaokun-video/qcvss8280.mbn`（Iris VPU2 视频硬解固件，`0444`）
+
+如果是**仅刷入了 `MAC27EFI.img` 升级旧系统**（未重写 `Shared.raw`），可按需手动补装或更新这三个文件：
 
 ```bash
-# 1. 安装 CoreAudio 扬声器与麦克风 HAL 插件
 sudo mkdir -p /Library/Audio/Plug-Ins/HAL
 sudo tar -I zstd -xf GaokunAudio.driver.tar.zst -C /Library/Audio/Plug-Ins/HAL/
 sudo tar -I zstd -xf GaokunMic.driver.tar.zst   -C /Library/Audio/Plug-Ins/HAL/
 sudo killall coreaudiod
 
-# 2. 放置 Iris VPU2 解码固件（见 board/gaokun3/VIDEO.md 与 firmware/README.md）
 sudo mkdir -p /private/var/db/gaokun-video
 sudo install -o root -g wheel -m 0444 firmware/qcvss8280.mbn /private/var/db/gaokun-video/qcvss8280.mbn
+```
+
+---
+
+## 镜像附加内容总清单（EFI 与 APFS 文件树）
+
+以下列出本构建产物相较于原版 Apple macOS 27.3.1（`26C91`）所附加的**全部文件与来源**，方便审计与排障。
+
+### 1. EFI 分区（`MAC27EFI`，1 GiB FAT32）
+
+```text
+MAC27EFI/
+├── tcblaunch.exe                                # 旧版高通 EL1→EL2 SMC 跳板（来自 gaokun3/packages）
+├── GK3LOG.BIN                                   # 4 MiB 预分配持久内核日志（带 GK3LOG01 头与 CRC）
+├── SHA256SUMS                                   # 导出目录全部文件的 SHA-256 校验清单
+├── loader/
+│   └── entries/
+│       └── gaokun3-unixnu.conf                  # Visor 图形引导菜单项，指向 /EFI/BOOT/BOOTAA64.EFI
+├── WIFI_FW/                                     # WCN6855 Wi-Fi 固件（来自仓库 firmware/wcn6855/）
+│   ├── amss.bin
+│   ├── board-2.bin
+│   ├── m3.bin
+│   └── regdb.bin
+└── EFI/
+    ├── BOOT/
+    │   └── BOOTAA64.EFI                         # UniXNU AArch64 引导入口（make efi）
+    └── UniXNU/
+        ├── unixnu.toml                          # 启动菜单与全功能内核启动参数（daily.flags + gk-spk=1 gk-mic=1）
+        ├── Drivers/
+        │   ├── Gaokun3SlBounce.efi              # 开源 EL1→EL2 UEFI 驱动（含双系统回退）
+        │   └── DarwinBoot.efi                   # UniXNU Darwin 加载驱动
+        └── Payloads/
+            ├── AdspTrial.efi                    # ADSP 预加载应用（内嵌仓库 firmware/qcadsp8280.mbn）
+            ├── kernel-rw2.macho                 # 26C91 XNU 内核（含 ath11k、M9 KMD、Iris VT、ADSP、EPSS 等）
+            ├── kernel-rw2.macho.adt             # SC8280XP 8 核 Apple DeviceTree
+            ├── kernel-rw2.macho.vroot           # APFS 只读卷 SHA-256 根哈希校验表（System.vroot）
+            ├── kernel-rw2.macho.trustcache      # 合并后的 Apple + GPU + BootShim + OSK + Wi-Fi 信任缓存
+            └── kernel-rw2.macho.gpuaddon        # 打包的 M9 NativeAdrenoMetal.bundle + apfs_boot_util
+```
+
+### 2. APFS 容器（`Shared.raw`，单容器四卷共享）
+
+- **`System`、`SystemOS`、`AppOS`（只读封签卷）**：直接来自 Apple 官方 `26C91` 明文 DMG，**零修改**，运行时由 `kernel-rw2.macho.vroot` 做只读哈希校验。
+- **`Data` 卷（可读写卷）**附加内容：
+
+```text
+/System/Volumes/Data/
+├── Library/
+│   ├── Audio/Plug-Ins/HAL/
+│   │   ├── GaokunAudio.driver/                  # [预装于 Shared.raw] 48 kHz 双声道扬声器 HAL（root:wheel）
+│   │   │   └── Contents/{Info.plist, MacOS/GaokunAudio, _CodeSignature/CodeResources}
+│   │   └── GaokunMic.driver/                    # [预装于 Shared.raw] 48 kHz 单声道麦克风 HAL（root:wheel）
+│   │       └── Contents/{Info.plist, MacOS/GaokunMic, _CodeSignature/CodeResources}
+│   ├── GPUBundles/
+│   │   └── NativeAdrenoMetal.bundle/            # [开机由 kernel-rw2.macho.gpuaddon 自动释放] A690 M9 Metal 插件
+│   ├── Gaokun3/
+│   │   ├── unixnu-wpa_supplicant                # [开机由内核自动释放] WCN6855 WPA 客户端
+│   │   ├── unixnu-absentd                       # [开机由内核自动释放] Wi-Fi 协同守护进程
+│   │   ├── gaokun-wpa.conf                      # [开机由内核自动释放] wpa_supplicant 配置
+│   │   └── gaokun-osk                           # [开机由内核自动释放] 登录/锁屏辅助屏幕键盘代理
+│   ├── LaunchDaemons/
+│   │   └── org.gaokun3.wifi.supplicant.plist    # [开机由内核自动释放] Wi-Fi LaunchDaemon
+│   └── LaunchAgents/
+│       └── org.gaokun3.osk.plist                # [开机由内核自动释放] 屏幕键盘 LaunchAgent
+├── private/var/db/gaokun-video/
+│   └── qcvss8280.mbn                            # [预装于 Shared.raw] Iris VPU2 视频硬解固件（root:wheel, 0444）
+└── Users/<IMAGE_USERNAME>/                      # [预装于 Shared.raw] 初始管理员用户目录（当 IMAGE_NO_USER=false）
 ```
 
 ---
@@ -121,19 +191,18 @@ make config
 make doctor
 make fetch
 
-# 2. 准备 26C91 DMG 并制作便携式四卷共享 APFS 镜像（自动读取 build.env / build.local.env）
-make images REMOTE=1
-make shared-apfs SHARED_APFS_ARGS="--from-cache"
-# 也可以直接用环境变量覆盖默认容量，或传 --store-guid 绑定传统固定 PARTUUID：
-# IMAGE_SIZE_GIB=128 make shared-apfs SHARED_APFS_ARGS="--from-cache"
-
-# 3. 构建 EFI 引导组、ADSP 加载器（内置 firmware/qcadsp8280.mbn）与 Audio/Mic HAL
+# 2. 构建 EFI 引导组、ADSP 加载器（内置 firmware/qcadsp8280.mbn）与 Audio/Mic HAL
 make efi
 make adsp-efi
-make audio-hal
-make mic-hal
+make audio
 
-# 4. 构建 Mesa、旋转着色器、M9 GPU 插件与 26C91 内核启动包（默认含 --iris-vt）
+# 3. 准备 26C91 DMG 并制作四卷共享 APFS 镜像（自动读取 build.env，并自动预装 qcvss8280.mbn 与刚编好的 Audio/Mic HAL）
+make images REMOTE=1
+make shared-apfs SHARED_APFS_ARGS="--from-cache"
+# 也可以直接用环境变量覆盖默认容量：
+# IMAGE_SIZE_GIB=128 make shared-apfs SHARED_APFS_ARGS="--from-cache"
+
+# 4. 构建 Mesa、旋转着色器、M9 GPU 插件与 26C91 内核启动包
 make mesa
 make rotate
 make plugin
@@ -142,24 +211,22 @@ make kernel
 
 增量开发常用命令：
 ```bash
-python3 tools/build_kernel.py --skip-wifi --iris-vt   # 复用已编好的 ath11k，只重编内核
-make package                                           # 只重新校验并打包当前候选内核
-make check && make check-apple                         # 运行全部离线单测 + OSK 校验
+python3 tools/build_kernel.py --skip-wifi   # 复用已编好的 ath11k，只重编内核
+make package                                 # 只重新校验并打包当前候选内核
+make check && make check-apple               # 运行全部离线单测 + OSK 校验
 ```
 
 ### 4. 导出 ESP 目录或生成 1 GiB `MAC27EFI.img`
 
+`tools/esp_export.py` 默认自动读取 `board/gaokun3/daily.flags`、自动带入 `.build/efi/adsp/AdspTrial.efi` 并启用双扬声器与内置麦克风：
+
 ```bash
-flags="$(tr '\n' ' ' < board/gaokun3/daily.flags | xargs)"
 esp_guid="$(python3 -c 'import json; print(json.load(open(".build/26C91/layout.json"))["esp_guid"])')"
 
 python3 tools/esp_export.py \
   --efi-dir .build/efi/pair \
   --tcblaunch /path/to/legacy/tcblaunch.exe \
-  --speaker-efi .build/efi/adsp/AdspTrial.efi \
-  --microphone \
   --esp-partuuid "$esp_guid" \
-  --boot-args "$flags" \
   --output .build/esp-export
 ```
 

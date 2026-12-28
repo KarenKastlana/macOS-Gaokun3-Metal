@@ -25,18 +25,25 @@ You do not need a local Mac to compile the kernel, GPU plugin, Wi-Fi core, or EF
 
 1. **Adjust defaults in [`build.env`](build.env) (optional)**: Fork the repository (use a **private** fork if you want GitHub Actions to attach `Shared.raw.zst` as an artifact; public repositories only publish the open-source EFI/driver bundle or upload `Shared.raw.zst` via `rclone`). In `build.env`, set your desired APFS container size (`IMAGE_SIZE_GIB`, default `64` GiB), initial macOS username, and output mode. The initial admin password defaults to `0000` and is automatically overridden if you set the `MACOS_ADMIN_PASSWORD` repository secret (or set `IMAGE_NO_USER=true` to run Setup Assistant on first boot).
 2. **Trigger the workflow**: Pushing a change to `build.env` on `dev` starts the build automatically (even while `rework` remains the default branch). You can also trigger **Build ready-to-flash tablet image** via `workflow_dispatch` to temporarily override any `build.env` field—non-empty manual inputs take higher priority, while blank/`inherit` fields fall back to `build.env`.
-3. **What the cloud pipeline builds**: All heavy compilation—EFI drivers, `AdspTrial.efi`, Audio/Mic HALs, `ath11k`, Mesa + NativeMetal M9 GPU bundle, all 5 kernel rotation shaders, the `26C91` XNU kernel, and the 1 GiB FAT32 `MAC27EFI.img.zst`—runs on **ARM64 Linux (`ubuntu-24.04-arm`) + iDroid Xcode 27.3**. A lightweight `macos-15` job only assembles the portable `Shared.raw` APFS container with zero compilation.
+3. **What the cloud pipeline builds**: All heavy compilation—EFI drivers, `AdspTrial.efi`, Audio/Mic HALs, `ath11k`, Mesa + NativeMetal M9 GPU bundle, all 5 kernel rotation shaders, the `26C91` XNU kernel, and the 1 GiB FAT32 `MAC27EFI.img.zst`—runs on **ARM64 Linux (`ubuntu-24.04-arm`) + iDroid Xcode 27.3**. A lightweight `macos-15` job assembles `Shared.raw` with zero compilation and **pre-installs `GaokunAudio.driver`, `GaokunMic.driver`, and `qcvss8280.mbn` directly onto the `Data` volume**.
 4. **Flash from Linux on the tablet**: Boot the MateBook E Go into Ubuntu ARM64, prepare a 1 GiB FAT32 `MAC27EFI` partition and an `Apple_APFS` `macOS` partition matching your chosen GiB size, verify `SHA256SUMS`, and run the bundled `flash-gaokun3.sh` (dry-run first, then pass `--yes` to write).
-5. **First boot finish**: Once on the macOS desktop, unpack `GaokunAudio.driver` and `GaokunMic.driver` into `/Library/Audio/Plug-Ins/HAL/`, place `firmware/qcvss8280.mbn` at `/private/var/db/gaokun-video/qcvss8280.mbn`, and change the default `0000` login password if you kept it.
+5. **First boot**: Boot macOS directly—speakers, microphone, Iris video decode, M9 GPU, 120 Hz rotation, Wi-Fi, touch, and keyboard cover all work immediately with zero post-install driver copying. Change the default `0000` password if you kept it.
 
 ### Path 2: Local Build (macOS Host + Optional Linux Helper)
 
 1. **Fetch & prepare inputs**: Pull the pinned upstream repositories and fetch the 26C91 Apple DMGs on demand via HTTP range (no need to download the full 24 GiB IPSW). If you want personal local defaults without modifying `build.env`, put them in a gitignored `build.local.env`.
-2. **Assemble the portable APFS container**: Generate `Shared.raw` and its matching `layout.json` on macOS using your `build.env` settings—Portable GPT mode is enabled by default so you do not need to copy partition GUIDs from the tablet.
-3. **Build boot, GPU, audio, and kernel**: Build the matched EFI trio and `AdspTrial.efi` (which automatically picks up `firmware/qcadsp8280.mbn`), the Audio/Mic CoreAudio HALs, Mesa + rotation shaders + M9 GPU plugin, and finally the `26C91` XNU kernel package.
-4. **Export and flash**: Export the ESP directory (or pack a 1 GiB `MAC27EFI.img`) using the default `board/gaokun3/daily.flags`, then write `MAC27EFI.img` and `Shared.raw` from Linux.
+2. **Build boot, audio, GPU, and kernel**: Build the matched EFI trio and `AdspTrial.efi` (using bundled `firmware/qcadsp8280.mbn`), the Audio/Mic CoreAudio HALs, Mesa + rotation shaders + M9 GPU plugin, and the `26C91` XNU kernel.
+3. **Assemble `Shared.raw` with pre-installed drivers**: Generate `Shared.raw` and `layout.json` on macOS using your `build.env` settings—Portable GPT matching is always built in, and the builder automatically pre-installs `qcvss8280.mbn` and any locally built `GaokunAudio.driver` / `GaokunMic.driver` into the `Data` volume.
+4. **Export and flash**: Export the ESP directory (automatically uses `daily.flags`, `AdspTrial.efi`, and microphone) or pack a 1 GiB `MAC27EFI.img`, then flash from Linux.
 
-For the exact commands, partition setup, USB-C external trial boot, and troubleshooting, see **[REPRODUCE.md](REPRODUCE.md)**.
+## What Is Added to EFI & macOS APFS
+
+Everything beyond stock Apple macOS 27.3.1 (`26C91`) lives in two clean layers (see the full file tree and permissions in **[REPRODUCE.md](REPRODUCE.md#镜像附加内容总清单efi-与-apfs-文件树)**):
+
+- **EFI partition (`MAC27EFI`, 1 GiB FAT32)**: UniXNU boot chain (`BOOTAA64.EFI`, `Gaokun3SlBounce.efi`, `DarwinBoot.efi`, `tcblaunch.exe`, `AdspTrial.efi`), XNU kernel + ADT + verified root + trustcache + `gpuaddon` (M9 `NativeAdrenoMetal.bundle` + `apfs_boot_util`), `WIFI_FW/` (WCN6855 firmware), Visor entry, and `GK3LOG.BIN`.
+- **APFS container (`Shared.raw`, 4 shared volumes)**: Stock Apple `System`, `SystemOS`, and `AppOS` remain sealed and unmodified; `Data` pre-installs `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` and `/private/var/db/gaokun-video/qcvss8280.mbn`, while the kernel mounts M9 GPU (`Desktop.gpuaddon`), Wi-Fi services (`unixnu-wpa_supplicant`, `unixnu-absentd`), and optional OSK automatically at boot.
+
+For the exact commands, full file tree, partition setup, USB-C external trial boot, and troubleshooting, see **[REPRODUCE.md](REPRODUCE.md)**.
 
 ## Repository Layout
 

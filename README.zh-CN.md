@@ -25,18 +25,25 @@
 
 1. **按需修改 [`build.env`](build.env)**：先 Fork 本仓库（如果想直接通过 Actions Artifact 下载完整 `Shared.raw.zst`，请将 Fork 设为 **Private** 私有仓库；公开仓库只会产出开源的 EFI 与驱动包，或可通过 `rclone` 把系统镜像传到你自己的网盘）。打开根目录的 `build.env`，填好想要的 APFS 容器容量（默认 `64` GiB）、初始用户名和输出方式即可。管理员初始密码默认为 `0000`，只要在仓库 Secrets 里配置了 `MACOS_ADMIN_PASSWORD` 就会自动覆盖默认值；如果希望首次开机自己走设置助理建账号，把 `IMAGE_NO_USER` 改成 `true` 即可。
 2. **触发云端出包**：在保持默认分支为 `rework` 的情况下，只要在 `dev` 分支编辑并提交 `build.env`，GitHub Actions 就会自动按里面的配置开跑。你也可以通过 `workflow_dispatch` 手动触发并临时覆盖部分变量——手动填写的非空参数优先级更高，留空或保持 `inherit` 的项则自动继承 `build.env`。
-3. **云端流水线如何工作**：所有重编译任务——包括 AArch64 EFI 三件套、`AdspTrial.efi`、扬声器/麦克风 HAL、`ath11k` Wi-Fi 核心、Mesa 与 M9 GPU 插件、5 份内核旋转着色器、完整的 `26C91` XNU 内核以及最终的 1 GiB `MAC27EFI.img.zst`——全部跑在 **ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3** 上；`macos-15` 节点仅做零编译的 `Shared.raw` 轻量 APFS 组装。
+3. **云端流水线如何工作**：所有重编译任务——包括 AArch64 EFI 三件套、`AdspTrial.efi`、扬声器/麦克风 HAL、`ath11k` Wi-Fi 核心、Mesa 与 M9 GPU 插件、5 份内核旋转着色器、完整的 `26C91` XNU 内核以及最终的 1 GiB `MAC27EFI.img.zst`——全部跑在 **ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3** 上；`macos-15` 节点仅做零编译的 `Shared.raw` APFS 组装，并**自动把 `GaokunAudio.driver`、`GaokunMic.driver` 和视频硬解固件 `qcvss8280.mbn` 预装进 `Data` 卷**。
 4. **在平板的 Linux 环境下刷入**：平板进入 Ubuntu ARM64 救援系统，提前划好一个恰好 1 GiB 的 FAT32 `MAC27EFI` 分区和一个与目标 GiB 等大的 `Apple_APFS` `macOS` 分区，核对完产物里的 `SHA256SUMS` 后，直接用随包附带的 `flash-gaokun3.sh` 先预演检查分区、确认无误后再带 `--yes` 一键写入。
-5. **首次进入 macOS 收尾**：进桌面后把产物里的 `GaokunAudio.driver` 和 `GaokunMic.driver` 解压放到系统的 CoreAudio 插件目录，再把仓库自带的 `firmware/qcvss8280.mbn` 复制到 `/private/var/db/gaokun-video/` 并设好权限即可启用扬声器、麦克风与视频硬解；若沿用了默认密码 `0000`，记得进系统后及时修改。
+5. **首次进入 macOS 即开箱即用**：开机进桌面后，扬声器、麦克风、Iris 视频硬解、M9 GPU、120 Hz 旋转、Wi-Fi、触屏与键盘盖全部自动生效，无需再手工拷贝任何驱动或固件；若沿用了默认密码 `0000`，进系统后记得及时修改。
 
 ### 方式二：本地构建（macOS 宿主机 / Linux 辅助）
 
 1. **拉取依赖并准备配置**：先拉取锁定的公开上游仓库，再通过 HTTP Range 按需拉取 `26C91` 所需的 Apple DMG（不必完整下载 24 GiB 的 IPSW）。如果你想在本地长期覆盖 `build.env` 里的容量或用户名而不弄脏 Git 工作区，建一份被忽略的 `build.local.env` 即可。
-2. **组装便携式 APFS 系统镜像**：在 macOS 上读取 `build.env` 配置一键生成四卷共享的 `Shared.raw` 与配套 `layout.json`。因为默认开启 Portable GPT 模式，不需要提前去平板查分区 GUID。
-3. **依次编译引导、音视频、GPU 与内核**：编译 EFI 引导组和 `AdspTrial.efi`（自动读取仓库内置的 `firmware/qcadsp8280.mbn`）、扬声器与麦克风 HAL、Mesa 与旋转着色器、M9 GPU 插件，最后编译并自检 `26C91` XNU 内核启动包。
-4. **导出 ESP 并写入平板**：按默认全功能参数 `board/gaokun3/daily.flags` 导出 ESP 目录或打包成 1 GiB `MAC27EFI.img`，随后切到平板的 Linux 环境刷入即可。
+2. **编译引导、音视频、GPU 与内核**：编译 EFI 引导组和 `AdspTrial.efi`（自动读取仓库内置的 `firmware/qcadsp8280.mbn`）、扬声器与麦克风 HAL、Mesa 与旋转着色器、M9 GPU 插件，以及 `26C91` XNU 内核启动包。
+3. **组装预装驱动的 `Shared.raw`**：在 macOS 上读取 `build.env` 一键生成四卷共享的 `Shared.raw` 与 `layout.json`——便携式 GPT 已作为内置默认行为无需额外开关，同时工具会自动把 `qcvss8280.mbn` 以及本地刚编好的 `GaokunAudio.driver` / `GaokunMic.driver` 预装进 `Data` 卷。
+4. **导出 ESP 并写入平板**：直接导出 ESP 目录（默认自动应用 `daily.flags`、带上 `AdspTrial.efi` 并启用扬声器/麦克风）或打包成 1 GiB `MAC27EFI.img`，随后切到平板的 Linux 环境刷入即可。
 
-每一步的完整命令、分区参数、外置 USB-C 试启动与排障方式，请直接查阅 **[REPRODUCE.md](REPRODUCE.md)**。
+## 镜像附加内容总览（EFI 与 APFS）
+
+相对于原版 Apple macOS 27.3.1（`26C91`），本仓库附加的所有引导、内核、驱动与固件均清晰隔离在两处（完整文件树与权限清单见 **[REPRODUCE.md](REPRODUCE.md#镜像附加内容总清单efi-与-apfs-文件树)**）：
+
+- **EFI 分区（`MAC27EFI`，1 GiB FAT32）**：UniXNU 引导链（`BOOTAA64.EFI`、`Gaokun3SlBounce.efi`、`DarwinBoot.efi`、`tcblaunch.exe`、`AdspTrial.efi`）、XNU 内核及配套 `.adt` / `.vroot` / `.trustcache` / `.gpuaddon`（含 M9 `NativeAdrenoMetal.bundle` 与 `apfs_boot_util`）、`WIFI_FW/`（WCN6855 固件）、Visor 菜单项与 `GK3LOG.BIN` 持久日志。
+- **APFS 容器（`Shared.raw`，四卷共享）**：Apple 原版 `System`、`SystemOS`、`AppOS` 保持封签不改；`Data` 卷预装 `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` 与 `/private/var/db/gaokun-video/qcvss8280.mbn`；M9 显卡包、Wi-Fi 后台服务（`unixnu-wpa_supplicant` / `unixnu-absentd`）和可选屏幕键盘由内核在启动时自动校验并挂载到位。
+
+每一步的完整命令、完整附加文件树、分区参数、外置 USB-C 试启动与排障方式，请直接查阅 **[REPRODUCE.md](REPRODUCE.md)**。
 
 ## 仓库目录结构
 

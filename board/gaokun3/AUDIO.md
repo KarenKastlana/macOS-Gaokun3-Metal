@@ -2,31 +2,21 @@
 
 SC8280XP / macOS 27.3（26C62），内置盘。系统输出设备为 **Gaokun3 Speakers**，48 kHz、双声道。CoreAudio 经 Pipa HAL 写入共享环，内核按 480 帧分段，AudioReach 将 PCM 送到 SWR0 上的两颗 WSA883x。设备树节点名为 WSA8830，本机两颗芯片 `var=5/5 rev=1/1`，按 [Linux 的变体表](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/sound/soc/codecs/wsa883x.c) 为 WSA8835 V2。[板载麦克风](#内置麦克风)使用单独的输入插件。耳机和蓝牙未启用。
 
+> **在 `dev` 分支上**：`firmware/qcadsp8280.mbn` 已随仓库内置，`make build` 与 GitHub Actions 会**默认**构建 `AdspTrial.efi`、`GaokunAudio.driver` 和 `GaokunMic.driver`，并将两个 HAL 预装进 `Shared.raw` 的 `Data` 卷，导出 EFI 时自动启用 `gk-spk=1 gk-mic=1`。完整一键步骤见 [REPRODUCE.md](../../REPRODUCE.md)；下文保留音频子系统的独立验证、原理与排障说明。
+
 ## 构建与安装
 
-1. 按[复现指南](../../REPRODUCE.md)准备内核、Shared.raw、EFI 配对和固件。已验证组合使用[视频硬解版](VIDEO.md)的 M9 插件和参数。先保留已验证的独立恢复槽。使用[锁定版本的同机 ADSP 固件](https://github.com/gaokun3/firmware/blob/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/qcom/sc8280xp/HUAWEI/gaokun3/qcadsp8280.mbn)。构建会检查长度 12,950,508 字节和 SHA-256。
-2. 在构建机仓库根目录执行以下命令。已有与当前布局匹配的 Wi-Fi 产物时可给内核构建加 `--skip-wifi`。
+1. 按[复现指南](../../REPRODUCE.md)准备内核、Shared.raw、EFI 配对和固件。`firmware/qcadsp8280.mbn`（12,950,508 字节）已内置在仓库中，构建会校验其 SHA-256。
+2. 在构建机仓库根目录执行以下命令（日常全量构建直接 `make build` 即可）：
 
 ```sh
 make fetch
-make efi-pair
-make mesa
-make local-nm-rotate
-python3 tools/fetch.py --video-planes
-export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9-$(date +%Y%m%d-%H%M%S)"
-python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --sync-video-planes --work-dir "$GK3_NM_BUNDLE_DIR"
-python3 tools/fetch.py --audio-hal
-make check-candidates
-python3 -B tests/check_adsp.py
-python3 -B tests/check_iris.py
-python3 tools/build_audio_hal.py
-python3 tools/build_adsp_efi.py --firmware /path/to/qcadsp8280.mbn
-python3 tools/build_kernel.py --iris-vt
-
-flags="$(sed 's/gkh=7/gkh=8/g' board/gaokun3/configs/rework-daily.args) gk-dpu-rot=1 gk-vfw=1 gk-vt=1"
-python3 tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch /path/to/tcblaunch.exe \
-    --speaker-efi .build/efi/adsp/AdspTrial.efi \
-    --boot-args "$flags" --output .build/esp-speakers
+make efi
+make adsp-efi
+make plugin
+make audio
+make kernel
+python3 tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch /path/to/tcblaunch.exe --output .build/esp-speakers
 ```
 
 3. 核对生成的 `SHA256SUMS`，按指南安装到内置 ESP。导出器生成一个 EFI 启动项，将该包的内核及配套文件命名为 `kernel-rw2.macho*`。应用位于同卷 `EFI/UniXNU/Payloads/AdspTrial.efi`，只由这个入口加载。不要改动共享驱动表。若已有其他系统，保留它们的启动文件。
@@ -41,7 +31,7 @@ test ! -e "$hal" && sudo ditto GaokunAudio.driver "$hal" &&
 
 ## 验收
 
-- 内核自动初始化需要菜单提供 `gk-spk=1` 且 EFI 实际写入 `gk-adsp-pre=0`。不能手填后者。普通 XNU 启动项不发布此服务。启用板载输入需另加 `--microphone`，步骤见[下文](#内置麦克风)。要回退，切到保存的普通入口并重启。若还要移除插件，只移动上面的 `GaokunAudio.driver`，保留其他 HAL。
+- 内核自动初始化需要菜单提供 `gk-spk=1`（以及 `gk-mic=1`）且 EFI 实际写入 `gk-adsp-pre=0`。不能手填后者。`dev` 默认导出已自动包含扬声器与麦克风；如需强制不导出音频加载器，可在导出时加 `--no-audio`。要回退，切到保存的普通入口并重启。若还要移除插件，只移动上面的 `GaokunAudio.driver`，保留其他 HAL。
 - 进入桌面后检查 `sysctl -n kern.gaokun_adsp_info` 和 `ioreg -r -c GaokunAudio`。空闲时应有 `stage=16 err=0 pre=0 up=1 spf=1/1/1`、`dev=2/1` 或 `1/2`、`svc=1/...`。初次建图前 `amp` 和 `pcm` 均为零，开机没有提示音。系统设置中先选中扬声器并把音量调低。
 - 用 `afplay` 播放已知的左右声道测试文件。等结束约两秒后再次读取状态，播放中设备独占可能返回忙。`pcm` 前两项是发出和完成的周期数，必须相等，后两项在途和错误数均为零。`out` 为完成周期、非静音周期、峰值、欠载。`work` 为启动、停止、错误码。`amp=3/3/3/...` 表示两颗芯片都已检查、启用、关闭。`prm=3f/3f/0`、`graph=7f/3/3/0`、`map=6/<槽>/8/3/0/0/1` 分别表示时钟、图和 DMA 已释放。
 - 回包计数不能证明声音已送到扬声器。要实际核对左、右和双声道，并检查音量调零时 `svc` 请求数增加、`work` 保持不变。应用播放过程中保留常规的听音距离。若出现异常发热、破音、明显直流冲击或映射未回收，立即停止播放并关机，检查保护与路由，不要绕过故障锁定。
@@ -76,8 +66,8 @@ python3 tools/build_audio_hal.py --microphone
 python3 tools/build_audio_hal.py --mic-check
 ```
 
-1. 在上面的内置盘 `tools/esp_export.py` 命令中增加 `--microphone`，使用新的导出目录。它在扬声器入口追加 `gk-mic=1`。保留原有的恢复入口、匹配的加载器和设备身份。
-2. 在平板上核对 `codesign --verify --strict GaokunMic.driver`。按外放插件的安装步骤单独复制 `GaokunMic.driver` 到 `/Library/Audio/Plug-Ins/HAL/`，保留 `GaokunAudio.driver`。重启后在系统设置的声音输入页检查设备和电平。回退时移走输入插件并去掉 `--microphone` 重导出。
+1. `tools/esp_export.py` 在检测到 `.build/efi/adsp/AdspTrial.efi` 时会默认在入口追加 `gk-spk=1 gk-mic=1`；同时 `make shared-apfs` 会将 `GaokunAudio.driver` 和 `GaokunMic.driver` 预装进 `Shared.raw` 的 `/Library/Audio/Plug-Ins/HAL/`。
+2. 如需单独在平板上更新，核对 `codesign --verify --strict GaokunMic.driver`，再单独复制 `GaokunMic.driver` 到 `/Library/Audio/Plug-Ins/HAL/`，保留 `GaokunAudio.driver`。重启后在系统设置的声音输入页检查设备和电平。
 3. 将构建产物 `GK3 Mic Check.app` 复制到平板，退出系统设置输入页，在其上级目录运行下列命令。第一条只检查设备 UID 和采样率，第二条经过系统授权后测约两秒。程序仅打印统计，无录音文件。
 
 ```sh

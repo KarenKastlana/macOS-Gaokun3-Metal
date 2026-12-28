@@ -1,6 +1,6 @@
 # Gaokun3 视频硬解、H.264 与 HEVC 硬编
 
-SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。仅使用 `--iris-vt` 时编码关闭，ARP 域保持原状。系统级 H.264 和 HEVC Main 编码需要另加 [`--iris-encode`](#videotoolbox-编码实验)。
+SC8280XP 的 Iris VPU2 已在 macOS 27.3 通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。在 `dev` 分支上，`make kernel` / `tools/build_kernel.py` 默认内置 VideoToolbox 解码支持，`make shared-apfs` 会自动把 `qcvss8280.mbn` 预装进 `Shared.raw` 的 `/private/var/db/gaokun-video/`，`daily.flags` 默认包含 `gk-vfw=1 gk-vt=1`。默认关闭编码且 ARP 域保持原状；系统级 H.264 和 HEVC Main 编码需要另加 [`--iris-encode`](#videotoolbox-编码实验)。
 
 ## 真机结果
 
@@ -28,28 +28,21 @@ SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 
 
 ```sh
 make fetch
-make mesa
-make local-nm-rotate
-python3 tools/fetch.py --video-planes
-make check-candidates
+make plugin
 python3 -B tests/check_iris.py
 python3 -B tests/iris_vt_suite.py --tsan
 python3 tests/verify_iris_samples.py
-export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9-$(date +%Y%m%d-%H%M%S)"
-python3 tools/_lib/build_nm_a690_plugin.py --ws-gmem --ws-capture-fix \
-    --sync-video-planes --work-dir "$GK3_NM_BUNDLE_DIR"
-python3 tools/build_kernel.py --iris-vt
+make kernel
 ```
 
-已有匹配的 Wi-Fi 产物可加 `--skip-wifi`。显卡插件、内核与信任缓存保持同一包。测试槽保留独立恢复入口。对照仓库日用参数，测试配置将 `gkh` 改为 8 并追加下列选项。若已有同名参数只保留一份。
+已有匹配的 Wi-Fi 产物可加 `--skip-wifi`。显卡插件、内核与信任缓存保持同一包。测试槽保留独立恢复入口。`tools/esp_export.py` 默认读取 `board/gaokun3/daily.flags`（已包含 `gkh=8 gk-dpu-rot=1 gk-vfw=1 gk-vt=1`）：
 
 ```sh
-flags="$(sed 's/gkh=7/gkh=8/g' board/gaokun3/configs/rework-daily.args) gk-dpu-rot=1 gk-vfw=1 gk-vt=1"
 python3 tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch /path/to/tcblaunch.exe \
-    --output .build/esp-video --boot-args "$flags"
+    --output .build/esp-video
 ```
 
-`gk-vfw=1` 选择独立固件域，`gk-vt=1` 开启内核自动注册。首次启用前把固件传到目标系统并安装。目录须由 root 拥有。使用[板级固件清单](https://github.com/gaokun3/firmware/blob/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/SHA256SUMS)的 `qcvss8280.mbn`，2,035,748 字节，SHA-256 为 `06f9ff1fb6f547055bf25b5591feb62b024dff7c9022ac4cd1c628e57f6dbd3f`。内核校验实际读入的固件、ELF32 段和样本。
+`gk-vfw=1` 选择独立固件域，`gk-vt=1` 开启内核自动注册。使用 `make shared-apfs`（或云端 CI）构建的 `Shared.raw` 已自动预装 `qcvss8280.mbn` 到 `/private/var/db/gaokun-video/`；若在已有系统上手动补装，执行以下命令（2,035,748 字节，SHA-256 为 `06f9ff1fb6f547055bf25b5591feb62b024dff7c9022ac4cd1c628e57f6dbd3f`）：
 
 ```sh
 sudo install -d -o root -g wheel -m 0755 /private/var/db/gaokun-video
