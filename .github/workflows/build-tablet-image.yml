@@ -1,39 +1,51 @@
 name: Build ready-to-flash tablet image (EFI + APFS)
 
-# 2-Stage ARM64 Linux + iDroid Xcode 27.3 workflow_dispatch builder.
+# 2-Stage ARM64 Linux + iDroid Xcode 27.3 image builder.
 # Zero Xcode 27.3 compilation runs on macos-15 (macOS runner is used ONLY for
 # lightweight APFS Shared.raw assembly via hdiutil/fsck_apfs).
 #
+# Configuration precedence (highest wins):
+#   1. Non-empty workflow_dispatch inputs below
+#   2. Repository defaults in build.env
+#
 # Security & copyright rules:
 # - Never pass passwords in workflow_dispatch inputs (they appear in plaintext logs).
-#   Store the initial admin password in repository secret MACOS_ADMIN_PASSWORD, or set no_user=true.
+#   Repository secret MACOS_ADMIN_PASSWORD overrides IMAGE_DEFAULT_PASSWORD ("0000") from build.env.
 # - Shared.raw contains Apple macOS system volumes and is NEVER uploaded as a public artifact.
 #   Use output_mode=private-artifact in a private fork, or output_mode=rclone-remote with your own storage.
 
 on:
+  push:
+    branches: [dev]
+    paths: [build.env]
   workflow_dispatch:
     inputs:
       size_gib:
-        description: "Shared.raw size in integer GiB (22..1354)"
+        description: "Override IMAGE_SIZE_GIB from build.env (22..1354; leave blank to inherit)"
         type: string
-        default: "64"
+        default: ""
       username:
-        description: "Initial macOS admin short username (ignored when no_user=true)"
+        description: "Override IMAGE_USERNAME from build.env (leave blank to inherit)"
         type: string
-        default: "gaokun"
+        default: ""
       real_name:
-        description: "Initial macOS admin display name"
+        description: "Override IMAGE_REAL_NAME from build.env (leave blank to inherit)"
         type: string
-        default: "Gaokun3"
+        default: ""
       no_user:
-        description: "Skip creating an admin user (boot into Setup Assistant instead)"
-        type: boolean
-        default: false
-      output_mode:
-        description: "How to publish outputs (Shared.raw is blocked on public repositories)"
+        description: "Override IMAGE_NO_USER from build.env ('inherit' uses build.env)"
         type: choice
-        default: efi-only
+        default: inherit
         options:
+          - inherit
+          - "false"
+          - "true"
+      output_mode:
+        description: "Override IMAGE_OUTPUT_MODE from build.env ('inherit' uses build.env)"
+        type: choice
+        default: inherit
+        options:
+          - inherit
           - efi-only
           - private-artifact
           - rclone-remote
@@ -43,10 +55,49 @@ permissions:
 
 jobs:
   # ============================================================================
+  # Stage 0 — Resolve build.env + optional workflow_dispatch overrides
+  # ============================================================================
+  config:
+    name: Resolve build.env configuration
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    outputs:
+      size_gib: ${{ steps.resolve.outputs.size_gib }}
+      username: ${{ steps.resolve.outputs.username }}
+      real_name: ${{ steps.resolve.outputs.real_name }}
+      no_user: ${{ steps.resolve.outputs.no_user }}
+      portable_gpt: ${{ steps.resolve.outputs.portable_gpt }}
+      output_mode: ${{ steps.resolve.outputs.output_mode }}
+      tcblaunch_url: ${{ steps.resolve.outputs.tcblaunch_url }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Merge build.env with workflow_dispatch overrides
+        id: resolve
+        env:
+          IN_SIZE_GIB: ${{ inputs.size_gib }}
+          IN_USERNAME: ${{ inputs.username }}
+          IN_REAL_NAME: ${{ inputs.real_name }}
+          IN_NO_USER: ${{ inputs.no_user }}
+          IN_OUTPUT_MODE: ${{ inputs.output_mode }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/_lib/build_config.py \
+            --override "IMAGE_SIZE_GIB=$IN_SIZE_GIB" \
+            --override "IMAGE_USERNAME=$IN_USERNAME" \
+            --override "IMAGE_REAL_NAME=$IN_REAL_NAME" \
+            --override "IMAGE_NO_USER=$IN_NO_USER" \
+            --override "IMAGE_OUTPUT_MODE=$IN_OUTPUT_MODE" \
+            --github-output "$GITHUB_OUTPUT"
+
+  # ============================================================================
   # Stage A.1 — AArch64 EFI + ADSP speakers/mic loader (native ARM64 Linux)
   # ============================================================================
   efi-linux:
     name: Build AArch64 EFI + ADSP on ARM64 Linux
+    needs: [config]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -65,11 +116,7 @@ jobs:
         run: make efi
 
       - name: Build AdspTrial.efi for dual speakers and microphone
-        run: |
-          curl -fLsS \
-            "https://raw.githubusercontent.com/gaokun3/firmware/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/qcom/sc8280xp/HUAWEI/gaokun3/qcadsp8280.mbn" \
-            -o .build/qcadsp8280.mbn
-          python3 -B tools/build_adsp_efi.py --firmware .build/qcadsp8280.mbn
+        run: make adsp-efi
 
       - name: Upload Linux-built EFI pair
         uses: actions/upload-artifact@v4
@@ -97,6 +144,7 @@ jobs:
   # ============================================================================
   darwin-userspace-idroid:
     name: Build Audio/Mic HAL + Wi-Fi + M9 GPU + Shaders (ARM64 Linux + iDroid)
+    needs: [config]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -286,6 +334,7 @@ jobs:
   # ============================================================================
   apfs-macos:
     name: Assemble 26C91 APFS Shared.raw & policy (macos-15, no compilation)
+    needs: [config]
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -294,20 +343,22 @@ jobs:
       MACOS_ADMIN_PASSWORD: ${{ secrets.MACOS_ADMIN_PASSWORD }}
       RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
       RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
+      CFG_SIZE_GIB: ${{ needs.config.outputs.size_gib }}
+      CFG_USERNAME: ${{ needs.config.outputs.username }}
+      CFG_REAL_NAME: ${{ needs.config.outputs.real_name }}
+      CFG_NO_USER: ${{ needs.config.outputs.no_user }}
+      CFG_PORTABLE_GPT: ${{ needs.config.outputs.portable_gpt }}
+      CFG_OUTPUT_MODE: ${{ needs.config.outputs.output_mode }}
     steps:
       - name: Enforce repository visibility and credential policy
         run: |
           set -euo pipefail
-          if [ "${{ inputs.output_mode }}" = "private-artifact" ] && [ "${{ github.event.repository.private }}" != "true" ]; then
+          if [ "$CFG_OUTPUT_MODE" = "private-artifact" ] && [ "${{ github.event.repository.private }}" != "true" ]; then
             echo "::error::Refusing to upload Shared.raw as an artifact on a PUBLIC repository. Use a private fork, output_mode=rclone-remote, or output_mode=efi-only."
             exit 1
           fi
-          if [ "${{ inputs.output_mode }}" = "rclone-remote" ] && { [ -z "$RCLONE_CONFIG_B64" ] || [ -z "$RCLONE_DEST" ]; }; then
+          if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ] && { [ -z "$RCLONE_CONFIG_B64" ] || [ -z "$RCLONE_DEST" ]; }; then
             echo "::error::output_mode=rclone-remote requires RCLONE_CONFIG_B64 and RCLONE_DEST repository secrets."
-            exit 1
-          fi
-          if [ "${{ inputs.no_user }}" != "true" ] && [ -z "$MACOS_ADMIN_PASSWORD" ]; then
-            echo "::error::Set repository secret MACOS_ADMIN_PASSWORD, or re-run with no_user=true."
             exit 1
           fi
 
@@ -334,7 +385,7 @@ jobs:
       - name: Install lightweight APFS tools (zero compiler stack)
         run: |
           brew install zstd blacktop/tap/ipsw
-          if [ "${{ inputs.output_mode }}" = "rclone-remote" ]; then
+          if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
             brew install rclone
           fi
           python3 -m pip install --quiet cryptography
@@ -346,16 +397,25 @@ jobs:
           make images REMOTE=1
           args=(
             --from-cache
-            --portable
-            --gib "${{ inputs.size_gib }}"
+            --gib "$CFG_SIZE_GIB"
             --out .build/26C91/Shared.raw
             --layout .build/26C91/layout.json
             --manifest .build/26C91/manifest.json
           )
-          if [ "${{ inputs.no_user }}" = "true" ]; then
+          if [ "$CFG_PORTABLE_GPT" = "true" ]; then
+            args+=(--portable)
+          fi
+          if [ "$CFG_NO_USER" = "true" ]; then
             args+=(--no-user)
           else
-            args+=(--user "${{ inputs.username }}" --real-name "${{ inputs.real_name }}" --password-env MACOS_ADMIN_PASSWORD)
+            if [ -n "$MACOS_ADMIN_PASSWORD" ]; then
+              EFFECTIVE_ADMIN_PASSWORD="$MACOS_ADMIN_PASSWORD"
+            else
+              EFFECTIVE_ADMIN_PASSWORD="$(python3 -B tools/_lib/build_config.py --get IMAGE_DEFAULT_PASSWORD)"
+            fi
+            echo "::add-mask::$EFFECTIVE_ADMIN_PASSWORD"
+            export EFFECTIVE_ADMIN_PASSWORD
+            args+=(--user "$CFG_USERNAME" --real-name "$CFG_REAL_NAME" --password-env EFFECTIVE_ADMIN_PASSWORD)
           fi
           python3 -B tools/make_shared_apfs.py "${args[@]}"
 
@@ -381,7 +441,7 @@ jobs:
           retention-days: 1
 
       - name: Compress and split Shared.raw for private artifact or rclone upload
-        if: inputs.output_mode == 'private-artifact' || inputs.output_mode == 'rclone-remote'
+        if: needs.config.outputs.output_mode == 'private-artifact' || needs.config.outputs.output_mode == 'rclone-remote'
         run: |
           set -euo pipefail
           mkdir -p .build/image-out
@@ -389,7 +449,7 @@ jobs:
           zstd -T0 -3 .build/26C91/Shared.raw -o .build/image-out/Shared.raw.zst
           rm -f .build/26C91/Shared.raw
           shasum -a 256 .build/image-out/Shared.raw.zst > .build/image-out/Shared.raw.zst.sha256
-          if [ "${{ inputs.output_mode }}" = "private-artifact" ]; then
+          if [ "$CFG_OUTPUT_MODE" = "private-artifact" ]; then
             split -b 3072m .build/image-out/Shared.raw.zst .build/image-out/Shared.raw.zst.part-
             rm -f .build/image-out/Shared.raw.zst
             (cd .build/image-out && shasum -a 256 Shared.raw.zst.part-* >> Shared.raw.zst.sha256)
@@ -402,7 +462,7 @@ jobs:
           fi
 
       - name: Upload split Shared.raw.zst parts (private repo only)
-        if: inputs.output_mode == 'private-artifact' && github.event.repository.private == true
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true
         uses: actions/upload-artifact@v4
         with:
           name: gaokun3-26C91-shared-apfs-${{ github.run_id }}
@@ -414,12 +474,14 @@ jobs:
   # ============================================================================
   kernel-idroid:
     name: Build 26C91 XNU Kernel & Ready-to-Flash ESP (ARM64 Linux + iDroid)
-    needs: [efi-linux, darwin-userspace-idroid, apfs-macos]
+    needs: [config, efi-linux, darwin-userspace-idroid, apfs-macos]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
       RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
       RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
+      CFG_OUTPUT_MODE: ${{ needs.config.outputs.output_mode }}
+      CFG_TCBLAUNCH_URL: ${{ needs.config.outputs.tcblaunch_url }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -430,7 +492,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bison flex curl xz-utils unzip zstd mtools dosfstools
-          if [ "${{ inputs.output_mode }}" = "rclone-remote" ]; then
+          if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
             sudo apt-get install -y --no-install-recommends rclone
           fi
 
@@ -489,9 +551,7 @@ jobs:
       - name: Export ESP directory and build ready-to-flash MAC27EFI.img on Linux
         run: |
           set -euo pipefail
-          curl -fLsS \
-            "https://raw.githubusercontent.com/gaokun3/packages/main/platform/el2/tcblaunch.exe" \
-            -o .build/tcblaunch.exe
+          curl -fLsS "$CFG_TCBLAUNCH_URL" -o .build/tcblaunch.exe
           flags="$(tr '\n' ' ' < board/gaokun3/daily.flags | xargs)"
           esp_guid="$(python3 -c 'import json; print(json.load(open(".build/26C91/layout.json"))["esp_guid"])')"
           python3 -B tools/esp_export.py \
@@ -526,7 +586,7 @@ jobs:
           (cd .build/release-out && sha256sum * > SHA256SUMS)
           ls -lh .build/release-out
 
-          if [ "${{ inputs.output_mode }}" = "rclone-remote" ]; then
+          if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
             mkdir -p ~/.config/rclone
             printf '%s' "$RCLONE_CONFIG_B64" | base64 --decode > ~/.config/rclone/rclone.conf
             chmod 600 ~/.config/rclone/rclone.conf

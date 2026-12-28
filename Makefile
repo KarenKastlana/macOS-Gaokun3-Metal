@@ -2,7 +2,7 @@
 PYTHON ?= python3
 PY = "$(PYTHON)" -B
 
-.PHONY: help check check-candidates check-apple check-cross check-images check-adsp check-iris
+.PHONY: help config check check-candidates check-apple check-cross check-images check-adsp check-iris
 .PHONY: doctor rust fetch image-tools images shared shared-apfs layout ath11k-fetch
 .PHONY: slbounce efi efi-pair adsp-efi audio-hal mic-hal mesa local-rotate local-nm-rotate rotate plugin kernel package build clean
 
@@ -11,6 +11,7 @@ help:
 	@echo "  make check             Offline Python unit tests and sanitized C/C++ host suites"
 	@echo "  make check-apple       Build, sign and dyld-check arm64e OSK (macOS or iDroid)"
 	@echo "  make check-cross       Cross-compile XNU asm, Adreno PM4 and M9 Rust on Linux"
+	@echo "  make config            Show resolved build.env / build.local.env / env configuration"
 	@echo "  make doctor            Preflight tools, firmware, and 26C91 inputs without downloads"
 	@echo "  make fetch             Clone/checkout pinned upstreams into .build/{upstream,src}/"
 	@echo "  make image-tools       Fetch IPSW and shared APFS helper pins only"
@@ -21,7 +22,7 @@ help:
 	@echo "  make check-images      Disposable macOS 4-volume APFS smoke test"
 	@echo "  make slbounce          Compile standalone ARM64 Gaokun3SlBounce.efi (Linux/macOS)"
 	@echo "  make efi               Build matched UniXNU + DarwinBoot + SlBounce EFI set (Linux/macOS)"
-	@echo "  make adsp-efi          Build AdspTrial.efi (pass ADSP_FW=/path/to/qcadsp8280.mbn)"
+	@echo "  make adsp-efi          Build AdspTrial.efi using firmware/qcadsp8280.mbn (override with ADSP_FW=...)"
 	@echo "  make audio-hal         Build signed arm64e GaokunAudio.driver CoreAudio HAL (macOS)"
 	@echo "  make mic-hal           Build signed arm64e GaokunMic.driver CoreAudio HAL (macOS)"
 	@echo "  make mesa              Build pinned Mesa compiler archives"
@@ -42,6 +43,9 @@ build:
 	$(MAKE) plugin
 	$(MAKE) kernel
 
+config:
+	$(PY) tools/_lib/build_config.py --json
+
 doctor:
 	$(PY) tools/doctor.py
 
@@ -61,7 +65,16 @@ shared:
 	$(PY) tools/storage.py assemble
 
 shared-apfs:
-	$(PY) tools/make_shared_apfs.py $(SHARED_APFS_ARGS)
+	@set -e; \
+	gib=$$($(PY) tools/_lib/build_config.py --get IMAGE_SIZE_GIB); \
+	user=$$($(PY) tools/_lib/build_config.py --get IMAGE_USERNAME); \
+	real=$$($(PY) tools/_lib/build_config.py --get IMAGE_REAL_NAME); \
+	no_user=$$($(PY) tools/_lib/build_config.py --get IMAGE_NO_USER); \
+	portable=$$($(PY) tools/_lib/build_config.py --get IMAGE_PORTABLE_GPT); \
+	set -- --gib "$$gib"; \
+	if [ "$$portable" = "true" ]; then set -- "$$@" --portable; fi; \
+	if [ "$$no_user" = "true" ]; then set -- "$$@" --no-user; else set -- "$$@" --user "$$user" --real-name "$$real"; fi; \
+	$(PY) tools/make_shared_apfs.py "$$@" $(SHARED_APFS_ARGS)
 
 layout:
 	$(PY) tools/storage.py bind

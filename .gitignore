@@ -1,5 +1,6 @@
 .build/
 .local/
+build.local.env
 ipsw/
 out/
 __pycache__/
