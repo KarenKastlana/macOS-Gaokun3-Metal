@@ -268,6 +268,57 @@ def adapt_net(src):
     )
     require(src.count(attach_old) == 1, "Tab S8 wifi-net attach handover drift")
 
+    link_old = (
+        'void post_link(bool up) {\n'
+        '  gLinkUpMs = up ? continuous_ms() : 0;\n'
+        '  sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface\'s flags\n'
+        '}'
+    )
+    link_new = (
+        'int gLastLinkQuality = -99;\n'
+        'void update_link_quality(bool up, int rssi) {\n'
+        '  if (!gIf) return;\n'
+        '  int q = -2;\n'
+        '  if (!gPower) q = -2;\n'
+        '  else if (!up) q = -1;\n'
+        '  else if (rssi == 0 || rssi >= -67) q = 100;\n'
+        '  else if (rssi >= -80) q = 50;\n'
+        '  else q = 20;\n'
+        '  if (q == gLastLinkQuality) return;\n'
+        '  if (ifnet_set_link_quality(gIf, q) == 0) gLastLinkQuality = q;\n'
+        '}\n'
+        'void post_link(bool up) {\n'
+        '  gLinkUpMs = up ? continuous_ms() : 0;\n'
+        '  sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface\'s flags\n'
+        '  if (!up) update_link_quality(false, 0);\n'
+        '}'
+    )
+    require(src.count(link_old) == 1, "Tab S8 wifi-net post_link drift")
+
+    conn_old = (
+        '    link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;\n'
+        '    post_event(kEvLinkChanged, &ev, sizeof ev);'
+    )
+    conn_new = (
+        '    link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;\n'
+        '    post_event(kEvLinkChanged, &ev, sizeof ev);\n'
+        '    update_link_quality(true, st.signal_dbm);'
+    )
+    require(src.count(conn_old) == 1, "Tab S8 wifi-net on_connect_done drift")
+
+    upd_old = (
+        '  link_event event{}; event.rssi = status->signal_dbm;\n'
+        '  event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;\n'
+        '  post_event(kEvLinkChanged, &event, sizeof event);'
+    )
+    upd_new = (
+        '  link_event event{}; event.rssi = status->signal_dbm;\n'
+        '  event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;\n'
+        '  post_event(kEvLinkChanged, &event, sizeof event);\n'
+        '  update_link_quality(true, status->signal_dbm);'
+    )
+    require(src.count(upd_old) == 1, "Tab S8 wifi-net on_link_update drift")
+
     # Use the same Apple80211 notification as Tab S8's power ioctl.
     # The poller already sees a powered, idle radio unless a pre-ready power-off ran.
     return (
@@ -284,6 +335,9 @@ def adapt_net(src):
              .replace(phy_old, phy_new)
              .replace(scan_old, scan_new)
              .replace(attach_old, attach_new)
+             .replace(link_old, link_new)
+             .replace(conn_old, conn_new)
+             .replace(upd_old, upd_new)
         + '\nextern "C" void gaokun_wifi_power_ready(void);\n'
         + 'extern "C" void gaokun_wifi_power_ready(void) {\n'
         + '  if (gIf) post_event(kEvPowerChanged, nullptr, 0);\n}\n'

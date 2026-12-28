@@ -109,11 +109,22 @@ int main(void) {
             '  for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);\n'
             '  if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module\'s frames"); return; }\n'
             '  gIf = sheng_ethernet_ifnet();\n'
+            'void post_link(bool up) {\n'
+            '  gLinkUpMs = up ? continuous_ms() : 0;\n'
+            '  sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface\'s flags\n'
+            '}\n'
+            '    link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;\n'
+            '    post_event(kEvLinkChanged, &ev, sizeof ev);\n'
+            '  link_event event{}; event.rssi = status->signal_dbm;\n'
+            '  event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;\n'
+            '  post_event(kEvLinkChanged, &event, sizeof event);\n'
         )
         adapted = adapt_net(stub)
         self.assertIn('kEvScanCacheUpdated = 15', adapted)
         self.assertIn('code != kEvScanDone && code != kEvScanCacheUpdated', adapted)
         self.assertIn('gaokun_wifi_consume_preready_power', adapted)
+        self.assertIn('ifnet_set_link_quality(gIf, q)', adapted)
+        self.assertEqual(adapted.count('update_link_quality(true, '), 2)
         tap_pos = adapted.index('bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);')
         adj_pos = adapted.index('mbuf_adj(m, 14);')
         self.assertLess(tap_pos, adj_pos)
@@ -124,7 +135,8 @@ int main(void) {
         clear_body = adapted[adapted.index('    case kScanCacheClear:'):adapted.index('  case kPhyMode: {')]
         phy_body = adapted[adapted.index('  case kPhyMode: {'):adapted.index('  case kScanResult: {')]
         scan_body = adapted[adapted.index('  case kScanResult: {'):adapted.index('  auto applyPreReadyPower')]
-        attach_body = adapted[adapted.index('  auto applyPreReadyPower'):adapted.index('\nextern "C" void gaokun_wifi_power_ready')]
+        attach_body = adapted[adapted.index('  auto applyPreReadyPower'):adapted.index('int gLastLinkQuality')]
+        lqm_body = adapted[adapted.index('int gLastLinkQuality'):adapted.index('    link_event ev;')]
 
         harness = r"""
 #include <assert.h>
@@ -157,6 +169,16 @@ static int gPreReadyConsumeQueue[4] = {-1, -1, -1, -1};
 static int gPreReadyConsumeIdx = 0;
 static int gLock = 0, gIf = 0;
 static int ethernet_output = 0, request = 0, kernelRequest = 0;
+static uint64_t gLinkUpMs = 0;
+static int gLqmCalls = 0, gLastLqmSet = -999;
+static uint64_t continuous_ms() { return 1234; }
+static void sheng_ethernet_wifi_link(bool) {}
+static int ifnet_set_link_quality(int ifp, int q) {
+    if (!ifp) return EINVAL;
+    ++gLqmCalls;
+    gLastLqmSet = q;
+    return 0;
+}
 
 static void post_event(int ev, const void *, size_t) {
     gLastEvent = ev;
@@ -237,6 +259,7 @@ static int handle_scan_step(apple80211req &rq) {
 static void run_attach_handover() {
 @ATTACH@
 }
+@LQM@
 static void reset_counts() {
     gDisconnects = gPowerCalls = gWakes = gEvents = gLastEvent = gScanCacheEvents = gScanDoneEvents = 0;
     gLockAcquires = 0;
@@ -416,6 +439,24 @@ int main() {
     run_attach_handover();
     assert(gLivePowerSet && !gPower && gLastPowerArg == 0 && gPowerCalls == 1 && gRawState == NW_STA_OFF &&
            gPreReadyConsumeIdx == 2 && gLockDepth == 0 && gLockAcquires == 3);
+
+    // 10. Link quality (State:/Network/Interface/en0/LinkQuality) thresholds and coalescing:
+    gIf = 1; gPower = true; gLqmCalls = 0; gLastLqmSet = -999; gLastLinkQuality = -99;
+    update_link_quality(true, -55);
+    assert(gLastLqmSet == 100 && gLqmCalls == 1);
+    update_link_quality(true, -60); // still GOOD -> coalesced
+    assert(gLqmCalls == 1);
+    update_link_quality(true, -75);
+    assert(gLastLqmSet == 50 && gLqmCalls == 2);
+    update_link_quality(true, -88);
+    assert(gLastLqmSet == 20 && gLqmCalls == 3);
+    update_link_quality(true, 0); // unknown initial RSSI on UP -> GOOD (100)
+    assert(gLastLqmSet == 100 && gLqmCalls == 4);
+    post_link(false); // radio still ON -> UNKNOWN (-1)
+    assert(gLastLqmSet == -1 && gLqmCalls == 5);
+    gPower = false;
+    post_link(false); // radio OFF -> OFF (-2)
+    assert(gLastLqmSet == -2 && gLqmCalls == 6 && gLinkUpMs == 0);
     return 0;
 }
 """
@@ -430,7 +471,8 @@ int main() {
                                         .replace("@CLEAR@", clear_body)
                                         .replace("@PHY@", phy_body)
                                         .replace("@SCAN@", scan_body)
-                                        .replace("@ATTACH@", attach_body))
+                                        .replace("@ATTACH@", attach_body)
+                                        .replace("@LQM@", lqm_body))
             subprocess.run([exe], check=True)
 
     def test_wifi_preready_request(self):
