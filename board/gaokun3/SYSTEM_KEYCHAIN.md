@@ -45,3 +45,27 @@ Record the presence of the service separately from Keychain write, read,
 restart and cleanup results. Test Bluetooth pairing persistence separately
 on a transport-enabled build. This profile makes no claim about password
 changes, FileVault, or hardware-backed storage.
+
+## Downstream validation on 26C62
+
+A Gaokun3 test image used the two replacement objects on an existing
+Bluetooth kernel. Incremental linking and prelinking completed with 90
+extensions, zero unresolved references and zero stubs. The full build
+command above still needs independent validation.
+
+With the software service enabled in that development image, the
+registry reported one AppleKeyStore instance. A synthetic item in
+`System.keychain` passed creation, readback and deletion. A separate
+data protection Keychain probe lacked the required entitlement (-34018).
+Pairing was retained across a reboot after a change to the Bluetooth
+service configuration. These observations do not establish that this build alone
+fixes pairing or data protection Keychain access.
+
+Local account provisioning is separate. On this image, an administrator
+password reset for a test user initially failed during creation of the
+first unlock record. After applying the upstream local-account policy
+to that user, password setting, directory authentication and desktop
+login succeeded without a new kernel. No existing token was removed.
+See the [UniXNU migration](https://github.com/UniXNU/UniXNU/commit/68ce043acc774480778e968da1fb05d04cf8dd6b)
+and [Apple deployment guidance](https://support.apple.com/guide/deployment/use-secure-and-bootstrap-tokens-dep24dbdcf9e/web).
+This build does not change account policy.
