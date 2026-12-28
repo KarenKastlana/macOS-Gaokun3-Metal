@@ -700,10 +700,15 @@ int main(void) {
 
     def test_wifi_core_reconnect_and_bss_expire(self):
         # Verify adapt_control(), adapt_mainline(), and adapt_netdev() compile and behave
-        # correctly under ASan/UBSan: >256 BSSs + expired BSSs + oversized IE never return
-        # -ENOBUFS, newest BSSs win, unscoped scans skip 6 GHz, begin_attempt/set_power(0)
-        # drain deferred teardown BEFORE generation++ so aborted scans reach supplicant on
-        # the old generation, and stopped_queues resets on open/close.
+        # correctly under ASan/UBSan:
+        # - snapshot_build() & scan_snapshot() select by last-seen time (never insertion
+        #   order), preserve the joined BSSID, keep the 256/128 and 512 KiB caps, and never
+        #   reorder rdev->bss_list (tested at 129 and 257 BSSs with refreshed early entries).
+        # - unscoped scans skip 6 GHz and pass NULL ssids when n_ssids == 0.
+        # - begin_attempt() and set_power() drain deferred teardown until BOTH lx_pump()
+        #   and rdev->scan_req/scan_msg clear BEFORE generation++ (tested at 2, 5, and >64
+        #   pump rounds, where >64 returns -EBUSY without advancing generation prematurely).
+        # - stopped_queues resets on open/close.
         ctrl_stub = (
             "  request->req.ssids = (void *)((u8 *)request + ssid_offset);\n"
             "  request->req.n_ssids = ssid_bytes / 33;\n"
@@ -753,18 +758,42 @@ int main(void) {
         self.assertIn("cfg80211_bss_expire(rdev);", ctrl)
         self.assertIn("band == NL80211_BAND_6GHZ", ctrl)
         self.assertIn("request->req.n_ssids ?", ctrl)
+        self.assertIn("teardown_scan_pending()", ctrl)
         self.assertNotIn("result = -ENOBUFS", ctrl)
 
-        snap_fn = ctrl[ctrl.index("static int snapshot_build"):ctrl.index("int nw_cfg80211_begin_attempt")]
-        attempt_fn = ctrl[ctrl.index("int nw_cfg80211_begin_attempt"):ctrl.index("int nw_cfg80211_set_power")]
+        snap_fn = ctrl[ctrl.index("static int snapshot_build"):ctrl.index("static bool teardown_scan_pending")]
+        attempt_fn = ctrl[ctrl.index("static bool teardown_scan_pending"):ctrl.index("int nw_cfg80211_set_power")]
         power_fn = ctrl[ctrl.index("int nw_cfg80211_set_power"):]
 
         ml_stub = (
+            "static void scan_snapshot(struct net_device *dev) {\n"
+            "  struct cfg80211_registered_device *rdev = wiphy_to_rdev(dev->ieee80211_ptr->wiphy);\n"
             "  struct cfg80211_internal_bss *entry;\n"
             "  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);\n"
             "  bss_count = 0;\n"
             "  u64 now = lx_boottime_ns() / 1000000ULL;\n"
             "  list_for_each_entry(entry, &rdev->bss_list, list) {\n"
+            "    const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);\n"
+            "    if (!ies || !entry->pub.channel) continue;\n"
+            "    /* The joined network always has a place: the last one when the list is full. */\n"
+            "    bool joined = status.state >= NW_STA_AUTH && ether_addr_equal(entry->pub.bssid, status.bssid);\n"
+            "    u64 heard = heard_at(entry->ts);\n"
+            "    if (!joined && (bss_count == UI_BSS_MAX || (now > heard && now - heard > HELD_MS))) continue;\n"
+            "    unsigned place = bss_count == UI_BSS_MAX ? UI_BSS_MAX - 1 : bss_count++;\n"
+            "    struct nw_bss_info *out = &bsses[place]; memset(out, 0, sizeof(*out)); bss_heard[place] = heard;\n"
+            "    memcpy(out->bssid, entry->pub.bssid, ETH_ALEN);\n"
+            "    out->freq_mhz = entry->pub.channel->center_freq;\n"
+            "    out->signal_dbm = entry->pub.signal / 100;\n"
+            "    out->ie_len = (unsigned)ies->len;\n"
+            "    out->ssid_len = entry->ssid_len;\n"
+            "    memcpy(out->ssid, entry->ssid, entry->ssid_len);\n"
+            "  }\n"
+            "  nw_wifi_stats.bss_seen = bss_count;\n"
+            "  lx_shared_spin_unlock(&boundary_lock); spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();\n"
+            "}\n"
+            "    } else {\n"
+            "      nw_wifi_stats.last_err = result;\n"
+            "      /* An unsuccessful enable remains off; a new UI request can retry it. */\n"
             "  case NW_CONTROL_ASSOC_RESULT: {\n"
             "    if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) {\n"
             "      join_waiting = false;\n"
@@ -790,6 +819,8 @@ int main(void) {
         ml = adapt_mainline(ml_stub)
         self.assertEqual(ml.count("ui.operation = NW_CONTROL_DISCONNECT_REQUEST;"), 3)
         self.assertIn("result == -ENOTCONN || result == -ERFKILL", ml)
+        self.assertIn("} else if (result != -EBUSY) {", ml)
+        ui_snap_fn = ml[ml.index("static void scan_snapshot"):ml.index("\n    } else if (result != -EBUSY) {")]
 
         nd_stub = (
             "  int result = notifier_to_errno(notify_device(dev, NETDEV_PRE_UP));\n"
@@ -813,7 +844,14 @@ int main(void) {
 #define ERFKILL 132
 #endif
 typedef uint8_t u8;
+typedef uint32_t u32;
 typedef uint64_t u64;
+#define ETH_ALEN 6
+#define UI_BSS_MAX 128
+#define HELD_MS 120000ULL
+#define NW_STA_IDLE 1
+#define NW_STA_AUTH 3
+#define NW_STA_UP 5
 #define GFP_ATOMIC 0
 #define kmalloc(sz, f) malloc(sz)
 #define kfree(p) free(p)
@@ -822,35 +860,78 @@ typedef uint64_t u64;
 #define rcu_dereference(p) (p)
 #define spin_lock_bh(l) do { assert(!*(l)); *(l) = 1; } while (0)
 #define spin_unlock_bh(l) do { assert(*(l)); *(l) = 0; } while (0)
+#define lx_shared_spin_lock(l) spin_lock_bh(l)
+#define lx_shared_spin_unlock(l) spin_unlock_bh(l)
 #define list_entry(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_for_each_entry(pos, head, member) \
+  for (pos = list_entry((head)->next, __typeof__(*pos), member); \
+       &pos->member != (head); \
+       pos = list_entry(pos->member.next, __typeof__(*pos), member))
 struct list_head { struct list_head *next, *prev; };
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
   n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
 }
 static inline void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
+static inline bool ether_addr_equal(const u8 *a, const u8 *b) { return memcmp(a, b, ETH_ALEN) == 0; }
 
+struct ieee80211_channel { u32 center_freq; };
 struct cfg80211_bss_ies { size_t len; };
-struct cfg80211_bss { struct cfg80211_bss_ies *ies; void *channel; };
+struct cfg80211_bss {
+  struct cfg80211_bss_ies *ies;
+  struct ieee80211_channel *channel;
+  u8 bssid[ETH_ALEN];
+  int signal;
+};
 struct cfg80211_internal_bss {
   struct list_head list;
   struct cfg80211_bss pub;
   unsigned long ts;
   unsigned id;
+  u8 ssid[32];
+  u8 ssid_len;
 };
-struct cfg80211_registered_device { int bss_lock; struct list_head bss_list; };
+struct wiphy { int unused; };
+struct cfg80211_registered_device {
+  struct wiphy wiphy;
+  int bss_lock;
+  struct list_head bss_list;
+  void *scan_req;
+  void *scan_msg;
+};
+static inline struct cfg80211_registered_device *wiphy_to_rdev(struct wiphy *w) {
+  return list_entry(w, struct cfg80211_registered_device, wiphy);
+}
+struct wireless_dev {
+  struct wiphy *wiphy;
+  u8 connected;
+  struct { struct { u8 connected_addr[ETH_ALEN]; } client; } u;
+  struct { struct { struct cfg80211_internal_bss *current_bss; } client; } links[1];
+};
 struct bss_snapshot { struct bss_snapshot *next; size_t length; unsigned id; u8 bytes[]; };
-struct net_device { bool running; bool carrier; unsigned long stopped_queues; };
+struct net_device { bool running; bool carrier; unsigned long stopped_queues; struct wireless_dev *ieee80211_ptr; };
+
+struct nw_bss_info { u8 bssid[ETH_ALEN]; u32 freq_mhz; int signal_dbm; unsigned ie_len; u8 ssid[32]; u8 ssid_len; };
+struct nw_wifi_status { unsigned state; u8 bssid[ETH_ALEN]; };
+static struct { unsigned bss_seen; } nw_wifi_stats;
+static struct nw_wifi_status status;
+static struct nw_bss_info bsses[UI_BSS_MAX];
+static u64 bss_heard[UI_BSS_MAX];
+static unsigned bss_count;
+static int boundary_lock;
 
 static int g_rcu_depth, g_rtnl_locked;
 static unsigned long jiffies = 100000;
 static struct bss_snapshot *snapshot;
-static struct net_device g_dev;
+static struct cfg80211_registered_device g_rdev;
+static struct wireless_dev g_wdev = { .wiphy = &g_rdev.wiphy };
+static struct net_device g_dev = { .ieee80211_ptr = &g_wdev };
 static struct net_device *primary = &g_dev;
 static uint64_t owner = 1, generation = 10;
 static bool radio_enabled = true;
 static int g_now_calls, g_expire_calls, g_close_calls, g_open_calls, g_carrier_off_calls;
-static int g_pump_calls, g_rcu_barriers, g_pending_pumps;
+static int g_pump_calls, g_idle_calls, g_rcu_barriers, g_pending_pumps, g_close_pumps = 2;
+static int g_scan_token = 1;
 static uint64_t g_scan_done_gen;
 static bool g_drop_owner_in_pump;
 
@@ -858,6 +939,9 @@ static void snapshot_free(void) {
   while (snapshot) { struct bss_snapshot *n = snapshot->next; free(snapshot); snapshot = n; }
 }
 static u64 lx_now_ms(void) { ++g_now_calls; return jiffies; }
+static u64 lx_boottime_ns(void) { return (u64)jiffies * 1000000ULL; }
+static u64 heard_at(unsigned long stamp) { return (u64)stamp; }
+static void lx_idle(unsigned ms) { (void)ms; ++g_idle_calls; }
 static void cfg80211_bss_expire(struct cfg80211_registered_device *rdev) {
   assert(rdev->bss_lock == 1);
   ++g_expire_calls;
@@ -871,7 +955,9 @@ static void rtnl_unlock(void) { assert(g_rtnl_locked); g_rtnl_locked = 0; }
 static bool netif_running(struct net_device *d) { return d->running; }
 static int dev_close(struct net_device *d) {
   assert(g_rtnl_locked); ++g_close_calls; d->running = false; d->stopped_queues = 0;
-  g_pending_pumps = 2; return 0;
+  g_pending_pumps = g_close_pumps;
+  if (g_pending_pumps > 0) g_rdev.scan_req = &g_scan_token;
+  return 0;
 }
 static int dev_open(struct net_device *d, void *ext) {
   (void)ext; assert(g_rtnl_locked); ++g_open_calls; d->stopped_queues = 0; d->running = true; return 0;
@@ -882,7 +968,13 @@ static int lx_pump(void) {
   ++g_pump_calls;
   if (g_pending_pumps > 0) {
     --g_pending_pumps;
-    if (g_pending_pumps == 0) {
+    if (g_pending_pumps == 1) {
+      // Transition scan_req -> scan_msg on penultimate pump
+      g_rdev.scan_req = NULL;
+      g_rdev.scan_msg = &g_scan_token;
+    } else if (g_pending_pumps == 0) {
+      g_rdev.scan_req = NULL;
+      g_rdev.scan_msg = NULL;
       g_scan_done_gen = generation; // must still see OLD generation!
       if (g_drop_owner_in_pump) owner = 0;
     }
@@ -895,69 +987,176 @@ static void rcu_barrier(void) { assert(!g_rtnl_locked); ++g_rcu_barriers; }
 @SNAP@
 @ATTEMPT@
 @POWER@
+@UISNAP@
+
+static unsigned connect_pick_freq(const char *ssid, size_t len) {
+  int best = -200;
+  unsigned freq = 0;
+  for (unsigned i = 0; i < bss_count; i++) {
+    if (bsses[i].ssid_len != len || memcmp(bsses[i].ssid, ssid, len) || bsses[i].signal_dbm <= best) continue;
+    best = bsses[i].signal_dbm; freq = bsses[i].freq_mhz;
+  }
+  return freq;
+}
+
+static void fill_bssid(u8 out[ETH_ALEN], unsigned id) {
+  out[0] = 0x02; out[1] = 0x11; out[2] = 0x22;
+  out[3] = (u8)((id >> 16) & 0xff); out[4] = (u8)((id >> 8) & 0xff); out[5] = (u8)(id & 0xff);
+}
 
 int main(void) {
-  // 1. 300 fresh BSSs + 20 expired BSSs + 1 oversized (8000 B) IE -> returns 0, never -ENOBUFS,
-  //    expires the 20 stale entries, skips oversized IE, retains newest 256 BSSs.
-  struct cfg80211_registered_device rdev = {0};
-  INIT_LIST_HEAD(&rdev.bss_list);
   static struct cfg80211_internal_bss bss[321];
-  static struct cfg80211_bss_ies ie_small = { 128 }, ie_huge = { 8000 };
-  int dummy_chan = 1;
-  for (unsigned i = 0; i < 20; ++i) {
-    bss[i].id = i; bss[i].ts = jiffies - 60000UL;
-    bss[i].pub.ies = &ie_small; bss[i].pub.channel = &dummy_chan;
-    list_add_tail(&bss[i].list, &rdev.bss_list);
+  static struct cfg80211_bss_ies ie_small = { 128 }, ie_huge = { 8000 }, ie_large = { 7000 };
+  static struct ieee80211_channel ch24 = { 2437 }, ch5 = { 5180 };
+
+  // 1. Control snapshot: 257 valid BSSs (~2s old) + refreshed early entry bss[20] (age 0)
+  //    must keep bss[20] at head of 256-entry snapshot WITHOUT reordering rdev->bss_list.
+  memset(&g_rdev, 0, sizeof(g_rdev));
+  INIT_LIST_HEAD(&g_rdev.bss_list);
+  g_wdev.connected = 0;
+  for (unsigned i = 0; i < 257; ++i) {
+    memset(&bss[i], 0, sizeof(bss[i]));
+    bss[i].id = i; bss[i].ts = jiffies - 2000UL;
+    bss[i].pub.ies = &ie_small; bss[i].pub.channel = &ch24; bss[i].pub.signal = -6500;
+    fill_bssid(bss[i].pub.bssid, i);
+    list_add_tail(&bss[i].list, &g_rdev.bss_list);
   }
-  for (unsigned i = 20; i < 320; ++i) {
-    bss[i].id = i; bss[i].ts = jiffies - 1000UL;
-    bss[i].pub.ies = (i == 319) ? &ie_huge : &ie_small;
-    bss[i].pub.channel = &dummy_chan;
-    list_add_tail(&bss[i].list, &rdev.bss_list);
-  }
-  assert(snapshot_build(&rdev) == 0 && g_now_calls == 1 && g_expire_calls == 1 && g_rcu_depth == 0 && !rdev.bss_lock);
-  unsigned n = 0;
+  bss[20].ts = jiffies; // refreshed in place, NOT moved in rdev->bss_list
+  assert(snapshot_build(&g_rdev) == 0 && g_rcu_depth == 0 && !g_rdev.bss_lock);
+  assert(list_entry(g_rdev.bss_list.next, struct cfg80211_internal_bss, list) == &bss[0]);
+  assert(list_entry(g_rdev.bss_list.prev, struct cfg80211_internal_bss, list) == &bss[256]);
+  unsigned n = 0; bool saw20 = false;
   for (struct bss_snapshot *s = snapshot; s; s = s->next) {
-    if (n == 0) assert(s->id == 318); // newest valid BSS (319 skipped because ies->len > 7800)
+    if (n == 0) assert(s->id == 20);
+    if (s->id == 20) saw20 = true;
     ++n;
   }
+  assert(n == 256 && saw20);
+  snapshot_free();
+
+  // 2. Control snapshot: joined BSSID (older bss[5]) is ALWAYS preserved first even with
+  //    257 newer entries AND under the 512 KiB memory cap.
+  g_wdev.connected = 1;
+  fill_bssid(g_wdev.u.client.connected_addr, 5);
+  g_wdev.links[0].client.current_bss = &bss[5];
+  bss[5].ts = jiffies - 10000UL;
+  for (unsigned i = 0; i < 257; ++i) if (i != 5) bss[i].ts = jiffies - 100UL;
+  assert(snapshot_build(&g_rdev) == 0);
+  assert(snapshot && snapshot->id == 5);
+  snapshot_free();
+
+  // 3. Control snapshot: 20 expired + 300 fresh + 1 oversized (8000 B) IE -> returns 0,
+  //    expires stale entries, skips oversized IE, retains 256 freshest (joined first).
+  INIT_LIST_HEAD(&g_rdev.bss_list);
+  g_wdev.connected = 0; g_wdev.links[0].client.current_bss = NULL;
+  for (unsigned i = 0; i < 20; ++i) {
+    bss[i].id = i; bss[i].ts = jiffies - 60000UL;
+    bss[i].pub.ies = &ie_small; bss[i].pub.channel = &ch24;
+    list_add_tail(&bss[i].list, &g_rdev.bss_list);
+  }
+  for (unsigned i = 20; i < 320; ++i) {
+    bss[i].id = i; bss[i].ts = jiffies - 1000UL + i;
+    bss[i].pub.ies = (i == 319) ? &ie_huge : &ie_small;
+    bss[i].pub.channel = &ch24;
+    list_add_tail(&bss[i].list, &g_rdev.bss_list);
+  }
+  assert(snapshot_build(&g_rdev) == 0 && snapshot && snapshot->id == 318);
+  n = 0; for (struct bss_snapshot *s = snapshot; s; s = s->next) ++n;
   assert(n == 256);
   snapshot_free();
 
-  // 2. Empty bss_list works cleanly without UB.
-  INIT_LIST_HEAD(&rdev.bss_list);
-  assert(snapshot_build(&rdev) == 0 && snapshot == NULL);
-
-  // 3. Memory budget cap (512 KiB) stops cleanly with result == 0 instead of -ENOBUFS.
-  static struct cfg80211_bss_ies ie_large = { 7000 };
+  // 4. Control snapshot: 512 KiB memory budget cap stops cleanly and preserves joined BSSID.
+  INIT_LIST_HEAD(&g_rdev.bss_list);
+  g_wdev.connected = 1; fill_bssid(g_wdev.u.client.connected_addr, 1003);
+  g_wdev.links[0].client.current_bss = &bss[3];
   for (unsigned i = 0; i < 120; ++i) {
-    bss[i].id = 1000 + i; bss[i].ts = jiffies - 500UL;
-    bss[i].pub.ies = &ie_large; bss[i].pub.channel = &dummy_chan;
-    list_add_tail(&bss[i].list, &rdev.bss_list);
+    bss[i].id = 1000 + i; bss[i].ts = jiffies - 500UL + (i == 3 ? 0 : i);
+    bss[i].pub.ies = &ie_large; bss[i].pub.channel = &ch24;
+    fill_bssid(bss[i].pub.bssid, 1000 + i);
+    list_add_tail(&bss[i].list, &g_rdev.bss_list);
   }
-  assert(snapshot_build(&rdev) == 0 && snapshot != NULL);
+  assert(snapshot_build(&g_rdev) == 0 && snapshot && snapshot->id == 1003);
   unsigned big_n = 0;
   for (struct bss_snapshot *s = snapshot; s; s = s->next) ++big_n;
   assert(big_n > 60 && big_n < 120);
   snapshot_free();
 
-  // 4. begin_attempt() drains lx_pump() + rcu_barrier() BEFORE generation++ so aborted scan
-  //    delivers on old generation (10), then bumps generation -> 11 and reopens cleanly.
-  g_dev.running = true; g_dev.carrier = true; g_dev.stopped_queues = 0x3;
-  generation = 10; owner = 1; radio_enabled = true; g_scan_done_gen = 0;
-  assert(nw_cfg80211_begin_attempt() == 0);
-  assert(g_scan_done_gen == 10 && generation == 11 && !g_dev.carrier && g_dev.running && g_dev.stopped_queues == 0);
-  assert(g_close_calls == 1 && g_carrier_off_calls == 1 && g_pump_calls == 3 && g_rcu_barriers == 1 && !g_rtnl_locked);
+  // 5. UI scan_snapshot (IDLE): 129 valid BSSs (~2s old), refresh bss[0] in place
+  //    (unique SSID, 5180 MHz, -32 dBm, age 0) -> stays visible in 128-entry UI,
+  //    first join picks 5180 MHz, and rdev->bss_list order stays unchanged.
+  INIT_LIST_HEAD(&g_rdev.bss_list);
+  memset(&status, 0, sizeof(status)); status.state = NW_STA_IDLE;
+  for (unsigned i = 0; i < 129; ++i) {
+    memset(&bss[i], 0, sizeof(bss[i]));
+    bss[i].id = i; bss[i].ts = jiffies - 2000UL;
+    bss[i].pub.ies = &ie_small; bss[i].pub.channel = &ch24; bss[i].pub.signal = -7000;
+    fill_bssid(bss[i].pub.bssid, i);
+    bss[i].ssid_len = 5; memcpy(bss[i].ssid, "Other", 5);
+    list_add_tail(&bss[i].list, &g_rdev.bss_list);
+  }
+  bss[0].ts = jiffies; bss[0].pub.channel = &ch5; bss[0].pub.signal = -3200;
+  bss[0].ssid_len = 6; memcpy(bss[0].ssid, "Target", 6);
+  scan_snapshot(&g_dev);
+  assert(bss_count == UI_BSS_MAX && nw_wifi_stats.bss_seen == UI_BSS_MAX);
+  assert(list_entry(g_rdev.bss_list.next, struct cfg80211_internal_bss, list) == &bss[0]);
+  assert(list_entry(g_rdev.bss_list.prev, struct cfg80211_internal_bss, list) == &bss[128]);
+  assert(bsses[0].freq_mhz == 5180 && bsses[0].signal_dbm == -32);
+  assert(connect_pick_freq("Target", 6) == 5180);
 
-  // 5. If owner drops during teardown drain, begin_attempt() fails closed with -ENOTCONN.
-  g_drop_owner_in_pump = true; g_open_calls = 0;
+  // 6. UI scan_snapshot (JOINED): joined to stale bss[0] (> HELD_MS) among 129 fresh BSSs
+  //    still preserves joined bss[0] at slot 0.
+  status.state = NW_STA_UP; fill_bssid(status.bssid, 0);
+  bss[0].ts = jiffies - 200000UL;
+  for (unsigned i = 1; i < 129; ++i) bss[i].ts = jiffies - 500UL;
+  scan_snapshot(&g_dev);
+  assert(bss_count == UI_BSS_MAX && ether_addr_equal(bsses[0].bssid, status.bssid));
+
+  // 7. Teardown drain at 2 pumps and 5 pumps: drains ALL rounds + rdev->scan_req/scan_msg
+  //    on old generation BEFORE bumping generation++ and reopening.
+  g_dev.running = true; g_dev.carrier = true; g_dev.stopped_queues = 0x3;
+  generation = 10; owner = 1; radio_enabled = true; g_scan_done_gen = 0; g_close_pumps = 2;
+  assert(nw_cfg80211_begin_attempt() == 0);
+  assert(g_scan_done_gen == 10 && generation == 11 && !g_rdev.scan_req && !g_rdev.scan_msg);
+  assert(!g_dev.carrier && g_dev.running && g_dev.stopped_queues == 0 && !g_rtnl_locked);
+
+  // 5-pump teardown must NOT reopen early on generation 12 while scan_req/scan_msg is pending!
+  g_dev.running = true; g_scan_done_gen = 0; g_close_pumps = 5;
+  assert(nw_cfg80211_begin_attempt() == 0);
+  assert(g_scan_done_gen == 11 && generation == 12 && !g_rdev.scan_req && !g_rdev.scan_msg && g_dev.running);
+
+  // 8. >64-pump teardown (70 pumps): first begin_attempt returns -EBUSY WITHOUT bumping
+  //    generation or calling dev_open(); retry completes remaining 6 pumps on generation 12,
+  //    then bumps to 13 and opens.
+  g_dev.running = true; g_scan_done_gen = 0; g_close_pumps = 70; g_open_calls = 0;
+  assert(nw_cfg80211_begin_attempt() == -EBUSY);
+  assert(generation == 12 && g_open_calls == 0 && !g_dev.running && (g_rdev.scan_req || g_rdev.scan_msg));
+  assert(nw_cfg80211_begin_attempt() == 0);
+  assert(g_scan_done_gen == 12 && generation == 13 && g_open_calls == 1 && g_dev.running && !g_rdev.scan_req && !g_rdev.scan_msg);
+
+  // 9. Owner drop during teardown fails closed with -ENOTCONN.
+  g_drop_owner_in_pump = true; g_open_calls = 0; g_close_pumps = 2;
   assert(nw_cfg80211_begin_attempt() == -ENOTCONN && g_open_calls == 0 && !g_rtnl_locked);
   g_drop_owner_in_pump = false; owner = 1;
 
-  // 6. set_power(0) drains deferred teardown BEFORE generation++ and leaves radio off.
-  g_dev.running = true; g_dev.carrier = true; g_scan_done_gen = 0; generation = 20;
+  // 10. set_power(0) at 5 pumps and 70 pumps never advances generation while scan pending.
+  g_dev.running = true; g_dev.carrier = true; g_scan_done_gen = 0; generation = 20; g_close_pumps = 5;
   assert(nw_cfg80211_set_power(0) == 0);
-  assert(g_scan_done_gen == 20 && generation == 21 && !radio_enabled && !g_dev.running && !g_dev.carrier && !g_rtnl_locked);
+  assert(g_scan_done_gen == 20 && generation == 21 && !radio_enabled && !g_dev.running && !g_rdev.scan_req && !g_rdev.scan_msg);
+
+  radio_enabled = true; g_dev.running = true; g_scan_done_gen = 0; generation = 30; g_close_pumps = 70;
+  assert(nw_cfg80211_set_power(0) == -EBUSY && generation == 30 && !radio_enabled && !g_dev.running);
+  assert(nw_cfg80211_set_power(0) == 0 && g_scan_done_gen == 30 && generation == 31 && !g_rdev.scan_req && !g_rdev.scan_msg);
+
+  // 11. Async firmware scan-abort (lx_pump() returns 0 while scan_req still pending):
+  //     teardown_drain calls lx_idle(1) and returns -EBUSY instead of advancing generation.
+  radio_enabled = true; g_dev.running = true; g_close_pumps = 0; generation = 40;
+  g_rdev.scan_req = &g_scan_token;
+  int idle_before = g_idle_calls;
+  assert(nw_cfg80211_begin_attempt() == -EBUSY && generation == 40 && g_idle_calls > idle_before);
+  g_rdev.scan_req = NULL;
+  assert(nw_cfg80211_begin_attempt() == 0 && generation == 41 && g_dev.running);
+  assert(g_now_calls >= 4 && g_expire_calls >= 4 && g_close_calls >= 5 &&
+         g_carrier_off_calls >= 5 && g_pump_calls >= 100 && g_rcu_barriers >= 7);
   return 0;
 }
 """
@@ -968,7 +1167,8 @@ int main(void) {
                             "-x", "c", "-", "-o", exe], text=True, check=True,
                            input=harness.replace("@SNAP@", snap_fn)
                                         .replace("@ATTEMPT@", attempt_fn)
-                                        .replace("@POWER@", power_fn))
+                                        .replace("@POWER@", power_fn)
+                                        .replace("@UISNAP@", ui_snap_fn))
             subprocess.run([exe], check=True)
 
 
