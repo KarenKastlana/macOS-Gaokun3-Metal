@@ -35,6 +35,7 @@
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
+kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 void gaokun_touch_init_class(void) __asm__("__GLOBAL__sub_I_GaokunTouch.cpp");
 void gaokun_touch_start(void);
 void gaokun_input_activity(void);
@@ -691,6 +692,14 @@ void start(void *,wait_result_t) {
 extern "C" void gaokun_touch_start(void) {
     unsigned enabled=0;
     if (!PE_parse_boot_argn("gaokun-touch",&enabled,sizeof(enabled)) || enabled!=1) return;
+    // GENI SPI PIO at 9.6 MHz is wire-time bound (~4.3 ms/scan) rather than CPU-IPC bound.
+    // Running gaokun-touch at BASEPRI_UTILITY (20 -> TH_BUCKET_SHARE_UT) places it on the
+    // A78C E-cluster instead of burning ~54% of an X1C P-core at idle, while remaining
+    // 16 priority levels above BASEPRI_BACKGROUND (4). Override with gaokun-touch-prio=81.
+    unsigned prio=20;
+    PE_parse_boot_argn("gaokun-touch-prio",&prio,sizeof(prio));
+    if (prio < 4 || prio > 95) prio = 20;
     thread_t thread=nullptr;
-    if (kernel_thread_start(start,nullptr,&thread)==KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start_priority(start,nullptr,static_cast<integer_t>(prio),&thread)==KERN_SUCCESS)
+        thread_deallocate(thread);
 }
