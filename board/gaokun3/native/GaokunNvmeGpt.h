@@ -4,10 +4,6 @@
 #include "GaokunImages.h"
 #include "../storage/Apfs.h"
 
-#ifndef GK3_PORTABLE_GPT
-#define GK3_PORTABLE_GPT 0
-#endif
-
 namespace GaokunNvme {
 inline uint32_t crc32Update(uint32_t crc, const uint8_t *p, unsigned count) {
     while (count--) {
@@ -105,8 +101,10 @@ const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLog
     uint64_t rwLo = 0, rwBlocks = 0;
     uint32_t rwSlot = 0;
     bool sawMacosApfs = false;
+    bool invalidEsp = false;
     r.rwMatches = 0;
     r.espStart = r.espSlot = r.logCluster = r.logFile = 0;
+    memset(r.espPartGuid, 0, sizeof(r.espPartGuid));
     r.espWritable = false;
     r.logEsp = false;
     r.systemMask = 0;
@@ -138,12 +136,16 @@ const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLog
                 else return "usb-partitions";
             }
             const bool espMatch = !memcmp(eb + 16, GkImages::espGuid, 16) ||
-                                  (GK3_PORTABLE_GPT && isMac27EfiName(eb));
+                                  isMac27EfiName(eb);
             if (!trial && esp && espMatch) {
-                if (r.logEsp || hi-lo+1!=Log::espSize) return "invalid-esp";
-                r.logEsp=true;
-                r.espStart=lo;
-                r.espSlot=slot;
+                if (r.logEsp || hi-lo+1!=Log::espSize) {
+                    invalidEsp = true;
+                } else {
+                    r.logEsp=true;
+                    r.espStart=lo;
+                    r.espSlot=slot;
+                    memcpy(r.espPartGuid, eb + 16, 16);
+                }
             }
             if (r.partitions < kMaxParts)
                 r.parts[r.partitions] = {lo, hi - lo + 1, slot, nullptr};
@@ -151,7 +153,7 @@ const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLog
 #if GK3_SHARED_APFS
             const bool namedApfs = appleApfsType(data+j) && isMacosDataName(eb);
             if (namedApfs) sawMacosApfs = true;
-            if (namedApfs && (GK3_PORTABLE_GPT || !memcmp(eb+16,GkImages::storeGuid,16))) {
+            if (namedApfs) {
 #else
             if (slot>=6 && slot<=8) {
                 const auto &im=GkImages::volumes[slot-6];
@@ -219,6 +221,7 @@ const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLog
         return trial->esp.blocks >= 64 && trial->data.blocks > kSharedImageSectors
             ? "usb-layout-ok" : "usb-partitions";
     }
+    if (invalidEsp) return "invalid-esp";
     if (!rwSlot && r.rwMatches == 0 && !sawMacosApfs) return "no-shared-store";
     if ((requireLogEsp && !r.logEsp) || !rwSlot || r.rwMatches != 1) return "layout-mismatch";
     // Enable writes ONLY on the unique, non-overlapping Apple_APFS "macOS-Data" container

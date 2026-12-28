@@ -32,7 +32,6 @@ KEYS = (
     "IMAGE_REAL_NAME",
     "IMAGE_NO_USER",
     "IMAGE_DEFAULT_PASSWORD",
-    "IMAGE_PORTABLE_GPT",
     "IMAGE_OUTPUT_MODE",
     "TCBLAUNCH_URL",
 )
@@ -43,7 +42,6 @@ GITHUB_OUTPUT_KEYS = {
     "IMAGE_USERNAME": "username",
     "IMAGE_REAL_NAME": "real_name",
     "IMAGE_NO_USER": "no_user",
-    "IMAGE_PORTABLE_GPT": "portable_gpt",
     "IMAGE_OUTPUT_MODE": "output_mode",
     "TCBLAUNCH_URL": "tcblaunch_url",
 }
@@ -124,9 +122,6 @@ def validate_config(raw: dict[str, str]) -> dict[str, str]:
     out["IMAGE_REAL_NAME"] = real_name
 
     out["IMAGE_NO_USER"] = "true" if _parse_bool("IMAGE_NO_USER", raw["IMAGE_NO_USER"]) else "false"
-    out["IMAGE_PORTABLE_GPT"] = (
-        "true" if _parse_bool("IMAGE_PORTABLE_GPT", raw["IMAGE_PORTABLE_GPT"]) else "false"
-    )
 
     default_pw = _check_single_line("IMAGE_DEFAULT_PASSWORD", raw["IMAGE_DEFAULT_PASSWORD"])
     if not default_pw:

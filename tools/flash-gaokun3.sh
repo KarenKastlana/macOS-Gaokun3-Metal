@@ -121,7 +121,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-# Ensure portable GPT names & types so GaokunNvmeGpt.h (GK3_PORTABLE_GPT=1) finds
+# Ensure GPT partition names & types match built-in Portable GPT rules in GaokunNvmeGpt.h
 # MAC27EFI and macOS cleanly regardless of PARTUUID.
 if command -v sgdisk >/dev/null 2>&1; then
   read -r esp_disk esp_num < <(part_parent_and_num "$ESP_DEV")

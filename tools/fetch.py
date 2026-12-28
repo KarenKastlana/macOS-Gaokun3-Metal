@@ -180,39 +180,42 @@ def fetch_all(data, base: Path, src_base: Path, *, dry_run: bool) -> None:
             sources.setdefault((url, commit), dest)
 
 
+def _fetch_extra_pin(label: str, pin: dict, dest: Path, *, dry_run: bool) -> None:
+    if dry_run:
+        print(f"[{label}] {pin['commit']} {pin['url']} -> {dest}")
+    elif dest.exists():
+        if subprocess.run([*GIT, "-C", dest, "cat-file", "-e", pin["commit"] + "^{commit}"],
+                          stderr=subprocess.DEVNULL).returncode:
+            subprocess.run([*GIT, "-C", dest, "fetch", "--no-tags", pin["url"], pin["commit"]], check=True)
+    else:
+        print(f"[fetch] {label} -> {dest}", flush=True)
+        fetch_repo(dest, pin["url"], pin["commit"])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="list pinned repositories without cloning")
     optional = ap.add_mutually_exclusive_group()
     optional.add_argument("--images", action="store_true", help="fetch only IPSW and shared APFS tools")
     optional.add_argument("--audio-mic", action="store_true",
-                          help="fetch the optional sheng input helpers for host tests")
+                          help="fetch only the pinned sheng input helpers")
     optional.add_argument("--audio-hal", action="store_true",
-                          help="fetch only the optional Pipa macOS speaker plug-in source")
+                          help="fetch only the pinned Pipa macOS speaker plug-in source")
     optional.add_argument("--video-planes", action="store_true",
-                          help="fetch only the optional TB710FU video-plane source")
+                          help="fetch only the pinned TB710FU video-plane source")
     args = ap.parse_args()
 
     try:
         data = tomllib.loads(SOURCES_LOCK.read_text(encoding="utf-8"))
+        extras = {
+            "audio-mic": (data["audio_mic"], upstream_root() / LOCAL_NAMES["UniXNU/UniXNU-sheng"]),
+            "audio-hal": (data["audio_hal"], upstream_root() / "UniXNU-pipa-macos27"),
+            "video-planes": (data["video_planes"], ROOT / ".build/refs/UniXNU-tb710fu"),
+        }
         if args.video_planes or args.audio_hal or args.audio_mic:
-            if args.audio_mic:
-                pin = data["audio_mic"]
-                dest = upstream_root() / LOCAL_NAMES["UniXNU/UniXNU-sheng"]
-            elif args.audio_hal:
-                pin = data["audio_hal"]
-                dest = upstream_root() / "UniXNU-pipa-macos27"
-            else:
-                pin = data["video_planes"]
-                dest = ROOT / ".build/refs/UniXNU-tb710fu"
-            if args.dry_run:
-                print(pin["url"], pin["commit"], "->", dest)
-            elif dest.exists():
-                if subprocess.run([*GIT, "-C", dest, "cat-file", "-e", pin["commit"] + "^{commit}"],
-                                  stderr=subprocess.DEVNULL).returncode:
-                    subprocess.run([*GIT, "-C", dest, "fetch", "--no-tags", pin["url"], pin["commit"]], check=True)
-            else:
-                fetch_repo(dest, pin["url"], pin["commit"])
+            key = "audio-mic" if args.audio_mic else ("audio-hal" if args.audio_hal else "video-planes")
+            pin, dest = extras[key]
+            _fetch_extra_pin(key, pin, dest, dry_run=args.dry_run)
             return
         if args.images:
             data = {section: {name: data[section][name] for name in names}
@@ -223,6 +226,9 @@ def main() -> None:
                     )}
         fetch_all(data, upstream_root(), ROOT / ".build/src", dry_run=args.dry_run)
         if not args.images:
+            for key in ("video-planes", "audio-hal", "audio-mic"):
+                pin, dest = extras[key]
+                _fetch_extra_pin(key, pin, dest, dry_run=args.dry_run)
             import native_touch
             for filename, (base, sha) in native_touch.INPUTS.items():
                 print("[touch]", sha, base + filename, flush=True)

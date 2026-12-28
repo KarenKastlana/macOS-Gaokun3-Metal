@@ -336,7 +336,6 @@ jobs:
           layout = {
               "build": "26C91",
               "bytes": 64 * (1 << 30),
-              "portable": True,
               "esp_serial": "A1B2C3D4",
               "os": str(uuid.uuid4()).upper(),
               "data": str(uuid.uuid4()).upper(),
@@ -407,8 +406,8 @@ jobs:
                 export LC_ALL=C LANG=C
                 export GK3_PRESTAGED_VOLUMES=1
                 export GK3_PRESTAGED_ROTATE=1
-                python3 -B tools/build_kernel.py --skip-wifi --iris-vt
-                echo "PASS iDroid 26C91 XNU kernel (--iris-vt) + validated boot package!"
+                python3 -B tools/build_kernel.py --skip-wifi
+                echo "PASS iDroid 26C91 XNU kernel + validated boot package!"
               fi
             '
 

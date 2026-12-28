@@ -142,7 +142,7 @@ class Storage(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         storage.capture(self.disk)
                 run("reject", "nx")
-                for key in ("store_guid", "esp_guid", "container"):
+                for key in ("esp_guid", "container"):
                     run("reject", **{key: str(uuid.uuid4())})
                 run("reject", bytes=cfg["bytes"] - 4096)
                 run("bpb", esp_serial="00000003")
@@ -166,7 +166,7 @@ class Storage(unittest.TestCase):
                 rel.binding(dict(cfg, **{key: value}))
 
     def test_portable_gpt_any_partuuid(self):
-        cfg = dict(sample(64, "9865FA98"), portable=True)
+        cfg = sample(64, "9865FA98")
         (self.folder / "GaokunImages.h").write_text("\n".join(target_header(cfg)) + "\n")
         binary = self.folder / "probe_portable"
         subprocess.run([*host_cxx_command(), "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
@@ -196,8 +196,22 @@ class Storage(unittest.TestCase):
             struct.pack_into("<I", hdr, 16, zlib.crc32(hdr[:92]))
             raw[hdr_lba * 512:hdr_lba * 512 + 512] = hdr
         self.disk.write_bytes(raw)
-        # Must boot and mount cleanly despite completely different PARTUUIDs!
+        # Case 1: GK3LOG.BIN carries the tablet's own GPT PARTUUID (other_esp) -> must boot cleanly!
         subprocess.run([binary, self.disk, "5", "6", "ready"], check=True)
+        # Case 2: GK3LOG.BIN carries compiled GkImages::espGuid (pre-built portable MAC27EFI.img) -> must boot cleanly!
+        start_cluster = 128 + 5
+        log_off = (5 * 2048 + 4128 + 8 * (start_cluster - 2)) * 512
+        raw2 = bytearray(raw)
+        compiled_marker = journal.marker(cfg["esp_guid"])
+        raw2[log_off:log_off + len(compiled_marker)] = compiled_marker
+        self.disk.write_bytes(raw2)
+        subprocess.run([binary, self.disk, "5", "6", "ready"], check=True)
+        # Case 3: GK3LOG.BIN carries a third unrelated UUID -> must reject with "marker"!
+        raw3 = bytearray(raw)
+        unrelated_marker = journal.marker(str(uuid.uuid4()))
+        raw3[log_off:log_off + len(unrelated_marker)] = unrelated_marker
+        self.disk.write_bytes(raw3)
+        subprocess.run([binary, self.disk, "5", "6", "marker"], check=True)
         # Must still reject wrong APFS container UUID or wrong size!
         fixture(self.disk, dict(disk_cfg, container=str(uuid.uuid4())), (5, 6))
         subprocess.run([binary, self.disk, "5", "6", "reject"], check=True)

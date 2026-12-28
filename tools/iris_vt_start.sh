@@ -13,7 +13,7 @@ esac
 [ "$#" = 1 ] && [ "$(id -u)" = 0 ] || fail "expected one argument and root"
 sysctl -n kern.bootargs | tr ' ' '\n' | grep -qx gk-vfw=1 || fail "requires gk-vfw=1"
 [ "$(sysctl -n kern.gaokun_vt_info)" = 'GK3VT off, verified mask=0' ] ||
-    fail "requires a fresh --iris-vt boot"
+    fail "requires a fresh Iris VT boot"
 require_fields() {
     for field in "$@"; do
         case " $row " in

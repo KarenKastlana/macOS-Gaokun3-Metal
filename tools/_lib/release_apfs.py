@@ -65,9 +65,6 @@ def normalize(layout, *, target=False, volumes=True):
         require(isinstance(serial, str) and re.fullmatch("[a-fA-F0-9]{8}", serial) and int(serial, 16),
                 "APFS layout needs esp_serial (nonzero FAT32 volume ID, eight hex digits)")
         result["esp_serial"] = serial.upper()
-    if layout.get("portable"):
-        require(layout["portable"] is True, "APFS layout portable flag must be boolean")
-        result["portable"] = True
     return result
 
 

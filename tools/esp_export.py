@@ -30,6 +30,8 @@ BLS_DATA = b"title macOS 27.3.1 - UniXNU\nversion 26C91\nefi /EFI/BOOT/BOOTAA64.
 USB_BLS_ENTRY = "loader/entries/gaokun3-usb.conf"
 USB_BLS_DATA = b"title Gaokun3 USB - macOS 27.3.1\nversion 26C91\nefi /EFI/BOOT/BOOTAA64.EFI\n"
 LOG_BYTES = 4 * 1024 * 1024
+DAILY_FLAGS_FILE = ROOT / "board/gaokun3/daily.flags"
+DEFAULT_SPEAKER_EFI = ROOT / ".build/efi/adsp/AdspTrial.efi"
 
 
 def digest(path: Path) -> str:
@@ -86,7 +88,7 @@ def trial_menu(body: bytes, mode: str) -> bytes:
     return text.encode()
 
 
-def speaker_menu(body: bytes, *, microphone: bool = False, slpi: bool = False, nsp0: bool = False) -> bytes:
+def speaker_menu(body: bytes, *, microphone: bool = True, slpi: bool = False, nsp0: bool = False) -> bytes:
     """AdspTrial chains to the RW2 kernel on the same volume."""
     text = body.decode()
     (entry,) = tomllib.loads(text)["entry"]
@@ -155,30 +157,34 @@ def main() -> None:
     ap.add_argument("--slbounce", type=Path, help="matching Gaokun3SlBounce.efi")
     ap.add_argument("--wifi-fw", type=Path, help="WCN6855 binary directory (default: firmware/wcn6855)")
     ap.add_argument("--tcblaunch", required=True, type=Path, help="legacy signed tcblaunch.exe (user supplied)")
-    ap.add_argument("--boot-args", default="", help="board flags for the exported menu, e.g. --boot-args \"$(cat board/gaokun3/configs/rework-daily.args)\" for the 8-core Wi-Fi + cover desktop without the login keyboard")
-    ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for the optional GK3LOG.BIN header)")
+    ap.add_argument("--boot-args", default=None, help="override board flags (default: board/gaokun3/daily.flags)")
+    ap.add_argument("--esp-partuuid", default=None, help="PARTUUID of the target ESP (for GK3LOG.BIN header)")
     ap.add_argument("--serial", default=None, help="optional private system serial number (8-20 ASCII alphanumeric chars) written to /device-tree/serial-number")
     ap.add_argument("--mlb-serial", default=None, help="optional private MLB serial number (12-24 ASCII alphanumeric chars, requires --serial)")
-    ap.add_argument("--speaker-efi", type=Path,
-                    help="AdspTrial.efi from build_adsp_efi.py for an internal RW2 speaker (or ADSP+SLPI/NSP0) boot")
-    ap.add_argument("--slpi-efi", type=Path,
+    ap.add_argument("--speaker-efi", type=Path, default=None,
+                    help="override AdspTrial.efi path (auto-detected from .build/efi/adsp/AdspTrial.efi for internal boot)")
+    ap.add_argument("--slpi-efi", type=Path, default=None,
                     help="SlpiTrial.efi from build_adsp_efi.py --slpi-only for an internal RW2 SLPI-only boot")
-    ap.add_argument("--nsp0-efi", type=Path,
+    ap.add_argument("--nsp0-efi", type=Path, default=None,
                     help="Nsp0Trial.efi from build_adsp_efi.py --nsp0-only for an internal RW2 NSP0-only boot")
     ap.add_argument("--flat-panel", action=argparse.BooleanOptionalAction,
-                    help="use the full menu bar on Gaokun3 (default for 26C62). "
+                    help="use the full menu bar on Gaokun3 (default for 26C62/26C91). "
                          "--no-flat-panel keeps the original package artwork.")
-    ap.add_argument("--microphone", action="store_true",
-                    help="enable the separate GaokunMic HAL endpoint on the internal speaker entry")
+    ap.add_argument("--no-audio", action="store_true",
+                    help="disable built-in speaker/microphone AdspTrial.efi entry (diagnostics/USB only)")
     args = ap.parse_args()
+    boot_args = args.boot_args
+    if boot_args is None and DAILY_FLAGS_FILE.is_file():
+        boot_args = " ".join(DAILY_FLAGS_FILE.read_text(encoding="utf-8").split())
+    boot_args = boot_args or ""
     if sum(bool(x) for x in (args.speaker_efi, args.slpi_efi, args.nsp0_efi)) > 1:
         ap.error("--speaker-efi, --slpi-efi, and --nsp0-efi are mutually exclusive (combine in AdspTrial.efi)")
-    if args.microphone and not args.speaker_efi:
-        ap.error("--microphone requires --speaker-efi")
+    if args.no_audio and args.speaker_efi:
+        ap.error("--no-audio cannot be combined with --speaker-efi")
     if args.mlb_serial and not args.serial:
         ap.error("--mlb-serial requires --serial")
-    if any(x.startswith("gk-mic=") for x in args.boot_args.split()):
-        ap.error("use --microphone instead of adding gk-mic to the base arguments")
+    if any(x.startswith("gk-mic=") for x in boot_args.split()):
+        ap.error("microphone is enabled automatically with AdspTrial.efi; omit gk-mic from --boot-args")
 
     out: Path = args.output.expanduser().resolve()
     require(not out.exists() or (out.is_dir() and not any(out.iterdir())),
@@ -206,7 +212,7 @@ def main() -> None:
     release = cfg["entry"][0]["title"].split(" - ")[1].split()[0]
     # The menu also contains XNU-only arguments such as -v. Only the board
     # flags passed to menu() belong in its validator. Apply profile defaults.
-    opts = device_package.effective(args.boot_args)
+    opts = device_package.effective(boot_args)
     trial = opts.get(device_package.USB_STORE, "0") != "0"
     require(efi_pair.usb_loader(loader) == trial,
             "use tools/build_efi.py --usb for external media and the regular loader for internal media")
@@ -216,13 +222,13 @@ def main() -> None:
                 b"darwinboot-memory-outside\0" in darwinboot, "USB loader lacks memory span support")
         menu_path = menu_path.with_name(efi_pair.USB_MENU)
         require(not args.esp_partuuid, "USB trial EFI is read-only. Omit --esp-partuuid")
-    if args.boot_args:
+    if boot_args:
         device_package.validate_usb_options(opts, root / device_package.D31)
         device_package.validate_gpu_options(opts, root / device_package.D31)
         device_package.validate_video_options(opts, root / device_package.D31)
         if opts.get(device_package.HANDOFF_RETRY) == "8":
             require(opts.get(device_package.LIVE_WAKE) == "1", "gkh=8 requires gkl=1 (M9 GMEM plugin)")
-        body = device_package.menu(release, single=True, flags=args.boot_args)
+        body = device_package.menu(release, single=True, flags=boot_args)
         if trial:
             body = trial_menu(body, opts[device_package.USB_STORE])
         cfg = tomllib.loads(body.decode())
@@ -232,7 +238,7 @@ def main() -> None:
     require([d["path"] for d in cfg["driver"]] ==
             ["Drivers/Gaokun3SlBounce.efi", "Drivers/DarwinBoot.efi"], "unexpected driver order")
 
-    trust = device_package.service_trust(device_package.OUT / name, opts) if args.boot_args else None
+    trust = device_package.service_trust(device_package.OUT / name, opts) if boot_args else None
     flags = entry["args"].split()
     firmware = wifi_firmware(flags, args.wifi_fw)
     part = None
@@ -241,26 +247,29 @@ def main() -> None:
             part = uuid.UUID(args.esp_partuuid)
         except ValueError:
             raise SystemExit("[esp_export] --esp-partuuid is not a UUID")
-        if part != MAC27EFI_PART_GUID:
-            print("[esp_export] note: the dedicated MAC27EFI image and kernel logger require the board PARTUUID", file=sys.stderr)
 
     preload_app = None
     preload_name = None
-    if args.speaker_efi:
-        require(not trial and args.boot_args, "speaker boot needs internal --boot-args")
-        preload_app = args.speaker_efi.read_bytes()
+    kernel_bytes = (root / device_package.D31).read_bytes()
+    speaker_path = args.speaker_efi
+    if (speaker_path is None and not args.slpi_efi and not args.nsp0_efi and
+            not args.no_audio and not trial and boot_args and DEFAULT_SPEAKER_EFI.is_file()):
+        if b"gk-spk\0" in kernel_bytes and b"gk-mic\0" in kernel_bytes:
+            speaker_path = DEFAULT_SPEAKER_EFI
+    if speaker_path:
+        require(not trial and boot_args, "speaker boot needs internal --boot-args")
+        preload_app = speaker_path.read_bytes()
         require(efi_pair.subsystem(preload_app) == 10 and
                 "kernel-rw2.macho".encode("utf-16-le") in preload_app and
                 "gk-adsp-pre=".encode("utf-16-le") in preload_app, "unexpected ADSP EFI app")
-        require(b"gk-spk\0" in (root / device_package.D31).read_bytes(), "kernel lacks speaker startup")
-        if args.microphone:
-            require(b"gk-mic\0" in (root / device_package.D31).read_bytes(), "kernel lacks microphone support")
+        require(b"gk-spk\0" in kernel_bytes, "kernel lacks speaker startup")
+        require(b"gk-mic\0" in kernel_bytes, "kernel lacks microphone support")
         has_slpi = "gk-slpi-pre=".encode("utf-16-le") in preload_app
         has_nsp0 = "gk-nsp0-pre=".encode("utf-16-le") in preload_app
-        body = speaker_menu(body, microphone=args.microphone, slpi=has_slpi, nsp0=has_nsp0)
+        body = speaker_menu(body, microphone=True, slpi=has_slpi, nsp0=has_nsp0)
         preload_name = "EFI/UniXNU/Payloads/AdspTrial.efi"
     elif args.slpi_efi:
-        require(not trial and args.boot_args, "SLPI boot needs internal --boot-args")
+        require(not trial and boot_args, "SLPI boot needs internal --boot-args")
         preload_app = args.slpi_efi.read_bytes()
         require(efi_pair.subsystem(preload_app) == 10 and
                 "kernel-rw2.macho".encode("utf-16-le") in preload_app and
@@ -270,7 +279,7 @@ def main() -> None:
         body = slpi_menu(body)
         preload_name = "EFI/UniXNU/Payloads/SlpiTrial.efi"
     elif args.nsp0_efi:
-        require(not trial and args.boot_args, "NSP0 boot needs internal --boot-args")
+        require(not trial and boot_args, "NSP0 boot needs internal --boot-args")
         preload_app = args.nsp0_efi.read_bytes()
         require(efi_pair.subsystem(preload_app) == 10 and
                 "kernel-rw2.macho".encode("utf-16-le") in preload_app and
@@ -304,7 +313,7 @@ def main() -> None:
             dst.write_bytes(panel_adt)
         else:
             shutil.copyfile(path, dst)
-    if args.boot_args:
+    if boot_args:
         (out / menu_path).write_bytes(body)
     if trust is not None:
         copy_file(trust, out / (device_package.D31 + ".trustcache"))

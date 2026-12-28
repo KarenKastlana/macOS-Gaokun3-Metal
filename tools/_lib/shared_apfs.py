@@ -240,7 +240,6 @@ def target_header(layout):
     return [
         "#pragma once",
         "#include <stdint.h>",
-        f'#define GK3_PORTABLE_GPT {1 if cfg.get("portable") else 0}',
         "namespace GkImages {",
         f'constexpr uint64_t storeBytes = {cfg["bytes"]}ULL;',
         f'constexpr uint64_t storeSectors = {cfg["bytes"] // 512}ULL;',

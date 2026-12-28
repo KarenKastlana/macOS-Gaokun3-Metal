@@ -34,8 +34,6 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--skip-wifi", action="store_true", help="skip rebuilding the ath11k Wi-Fi core")
     ap.add_argument("--package-only", action="store_true", help="skip compiling and only validate/package the current candidate")
-    ap.add_argument("--iris-vt", action="store_true",
-                    help="compile the decoder host (enabled by default in `make kernel`)")
     ap.add_argument("--system-keychain", action="store_true",
                     help="build a separate AKS development candidate without deploying it")
     ap.add_argument("--assertions", action="store_true",
@@ -43,16 +41,12 @@ def main() -> None:
     ap.add_argument("--iris-arp-check",action="store_true",help="add a root-only one-shot memory ownership test")
     ap.add_argument("--iris-encode","--iris-avc",dest="iris_avc", action="store_true", help="enable the Gen1 H.264 and HEVC VideoToolbox encoders")
     args = ap.parse_args()
-    if args.iris_avc and (not args.iris_vt or args.iris_arp_check):
-        ap.error("--iris-avc requires --iris-vt and excludes --iris-arp-check")
-    if args.iris_arp_check and not args.iris_vt:
-        ap.error("--iris-arp-check requires --iris-vt")
+    if args.iris_avc and args.iris_arp_check:
+        ap.error("--iris-avc excludes --iris-arp-check")
     if args.assertions and args.package_only:
         ap.error("--assertions requires building the kernel")
     if args.system_keychain and (args.package_only or os.environ.get("GK3_OS", "26C91") != "26C91"):
         ap.error("--system-keychain requires a full 26C91 build")
-    if args.iris_vt and args.package_only:
-        ap.error("--iris-vt cannot be combined with --package-only")
 
     if not args.package_only:
         if not args.skip_wifi:
@@ -60,8 +54,6 @@ def main() -> None:
                 _run_lib("wifi/ath11k.py", "--fetch")
             _run_lib("wifi/ath11k.py")
         dev_args = []
-        if args.iris_vt:
-            dev_args.append("--iris-vt")
         if args.iris_avc:
             dev_args.append("--iris-avc")
         if args.iris_arp_check:
@@ -75,7 +67,7 @@ def main() -> None:
             # package-only here would pick up the unrelated daily candidate.
             _run_lib("device.py", *dev_args)
             return
-        _run_lib("device.py", *dev_args)
+        _run_lib("device.py")
     _run_lib("device_package.py")
 
 

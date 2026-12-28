@@ -4,7 +4,7 @@ PY = "$(PYTHON)" -B
 
 .PHONY: help config check check-candidates check-apple check-cross check-images check-adsp check-iris
 .PHONY: doctor rust fetch image-tools images shared shared-apfs layout ath11k-fetch
-.PHONY: slbounce efi efi-pair adsp-efi audio-hal mic-hal mesa local-rotate local-nm-rotate rotate plugin kernel package build clean
+.PHONY: slbounce efi efi-pair adsp-efi audio audio-hal mic-hal mesa local-rotate local-nm-rotate rotate plugin kernel package build clean
 
 help:
 	@echo "macos-gaokun3 (dev / macOS 27.3.1 26C91) — reproducible build targets"
@@ -22,22 +22,23 @@ help:
 	@echo "  make check-images      Disposable macOS 4-volume APFS smoke test"
 	@echo "  make slbounce          Compile standalone ARM64 Gaokun3SlBounce.efi (Linux/macOS)"
 	@echo "  make efi               Build matched UniXNU + DarwinBoot + SlBounce EFI set (Linux/macOS)"
-	@echo "  make adsp-efi          Build AdspTrial.efi using firmware/qcadsp8280.mbn (override with ADSP_FW=...)"
-	@echo "  make audio-hal         Build signed arm64e GaokunAudio.driver CoreAudio HAL (macOS)"
-	@echo "  make mic-hal           Build signed arm64e GaokunMic.driver CoreAudio HAL (macOS)"
+	@echo "  make adsp-efi          Build AdspTrial.efi using firmware/qcadsp8280.mbn"
+	@echo "  make audio             Build signed arm64e GaokunAudio.driver + GaokunMic.driver (macOS)"
 	@echo "  make mesa              Build pinned Mesa compiler archives"
 	@echo "  make rotate            Generate A690 rotation shaders and queue inputs"
 	@echo "  make plugin            Build signed arm64e NativeAdrenoMetal M9 plugin"
-	@echo "  make kernel            Build ath11k, XNU 26C91 (--iris-vt by default), and boot package"
+	@echo "  make kernel            Build ath11k, XNU 26C91 (Iris VT built-in), and boot package"
 	@echo "  make package           Re-validate and package the current candidate kernel only"
-	@echo "  make build             End-to-end preflight, tests, fetch, EFI, Mesa, M9 and kernel"
+	@echo "  make build             End-to-end preflight, tests, fetch, EFI, audio, Mesa, M9 and kernel"
 	@echo "  make clean             Remove selected intermediates (preserve caches and receipts)"
 
 build:
 	$(PY) tools/doctor.py --bootstrap-rust
 	$(MAKE) check
 	$(MAKE) fetch
-	$(MAKE) slbounce
+	$(MAKE) efi
+	$(MAKE) adsp-efi
+	$(MAKE) audio
 	$(MAKE) mesa
 	$(MAKE) rotate
 	$(MAKE) plugin
@@ -70,9 +71,7 @@ shared-apfs:
 	user=$$($(PY) tools/_lib/build_config.py --get IMAGE_USERNAME); \
 	real=$$($(PY) tools/_lib/build_config.py --get IMAGE_REAL_NAME); \
 	no_user=$$($(PY) tools/_lib/build_config.py --get IMAGE_NO_USER); \
-	portable=$$($(PY) tools/_lib/build_config.py --get IMAGE_PORTABLE_GPT); \
 	set -- --gib "$$gib"; \
-	if [ "$$portable" = "true" ]; then set -- "$$@" --portable; fi; \
 	if [ "$$no_user" = "true" ]; then set -- "$$@" --no-user; else set -- "$$@" --user "$$user" --real-name "$$real"; fi; \
 	$(PY) tools/make_shared_apfs.py "$$@" $(SHARED_APFS_ARGS)
 
@@ -113,6 +112,8 @@ efi-pair: efi
 adsp-efi:
 	$(PY) tools/build_adsp_efi.py $(if $(ADSP_FW),--firmware "$(ADSP_FW)")
 
+audio: audio-hal mic-hal
+
 audio-hal:
 	$(PY) tools/build_audio_hal.py
 
@@ -131,10 +132,10 @@ local-nm-rotate: local-rotate
 rotate: local-nm-rotate
 
 plugin:
-	$(PY) tools/build_plugin.py --ws-gmem --ws-capture-fix --sync-video-planes
+	$(PY) tools/build_plugin.py
 
 kernel:
-	$(PY) tools/build_kernel.py --iris-vt $(if $(filter 1,$(SKIP_WIFI)),--skip-wifi)
+	$(PY) tools/build_kernel.py $(if $(filter 1,$(SKIP_WIFI)),--skip-wifi)
 
 package:
 	$(PY) tools/build_kernel.py --package-only

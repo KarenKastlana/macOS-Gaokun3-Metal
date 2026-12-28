@@ -757,7 +757,7 @@ def validate_video_options(selected, kernel):
             require(b"gk-vp9\0" in image, "selected image lacks VP9 support")
         if auto:
             require(all(key in image for key in (b"gk-vt\0", b"gaokun_vt_boot\0", b"gaokun_vt_info\0")),
-                    "automatic video needs an --iris-vt image with startup support")
+                    "automatic video needs an Iris VT kernel image with startup support")
         require(all(key in image for key in (b"gk-vfw\0", b"gaokun_video_power\0",
                                              b"gaokun_video_probe\0")),
                 "selected image lacks the Iris firmware domain")

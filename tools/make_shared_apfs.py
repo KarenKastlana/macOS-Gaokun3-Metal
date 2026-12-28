@@ -644,6 +644,92 @@ def remove_volume_logs(mount: Path) -> None:
             subprocess.run(["sleep", "1"])
 
 
+def _discover_hal_bundles(audio_hal_dir: Path | None) -> list[Path]:
+    """Find built GaokunAudio.driver and GaokunMic.driver bundles to pre-install on Data."""
+    bundles: list[Path] = []
+    search_roots = [audio_hal_dir] if audio_hal_dir else [
+        ROOT / ".build/idroid-audio-out",
+        ROOT / ".build/audio-hal",
+        ROOT / ".build/mic-hal",
+    ]
+    for name in ("GaokunAudio.driver", "GaokunMic.driver"):
+        found: Path | None = None
+        for base in search_roots:
+            if not base or not base.is_dir():
+                continue
+            direct = base / name
+            if direct.is_dir():
+                found = direct
+                break
+            matches = sorted(
+                (p for p in base.glob(f"*/{name}") if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if matches:
+                found = matches[0]
+                break
+        if found is not None:
+            bundles.append(found)
+    return bundles
+
+
+def stage_gaokun_data_overlays(
+    data_mnt: Path,
+    desired_meta: dict[str, tuple[int, int, int, int]],
+    *,
+    audio_hal_dir: Path | None = None,
+) -> list[str]:
+    """Pre-install Gaokun3 runtime firmware and CoreAudio HALs into APFS Data rootlessly."""
+    installed: list[str] = []
+
+    # 1. Iris VPU2 hardware video decode firmware (/private/var/db/gaokun-video/qcvss8280.mbn)
+    vfw_src = ROOT / "firmware/qcvss8280.mbn"
+    if vfw_src.is_file():
+        board_meta = json.loads((ROOT / "board/gaokun3.json").read_text(encoding="utf-8"))
+        expected_sha = board_meta["firmware_sha256"]["qcvss8280.mbn"]
+        if sha256_file(vfw_src) != expected_sha:
+            raise ValueError(f"unexpected qcvss8280.mbn SHA-256 in {vfw_src}")
+        vfw_dir = data_mnt / "private/var/db/gaokun-video"
+        vfw_dir.mkdir(parents=True, exist_ok=True)
+        for rel_dir in ("private", "private/var", "private/var/db", "private/var/db/gaokun-video"):
+            desired_meta.setdefault(rel_dir, (0, 0, 0o755, 0))
+        vfw_dst = vfw_dir / "qcvss8280.mbn"
+        shutil.copyfile(vfw_src, vfw_dst)
+        desired_meta["private/var/db/gaokun-video/qcvss8280.mbn"] = (0, 0, 0o444, 0)
+        installed.append("private/var/db/gaokun-video/qcvss8280.mbn")
+
+    # 2. Built-in CoreAudio speaker & microphone HAL plugins (/Library/Audio/Plug-Ins/HAL/*.driver)
+    bundles = _discover_hal_bundles(audio_hal_dir)
+    if audio_hal_dir is not None and len(bundles) < 2:
+        missing = {"GaokunAudio.driver", "GaokunMic.driver"} - {b.name for b in bundles}
+        raise FileNotFoundError(f"missing HAL bundle(s) in {audio_hal_dir}: {sorted(missing)}")
+    if bundles:
+        hal_root = data_mnt / "Library/Audio/Plug-Ins/HAL"
+        hal_root.mkdir(parents=True, exist_ok=True)
+        for rel_dir in ("Library", "Library/Audio", "Library/Audio/Plug-Ins", "Library/Audio/Plug-Ins/HAL"):
+            desired_meta.setdefault(rel_dir, (0, 0, 0o755, 0))
+        for src_bundle in bundles:
+            dst_bundle = hal_root / src_bundle.name
+            if dst_bundle.exists():
+                shutil.rmtree(dst_bundle)
+            shutil.copytree(src_bundle, dst_bundle, symlinks=True)
+            for cur, dirs, files in os.walk(dst_bundle, followlinks=False):
+                cp = Path(cur)
+                rp = cp.relative_to(data_mnt).as_posix()
+                desired_meta[rp] = (0, 0, 0o755, 0)
+                for fn in files:
+                    fp = cp / fn
+                    frp = fp.relative_to(data_mnt).as_posix()
+                    mode = 0o755 if fp.parent.name == "MacOS" else 0o644
+                    desired_meta[frp] = (0, 0, mode, 0)
+            installed.append(f"Library/Audio/Plug-Ins/HAL/{src_bundle.name}")
+
+    if installed:
+        log("pre-installed Data overlays: " + ", ".join(installed))
+    return installed
+
+
 def build_rootless_data_cdr(
     os_dmg: Path,
     out_cdr: Path,
@@ -653,6 +739,7 @@ def build_rootless_data_cdr(
     username: str | None,
     password: str | None,
     real_name: str,
+    audio_hal_dir: Path | None = None,
 ) -> None:
     """Create a 768 MiB APFS Data volume without sudo, fixing exact UID/GID/mode/bsd_flags in APFS fsroot."""
     with tempfile.TemporaryDirectory(prefix="gk3-data-", dir=out_cdr.parent) as td_str:
@@ -889,6 +976,7 @@ def build_rootless_data_cdr(
                                     if rel_item in desired_meta:
                                         u_id, g_id, _, flg = desired_meta[rel_item]
                                         desired_meta[rel_item] = (u_id, g_id, mval, flg)
+                stage_gaokun_data_overlays(data_mnt, desired_meta, audio_hal_dir=audio_hal_dir)
                 remove_volume_logs(data_mnt)
             finally:
                 subprocess.run(["hdiutil", "detach", data_dev], check=True, stdout=subprocess.DEVNULL)
@@ -1239,7 +1327,6 @@ def build_shared_raw(
     store_guid: str,
     esp_guid: str | None = None,
     esp_serial: str | None = None,
-    portable: bool = False,
     manifest_out: Path | None = None,
 ) -> dict:
     destinations = [shared_out, layout_out]
@@ -1395,8 +1482,6 @@ def build_shared_raw(
             layout["esp_guid"] = str(uuid.UUID(esp_guid)).upper()
         if esp_serial:
             layout["esp_serial"] = esp_serial.upper()
-        if portable:
-            layout["portable"] = True
         validate_layout_dict(layout, expected_bytes=size_bytes, expected_store_guid=store_guid)
 
         # Cross-check with the same inventory that generates the kernel header.
@@ -1489,9 +1574,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--esp-guid", default=None, help="optional p5 MAC27EFI GPT PARTUUID to record in layout.json")
     ap.add_argument("--esp-serial", default=None, help="optional 8-hex-digit MAC27EFI FAT32 volume serial")
     ap.add_argument(
-        "--portable",
-        action="store_true",
-        help="emit a portable layout (match MAC27EFI/macOS partitions by type, name and APFS container UUID without requiring fixed PARTUUIDs)",
+        "--audio-hal-dir",
+        type=Path,
+        default=None,
+        help="directory containing built GaokunAudio.driver & GaokunMic.driver to pre-install on Data (auto-discovered if built locally)",
     )
     ap.add_argument(
         "--fcs-key-cache",
@@ -1517,15 +1603,12 @@ def main() -> None:
         )
         data_uuid = str(uuid.UUID(args.data_uuid)).upper()
         store_guid = str(uuid.UUID(args.store_guid)).upper()
-        esp_guid = str(uuid.UUID(args.esp_guid)).upper() if args.esp_guid else (
-            "2064B796-031C-422D-BAFC-A331E5832D5C" if args.portable else None
-        )
-        esp_serial = None
+        esp_guid = str(uuid.UUID(args.esp_guid)).upper() if args.esp_guid else "2064B796-031C-422D-BAFC-A331E5832D5C"
         if args.esp_serial:
             if not re.fullmatch(r"[0-9a-fA-F]{8}", args.esp_serial) or int(args.esp_serial, 16) == 0:
                 raise ValueError(f"invalid --esp-serial {args.esp_serial!r}; expected 8 nonzero hex digits")
             esp_serial = args.esp_serial.upper()
-        elif args.portable:
+        else:
             esp_serial = "9865FA98"
         size_bytes = resolve_store_bytes(gib=args.gib, exact_bytes=args.exact_bytes)
     except ValueError as exc:
@@ -1566,6 +1649,7 @@ def main() -> None:
                 username=username,
                 password=password,
                 real_name=args.real_name,
+                audio_hal_dir=args.audio_hal_dir.expanduser().resolve() if args.audio_hal_dir else None,
             )
             layout = build_shared_raw(
                 plain_paths,
@@ -1578,7 +1662,6 @@ def main() -> None:
                 store_guid=store_guid,
                 esp_guid=esp_guid,
                 esp_serial=esp_serial,
-                portable=args.portable,
                 manifest_out=manifest_out,
             )
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:

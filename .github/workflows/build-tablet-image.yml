@@ -66,7 +66,6 @@ jobs:
       username: ${{ steps.resolve.outputs.username }}
       real_name: ${{ steps.resolve.outputs.real_name }}
       no_user: ${{ steps.resolve.outputs.no_user }}
-      portable_gpt: ${{ steps.resolve.outputs.portable_gpt }}
       output_mode: ${{ steps.resolve.outputs.output_mode }}
       tcblaunch_url: ${{ steps.resolve.outputs.tcblaunch_url }}
     steps:
@@ -166,9 +165,6 @@ jobs:
         run: |
           set -euo pipefail
           make fetch
-          python3 -B tools/fetch.py --audio-hal
-          python3 -B tools/fetch.py --audio-mic
-          python3 -B tools/fetch.py --video-planes
           python3 -B - <<'PY'
           import json, pathlib, shutil, subprocess, sys, tempfile
           sys.path.insert(0, "tools")
@@ -334,7 +330,7 @@ jobs:
   # ============================================================================
   apfs-macos:
     name: Assemble 26C91 APFS Shared.raw & policy (macos-15, no compilation)
-    needs: [config]
+    needs: [config, darwin-userspace-idroid]
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -347,7 +343,6 @@ jobs:
       CFG_USERNAME: ${{ needs.config.outputs.username }}
       CFG_REAL_NAME: ${{ needs.config.outputs.real_name }}
       CFG_NO_USER: ${{ needs.config.outputs.no_user }}
-      CFG_PORTABLE_GPT: ${{ needs.config.outputs.portable_gpt }}
       CFG_OUTPUT_MODE: ${{ needs.config.outputs.output_mode }}
     steps:
       - name: Enforce repository visibility and credential policy
@@ -390,21 +385,27 @@ jobs:
           fi
           python3 -m pip install --quiet cryptography
 
-      - name: Fetch 26C91 Apple DMGs via HTTP range and assemble portable Shared.raw
+      - name: Download built Audio & Mic HAL bundles for pre-installation on Data
+        uses: actions/download-artifact@v4
+        with:
+          name: darwin-userspace-stage-${{ github.run_id }}
+          path: .build/userspace-in
+
+      - name: Fetch 26C91 Apple DMGs via HTTP range and assemble ready-to-boot Shared.raw
         run: |
           set -euo pipefail
-          make fetch
+          mkdir -p .build/idroid-audio-out
+          zstd -dc .build/userspace-in/GaokunAudio.driver.tar.zst | tar -C .build/idroid-audio-out -xf -
+          zstd -dc .build/userspace-in/GaokunMic.driver.tar.zst | tar -C .build/idroid-audio-out -xf -
           make images REMOTE=1
           args=(
             --from-cache
             --gib "$CFG_SIZE_GIB"
+            --audio-hal-dir .build/idroid-audio-out
             --out .build/26C91/Shared.raw
             --layout .build/26C91/layout.json
             --manifest .build/26C91/manifest.json
           )
-          if [ "$CFG_PORTABLE_GPT" = "true" ]; then
-            args+=(--portable)
-          fi
           if [ "$CFG_NO_USER" = "true" ]; then
             args+=(--no-user)
           else
@@ -470,7 +471,7 @@ jobs:
           retention-days: 3
 
   # ============================================================================
-  # Stage B — 26C91 XNU Kernel (--iris-vt) + ESP FAT32 Image (ARM64 Linux + iDroid)
+  # Stage B — 26C91 XNU Kernel + ESP FAT32 Image (ARM64 Linux + iDroid)
   # ============================================================================
   kernel-idroid:
     name: Build 26C91 XNU Kernel & Ready-to-Flash ESP (ARM64 Linux + iDroid)
@@ -528,7 +529,7 @@ jobs:
           PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py --fetch
           python3 -B tools/_lib/idroid_darwin_tools.py --out .build/idroid-stage/darwin-tools
 
-      - name: Build 26C91 XNU kernel (--iris-vt) and boot package inside iDroid Xcode 27.3
+      - name: Build 26C91 XNU kernel and boot package inside iDroid Xcode 27.3
         id: idroid
         uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
         with:
@@ -542,7 +543,7 @@ jobs:
             export LC_ALL=C LANG=C
             export GK3_PRESTAGED_VOLUMES=1
             export GK3_PRESTAGED_ROTATE=1
-            python3 -B tools/build_kernel.py --skip-wifi --iris-vt
+            python3 -B tools/build_kernel.py --skip-wifi
 
       - name: Cleanup iDroid mounts
         if: always() && steps.idroid.outputs.cleanup != ''
@@ -552,15 +553,11 @@ jobs:
         run: |
           set -euo pipefail
           curl -fLsS "$CFG_TCBLAUNCH_URL" -o .build/tcblaunch.exe
-          flags="$(tr '\n' ' ' < board/gaokun3/daily.flags | xargs)"
           esp_guid="$(python3 -c 'import json; print(json.load(open(".build/26C91/layout.json"))["esp_guid"])')"
           python3 -B tools/esp_export.py \
             --efi-dir .build/efi/pair \
             --tcblaunch .build/tcblaunch.exe \
-            --boot-args "$flags" \
             --esp-partuuid "$esp_guid" \
-            --speaker-efi .build/efi/adsp/AdspTrial.efi \
-            --microphone \
             --output .build/esp-export
           mkdir -p .build/release-out
           cp .build/26C91/layout.json .build/26C91/manifest.json .build/release-out/

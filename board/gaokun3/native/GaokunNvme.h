@@ -50,6 +50,7 @@ struct Report {
     uint64_t espStart, logFile;
     unsigned espSlot, logCluster;
     uint32_t logDirOffset, logTail[2], rootEnd[2], espFatSectors;
+    uint8_t espPartGuid[16];
     uint8_t espBoot[512];
 #endif
     unsigned systemMask;

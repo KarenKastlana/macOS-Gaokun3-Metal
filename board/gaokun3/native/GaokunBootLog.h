@@ -111,13 +111,11 @@ const char *checkFile(Q &q, uint64_t &next, const char *&state) {
     state = "marker";
     if (auto e = q.read(file, 8)) return e;
     if (memcmp(d, marker, sizeof marker)) return nullptr;
-#if GK3_PORTABLE_GPT
     uint8_t guidOr = 0;
     for (unsigned i = 0; i < 16; ++i) guidOr |= d[sizeof marker + i];
-    if (!guidOr) return nullptr;
-#else
-    if (memcmp(d + sizeof marker, GkImages::espGuid, 16)) return nullptr;
-#endif
+    const bool matchesCompiled = !memcmp(d + sizeof marker, GkImages::espGuid, 16);
+    const bool matchesDisk = !memcmp(d + sizeof marker, q.r.espPartGuid, 16);
+    if (!guidOr || (!matchesCompiled && !matchesDisk)) return nullptr;
 
     q.r.logFile=file;
 #if GK3_SHARED_APFS

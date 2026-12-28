@@ -136,34 +136,31 @@ def modules(tree, out, cc):
         iris.sheng_memory(out)
         # VT headers include IrisQueues.h even on the very first build.
         transport = iris.common(out)
-        enable_vt = os.environ.get("GK3_IRIS_VT") == "1"
-        if enable_vt:
-            includes.append("-DGK3_IRIS_VT=1")
+        includes.append("-DGK3_IRIS_VT=1")
         extra.append(compile_obj(iris.gen1(out)))
         import iris_decode
         extra.extend(compile_obj(src) for src in iris_decode.stage(out))
         iris_decode.probes(out)
         extra.append(compile_obj(SOURCE / "GaokunVideoPackets.c"))
-        if enable_vt:
-            import iris_vt
-            avc = os.environ.get("GK3_IRIS_AVC") == "1"
-            vt = iris_vt.stage(out, avc=avc)
-            includes.extend([f"-I{vt}", f"-I{SOURCE}/iris", "-DQCOM_IRIS_HEAP_TABLES=1"])
-            if avc or os.environ.get("GK3_IRIS_ARP_TRIAL")=="1":
-                import iris_arp
-                import iris_encode
-                iris_arp.stage(vt)
-                if avc:
-                    includes.extend(["-DGK3_IRIS_AVC=1", "-DQCOM_IRIS_ENABLE_ENCODER=1"])
-                extra.extend(compile_obj(src) for src in iris_encode.picture(vt/"iris-avc",live=avc))
-                extra.append(compile_obj(iris_arp.stage_bank(vt)))
-                if not avc:
-                    includes.append("-DGK3_IRIS_ARP_TRIAL=1")
-                extra.append(compile_obj(SOURCE/"iris/GaokunVideoArp.cpp"))
-            for unit in (vt/"IrisSessionBase.c", SOURCE/"iris/GaokunIrisSession.cpp",
-                         SOURCE/"iris/GaokunIrisRuntime.cpp", vt/"IrisMedia.cpp", vt/"VtHost.cpp"):
-                extra.append(compile_obj(unit))
-            extra.append(compile_obj(vt/"VtParavirt.cpp",True))
+        import iris_vt
+        avc = os.environ.get("GK3_IRIS_AVC") == "1"
+        vt = iris_vt.stage(out, avc=avc)
+        includes.extend([f"-I{vt}", f"-I{SOURCE}/iris", "-DQCOM_IRIS_HEAP_TABLES=1"])
+        if avc or os.environ.get("GK3_IRIS_ARP_TRIAL") == "1":
+            import iris_arp
+            import iris_encode
+            iris_arp.stage(vt)
+            if avc:
+                includes.extend(["-DGK3_IRIS_AVC=1", "-DQCOM_IRIS_ENABLE_ENCODER=1"])
+            extra.extend(compile_obj(src) for src in iris_encode.picture(vt/"iris-avc", live=avc))
+            extra.append(compile_obj(iris_arp.stage_bank(vt)))
+            if not avc:
+                includes.append("-DGK3_IRIS_ARP_TRIAL=1")
+            extra.append(compile_obj(SOURCE/"iris/GaokunVideoArp.cpp"))
+        for unit in (vt/"IrisSessionBase.c", SOURCE/"iris/GaokunIrisSession.cpp",
+                     SOURCE/"iris/GaokunIrisRuntime.cpp", vt/"IrisMedia.cpp", vt/"VtHost.cpp"):
+            extra.append(compile_obj(unit))
+        extra.append(compile_obj(vt/"VtParavirt.cpp", True))
         # Share ArmSmmu4KLive. Use original stream handling for apps_smmu
         # and keep the A690-specific SID policy confined to the GPU.
         extra.append(compile_obj(SOURCE / "IrisStreams.c"))
@@ -334,7 +331,7 @@ def xnu_base_patches(*, assertions=False):
 
 
 _ALLOWED_GK3_ENV = frozenset(
-    {"GK3_PRESTAGED_VOLUMES", "GK3_PRESTAGED_ROTATE", "GK3_PORTABLE_GPT"}
+    {"GK3_PRESTAGED_VOLUMES", "GK3_PRESTAGED_ROTATE"}
 )
 
 
@@ -400,7 +397,6 @@ def configure(*, assertions=False):
     root = rebuild.OS["root"]
     os.environ.update(
         GK3_DEVICE="1",
-        GK3_CPU_METAL="0",
         XNU_SOURCE_STORAGE="1",
         XNU_OWNER_ROOT_AUDIT="1",
         XNU_OWNER_ROOT_TRUST="1",
@@ -416,24 +412,20 @@ def configure(*, assertions=False):
     )
 
 
-def build(*, iris_vt=True, iris_arp_check=False, iris_avc=False, system_keychain=False, assertions=False):
+def build(*, iris_arp_check=False, iris_avc=False, system_keychain=False, assertions=False):
     os.environ["GK3_BUILD_KIND"] = "stable"
     os.environ.pop("GK3_SYSTEM_KEYCHAIN", None)
-    # Construct the clean board first, then pass only this invocation's
-    # explicit feature switches to the subordinate kernel compilation.
-    os.environ.pop("GK3_IRIS_VT", None)
     os.environ.pop("GK3_IRIS_ARP_TRIAL", None)
     os.environ.pop("GK3_IRIS_AVC", None)
-    require(not iris_avc or (iris_vt and not iris_arp_check),"AVC requires VT without diagnostics")
-    require(not iris_arp_check or iris_vt,"ARP trial requires VT")
+    require(not (iris_avc and iris_arp_check), "AVC excludes ARP diagnostics")
     os.umask(0o077)
     configure(assertions=assertions)
     if system_keychain:
         os.environ["GK3_SYSTEM_KEYCHAIN"] = "1"
-    if iris_vt:
-        os.environ["GK3_IRIS_VT"] = "1"
-        if iris_avc: os.environ["GK3_IRIS_AVC"]="1"
-        if iris_arp_check: os.environ["GK3_IRIS_ARP_TRIAL"]="1"
+    if iris_avc:
+        os.environ["GK3_IRIS_AVC"] = "1"
+    if iris_arp_check:
+        os.environ["GK3_IRIS_ARP_TRIAL"] = "1"
     rebuild.configure()
     native_volumes.build()
     desktop_addon.stage(OUT)
@@ -474,7 +466,7 @@ def build(*, iris_vt=True, iris_arp_check=False, iris_avc=False, system_keychain
             require((op in syms)==iris_avc, "mismatched AVC linkage " + op)
         require(("_gaokun_avc_fixture" in syms)==iris_arp_check, "unexpected synthetic frame interface")
         for name in ("_gaokun_vt_info_read", "_gaokun_vt_boot_start", "_vt_paravirt_attach", "_gk_iris_reply"):
-            require((name in syms)==iris_vt, "mismatched opt-in Iris host " + name)
+            require(name in syms, "missing Iris VideoToolbox host " + name)
         for op in ("attachWifi", "detachWifi"):
             require("GaokunWifi::Smmu::" + op in syms,
                     "missing W2 SMMU linkage " + op)
@@ -573,14 +565,14 @@ def build(*, iris_vt=True, iris_arp_check=False, iris_avc=False, system_keychain
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iris-vt", action="store_true")
     parser.add_argument("--iris-avc", action="store_true")
     parser.add_argument("--iris-arp-check", action="store_true")
     parser.add_argument("--system-keychain", action="store_true")
     parser.add_argument("--assertions", action="store_true")
     args = parser.parse_args()
     build(
-        iris_vt=args.iris_vt, iris_arp_check=args.iris_arp_check, iris_avc=args.iris_avc,
+        iris_arp_check=args.iris_arp_check,
+        iris_avc=args.iris_avc,
         system_keychain=args.system_keychain,
         assertions=args.assertions,
     )

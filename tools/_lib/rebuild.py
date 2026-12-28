@@ -470,11 +470,7 @@ def kernel(*, prepared=False, assertions=None):
         configure()
     check_adt()
     cpu = armcpu()
-    gop = (
-        scaled_gop()
-        if os.environ.get("GK3_SCALE_VM") == "1" or os.environ.get("GK3_DEVICE") == "1"
-        else None
-    )
+    gop = scaled_gop()
     series = Z / "patches/xnu/series"
     series_assertions = assertions_enabled_for_series(series)
     desktop_resources = desktop_resources_enabled_for_series(series)
@@ -515,15 +511,15 @@ def kernel(*, prepared=False, assertions=None):
         f"driver:ArmCpu={cpu}",
         "--local-module",
         f"kit:XnuPrelink={release.prelink()}",
-        *(["--local-module", f"driver:GopFramebuffer={gop}"] if gop else []),
+        "--local-module",
+        f"driver:GopFramebuffer={gop}",
         cwd=U,
         env=xnu_build_env(),
     )
-    if gop:
-        require(
-            (T / "drivers/GopFramebuffer").resolve() == gop.resolve(),
-            "wrong GOP checkout",
-        )
+    require(
+        (T / "drivers/GopFramebuffer").resolve() == gop.resolve(),
+        "wrong GOP checkout",
+    )
     require(
         (T / "drivers/ArmCpu").resolve() == cpu.resolve(), "incorrect ArmCpu selected"
     )

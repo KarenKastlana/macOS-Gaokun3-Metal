@@ -25,7 +25,6 @@ class TestBuildConfig(unittest.TestCase):
         self.assertEqual(cfg["IMAGE_USERNAME"], "gaokun")
         self.assertEqual(cfg["IMAGE_NO_USER"], "false")
         self.assertEqual(cfg["IMAGE_DEFAULT_PASSWORD"], "0000")
-        self.assertEqual(cfg["IMAGE_PORTABLE_GPT"], "true")
         self.assertEqual(cfg["IMAGE_OUTPUT_MODE"], "efi-only")
         self.assertTrue(cfg["TCBLAUNCH_URL"].startswith("https://"))
 
@@ -67,7 +66,7 @@ class TestBuildConfig(unittest.TestCase):
             build_config.write_github_output(cfg, out)
             text = out.read_text(encoding="utf-8")
             self.assertIn("size_gib=64\n", text)
-            self.assertIn("portable_gpt=true\n", text)
+            self.assertIn("output_mode=efi-only\n", text)
             self.assertNotIn("0000", text)
             self.assertNotIn("password", text.lower())
 
@@ -106,6 +105,47 @@ class TestBuildConfig(unittest.TestCase):
             check=True,
         )
         self.assertEqual(res.stdout.strip(), "80")
+
+    def test_stage_gaokun_data_overlays(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import make_shared_apfs
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            data_mnt = td_path / "Data"
+            data_mnt.mkdir()
+            hal_dir = td_path / "hals"
+            for name in ("GaokunAudio.driver", "GaokunMic.driver"):
+                exe_name = name.removesuffix(".driver")
+                (hal_dir / name / "Contents/MacOS").mkdir(parents=True)
+                (hal_dir / name / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+                (hal_dir / name / "Contents/MacOS" / exe_name).write_bytes(b"\xcf\xfa\xed\xfe")
+
+            desired: dict[str, tuple[int, int, int, int]] = {}
+            installed = make_shared_apfs.stage_gaokun_data_overlays(
+                data_mnt, desired, audio_hal_dir=hal_dir
+            )
+            self.assertEqual(
+                installed,
+                [
+                    "private/var/db/gaokun-video/qcvss8280.mbn",
+                    "Library/Audio/Plug-Ins/HAL/GaokunAudio.driver",
+                    "Library/Audio/Plug-Ins/HAL/GaokunMic.driver",
+                ],
+            )
+            self.assertEqual(desired["private/var/db/gaokun-video/qcvss8280.mbn"], (0, 0, 0o444, 0))
+            self.assertEqual(desired["private/var/db/gaokun-video"], (0, 0, 0o755, 0))
+            self.assertEqual(desired["Library/Audio/Plug-Ins/HAL/GaokunAudio.driver"], (0, 0, 0o755, 0))
+            self.assertEqual(
+                desired["Library/Audio/Plug-Ins/HAL/GaokunAudio.driver/Contents/MacOS/GaokunAudio"],
+                (0, 0, 0o755, 0),
+            )
+            self.assertEqual(
+                desired["Library/Audio/Plug-Ins/HAL/GaokunAudio.driver/Contents/Info.plist"],
+                (0, 0, 0o644, 0),
+            )
+            self.assertTrue((data_mnt / "private/var/db/gaokun-video/qcvss8280.mbn").is_file())
+            self.assertTrue((data_mnt / "Library/Audio/Plug-Ins/HAL/GaokunMic.driver/Contents/MacOS/GaokunMic").is_file())
 
 
 if __name__ == "__main__":

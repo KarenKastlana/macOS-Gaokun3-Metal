@@ -18,29 +18,29 @@ class AudioTrial(unittest.TestCase):
     def test_export_menu(self):
         from esp_export import speaker_menu, slpi_menu
         from nvme_esp_tool import _menu_paths
-        source=('[boot]\ndefault = "d31"\n'+DAILY+'args = "gkh=8 gpu-addon=1 gk-vfw=1 gk-vt=1"\n').encode()
-        menu=speaker_menu(source)
-        self.assertNotIn(b"gk-mic=",menu)
-        self.assertEqual(speaker_menu(source,microphone=True),menu.replace(b"gk-spk=1",b"gk-spk=1 gk-mic=1"))
-        self.assertEqual(speaker_menu(source,slpi=True),menu)
-        with self.assertRaises((ValueError,SystemExit)):
-            speaker_menu(source.replace(b"gkh=8",b"gk-mic=1"),microphone=True)
-        with self.assertRaises((ValueError,SystemExit)):
-            speaker_menu(source.replace(b"gkh=8",b"gk-slpi-pre=0"))
-        with self.assertRaises((ValueError,SystemExit)):
-            speaker_menu(source.replace(b"gkh=8",b"x=" + b"a"*903),microphone=True)
+        source = ('[boot]\ndefault = "d31"\n' + DAILY + 'args = "gkh=8 gpu-addon=1 gk-vfw=1 gk-vt=1"\n').encode()
+        menu = speaker_menu(source)
+        self.assertIn(b"gk-spk=1 gk-mic=1", menu)
+        self.assertEqual(speaker_menu(source, microphone=False), menu.replace(b"gk-spk=1 gk-mic=1", b"gk-spk=1"))
+        self.assertEqual(speaker_menu(source, microphone=False, slpi=True), speaker_menu(source, microphone=False))
+        with self.assertRaises((ValueError, SystemExit)):
+            speaker_menu(source.replace(b"gkh=8", b"gk-mic=1"), microphone=True)
+        with self.assertRaises((ValueError, SystemExit)):
+            speaker_menu(source.replace(b"gkh=8", b"gk-slpi-pre=0"))
+        with self.assertRaises((ValueError, SystemExit)):
+            speaker_menu(source.replace(b"gkh=8", b"x=" + b"a" * 903), microphone=True)
         # Exact 935 B cap including EFI handoff: ADSP-only (+14 B) vs ADSP+SLPI (+28 B)
-        base_ok = ('[boot]\ndefault = "d31"\n'+DAILY+f'args = "{"a"*912}"\n').encode()
-        speaker_menu(base_ok)  # 912 + 9 (" gk-spk=1") + 14 (" gk-adsp-pre=0") = 935
-        with self.assertRaises((ValueError,SystemExit)):
-            speaker_menu(base_ok, slpi=True)  # 912 + 9 + 28 = 949 > 935
-        both_ok = ('[boot]\ndefault = "d31"\n'+DAILY+f'args = "{"a"*898}"\n').encode()
-        speaker_menu(both_ok, slpi=True)  # 898 + 9 + 28 = 935
-        with self.assertRaises((ValueError,SystemExit)):
-            speaker_menu(('[boot]\ndefault = "d31"\n'+DAILY+f'args = "{"a"*899}"\n').encode(), slpi=True)
-        paths=_menu_paths(menu)
-        self.assertIn("EFI/UniXNU/Payloads/AdspTrial.efi",paths)
-        self.assertEqual(len(paths),6)
+        base_ok = ('[boot]\ndefault = "d31"\n' + DAILY + f'args = "{"a"*912}"\n').encode()
+        speaker_menu(base_ok, microphone=False)  # 912 + 9 (" gk-spk=1") + 14 (" gk-adsp-pre=0") = 935
+        with self.assertRaises((ValueError, SystemExit)):
+            speaker_menu(base_ok, microphone=False, slpi=True)  # 912 + 9 + 28 = 949 > 935
+        both_ok = ('[boot]\ndefault = "d31"\n' + DAILY + f'args = "{"a"*898}"\n').encode()
+        speaker_menu(both_ok, microphone=False, slpi=True)  # 898 + 9 + 28 = 935
+        with self.assertRaises((ValueError, SystemExit)):
+            speaker_menu(('[boot]\ndefault = "d31"\n' + DAILY + f'args = "{"a"*899}"\n').encode(), microphone=False, slpi=True)
+        paths = _menu_paths(menu)
+        self.assertIn("EFI/UniXNU/Payloads/AdspTrial.efi", paths)
+        self.assertEqual(len(paths), 6)
         self.assertTrue(all("rw2" in name for name in paths if ".macho" in name))
         for altered in (menu.replace(b"gk-spk=1",b"gk-spk=0"),
                         menu.replace(b"gk-vfw=1",b"gk-adsp-pre=0"),

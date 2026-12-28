@@ -73,11 +73,7 @@ def kernel_cpp(tree, src, obj, extra):
 def entry(tree):
     out = tree / "build/gaokun3"
     out.mkdir(exist_ok=True, parents=True)
-    selected = X / "gaokun3-va" if os.environ.get("GK3_USER_VA47") == "1" else Z
-    physical = os.environ.get("GK3_DEVICE") == "1"
-    wake = f"-DGK3_DISPLAY_IRQ={int(physical)}"
-    if physical:
-        selected = X / "gaokun3-device"
+    selected = X / "gaokun3-device"
     require(
         Path(os.environ["UNIXNU_DEVICE"]).resolve() == selected.resolve(), "wrong board"
     )
@@ -130,24 +126,22 @@ def entry(tree):
             a690.GPU / "GaokunZap.cpp",
             a690.GPU / "GaokunKit.cpp",
         ]
-        if physical:
-            import desktop_gpu
+        import desktop_gpu
 
-            platform += [
-                Z / "native/GaokunCold.cpp",
-                a690.MMU / "ArmSmmu4KLive.c",
-                *desktop_gpu.core(ring),
-                a690.GPU / "GaokunDesktop.cpp",
-            ]
+        platform += [
+            Z / "native/GaokunCold.cpp",
+            a690.MMU / "ArmSmmu4KLive.c",
+            *desktop_gpu.core(ring),
+            a690.GPU / "GaokunDesktop.cpp",
+        ]
         inc = [
             "-I" + str(p)
             for p in (gen, ring, pm4, a690.GPU, a690.KIT, a690.MMU, a690.QCOM)
         ]
-        if physical:
-            import nm_kernel
-            nm_kernel.stage(a690.GPU.parent / "nativemetal", gen)
-            inc.extend(("-DGK3_WC_BUDGET=1", "-DGK3_MAIN=1", "-DGK3_NM_KERNEL=1",
-                        "-iquote", str(X / "src/UniXNU/drivers/GopFramebuffer")))
+        import nm_kernel
+        nm_kernel.stage(a690.GPU.parent / "nativemetal", gen)
+        inc.extend(("-DGK3_WC_BUDGET=1", "-DGK3_MAIN=1", "-DGK3_NM_KERNEL=1",
+                    "-iquote", str(X / "src/UniXNU/drivers/GopFramebuffer")))
         for name, sources in [
             ("Platform", platform),
             (
@@ -172,16 +166,16 @@ def entry(tree):
                     obj,
                     [
                         *inc,
-                        wake,
+                        "-DGK3_DISPLAY_IRQ=1",
                         "-Wno-overloaded-virtual",
                         "-mgeneral-regs-only",
                         "-Wframe-larger-than=4096",
-                        f"-DGK3_DEVICE={int(physical)}",
+                        "-DGK3_DEVICE=1",
                         # Reproducible kernels: the staging directory name is random.
                         f"-ffile-prefix-map={gen}=gk3-a690-gen",
                     ],
                 )
-                if physical and src.name == "NativeAdrenoPublish.cpp":
+                if src.name == "NativeAdrenoPublish.cpp":
                     late = gen / "NativeAdrenoPublish.late.o"
                     run(
                         llvm_tool("llvm-objcopy"),
@@ -217,16 +211,13 @@ def entry(tree):
             for i in range(0, len(data), 48):
                 f.write(",".join(map(str, data[i : i + 48])) + ",\n")
             f.write("};\n")
-    extras = []
-    if physical:
-        import device
+    import device
+    import iris
 
-        # The boot collection has less than 2 MiB for the entire board
-        # extension. Load the signed 2 MiB video MDT via XNU VFS like sheng.
-        import iris
-        iris.firmware_policy(out)
-
-        extras = device.modules(tree, out, kernel_cpp)
+    # The boot collection has less than 2 MiB for the entire board
+    # extension. Load the signed 2 MiB video MDT via XNU VFS like sheng.
+    iris.firmware_policy(out)
+    extras = device.modules(tree, out, kernel_cpp)
     obj = out / "GaokunEntry.o"
     kernel_cpp(
         tree,
@@ -235,10 +226,9 @@ def entry(tree):
         ["-I" + str(p) for p in (a690.GPU, a690.KIT, a690.MMU, a690.QCOM, out, pm4)]
         + [
             "-mgeneral-regs-only",
-            f"-DGK3_DEVICE={int(physical)}",
-            "-DGK3_CPU_METAL=" + str(int(os.environ.get("GK3_CPU_METAL") == "1")),
-            "-DGK3_CLOCK_VM="
-            + str(int(physical or os.environ.get("GK3_CLOCK_VM") == "1")),
+            "-DGK3_DEVICE=1",
+            "-DGK3_CPU_METAL=0",
+            "-DGK3_CLOCK_VM=1",
         ],
     )
     resources = out / "GaokunResources.o"
@@ -250,7 +240,7 @@ def entry(tree):
         + [
             "-mgeneral-regs-only",
             "-Wframe-larger-than=4096",
-            f"-DGK3_DEVICE={int(physical)}",
+            "-DGK3_DEVICE=1",
         ],
     )
     provider = out / "GaokunProvider.o"
@@ -271,11 +261,10 @@ def entry(tree):
         links,
         [
             "-mgeneral-regs-only",
-            f"-DGK3_DEVICE={int(physical)}",
-            f"-DGK3_MAIN={int(physical)}",
-            wake,
-            "-DGK3_VERIFIED_VM="
-            + str(int(physical or os.environ.get("GK3_VERIFIED_VM") == "1")),
+            "-DGK3_DEVICE=1",
+            "-DGK3_MAIN=1",
+            "-DGK3_DISPLAY_IRQ=1",
+            "-DGK3_VERIFIED_VM=1",
         ],
     )
     timers = out / "GaokunTimers.o"
@@ -294,9 +283,7 @@ def entry(tree):
         timers,
         *extras,
     )
-    print(
-        "Gaokun3 A690: physical provider linked" if physical else "Gaokun3: local build"
-    )
+    print("Gaokun3 A690: physical provider linked")
 
 
 def lines(text, first, last):
@@ -381,28 +368,27 @@ void native_legacy_display_late_probe(void) {
     )
     code += lines(recipe, 414, 438)
     code += "\nKITS=OUT\nboard_dir=OUT/'board'\ninput_objects=[]\n"
-    if os.environ.get("GK3_DEVICE") == "1" or os.environ.get("GK3_CLOCK_VM") == "1":
-        from stack import ensure_source
+    from stack import ensure_source
 
-        repo = "apple-oss-distributions/IONetworkingFamily"
-        ensure_source(repo, kernel_src_pins()[repo])
-        fn = f"net-ether-{version}.json"
-        (tree / "scripts" / fn).write_text(release_os.fixture("net-ether"))
-        shutil.copyfile(
-            Z / "package/GaokunClockEthernet.cpp", out / "GaokunClockEthernet.cpp"
-        )
-        # Retain the original controller class size, imported method and
-        # signed-slot checks. The VM uses the stock Ethernet interface.
-        code += lines(recipe, 748, 760)
-        code += "    ionet = Path(" + repr(str(X / "src/IONetworkingFamily")) + ")\n"
-        for src in ("GaokunWifiMenu.h", "GaokunWifiMenu.inc"):
-            shutil.copyfile(Z / "package" / src, out / src)
-        # Same scan helpers as sheng b33607ab68f2. Keep using our pinned tree.
-        for src in ("WifiScan.h", "WifiScanPolicy.h", "WifiScanResult.h"):
-            (out / src).write_text(upstream("package/" + src))
-        eth = lines(recipe, 765, 833).replace("ShengWifiInterface", "GaokunWifiInterface")
-        code += eth.replace("ShengEthernet", "GaokunClockEthernet")
-        code += "    print('GaokunClockEthernet: verified',len(eth_slots),'slots and',len(eth_used),'imports')\n"
+    repo = "apple-oss-distributions/IONetworkingFamily"
+    ensure_source(repo, kernel_src_pins()[repo])
+    fn = f"net-ether-{version}.json"
+    (tree / "scripts" / fn).write_text(release_os.fixture("net-ether"))
+    shutil.copyfile(
+        Z / "package/GaokunClockEthernet.cpp", out / "GaokunClockEthernet.cpp"
+    )
+    # Retain the original controller class size, imported method and
+    # signed-slot checks.
+    code += lines(recipe, 748, 760)
+    code += "    ionet = Path(" + repr(str(X / "src/IONetworkingFamily")) + ")\n"
+    for src in ("GaokunWifiMenu.h", "GaokunWifiMenu.inc"):
+        shutil.copyfile(Z / "package" / src, out / src)
+    # Same scan helpers as sheng b33607ab68f2. Keep using our pinned tree.
+    for src in ("WifiScan.h", "WifiScanPolicy.h", "WifiScanResult.h"):
+        (out / src).write_text(upstream("package/" + src))
+    eth = lines(recipe, 765, 833).replace("ShengWifiInterface", "GaokunWifiInterface")
+    code += eth.replace("ShengEthernet", "GaokunClockEthernet")
+    code += "    print('GaokunClockEthernet: verified',len(eth_slots),'slots and',len(eth_used),'imports')\n"
     code += lines(recipe, 837, 885)
     code += lines(recipe, 887, 895)
     code += """
