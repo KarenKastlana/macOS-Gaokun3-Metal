@@ -24,12 +24,14 @@ void gaokun_perf_set_panel_off(bool);
 void gaokun_perf_notify_media_burst(unsigned);
 void gaokun_frame_timing(uint64_t,uint64_t,uint64_t);
 void gaokun_perf_sample(char (*)[96]);
+unsigned gaokun_cpu_temperatures(int outDeciC[10]);
 __attribute__((weak)) void gaokun_dcvs_thermal_state(unsigned *level,unsigned *tempDeciC) {
     if (level) *level=0u;
     if (tempDeciC) *tempDeciC=0u;
 }
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
+unsigned gaokun_gpuss_temperature_stats(int *, int *);
 int gaokun_cpu8_online(void);
 void gaokun_dcvs_notify_input(void);
 #endif
@@ -50,6 +52,12 @@ uint64_t toUs(uint64_t ticks) {
 uint64_t lastInput,pendingInput,frameCount,flushSum,copySum,lastFrame;
 uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows,mediaBoostUntilMs;
 uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
+int32_t tsens0DeciC[10];
+uint32_t tsens0Mask;
+#if GK3_MAIN
+int32_t gpussPeakDeciC,gpussAvgDeciC;
+uint32_t gpussMask;
+#endif
 uint32_t inputSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,activeGear;
 uint64_t nowMs() {
     uint64_t ns=0;
@@ -218,6 +226,22 @@ void run(void *,wait_result_t) {
         const uint64_t tMs=nowMs();
         const unsigned temp=gkepss::peak(sensors,retry==1);
         store(temperature,temp);
+        {
+            uint32_t mask=0u;
+            for (unsigned i=0;i<10u;++i) {
+                uint32_t v=0;
+                for (unsigned n=0;n<(retry==1?3u:1u);++n) {
+                    v=sensors.read(0xa0+4u*i);
+                    if (v==UINT32_MAX || (v&(1u<<21))) break;
+                }
+                if (v==UINT32_MAX || !(v&(1u<<21))) continue;
+                const int32_t dC=int32_t((v&0xfffu)^0x800u)-0x800;
+                if (dC < -2040 || dC > 1250) continue;
+                store(tsens0DeciC[i],dC);
+                mask|=1u<<i;
+            }
+            store(tsens0Mask,mask);
+        }
         for (unsigned i=0;i<2;++i) {
             const unsigned v=epss.read(4096*(i+1)+0x20);
             store(observed[i],v==UINT32_MAX?0u:(v&255)*19200u);
@@ -305,6 +329,8 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
     }
     if (!tm.base) return 0;
     unsigned mask=0;
+    int64_t sum=0;
+    unsigned count=0;
     // Linux sc8280xp.dtsi gpuss-0..7 (<&tsens2 1..4>, <&tsens3 1..4>) and
     // tsens-v2.c/tsens.c: TSENS v2 does not gate on v0 TRDY (0xe4); each
     // TM_Sn_STATUS carries its own VALID bit (21), retried up to 5 times.
@@ -321,12 +347,37 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
             const int deciC=int((status&0xfff)^0x800)-0x800;
             if (deciC < -2040 || deciC > 2040) continue;
             if (!mask || deciC>*peak) *peak=deciC;
+            sum+=deciC;
+            ++count;
             mask|=1u<<(4*bank+id-1);
         }
     }
+    if (mask && count) {
+        store(gpussPeakDeciC,int32_t(*peak));
+        store(gpussAvgDeciC,int32_t(sum/int64_t(count)));
+        store(gpussMask,mask);
+    }
+    return mask;
+}
+extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
+    unsigned mask=load(gpussMask);
+    if (!mask) {
+        int pk=0;
+        mask=gaokun_gpuss_temperature(&pk);
+    }
+    if (!mask) return 0u;
+    if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
+    if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
     return mask;
 }
 #endif
+extern "C" unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
+    const uint32_t mask=load(tsens0Mask);
+    if (outDeciC) {
+        for (unsigned i=0;i<10u;++i) outDeciC[i]=load(tsens0DeciC[i]);
+    }
+    return mask;
+}
 extern "C" void gaokun_perf_start(void) {
     unsigned enable=0;
     if (!PE_parse_boot_argn("gaokun3-cpufreq",&enable,sizeof(enable)))
