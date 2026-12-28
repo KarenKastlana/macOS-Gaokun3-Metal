@@ -721,7 +721,7 @@ bool rotationReads(const void *vm,uint64_t handle) {
     if(!s || vm!=&s->vm || !handle || !gaokun::livePanel || !s->ring)return false;
     const auto &p=*gaokun::livePanel;
     return p.orderedScan && p.split && p.ubwcScanRequested && p.pendingHandle==handle &&
-           !p.job.armed && !p.job.input8 && p.job.seq && s->ring->lastSubmitted()==p.job.seq &&
+           !p.job.armed && !p.job.input8 && p.job.seq && s->ring->lastSubmitted()>=p.job.seq &&
            !p.get(p.stop) && !p.get(p.stopping) && p.get(p.ubwcScan.flips) &&
            !p.get(p.ubwcScan.restores) && !p.get(p.ubwcScan.ubwcErrors) &&
            gaokun::gaokun_live_valid() && gaokun_descriptor_isolated();
