@@ -32,30 +32,46 @@ inline uint32_t waitLeftUs(uint64_t arrival, uint64_t now,
     return budget - static_cast<uint32_t>(now - arrival);
 }
 
+enum class Probe : uint8_t { Idle, Busy, Abort };
+enum class Status : uint8_t { Idle, BudgetExhausted, CannotSleep, Aborted };
+
+struct Result {
+    Status status = Status::Idle;
+    unsigned sleeps = 0u;
+};
+
 // Called with g.lock held.
-// - busy(epoch) checks connection/ring health, yields to any active display
-//   handoff/scanFence, captures the flush epoch BEFORE sampling the hardware
-//   fence, and returns true iff the single CP FIFO ring still has uncompleted
-//   work ahead of this per-process submit.
+// - busy(epoch) checks connection/ring/submit/VM health, yields to any active
+//   display handoff/scanFence (beforeSubmit), rechecks health, captures the
+//   flush epoch BEFORE sampling the hardware fence, and returns:
+//     Probe::Idle  - healthy and no uncompleted ring work ahead
+//     Probe::Busy  - healthy and ring work still in flight (epoch populated)
+//     Probe::Abort - connection closing/draining, ring/submit/VM poisoned, or
+//                    fence read failed; caller must NOT dispatch.
 // - pause(epoch, leftUs) drops g.lock, notifies display gate waiters, sleeps
 //   bounded by leftUs on the flush epoch, reacquires g.lock, and returns false
 //   only if the caller cannot sleep.
-// Returns the number of sleep iterations performed.
+// The deadline is captured BEFORE the first busy() call so any display wait
+// inside beforeSubmit() counts against the same budget.
 template <class Clock, class Busy, class Pause>
-inline unsigned throttleForeign(Clock now, Busy busy, Pause pause,
-                                uint32_t budget = kForeignBudgetUs) {
-    if (!budget) return 0u;
-    uint32_t epoch = 0u;
-    if (!busy(epoch)) return 0u;
+inline Result throttleForeign(Clock now, Busy busy, Pause pause,
+                              uint32_t budget = kForeignBudgetUs) {
     const uint64_t arrival = now();
+    uint32_t epoch = 0u;
+    const Probe first = busy(epoch);
+    if (first == Probe::Abort) return {Status::Aborted, 0u};
+    if (first == Probe::Idle) return {Status::Idle, 0u};
+    if (!budget) return {Status::BudgetExhausted, 0u};
     unsigned sleeps = 0u;
     for (;;) {
         const uint32_t left = waitLeftUs(arrival, now(), budget);
-        if (!left || !pause(epoch, left)) break;
+        if (!left) return {Status::BudgetExhausted, sleeps};
+        if (!pause(epoch, left)) return {Status::CannotSleep, sleeps};
         ++sleeps;
-        if (!busy(epoch)) break;
+        const Probe next = busy(epoch);
+        if (next == Probe::Abort) return {Status::Aborted, sleeps};
+        if (next == Probe::Idle) return {Status::Idle, sleeps};
     }
-    return sleeps;
 }
 
 } // namespace gkpace

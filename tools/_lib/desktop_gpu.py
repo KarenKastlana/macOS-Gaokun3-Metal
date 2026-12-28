@@ -443,7 +443,7 @@ static bool appTask() {
         sc = (ring / "NativeAdrenoSubmit.cpp").read_text()
         inc_io = '#include <IOKit/IOLib.h>\n'
         require(sc.count(inc_io) == 1, "Submit.cpp IOLib include changed")
-        sc = sc.replace(inc_io, inc_io + 'extern "C" unsigned gaokun_ttbr_mode(void);\nextern "C" IOReturn gaokun_write_ttbr0(uint64_t);\n', 1)
+        sc = sc.replace(inc_io, inc_io + 'extern "C" unsigned gaokun_ttbr_mode(void);\nextern "C" IOReturn gaokun_write_ttbr0(uint64_t);\nextern "C" void gaokun_perproc_note_submit(void);\n', 1)
         require("SubmitMaxJobs=8," in sc, "Submit.cpp SubmitMaxJobs=8 changed")
         sc = sc.replace("SubmitMaxJobs=8,", "SubmitMaxJobs=32,", 1)
         att_anc = "    vm_=vm;ring_=ring;attached_=true;stats_={};"
@@ -508,8 +508,14 @@ static bool appTask() {
             "    }\n"
             "    if(status) {if(isolated){job={};return kIOReturnSuccess;}return poison();}\n"
             "    const bool scoped=job.scoped && avm->cacheIsolated() && gkcache::singleClient(avm);\n"
+            "    struct VmPins { const decltype(jobs_) &jobs; const NativeAdrenoVm *vm; const Job *retiring; };\n"
+            "    const VmPins vp{jobs_,avm,&job};\n"
+            "    const gkcache::PinLookup otherPins{&vp,[](const void *c,uint64_t h) {\n"
+            "        const auto &v=*static_cast<const VmPins *>(c);\n"
+            "        return gkcache::countVmJobPins(v.jobs,v.vm,h,v.retiring);\n"
+            "    }};\n"
             "    if(avm->acquireImported(scoped?job.handles:nullptr,job.count,\n"
-            "            scoped && gkcache::knownOwners(gkcache::stats,jobs_))) {\n"
+            "            scoped && gkcache::knownOwners(gkcache::stats,jobs_),otherPins)) {\n"
             "        if(isolated){job={};return kIOReturnSuccess;}\n"
             "        return poison();\n"
             "    }\n"
@@ -535,10 +541,22 @@ static bool appTask() {
         sub_body = sc[s_start:s_end]
         sub_body = sub_body.replace(sub_head_old, sub_head_new, 1)
         sub_body = sub_body.replace("vm_->", "avm->")
+        pm_anc = "    IOReturn status=avm->publishMapped(plan,scoped && gkcache::knownOwners(gkcache::stats,jobs_));"
+        require(sub_body.count(pm_anc) == 1, "Submit.cpp publishMapped anchor changed")
+        sub_body = sub_body.replace(pm_anc, (
+            "    struct VmPins { const decltype(jobs_) &jobs; const NativeAdrenoVm *vm; };\n"
+            "    const VmPins vp{jobs_,avm};\n"
+            "    const gkcache::PinLookup otherPins{&vp,[](const void *c,uint64_t h) {\n"
+            "        const auto &v=*static_cast<const VmPins *>(c);\n"
+            "        return gkcache::countVmJobPins(v.jobs,v.vm,h);\n"
+            "    }};\n"
+            "    IOReturn status=avm->publishMapped(plan,scoped && gkcache::knownOwners(gkcache::stats,jobs_),otherPins);"
+        ), 1)
         # Before ring_->submitFramed, switch table to avm!
         rf_anc = "    status=ring_->submitFramed(words,word_count,&value);"
         require(sub_body.count(rf_anc) == 1, "Submit.cpp submitFramed anchor changed")
         sub_body = sub_body.replace(rf_anc, (
+            "    if(avm!=vm_)gaokun_perproc_note_submit();\n"
             "    status=ensureTable(avm,clock,false);\n"
             "    if(!status)status=ring_->submitFramed(words,word_count,&value);"
         ), 1)
@@ -648,26 +666,34 @@ static bool appTask() {
         pace_old = (
             "        if(connection->live_ && !connection->draining_ && (method==NativeAdrenoMethodSubmit ||\n"
             "           method==gkcache::method || method==gkcache::flexMethod))\n"
-            "            gkcache::beforeSubmit();"
+            "            gkcache::beforeSubmit();\n"
+            "        bool handled=false;"
         )
         pace_new = (
-            "        if(connection->live_ && !connection->draining_ && (method==NativeAdrenoMethodSubmit ||\n"
-            "           method==gkcache::method || method==gkcache::flexMethod)) {\n"
-            "            if(connection->perProc_ && g.ring && g.submit && g.clock.now_us) {\n"
-            "                (void)gkpace::throttleForeign(\n"
+            "        bool handled=false;\n"
+            "        if(method==NativeAdrenoMethodSubmit ||\n"
+            "           method==gkcache::method || method==gkcache::flexMethod) {\n"
+            "            if(!connection->live_ || connection->draining_) {\n"
+            "                status=kIOReturnNotReady;\n"
+            "                handled=true;\n"
+            "            } else if(connection->perProc_ && g.ring && g.submit && g.clock.now_us) {\n"
+            "                const auto ready=[&]() {\n"
+            "                    return connection->live_ && !connection->draining_ &&\n"
+            "                           !g.ring->poisoned() && !g.submit->poisoned() &&\n"
+            "                           (!g.vm || !g.vm->poisoned()) &&\n"
+            "                           (!connection->procVmObj_ || !connection->procVmObj_->poisoned());\n"
+            "                };\n"
+            "                const auto paced=gkpace::throttleForeign(\n"
             "                    [&]() {return g.clock.now_us(g.clock.cookie);},\n"
             "                    [&](uint32_t &epoch) {\n"
-            "                        if(!connection->live_ || connection->draining_ ||\n"
-            "                           g.ring->poisoned() || g.submit->poisoned() ||\n"
-            "                           (g.vm && g.vm->poisoned()))return false;\n"
+            "                        if(!ready())return gkpace::Probe::Abort;\n"
             "                        gkcache::beforeSubmit();\n"
-            "                        if(!connection->live_ || connection->draining_ ||\n"
-            "                           g.ring->poisoned() || g.submit->poisoned() ||\n"
-            "                           (g.vm && g.vm->poisoned()))return false;\n"
+            "                        if(!ready())return gkpace::Probe::Abort;\n"
             "                        epoch=gaokun_flush_epoch();\n"
             "                        uint32_t done=0;\n"
-            "                        if(g.ring->fenceValue(&done)!=kIOReturnSuccess)return false;\n"
-            "                        return gkpace::ringBusy(done,g.ring->lastSubmitted());\n"
+            "                        if(g.ring->fenceValue(&done)!=kIOReturnSuccess)return gkpace::Probe::Abort;\n"
+            "                        return gkpace::ringBusy(done,g.ring->lastSubmitted())?\n"
+            "                               gkpace::Probe::Busy:gkpace::Probe::Idle;\n"
             "                    },\n"
             "                    [&](uint32_t epoch,uint32_t left) {\n"
             "                        IOLockUnlock(g.lock);\n"
@@ -678,7 +704,17 @@ static bool appTask() {
             "                        IOLockLock(g.lock);\n"
             "                        return slept;\n"
             "                    });\n"
-            "            } else gkcache::beforeSubmit();\n"
+            "                if(paced.status==gkpace::Status::Aborted || !ready()) {\n"
+            "                    status=kIOReturnNotReady;\n"
+            "                    handled=true;\n"
+            "                }\n"
+            "            } else {\n"
+            "                gkcache::beforeSubmit();\n"
+            "                if(!connection->live_ || connection->draining_) {\n"
+            "                    status=kIOReturnNotReady;\n"
+            "                    handled=true;\n"
+            "                }\n"
+            "            }\n"
             "        }"
         )
         require(pc.count(pace_old) == 1, "Publish.cpp beforeSubmit anchor changed")
@@ -732,8 +768,8 @@ static bool appTask() {
         end = h.rfind("};")
         adapter = ("    /* gk base-port adapters: A690 scoped-cache path stays off until its semantics are ported. */\n"
                    "    bool cacheIsolated() const; /* gk conservative cache-scope port: prepared index, no alias overlap, no io-coherent mode */\n"
-                   "    IOReturn publishMapped(const gkcache::Plan *,bool) {return publishMapped();}\n"
-                   "    IOReturn acquireImported(const uint64_t *h,size_t n,bool) {return acquireImported(h,n);}\n"
+                   "    IOReturn publishMapped(const gkcache::Plan *,bool,gkcache::PinLookup={}) {return publishMapped();}\n"
+                   "    IOReturn acquireImported(const uint64_t *h,size_t n,bool,gkcache::PinLookup={}) {return acquireImported(h,n);}\n"
                    "    /* gk compile-only stubs for A690 extensions not yet ported onto the A740 VM. */\n"
                    "    using PanelCheck=bool (*)(const NativeAdrenoMemory *);\n"
                    "    bool coherentOutput(uint64_t) const; /* migrated: defined in NativeAdrenoVm.cpp on the A740 model */\n"

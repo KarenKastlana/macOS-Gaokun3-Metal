@@ -24,14 +24,18 @@ int main() {
     assert(gkpace::waitLeftUs(1000, 1000, 0) == 0);
     assert(gkpace::waitLeftUs(UINT64_MAX - 10, UINT64_MAX, 50) == 40);
 
-    // 3. Fast path: idle ring performs zero clock reads and zero sleeps.
+    // 3. Fast path: idle ring takes arrival timestamp once, performs zero sleeps.
     {
         unsigned clockCalls = 0, pauseCalls = 0;
-        const unsigned sleeps = gkpace::throttleForeign(
+        const auto res = gkpace::throttleForeign(
             [&]() -> uint64_t { ++clockCalls; return 1000; },
-            [&](uint32_t &epoch) { epoch = 7; return gkpace::ringBusy(42, 42); },
+            [&](uint32_t &epoch) {
+                epoch = 7;
+                return gkpace::ringBusy(42, 42) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
+            },
             [&](uint32_t, uint32_t) { ++pauseCalls; return true; });
-        assert(sleeps == 0 && clockCalls == 0 && pauseCalls == 0);
+        assert(res.status == gkpace::Status::Idle && res.sleeps == 0 &&
+               clockCalls == 1 && pauseCalls == 0);
     }
 
     // 4. Normal completion: yields across 3 wakeups until foreign job completes.
@@ -39,11 +43,11 @@ int main() {
         uint64_t t = 5000;
         uint32_t done = 100, submitted = 101, curEpoch = 10;
         uint32_t lastEpochSeen = 0, lastLeftSeen = 0;
-        const unsigned sleeps = gkpace::throttleForeign(
+        const auto res = gkpace::throttleForeign(
             [&]() { return t; },
             [&](uint32_t &epoch) {
                 epoch = curEpoch;
-                return gkpace::ringBusy(done, submitted);
+                return gkpace::ringBusy(done, submitted) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
             },
             [&](uint32_t epoch, uint32_t left) {
                 lastEpochSeen = epoch;
@@ -54,7 +58,7 @@ int main() {
                 return true;
             },
             50000);
-        assert(sleeps == 3);
+        assert(res.status == gkpace::Status::Idle && res.sleeps == 3);
         assert(lastEpochSeen == 12);
         assert(lastLeftSeen == 50000 - 16000);
     }
@@ -65,11 +69,11 @@ int main() {
         uint64_t t = 10000;
         uint32_t done = 100, submitted = 101, curEpoch = 1;
         unsigned step = 0;
-        const unsigned sleeps = gkpace::throttleForeign(
+        const auto res = gkpace::throttleForeign(
             [&]() { return t; },
             [&](uint32_t &epoch) {
                 epoch = curEpoch;
-                return gkpace::ringBusy(done, submitted);
+                return gkpace::ringBusy(done, submitted) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
             },
             [&](uint32_t, uint32_t) {
                 ++step;
@@ -86,72 +90,162 @@ int main() {
                 return true;
             },
             50000);
-        assert(sleeps == 2 && done == 102 && submitted == 102);
+        assert(res.status == gkpace::Status::Idle && res.sleeps == 2 &&
+               done == 102 && submitted == 102);
     }
 
     // 6. Multi-client contention: two foreign clients wake on the same completion;
     //    client A submits 202 under the lock, so client B sees ringBusy and sleeps again.
     {
         uint32_t done = 201, submitted = 201;
-        // Client A acquires lock first: idle -> submits 202.
-        const unsigned sleepsA = gkpace::throttleForeign(
+        const auto resA = gkpace::throttleForeign(
             []() -> uint64_t { return 1000; },
-            [&](uint32_t &epoch) { epoch = 1; return gkpace::ringBusy(done, submitted); },
+            [&](uint32_t &epoch) {
+                epoch = 1;
+                return gkpace::ringBusy(done, submitted) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
+            },
             [](uint32_t, uint32_t) { return true; });
-        assert(sleepsA == 0);
+        assert(resA.status == gkpace::Status::Idle && resA.sleeps == 0);
         submitted = 202;
 
-        // Client B acquires lock next: sees 202 in flight -> must yield until 202 completes.
         uint64_t t = 2000;
-        const unsigned sleepsB = gkpace::throttleForeign(
+        const auto resB = gkpace::throttleForeign(
             [&]() { return t; },
-            [&](uint32_t &epoch) { epoch = 2; return gkpace::ringBusy(done, submitted); },
+            [&](uint32_t &epoch) {
+                epoch = 2;
+                return gkpace::ringBusy(done, submitted) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
+            },
             [&](uint32_t, uint32_t) { t += 1000; done = 202; return true; });
-        assert(sleepsB == 1);
+        assert(resB.status == gkpace::Status::Idle && resB.sleeps == 1);
     }
 
-    // 7. Budget cap: wedged GPU never blocks forever.
+    // 7. Budget cap: wedged GPU never blocks forever and reports BudgetExhausted.
     {
         uint64_t t = 0;
-        const unsigned sleeps = gkpace::throttleForeign(
+        const auto res = gkpace::throttleForeign(
             [&]() { return t; },
-            [&](uint32_t &epoch) { epoch = 1; return gkpace::ringBusy(5, 6); },
+            [&](uint32_t &epoch) {
+                epoch = 1;
+                return gkpace::ringBusy(5, 6) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
+            },
             [&](uint32_t, uint32_t left) {
                 assert(left > 0 && left <= gkpace::kForeignBudgetUs);
                 t += 1000;
                 return true;
             },
             5000);
-        assert(sleeps == 5 && t == 5000);
+        assert(res.status == gkpace::Status::BudgetExhausted && res.sleeps == 5 && t == 5000);
     }
 
-    // 8. Connection close or ring poison during sleep exits immediately.
+    // 7b. Budget starts BEFORE first busy() so beforeSubmit() wait counts against it.
     {
-        uint64_t t = 100;
-        bool live = true;
-        const unsigned sleeps = gkpace::throttleForeign(
+        uint64_t t = 10000;
+        uint32_t firstLeft = 0;
+        const auto res = gkpace::throttleForeign(
             [&]() { return t; },
             [&](uint32_t &epoch) {
-                if (!live) return false;
+                // First beforeSubmit() consumes 32 ms of the 50 ms budget.
+                if (t == 10000) t += 32000;
+                epoch = 4;
+                return gkpace::ringBusy(5, 6) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
+            },
+            [&](uint32_t, uint32_t left) {
+                if (!firstLeft) firstLeft = left;
+                t += left;
+                return true;
+            },
+            50000);
+        assert(firstLeft == 18000);
+        assert(res.status == gkpace::Status::BudgetExhausted && res.sleeps == 1 && t == 60000);
+    }
+
+    // 7c. If first beforeSubmit() exhausts the entire budget, pause() is not entered.
+    {
+        uint64_t t = 20000;
+        unsigned pauseCalls = 0;
+        const auto res = gkpace::throttleForeign(
+            [&]() { return t; },
+            [&](uint32_t &epoch) {
+                t += 55000;
+                epoch = 5;
+                return gkpace::Probe::Busy;
+            },
+            [&](uint32_t, uint32_t) { ++pauseCalls; return true; },
+            50000);
+        assert(res.status == gkpace::Status::BudgetExhausted && res.sleeps == 0 && pauseCalls == 0);
+    }
+
+    // 8. Concurrent clientClose() setting draining_=true (while live_ is still true)
+    //    during pause() returns Aborted so runCore() skips dispatch with kIOReturnNotReady.
+    {
+        uint64_t t = 100;
+        bool live = true, draining = false, ringPoisoned = false, procVmPoisoned = false;
+        auto ready = [&]() { return live && !draining && !ringPoisoned && !procVmPoisoned; };
+        const auto res = gkpace::throttleForeign(
+            [&]() { return t; },
+            [&](uint32_t &epoch) {
+                if (!ready()) return gkpace::Probe::Abort;
                 epoch = 3;
-                return gkpace::ringBusy(1, 2);
+                return gkpace::ringBusy(1, 2) ? gkpace::Probe::Busy : gkpace::Probe::Idle;
             },
             [&](uint32_t, uint32_t) {
                 t += 500;
-                live = false;
+                draining = true; // live_ still temporarily true during clientClose() dropViews()
                 return true;
             });
-        assert(sleeps == 1);
+        assert(res.status == gkpace::Status::Aborted && res.sleeps == 1);
+        assert(live && draining && !ready());
     }
 
-    // 9. Non-sleepable caller exits cleanly without spinning.
+    // 8b. Concurrent draining_ during first beforeSubmit() aborts without sleeping.
+    {
+        uint64_t t = 100;
+        bool live = true, draining = false;
+        unsigned pauseCalls = 0;
+        const auto res = gkpace::throttleForeign(
+            [&]() { return t; },
+            [&](uint32_t &epoch) {
+                if (!live || draining) return gkpace::Probe::Abort;
+                // Simulate beforeSubmit() dropping lock and clientClose() setting draining_.
+                t += 1000;
+                draining = true;
+                if (!live || draining) return gkpace::Probe::Abort;
+                epoch = 6;
+                return gkpace::Probe::Busy;
+            },
+            [&](uint32_t, uint32_t) { ++pauseCalls; return true; });
+        assert(res.status == gkpace::Status::Aborted && res.sleeps == 0 && pauseCalls == 0);
+    }
+
+    // 8c. Ring or per-process VM poison during pause() returns Aborted.
+    {
+        uint64_t t = 100;
+        bool procVmPoisoned = false;
+        const auto res = gkpace::throttleForeign(
+            [&]() { return t; },
+            [&](uint32_t &epoch) {
+                if (procVmPoisoned) return gkpace::Probe::Abort;
+                epoch = 7;
+                return gkpace::Probe::Busy;
+            },
+            [&](uint32_t, uint32_t) {
+                t += 200;
+                procVmPoisoned = true;
+                return true;
+            });
+        assert(res.status == gkpace::Status::Aborted && res.sleeps == 1);
+    }
+
+    // 9. Non-sleepable caller exits cleanly with CannotSleep (and post-check catches drain).
     {
         unsigned pauseCalls = 0;
-        const unsigned sleeps = gkpace::throttleForeign(
+        bool draining = false;
+        const auto res = gkpace::throttleForeign(
             []() -> uint64_t { return 100; },
-            [](uint32_t &epoch) { epoch = 9; return gkpace::ringBusy(1, 2); },
-            [&](uint32_t, uint32_t) { ++pauseCalls; return false; });
-        assert(sleeps == 0 && pauseCalls == 1);
+            [](uint32_t &epoch) { epoch = 9; return gkpace::Probe::Busy; },
+            [&](uint32_t, uint32_t) { ++pauseCalls; draining = true; return false; });
+        assert(res.status == gkpace::Status::CannotSleep && res.sleeps == 0 &&
+               pauseCalls == 1 && draining);
     }
 
     std::puts("PASS per-process ring backpressure");
