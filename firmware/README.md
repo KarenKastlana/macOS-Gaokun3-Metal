@@ -9,6 +9,7 @@ This directory holds the hardware firmware blobs required at runtime by the Qual
 | `a660_gmu.bin` | 55,252 | `8acab7b417d9ebde89a1de9ae1e2c261d352fcab122e31ecd580cec9fe2ae5e7` | Adreno 690 GMU microcode |
 | `a660_sqe.fw` | 43,292 | `d222f3fe290ef0516ee0ec43082596bad2df0fcbc2e0bbb26987623cef90cf76` | Adreno 690 CP/SQE microcode |
 | `qcdxkmsuc8280.mbn` | 14,392 | `9e6ba820906079f6b77653ff0f90e9db52980fe3b51ab16d0575a3612d2a78d1` | SC8280XP GPU ZAP shader |
+| `qcadsp8280.mbn` | 12,950,508 | `ab9c3d4e3b84813ffdc14540fc8d955e84bca6dcb3e6f2c3d175c471d2b2710a` | SC8280XP ADSP audio firmware (embedded in `AdspTrial.efi`) |
 | `qcvss8280.mbn` | 2,035,748 | `06f9ff1fb6f547055bf25b5591feb62b024dff7c9022ac4cd1c628e57f6dbd3f` | SC8280XP video subsystem firmware |
 | `wcn6855/amss.bin` | 4,988,928 | `e12b23ddc4b8d2d2a10a651a5d6fdcd00f60fcae884d2cf5dad17627211fcdfd` | WCN6855 Wi-Fi AMSS firmware |
 | `wcn6855/board-2.bin` | 7,237,524 | `7a82a297f446dde75c73df47443aa49970ec61b52b31cdc212cb7c39d196b1ff` | WCN6855 board calibration data |
@@ -22,7 +23,7 @@ Build tools read from `firmware/` automatically (override with `GK3_FIRMWARE_DIR
 | Image | Installation | Check |
 | --- | --- | --- |
 | `qcvss8280.mbn` | Copy the included image to `/private/var/db/gaokun-video/qcvss8280.mbn` on the tablet, owned by root and wheel, mode `0444`. | [Video startup](../board/gaokun3/VIDEO.md) requires the matching kernel and `kern.gaokun_vt_boot=2` after automatic registration. |
-| [`qcadsp8280.mbn`](https://github.com/gaokun3/firmware/blob/922f5fb76687908e2971b4c8880ee4becad9c03e/firmware/qcom/sc8280xp/HUAWEI/gaokun3/qcadsp8280.mbn) | Supply this separately to `tools/build_adsp_efi.py`. The [speaker entry](../board/gaokun3/AUDIO.md) embeds it in the local EFI application. | The build checks the 12,950,508-byte image against `adsp.firmware` in [the source lock](../pins/sources.lock.toml). |
+| `qcadsp8280.mbn` | Included in `firmware/qcadsp8280.mbn` and picked up automatically by `make adsp-efi` (`tools/build_adsp_efi.py`). | The build checks the 12,950,508-byte image against `adsp.firmware` in [the source lock](../pins/sources.lock.toml). |
 
 Keep generated EFI applications, private device data and the HAL binary out of source control.
 
