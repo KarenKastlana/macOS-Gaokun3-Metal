@@ -1361,7 +1361,7 @@ def accelerator(tree):
         UNIXNU_IOS_VERSION="27.0",
     )
     builder = tree / "scripts/build-adreno740-accelerator.py"
-    plan = tree / "build/gpu-analysis/ioaccelerator-base-abi-26C62.json"
+    plan = tree / f"build/gpu-analysis/ioaccelerator-base-abi-{release_os.BUILD}.json"
     plan.parent.mkdir(parents=True, exist_ok=True)
     plan.write_text(release_os.fixture("ioaccelerator-base-abi"))
     text = builder.read_text()

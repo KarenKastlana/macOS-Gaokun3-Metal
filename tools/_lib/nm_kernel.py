@@ -1,9 +1,12 @@
 """Stage the existing NM14 backend and packed/UBWC4 rotation shaders for XNU."""
 
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+from toolchain import llvm_tool
 
 
 def build_rotate565():
@@ -47,7 +50,7 @@ def build_rotate565():
     )
     ll = out / "Packed.ll"
     ll.write_text(text)
-    bitcode = subprocess.check_output(["/opt/homebrew/opt/llvm/bin/llvm-as", ll, "-o", "-"])
+    bitcode = subprocess.check_output([llvm_tool("llvm-as"), ll, "-o", "-"])
     (out / "GaokunRotateAir.inc").write_text(
         "alignas(16) static const unsigned char gkRotateAir[]={"
         + ",".join(map(str, bitcode))
@@ -81,7 +84,7 @@ def build_ubwc4():
     source = air.ROOT / "gpu/display/GaokunUbwc4Pack.ll"
     header = out / "GaokunUbwc4IR3.inc"
     out.mkdir(parents=True, exist_ok=True)
-    bc = subprocess.check_output(["/opt/homebrew/opt/llvm/bin/llvm-as", source, "-o", "-"])
+    bc = subprocess.check_output([llvm_tool("llvm-as"), source, "-o", "-"])
     (out / "GaokunUbwc4PackAir.inc").write_text(
         "alignas(16) static const unsigned char gkUbwc4PackAir[]={"
         + ",".join(map(str, bc))
@@ -93,8 +96,9 @@ def build_ubwc4():
         if not lib.is_file():
             air.build(out, direct_constants=True)
     oracle = out / "ubwc-air.o"
+    clang_cmd = ["xcrun", "clang"] if sys.platform == "darwin" else [str(llvm_tool("clang"))]
     subprocess.run(
-        ["xcrun", "clang", "-O2", "-Wno-override-module", "-c", source, "-o", oracle],
+        [*clang_cmd, "-O2", "-Wno-override-module", "-c", source, "-o", oracle],
         check=True,
     )
     flags, link = air.a690_compiler_flags()
@@ -144,8 +148,9 @@ def stage(source: Path, gen: Path):
     if files:
         raise ValueError(f"missing NM14 sources {sorted(files)}")
     from paths import ROOT as root
-    import nm_air_a690 as air
-    air.ensure_mesa_ir3_patches(root / ".build/.cache/mesa-work", (root / ".build/build/mesa-tu",))
+    if os.environ.get("GK3_PRESTAGED_ROTATE") != "1":
+        import nm_air_a690 as air
+        air.ensure_mesa_ir3_patches(root / ".build/.cache/mesa-work", (root / ".build/build/mesa-tu",))
 
     def _stale(name: str) -> bool:
         rel, expected = ROTATE_INPUTS[name]
@@ -153,7 +158,11 @@ def stage(source: Path, gen: Path):
         return not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
 
     if _stale("GaokunRotateIR3.inc"):
-        subprocess.run(["make", "local-nm-rotate"], cwd=root, check=True)
+        if sys.platform == "darwin":
+            subprocess.run(["make", "local-nm-rotate"], cwd=root, check=True)
+        else:
+            subprocess.run([sys.executable, "-B", str(root / "tools/_lib/rotate_gpu.py")], cwd=root, check=True)
+            subprocess.run([sys.executable, "-B", str(root / "tools/_lib/nm_air_a690.py"), "--rotate", "--emit-inc"], cwd=root, check=True)
     if _stale("GaokunPackedIR3.inc"):
         build_rotate565()
     if _stale("GaokunPackedTiledIR3.inc"):
@@ -163,8 +172,14 @@ def stage(source: Path, gen: Path):
         from rotate565_tiled import build as build_tiled
         build_tiled(bgra=True)
     # This also runs both DPU and packer tests against the current headers.
-    # An existing shader says nothing about the display state machine.
-    build_ubwc4()
+    # An existing shader says nothing about the display state machine; allow
+    # CI stages that already verified and pre-staged the exact SHA-256-pinned
+    # headers on Linux to skip rebuilding host Mesa inside iDroid.
+    if (
+        os.environ.get("GK3_PRESTAGED_ROTATE") != "1"
+        or not (root / ".build/native/ubwc4/GaokunUbwc4IR3.inc").is_file()
+    ):
+        build_ubwc4()
     for name, (src, expected) in ROTATE_INPUTS.items():
         data = (root / src / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:

@@ -5,6 +5,8 @@ Isolated output under .build/native/rotate565_{tiled,bgra}/ (never touches share
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
+from toolchain import llvm_tool
 import nm_air_a690 as air
 
 OUT = air.ROOT / ".build/native/rotate565_tiled"
@@ -54,7 +56,8 @@ def check_bgra(out):
         phases = out / "host-slices.ll"
         phases.write_text(check_slices(source))
         exe = out / "rotate565-bgra-diff"
-        subprocess.run(["xcrun", "clang++", "-std=c++17", "-O2", "-Wno-override-module",
+        cxx = ["xcrun", "clang++"] if sys.platform == "darwin" else [str(llvm_tool("clang++"))]
+        subprocess.run([*cxx, "-std=c++17", "-O2", "-Wno-override-module",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         phases, bgra_test, "-o", exe], check=True)
         subprocess.run([exe], check=True)
@@ -69,7 +72,7 @@ def build(bgra=False):
     if bgra:
         src = out / "bgra.ll"
         src.write_text(check_bgra(out))
-    bitcode = subprocess.check_output(["/opt/homebrew/opt/llvm/bin/llvm-as", src, "-o", "-"])
+    bitcode = subprocess.check_output([llvm_tool("llvm-as"), src, "-o", "-"])
     (out / "GaokunRotate565TiledAir.inc").write_text(
         "alignas(16) static const unsigned char gkRotate565TiledAir[]={"
         + ",".join(map(str, bitcode))

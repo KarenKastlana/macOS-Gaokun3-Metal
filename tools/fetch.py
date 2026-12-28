@@ -28,6 +28,14 @@ GIT = [
     "core.hooksPath=/dev/null",
     "-c",
     "submodule.recurse=false",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
 ]
 
 # NativeMetal consumes multiple revisions, including one newer than its base.

@@ -18,7 +18,9 @@ if __package__:
     from .upstream import GTS, GTS_REV, ROOT, export
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from upstream import GTS, GTS_REV, ROOT, export
+    from wifi.upstream import GTS, GTS_REV, ROOT, export
+    if str(Path(__file__).resolve().parents[1]) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 OUT = ROOT / ".build/wifi"
 MODULE = OUT / "Ath12kWifi"
@@ -810,7 +812,7 @@ def output(*cmd):
     return sp.check_output(cmd, text=True).strip()
 
 
-def recipe(gts, temp):
+def write_recipe(gts, temp):
     # Use the exact upstream object list, per-source flags and symbol namespacing.
     # Leave out the SM8450 PCIe, MMIO, MSI, firmware and en0 implementations.
     src = gts / "scripts/build-gts8-wifi.py"
@@ -820,8 +822,18 @@ def recipe(gts, temp):
     build = text[text.index("clang = subprocess.check_output"):text.index("for name in ('Gts8WifiStack'")]
     # Remove this run's private scratch path from the driver's __FILE__ strings.
     build = build.replace("jobs = []", "flags.append('-ffile-prefix-map=' + str(OUT) + '=.')\njobs = []", 1)
+    brew_line = "llvm = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'"
+    require(brew_line in build, "Upstream brew llvm anchor changed")
+    build = build.replace(
+        brew_line,
+        "if os.environ.get('GK3_SKIP_RENAME') == '1':\n"
+        "    raise SystemExit(0)\n"
+        "from toolchain import llvm_tool\n"
+        "llvm = llvm_tool('llvm-nm').parent",
+        1,
+    )
     script = temp / "compile.py"
-    script.write_text(imports + f"""
+    script.write_text("import os\n" + imports + f"""
 TRIPLE = {TARGET!r}
 OUT = Path(__file__).parent
 module = OUT / 'module'
@@ -830,22 +842,69 @@ def require(ok, reason):
     if not ok:
         raise SystemExit(reason)
 """ + build)
+    return script
+
+
+def recipe(gts, temp):
+    script = write_recipe(gts, temp)
     sp.run([sys.executable, "-B", script], check=True)
 
 
-def check(temp):
+def _nm_tool():
+    try:
+        from toolchain import llvm_tool
+        return llvm_tool("llvm-nm")
+    except (ImportError, FileNotFoundError):
+        return Path(output("xcrun", "-f", "nm"))
+
+
+def _rename_objects(temp):
+    """Apply the upstream `_nwk` symbol namespace rename using host LLVM tools."""
+    from toolchain import llvm_tool
+
+    raw = temp / "driver-raw"
+    renamed = temp / "driver"
+    renamed.mkdir(exist_ok=True)
+    raw_objs = sorted(raw.glob("*.o"))
+    require(len(raw_objs) == 110, f"Unexpected number of raw objects: {len(raw_objs)}")
+    keep = {"_nw_control_begin", "_nw_control_put", "_nw_control_decode"}
+    nm = llvm_tool("llvm-nm")
+    objcopy = llvm_tool("llvm-objcopy")
+    names = set()
+    for obj in raw_objs:
+        for line in output(nm, "-g", "--defined-only", obj).splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[2] not in keep and not parts[2].startswith("_nw_wifi_"):
+                names.add(parts[2])
+    map_file = temp / "driver-names.txt"
+    map_file.write_text("".join(f"{n} _nwk{n}\n" for n in sorted(names)))
+    for obj in raw_objs:
+        sp.run([objcopy, f"--redefine-syms={map_file}", obj, renamed / obj.name], check=True)
+
+
+def check(temp, *, host_only=False):
+    from toolchain import llvm_tool, verify_arm64e
+
     native = ROOT / ".build/native"
     cand = native / "candidate"
     objects = sorted((temp / "driver").glob("*.o"))
     require(len(objects) == 110, "Unexpected number of upstream objects")
-    joined = temp / "core.o"
-    sp.run(["xcrun", "ld", "-arch", "arm64e", "-r", "-platform_version", "ios",
-            "27.0", "27.0", "-o", joined, *objects], check=True)
-    nm = Path(output("brew", "--prefix", "llvm")) / "bin/llvm-nm"
+    nm = _nm_tool()
     def defined(path):
         return set(output(nm, "-gj", "--defined-only", path).splitlines())
-    core = defined(joined)
-    needed = set(output(nm, "-uj", joined).splitlines()) - core
+    if host_only:
+        core = set()
+        needed = set()
+        for obj in objects:
+            core |= defined(obj)
+            needed |= set(output(nm, "-uj", obj).splitlines())
+        needed -= core
+    else:
+        joined = temp / "core.o"
+        sp.run(["xcrun", "ld", "-arch", "arm64e", "-r", "-platform_version", "ios",
+                "27.0", "27.0", "-o", joined, *objects], check=True)
+        core = defined(joined)
+        needed = set(output(nm, "-uj", joined).splitlines()) - core
     if cand.is_file():
         sha = cand.read_text().strip()
         kernel = native / sha / "kernel.macho"
@@ -858,7 +917,12 @@ def check(temp):
     for api in ("start", "step", "scan", "connect", "tx_packet", "poll", "stop"):
         require("_nw_wifi_" + api in core, f"Missing upstream API {api}")
     archive = temp / "libAth11kCore.a"
-    sp.run(["xcrun", "ar", "rcs", archive, *objects], check=True, env=dict(os.environ, ZERO_AR_DATE="1"))
+    archive.unlink(missing_ok=True)
+    if host_only:
+        sp.run([llvm_tool("llvm-ar"), "--format=darwin", "rcsD", archive, *objects], check=True)
+        verify_arm64e(archive, expected=110)
+    else:
+        sp.run(["xcrun", "ar", "rcs", archive, *objects], check=True, env=dict(os.environ, ZERO_AR_DATE="1"))
     identity = json.loads((temp / "module/out/source-identity.json").read_text())
     report = dict(scope="host-only, no board owner or final link", target=TARGET, kernel=sha,
                   gts8wifi=GTS_REV, module=MODULE_REV, adapt=adapt_digest(), source_lock=identity["source_lock_sha256"],
@@ -871,13 +935,59 @@ def check(temp):
     print(f"ath11k core: {len(objects)} objects, {len(needed)} imports, 0 unresolved, 0 collisions. Host only.")
 
 
+def _relativize_symlinks(tree: Path) -> None:
+    """Convert any absolute symlinks under tree into relative links for iDroid (/work/workspace)."""
+    root_resolved = ROOT.resolve()
+    for dirpath, dirnames, filenames in os.walk(tree):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            p = base / name
+            if not p.is_symlink():
+                continue
+            target = Path(os.readlink(p))
+            if target.is_absolute():
+                resolved = target.resolve()
+                if resolved.is_relative_to(root_resolved):
+                    p.unlink()
+                    p.symlink_to(os.path.relpath(resolved, p.parent))
+
+
+def _stage_sources(gts, temp):
+    overlay = gts / "drivers/Ath11kWifi"
+    require(MODULE.is_dir(), "Run make ath11k-fetch first")
+    mod = temp / "module"
+    export(MODULE, MODULE_REV, mod)
+    # Use a relative symlink so a tree staged on Linux works inside iDroid (/work/workspace).
+    (mod / "deps").symlink_to(os.path.relpath(MODULE / "deps", mod), target_is_directory=True)
+    sp.run([sys.executable, "-B", "tools/fetch-sources.py", "--check"], cwd=mod, check=True)
+    sp.run(["bash", "tools/prepare.sh"], cwd=mod, check=True)
+    sp.run([sys.executable, "-B", overlay / "setup.py", mod, "--prepare"], check=True)
+    adapt_core(mod)
+    _relativize_symlinks(mod)
+    return write_recipe(gts, temp)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--fetch", action="store_true", help="only prepare the pinned source cache")
+    ap.add_argument("--stage-dir", type=Path, help="prepare sources and compile.py into this directory without running Xcode")
+    ap.add_argument("--compile-dir", type=Path, help="compile staged C objects inside Darwin/iDroid (skip rename if GK3_SKIP_RENAME=1)")
+    ap.add_argument("--finalize-dir", type=Path, help="rename raw objects with host LLVM and archive libAth11kCore.a (Linux/macOS)")
     args = ap.parse_args()
     OUT.mkdir(exist_ok=True, parents=True)
     lock = (OUT / "build.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if args.compile_dir:
+        stage = args.compile_dir.resolve()
+        sp.run([sys.executable, "-B", stage / "compile.py"], check=True)
+        if os.environ.get("GK3_SKIP_RENAME") != "1":
+            check(stage)
+        return
+    if args.finalize_dir:
+        stage = args.finalize_dir.resolve()
+        _rename_objects(stage)
+        check(stage, host_only=True)
+        return
     with TemporaryDirectory(dir=OUT) as directory:
         temp = Path(directory)
         gts = temp / "gts"
@@ -888,16 +998,19 @@ def main():
                     not output("git", "-C", MODULE, "status", "--porcelain"), "Preserve modified source cache")
         if args.fetch:
             sp.run([sys.executable, "-B", overlay / "fetch.py", MODULE], check=True)
+            if not args.stage_dir:
+                return
+        if args.stage_dir:
+            dest = args.stage_dir.resolve()
+            if dest.exists():
+                import shutil
+                shutil.rmtree(dest)
+            dest.mkdir(parents=True)
+            _stage_sources(gts, dest)
+            print("Staged ath11k sources for Darwin build ->", dest)
             return
-        require(MODULE.is_dir(), "Run make ath11k-fetch first")
-        mod = temp / "module"
-        export(MODULE, MODULE_REV, mod)
-        (mod / "deps").symlink_to(MODULE / "deps", target_is_directory=True)
-        sp.run([sys.executable, "-B", "tools/fetch-sources.py", "--check"], cwd=mod, check=True)
-        sp.run(["bash", "tools/prepare.sh"], cwd=mod, check=True)
-        sp.run([sys.executable, "-B", overlay / "setup.py", mod, "--prepare"], check=True)
-        adapt_core(mod)
-        recipe(gts, temp)
+        script = _stage_sources(gts, temp)
+        sp.run([sys.executable, "-B", script], check=True)
         check(temp)
 
 

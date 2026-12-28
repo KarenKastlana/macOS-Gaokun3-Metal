@@ -2072,7 +2072,8 @@ def compile_object(cmd: list[str]) -> None:
         )
 
 
-def build_library(stage_dir: Path, out_dir: Path, arm64e: bool = False) -> Path:
+def build_library(stage_dir: Path, out_dir: Path, arm64e: bool = False, *, sdk: Path | None = None) -> Path:
+    from toolchain import llvm_tool
     obj_dir = out_dir / ("obj_arm64e" if arm64e else "obj")
     obj_dir.mkdir(parents=True, exist_ok=True)
     lib_path = out_dir / ("libpm4_a690_arm64e.a" if arm64e else "libpm4_a690.a")
@@ -2094,7 +2095,12 @@ def build_library(stage_dir: Path, out_dir: Path, arm64e: bool = False) -> Path:
         "-Werror",
         "-DNM_TARGET_A690=1",
     ]
-    if arm64e:
+    if sdk is not None:
+        if not arm64e:
+            raise ValueError("a cross SDK requires an arm64e build")
+        base_flags[0] = str(llvm_tool("clang++"))
+        base_flags += ["-target", "arm64e-apple-macos27.0", "-isysroot", str(sdk)]
+    elif arm64e:
         base_flags += ["-arch", "arm64e", "-mmacosx-version-min=15.0"]
 
     objs: list[Path] = []

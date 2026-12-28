@@ -1370,29 +1370,6 @@ def stage_ws_capture_fix(src: Path) -> None:
     print("Verified upstream NativeMetal 7b8620c compositor capture-sync exemption + counters", flush=True)
 
 
-CAPTURE_HELPER = r"""static inline BOOL nm_v2_is_ws_in_external_update(void) {
-    if (pthread_main_np() == 0 ||
-        !gNmWsFinishHooked.load(std::memory_order_acquire) ||
-        !gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
-        return NO;
-    }
-    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
-    return (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
-}
-static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
-    const BOOL isWs = nm_v2_is_window_server_proc();
-    if (__builtin_expect(!isWs && !nm_v2_is_replayd_proc(), 1)) return NO;
-    // NativeMetal 7b8620c: live compositor passes are fence-ordered, never a capture.
-    if (isWs && nm_v2_is_ws_in_external_update()) { ++gGkCapture[0]; return NO; }
-"""
-CAPTURE_TAIL = r"""    if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
-    // Surfaces SkyLight/CoreAnimation retain are consumed on the GPU ring;
-    // one-shot IPC captures are not in use and keep the synchronous wait.
-    if (isWs && IOSurfaceIsInUse(base->_iosurface)) { ++gGkCapture[1]; return NO; }
-    ++gGkCapture[2];
-    return YES;
-}"""
 CAPTURE_REPORT = r"""        fprintf(fp, "  GK_CAP: live=%u inuse=%u sync=%u\n",
                 gGkCapture[0].load(), gGkCapture[1].load(), gGkCapture[2].load());
 """
@@ -1554,6 +1531,23 @@ def report_ws_compute_blur(src: Path) -> None:
               'gGkCvBlur[0].load(), gGkCvBlur[1].load(), gGkCvBlur[2].load(), gGkCvBlur[3].load());\n')
     # Standalone 0x10005u and ShaderWrite UBWC exclusions are enforced in common M6/M9 staging.
     path.write_text(must_replace(text, marker, report + marker, "WindowServer compute blur report"))
+
+
+def stage_m9(work: Path, *, compute_blur: bool = False, sync_video_planes: bool = False) -> Path:
+    """The Linux cross build and the signed macOS plugin use the same M9 source tree."""
+    src, _ = stage_full_a690_tree(work, ws_compute_blur=compute_blur)
+    if sync_video_planes:
+        stage_recycled_video_planes(src)
+    stage_ws_post_submit(src)
+    stage_ws_adaptive(src, work)
+    stage_iosurface_views(src)
+    stage_ws_capture_fix(src)
+    stage_ws_gmem(src)
+    patch = ROOT / "gpu/native/nm-filter-waves.patch"
+    subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=src, check=True)
+    if compute_blur:
+        report_ws_compute_blur(src)
+    return src
 
 
 def main() -> None:

@@ -387,10 +387,10 @@ def verify_final(data, nm, links):
     # The Apple classes live in the input collection. Some imported xHCI
     # names are opaque ABI labels. Check the actual signed vtable words.
     spec = json.loads(
-        release_os.fixture("usb-xhci") if b"macOS 27.3 26C62" in data else (X / "src/UniXNU-sheng/scripts/usb-xhci-26C5035r.json").read_text()
+        release_os.fixture("usb-xhci") if release_os.BUILD.encode() in data else (X / "src/UniXNU-sheng/scripts/usb-xhci-26C5035r.json").read_text()
     )
     hid = json.loads(
-        release_os.fixture("hid-device") if b"macOS 27.3 26C62" in data else (X / "src/UniXNU-sheng/scripts/hid-device-26C5035r.json").read_text()
+        release_os.fixture("hid-device") if release_os.BUILD.encode() in data else (X / "src/UniXNU-sheng/scripts/hid-device-26C5035r.json").read_text()
     )
     symbols = {
         n: int(a, 16)

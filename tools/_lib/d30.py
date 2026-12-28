@@ -8,7 +8,6 @@ import shutil
 import stat
 import struct
 import tempfile
-import tomllib
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +37,8 @@ def digest(file):
 
 
 def check():
+    import tomllib
+
     saved = B / "D30-Screen.toml"
     require(digest(saved) == HASH[MENU], "Screen menu changed")
     menu = tomllib.loads(saved.read_text())
@@ -83,9 +84,10 @@ def check():
     print("PASS D30 and Screen menu SHA-256, single entry, 753664 pages. Metadata only.")
 
 
-def capture(src):
+def capture(src, esp_guid):
     # Input is a path already mounted read-only by its owner or a local export.
     # The importer cannot select a device, mount, upload or write an EFI.
+    require(esp_guid.int, "missing ESP GUID")
     dest = runtime_dir("backups")
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest) as t:
@@ -107,7 +109,7 @@ def capture(src):
             header = stream.read(32)
         info = PROFILE["efi"]
         expected = (
-            b"GK3LOG01" + struct.pack("<II", 4096, 1024) + uuid.UUID(info["partuuid"]).bytes_le
+            b"GK3LOG01" + struct.pack("<II", 4096, 1024) + esp_guid.bytes_le
         )
         require(
             log.stat().st_size == info["log_bytes"] and header == expected, "log header or size"
@@ -124,7 +126,10 @@ if __name__ == "__main__":
     os.umask(0o077)
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--import-copy", type=Path)
+    ap.add_argument("--esp-guid", type=uuid.UUID, help="Expected ESP PARTUUID of the imported log")
     args = ap.parse_args()
+    if bool(args.import_copy) != bool(args.esp_guid):
+        ap.error("use --import-copy and --esp-guid together")
     check()
     if args.import_copy:
-        capture(args.import_copy)
+        capture(args.import_copy, args.esp_guid)

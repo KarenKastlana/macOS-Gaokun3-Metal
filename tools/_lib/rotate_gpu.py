@@ -6,6 +6,7 @@ from pathlib import Path
 from d30 import R, digest, require
 from paths import kernel_src_pins
 from stack import X, read, run
+from toolchain import llvm_tool
 
 
 def build():
@@ -57,9 +58,8 @@ def build():
     ll = dest / "GaokunRotate.ll"
     ll.write_text(src)
     air = ll.with_suffix(".air")
-    llvm = Path("/opt/homebrew/opt/llvm/bin")
-    run(llvm / "llvm-as", ll, "-o", air)
-    decoded = read(llvm / "llvm-dis", air, "-o", "-")
+    run(llvm_tool("llvm-as"), ll, "-o", air)
+    decoded = read(llvm_tool("llvm-dis"), air, "-o", "-")
     require(
         'target triple = "air64_v28-apple-macosx26.0.0"' in decoded
         and all(

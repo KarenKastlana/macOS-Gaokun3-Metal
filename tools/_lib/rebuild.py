@@ -120,9 +120,14 @@ def armcpu():
         shutil.copytree(
             src, stage, ignore=shutil.ignore_patterns(".git", "__pycache__")
         )
-        run("git", "apply", "--no-index", patch, cwd=stage)
+        apply_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(C.resolve())}
+        run("git", "apply", "--no-index", patch, cwd=stage, env=apply_env)
         shutil.copyfile(spi_header, stage / spi_header.name)
-        run("git", "apply", "--no-index", spi_spread, cwd=stage)
+        run("git", "apply", "--no-index", spi_spread, cwd=stage, env=apply_env)
+        require(
+            "armcpu_gaokun_gpu_reserve" in (stage / "ArmCpu.cpp").read_text(),
+            "ArmCpu board patch did not apply",
+        )
         if not dest.exists():
             stage.rename(dest)
         else:
@@ -169,9 +174,14 @@ def scaled_gop():
         shutil.copytree(
             src, stage, ignore=shutil.ignore_patterns(".git", "__pycache__")
         )
-        run("git", "apply", "--no-index", patch, cwd=stage)
-        run("git", "apply", "--no-index", dcvs_fence, cwd=stage)
-        run("git", "apply", "--no-index", cursor, cwd=stage)
+        ceiling_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(C.resolve())}
+        run("git", "apply", "--no-index", patch, cwd=stage, env=ceiling_env)
+        run("git", "apply", "--no-index", dcvs_fence, cwd=stage, env=ceiling_env)
+        run("git", "apply", "--no-index", cursor, cwd=stage, env=ceiling_env)
+        require(
+            "gk_present" in (stage / "NativeLegacyDisplay.cpp").read_text(),
+            "GopFramebuffer display patch did not apply",
+        )
         for header in headers:
             shutil.copyfile(header, stage / header.name)
         if not path.exists():

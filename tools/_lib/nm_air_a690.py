@@ -8,9 +8,11 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from paths import kernel_src_pins, ROOT, upstream_repo
+from toolchain import llvm_tool, zstd_libdir
 
 NM = upstream_repo("NativeMetal-latest")
 AIR = NM / "cpp/air-to-nir"
@@ -148,10 +150,11 @@ def a690_compiler_flags():
     missing = [p for p in (mesa / lib for lib in libraries) if not p.is_file()]
     if not (src / "freedreno/ir3/ir3_shader.h").is_file():
         missing.append(src / "freedreno/ir3/ir3_shader.h")
-    zstd_dir = next((p for p in (Path("/opt/homebrew/lib"), Path("/usr/local/lib"))
-                     if (p / "libzstd.a").is_file()), None)
-    if zstd_dir is None:
-        missing.append(Path("libzstd.a from Homebrew or /usr/local"))
+    try:
+        zstd_dir = zstd_libdir()
+    except FileNotFoundError:
+        zstd_dir = None
+        missing.append(Path("libzstd.a (install zstd or set GK3_ZSTD_LIBDIR)"))
     if missing:
         raise SystemExit("A690 IR3 gate needs the pinned local Mesa host build: " +
                          ", ".join(str(p) for p in missing))
@@ -162,25 +165,34 @@ def a690_compiler_flags():
                 mesa / "src/compiler", mesa / "src", src, mesa, src.parent / "include",
                 mesa / "include")
     # Same release configuration as Pin `85fda3b36405bcaea8bffc64aa4f2651dc90770d`.
+    is_darwin = sys.platform == "darwin"
     defines = ("__STDC_CONSTANT_MACROS", "__STDC_FORMAT_MACROS", "__STDC_LIMIT_MACROS",
                'PACKAGE_VERSION="26.2.0-devel"', "HAVE_PTHREAD=1", "HAVE_STRUCT_TIMESPEC=1",
                "HAVE_FUNC_ATTRIBUTE_PACKED=1", "MESA_DEBUG=0", "UTIL_ARCH_LITTLE_ENDIAN=1",
                "UTIL_ARCH_BIG_ENDIAN=0", "BUILDING_MESA", "HAVE_OPENGL=0",
-               "HAVE_OPENGL_ES_1=0", "HAVE_OPENGL_ES_2=0", "HAVE_MACOS_PLATFORM",
+               "HAVE_OPENGL_ES_1=0", "HAVE_OPENGL_ES_2=0",
+               *(("HAVE_MACOS_PLATFORM",) if is_darwin else ()),
                "HAVE_GFX_COMPUTE", "ENABLE_SHADER_CACHE", "HAVE___BUILTIN_BSWAP32",
                "HAVE___BUILTIN_CLZ", "HAVE___BUILTIN_CLZLL", "HAVE___BUILTIN_CTZ",
                "HAVE___BUILTIN_POPCOUNT", "HAVE___BUILTIN_POPCOUNTLL", "HAVE___BUILTIN_FFS",
                "HAVE___BUILTIN_FFSLL", "HAVE_FUNC_ATTRIBUTE_CONST", "HAVE_FUNC_ATTRIBUTE_PURE",
                "HAVE_FUNC_ATTRIBUTE_MALLOC", "HAVE_FUNC_ATTRIBUTE_FORMAT")
     # UniXNU prepends LLVM to PATH inside the kernel build. Always link with
-    # the same Xcode ASan runtime as the standalone host archive.
-    cmd = ["/usr/bin/clang++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+    # the same Xcode ASan runtime on macOS as the standalone host archive.
+    cxx = "/usr/bin/clang++" if is_darwin else str(llvm_tool("clang++"))
+    cmd = [cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+           *([] if is_darwin else ["-Wno-missing-designated-field-initializers", "-Wno-missing-field-initializers"]),
            "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     for include in includes:
         cmd.extend(["-isystem", str(include)])
     cmd.extend("-D" + d for d in defines)
-    link = ["-Wl,-dead_strip", *(str(mesa / lib) for lib in libraries),
-            "-L" + str(zstd_dir), "-lz", "-lzstd", "-lpthread", "-lm"]
+    lib_paths = [str(mesa / lib) for lib in libraries]
+    if is_darwin:
+        link = ["-Wl,-dead_strip", *lib_paths,
+                "-L" + str(zstd_dir), "-lz", "-lzstd", "-lpthread", "-lm"]
+    else:
+        link = ["-Wl,--start-group", *lib_paths, "-Wl,--end-group",
+                "-L" + str(zstd_dir), "-lz", "-lzstd", "-lpthread", "-lm"]
     return cmd, link
 SYSTEM_LIBS = ("Frameworks/CoreImage", "PrivateFrameworks/RenderBox",
                "Frameworks/QuartzCore", "PrivateFrameworks/SkyLight")
@@ -342,7 +354,11 @@ def build(work, *, direct_constants=False, ensure_mesa_patches=True):
     # Use the same archive boundary as NativeMetal's check_arm64e_vm.py.
     # This build is host-architecture, instrumented and never installed.
     archive = work / "libair_to_nir.a"
-    subprocess.run(["xcrun", "libtool", "-static", "-o", archive, *objects[:-1], width], check=True)
+    if sys.platform == "darwin":
+        subprocess.run(["xcrun", "libtool", "-static", "-o", archive, *objects[:-1], width], check=True)
+    else:
+        archive.unlink(missing_ok=True)
+        subprocess.run([str(llvm_tool("llvm-ar")), "rcs", archive, *objects[:-1], width], check=True)
     exe = work / "nm-air"
     subprocess.run([flags[0], "-fsanitize=address,undefined", objects[-1], archive, *link,
                     "-o", exe], check=True)
@@ -357,7 +373,7 @@ def compiler_env():
     return env
 
 
-def check_rotate(work, *, queue=False):
+def check_rotate(work, *, queue=False, emit_inc=False):
     test_src = ROOT / "tests/nm_air_rotate_host.cpp"
     if test_src.is_file():
         flags, link = a690_compiler_flags()
@@ -365,8 +381,13 @@ def check_rotate(work, *, queue=False):
         subprocess.run([*flags, "-UNDEBUG", "-I", AIR / "include", "-I", ROOT / "gpu",
                         "-I", ROOT / ".build/native/rotate", test_src,
                         work / "libair_to_nir.a", *link, "-o", exe], check=True)
-        subprocess.run([exe, *([work / "GaokunRotateIR3.inc"] if queue else [])],
+        subprocess.run([exe, *([work / "GaokunRotateIR3.inc"] if (queue or emit_inc) else [])],
                        check=True, env=compiler_env())
+    if emit_inc and not queue:
+        dest = ROOT / ".build/native/rotate/GaokunRotateIR3.inc"
+        tmp = dest.with_suffix(".tmp")
+        tmp.write_bytes((work / "GaokunRotateIR3.inc").read_bytes())
+        tmp.replace(dest)
     if queue:
         build_queue(work)
 
@@ -466,9 +487,10 @@ if __name__ == "__main__":
     parser.add_argument("--check-26c62", type=Path, metavar="ROOT",
                         help="check four system libraries against the offline 26C62 baseline")
     parser.add_argument("--queue", action="store_true", help="also validate and build the arm64e rotation queue")
+    parser.add_argument("--emit-inc", action="store_true", help="write .build/native/rotate/GaokunRotateIR3.inc without Darwin queue link")
     args = parser.parse_args()
-    if args.queue and not args.rotate:
-        parser.error("--queue requires --rotate")
+    if (args.queue or args.emit_inc) and not args.rotate:
+        parser.error("--queue/--emit-inc requires --rotate")
     if args.libraries and args.check_26c62:
         parser.error("choose explicit metallibs or --check-26c62 ROOT")
     if not (args.libraries or args.check_26c62 or args.rotate):
@@ -489,7 +511,7 @@ if __name__ == "__main__":
             rotate = Path(tmp) / "scanout"
             rotate.mkdir()
             build(rotate, direct_constants=True)
-            check_rotate(rotate, queue=args.queue)
+            check_rotate(rotate, queue=args.queue, emit_inc=args.emit_inc)
         if args.libraries:
             compiler = build(Path(tmp))
             reports = probe(compiler, args.libraries)

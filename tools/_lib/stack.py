@@ -38,8 +38,25 @@ def ensure_source(name, rev):
         run("git", "-C", p, "checkout", "-q", "--detach", rev)
     if read("git", "-C", p, "rev-parse", "HEAD") != rev:
         raise ValueError("pin mismatch " + name)
-    if p != Q and read("git", "-C", p, "diff", "HEAD", "--name-only"):
-        raise ValueError("changed source " + name)
+    if p != Q:
+        dirty = read(
+            "git",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "-C",
+            p,
+            "diff",
+            "HEAD",
+            "--name-only",
+        )
+        if dirty:
+            raise ValueError(f"changed source {name}: {dirty}")
 
 
 def link(path, target):

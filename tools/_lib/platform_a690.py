@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from toolchain import llvm_tool
 
 from stack import R, X, read, run
 
@@ -458,7 +459,7 @@ def build(compile_only=False):
             if native:
                 ar = t / "libGaokunA690Platform.a"
                 run(
-                    "/opt/homebrew/opt/llvm/bin/llvm-ar",
+                    llvm_tool("llvm-ar"),
                     "--format=darwin",
                     "rcsD",
                     ar,

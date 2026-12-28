@@ -7,6 +7,7 @@ from pathlib import Path
 
 import platform_a690 as a690
 from stack import R, X, read, run
+from toolchain import llvm_tool
 
 
 def patch(dest):
@@ -125,7 +126,7 @@ def build():
             run("xcrun", "clang", *args, *extra, "-c", src, "-o", obj)
             objects.append(obj)
         archive = Path(work) / "libGaokunA690Ring.a"
-        run("/opt/homebrew/opt/llvm/bin/llvm-ar", "--format=darwin", "rcsD", archive, *objects)
+        run(llvm_tool("llvm-ar"), "--format=darwin", "rcsD", archive, *objects)
         if read("lipo", "-archs", archive) != "arm64e":
             raise ValueError("architecture")
         archive.replace(dest / archive.name)

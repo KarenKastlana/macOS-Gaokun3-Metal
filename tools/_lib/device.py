@@ -333,9 +333,17 @@ def xnu_base_patches(*, assertions=False):
     return tuple(patches)
 
 
+_ALLOWED_GK3_ENV = frozenset(
+    {"GK3_PRESTAGED_VOLUMES", "GK3_PRESTAGED_ROTATE", "GK3_PORTABLE_GPT"}
+)
+
+
 def configure(*, assertions=False):
     require(
-        not any(k.startswith("GK3_") and v == "1" for k, v in os.environ.items()),
+        not any(
+            k.startswith("GK3_") and k not in _ALLOWED_GK3_ENV and v == "1"
+            for k, v in os.environ.items()
+        ),
         "mixed build profile",
     )
     pins = kernel_src_pins()

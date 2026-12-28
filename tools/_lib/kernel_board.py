@@ -417,10 +417,13 @@ void native_legacy_display_late_probe(void) {
     if os.environ.get("GK3_SYSTEM_KEYCHAIN") == "1":
         from gaokun_aks import stage_keychain
 
-        require(version == "26C62" and os.environ.get("GK3_DEVICE") == "1"
+        require(version == release_os.BUILD and os.environ.get("GK3_DEVICE") == "1"
                 and os.environ.get("GK3_BUILD_KIND") == "stable", "unexpected AKS build profile")
         code = stage_keychain(code, out)
     code = code.replace(release_os.BETA, version)
+    brew_llvm = "llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'"
+    require(brew_llvm in code, "unexpected llvm discovery in display bindings")
+    code = code.replace(brew_llvm, f"llvm = Path({str(llvm_tool('llvm-objcopy').parent)!r})")
     compile(code, str(path), "exec")
     path.write_text(code)
     run(sys.executable, path, cwd=tree)
