@@ -287,6 +287,7 @@ def configure():
             "native-isa.patch",
             "native-journal.patch",
             "platform-transition.patch",
+            "platform-serial-string.patch",
             "pm-active-event-sources.patch",
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
