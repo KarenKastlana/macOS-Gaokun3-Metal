@@ -29,6 +29,8 @@ namespace gaokun::dcvs {
 // curve. The cold HFI table includes off at index 0; never request it.
 constexpr unsigned floorLevel = 1;
 constexpr int warm = 600, warmMid = 625, hot = 650, cool = 550;
+// Policy inactivity threshold (120 ms) before returning to floorLevel.
+// At the 36 ms CP poll cadence, discrete detection takes up to 144 ms before ACK.
 constexpr uint64_t idleUs = 120000;
 enum Reason : unsigned { Quiet, Hold, Demand, Load, Warm, Cooling, Invalid, Shutdown };
 struct Decision { unsigned level; Reason reason; };
@@ -144,14 +146,19 @@ struct Policy {
     uint64_t lastDemand;
     unsigned lowSamples, rearm;
     bool cooling;
+    // Latched when a continuous low-busy stream demotes 2 -> floorLevel via Load,
+    // cleared on idle (Quiet), user input, thermal/invalid reset, or promotion.
+    // Prevents 1 <-> 2 oscillation on steady light animations (e.g. blinking cursor).
+    bool settledLow;
 
     Decision step(unsigned level, uint64_t now, bool submitted, unsigned busyPct,
-                  unsigned sensorMask, int peak, bool valid) {
+                  unsigned sensorMask, int peak, bool valid, bool input = false) {
         if (!valid || sensorMask != 255 || peak <= 0 || peak > 1250 ||
             busyPct > 100 || now < lastDemand) {
             lowSamples = 0;
             lastDemand = 0;
             cooling = true;
+            settledLow = false;
             rearm = 3;
             return {floorLevel, Invalid};
         }
@@ -164,12 +171,14 @@ struct Policy {
         if (cooling) {
             lowSamples = 0;
             lastDemand = 0;
+            settledLow = false;
             return {floorLevel, Cooling};
         }
         // High GPU busy alone (e.g. a stuck CP) never starts a boost.
         if (submitted) lastDemand = now;
         if (!lastDemand || now - lastDemand >= idleUs) {
             lowSamples = 0;
+            settledLow = false;
             return {floorLevel, Quiet};
         }
         // Progressive thermal cap: >=62.5 C caps at Level 3 (500 MHz),
@@ -179,6 +188,7 @@ struct Policy {
         else if (peak >= warm) cap = 4u;
         if (level > cap) {
             lowSamples = 0;
+            settledLow = false;
             return {cap, Warm};
         }
         // Full-ladder asymmetric step-down (6->5->4->3->2->1) so low-busy
@@ -191,26 +201,53 @@ struct Policy {
         lowSamples = low ? lowSamples + 1 : 0;
         if (lowSamples >= 3) {
             lowSamples = 0;
-            return {level > 2 ? level - 1 : floorLevel, Load};
+            if (level <= 2) {
+                settledLow = true;
+                return {floorLevel, Load};
+            }
+            return {level - 1, Load};
         }
         if (!submitted) return {level, peak >= warm && level == cap ? Warm : Hold};
         unsigned want = level;
         Reason why = Hold;
         if (level == floorLevel) {
-            want = busyPct >= 60 ? 5u : (busyPct >= 25 ? 4u : 2u);
-            why = Demand;
-        } else if (busyPct >= 75 && level < 6) {
-            want = level + 2u > 6u ? 6u : level + 2u;
-            why = Load;
-        } else if (busyPct >= 52 && level < 6) {
-            want = level + 1u;
-            why = Load;
-        } else if (level == 2 && busyPct >= 30) {
-            want = 3u;
-            why = Load;
-        } else if (level == 3 && busyPct >= 40) {
-            want = 4u;
-            why = Load;
+            if (!settledLow || input) {
+                // Fresh wake from idle/quiet or explicit user input: instant boost.
+                settledLow = false;
+                want = busyPct >= 60 ? 5u : (busyPct >= 25 ? 4u : 2u);
+                why = Demand;
+            } else if (busyPct >= 60) {
+                settledLow = false;
+                want = 5u;
+                why = Load;
+            } else if (busyPct >= 30) {
+                settledLow = false;
+                want = 4u;
+                why = Load;
+            } else if (busyPct >= 20) {
+                // Sustained stream demoted 2->1 (<12%): require >=20% hysteresis
+                // margin before re-promoting 1->2 so steady light streams stay at floor.
+                settledLow = false;
+                want = 2u;
+                why = Load;
+            } else {
+                return {floorLevel, Hold};
+            }
+        } else {
+            settledLow = false;
+            if (busyPct >= 75 && level < 6) {
+                want = level + 2u > 6u ? 6u : level + 2u;
+                why = Load;
+            } else if (busyPct >= 52 && level < 6) {
+                want = level + 1u;
+                why = Load;
+            } else if (level == 2 && busyPct >= 30) {
+                want = 3u;
+                why = Load;
+            } else if (level == 3 && busyPct >= 40) {
+                want = 4u;
+                why = Load;
+            }
         }
         if (want > cap) return {cap, Warm};
         return {want, why};

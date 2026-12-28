@@ -117,13 +117,14 @@ int main() {
     assert(policy.step(5,550000+idleUs,false,75,255,420,true).level==1);
 
     // Full 6-level ladder: micro-load wakes to Level 2 (410 MHz), progressive step-up,
-    // full step-down 6->5->4->3->2->1 without hovering at Level 4, and Warm non-escalation.
+    // full step-down 6->5->4->3->2->1 without hovering at Level 4, sustained low-load
+    // hysteresis (no 1<->2 oscillation), and Warm non-escalation.
     Policy burst{};
     uint64_t now=0;
     unsigned level=1;
-    auto tick=[&](unsigned busy, bool demand=true, int temp=410) {
+    auto tick=[&](unsigned busy, bool demand=true, int temp=410, bool input=false) {
         now+=32000;
-        level=burst.step(level,now,demand,busy,255,temp,true).level;
+        level=burst.step(level,now,demand,busy,255,temp,true,input).level;
         return level;
     };
     // Micro-submit (<25% busy) wakes to Level 2 (410 MHz), not Level 4 (547 MHz).
@@ -138,8 +139,11 @@ int main() {
     assert(tick(5)==4 && tick(5)==4 && tick(5)==3);
     assert(tick(5)==3 && tick(5)==3 && tick(5)==2);
     assert(tick(5)==2 && tick(5)==2 && tick(5)==1);
-    // Regression: Warm (60.0 C) must NEVER bump Level 2 upward to Level 4 on light submit!
-    assert(tick(10)==2);
+    // Sustained low-load hysteresis: continuing light submits (<20% busy, no input)
+    // must stay settled at floorLevel (1) instead of oscillating 1 <-> 2.
+    assert(tick(5)==1 && tick(10)==1 && tick(19)==1);
+    // Real sustained load >=20% promotes 1->2, and Warm (60.0 C) must NEVER bump Level 2 upward!
+    assert(tick(20)==2);
     assert(tick(10,true,warm)==2);
     assert(tick(95,true,warm)==4); // heavy submit clamped at Warm cap 4
     assert(tick(95,true,warmMid)==3); // 62.5 C caps at Level 3
@@ -147,6 +151,37 @@ int main() {
     assert(tick(95,false,cool)==1 && tick(95)==5 && tick(95)==6);
     assert(burst.step(level,now+idleUs-1,false,99,255,410,true).level==6);
     assert(burst.step(level,now+idleUs,false,99,255,410,true).level==1);
+
+    // Regression: 10 s sustained 5% light stream (both 41 C and 60 C) must converge
+    // monotonically to floorLevel (1) with ZERO steady-state 1 <-> 2 oscillation,
+    // while user input, a real burst, or a post-idle fresh wake still boosts immediately.
+    const int steadyTemps[2] = {410, warm};
+    for (int temp : steadyTemps) {
+        Policy steady{};
+        unsigned lv = 4, changes = 0;
+        for (unsigned i = 1; i <= 312; ++i) {
+            auto d = steady.step(lv, i * 32000ULL, true, 5, 255, temp, true);
+            changes += d.level != lv;
+            lv = d.level;
+        }
+        assert(lv == floorLevel && changes == 3); // only 4 -> 3 -> 2 -> 1, 0 oscillation!
+        // User input wakes immediately even at 5% busy.
+        auto inWake = steady.step(lv, 313 * 32000ULL, true, 5, 255, temp, true, true);
+        assert(inWake.level == 2 && inWake.reason == Demand);
+        lv = inWake.level;
+        // Settle back to floorLevel (3 low samples at 5%).
+        for (unsigned i = 314; i <= 316; ++i)
+            lv = steady.step(lv, i * 32000ULL, true, 5, 255, temp, true).level;
+        assert(lv == floorLevel);
+        // Real burst (>=30% / >=60%) wakes immediately without input (clamped by Warm cap).
+        auto midBurst = steady.step(lv, 317 * 32000ULL, true, 30, 255, temp, true);
+        assert(midBurst.level == 4);
+        // Return via Quiet (> idleUs) clears settledLow so a fresh submit wakes immediately.
+        auto quiet = steady.step(midBurst.level, 317 * 32000ULL + idleUs, false, 0, 255, temp, true);
+        assert(quiet.level == floorLevel && quiet.reason == Quiet);
+        auto fresh = steady.step(quiet.level, 317 * 32000ULL + idleUs + 32000ULL, true, 5, 255, temp, true);
+        assert(fresh.level == 2 && fresh.reason == Demand);
+    }
 
     // Two-anchor ReadingWindow: early input/submit wakeups from the idle floor
     // must always resolve a valid [30 ms, 500 ms] CP counter baseline.
