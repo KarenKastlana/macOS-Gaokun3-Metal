@@ -1,0 +1,2 @@
+# XNU diff context starts with a space before the source line's indentation.
+board/gaokun3/patches/xnu/*.patch whitespace=-space-before-tab

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Rootless (zero-sudo) automated builder for .build/26C62/{Shared.raw,layout.json}.
+"""Rootless (zero-sudo) automated builder for .build/<BUILD>/{Shared.raw,layout.json}.
 
-Executes the full REPRODUCE.md Section 2 workflow automatically on macOS without sudo:
-  1. Unpacks & AEA-decrypts Apple 26C62 IPSW payloads into .build/gaokun3/ipsw/26C62/
-     (kernelcache.decompressed, 3 trustcaches, OS, SystemOS, AppOS).
-  2. Creates a clean macOS 27.3 Data volume from /System/Library/Templates/Data with
-     Setup Assistant skipped, an interactive admin account (UID 501, admin + staff,
+Executes the full shared-APFS workflow automatically on macOS without sudo:
+  1. Unpacks & AEA-decrypts Apple IPSW payloads into .build/gaokun3/ipsw/<BUILD>/
+     (or reuses verified plaintext DMGs staged by `make images REMOTE=1` via --from-cache).
+  2. Creates a clean Data volume from /System/Library/Templates/Data with
+     Setup Assistant skipped, an optional admin account (UID 501, admin + staff,
      .skipbuddy), ANSI keyboard preset for Huawei 12d1:10b8 cover, and exact Apple
      UID/GID/mode/bsd_flags rewritten directly in the APFS fsroot B-tree + verified
      by /sbin/fsck_apfs -n.
-  3. Clones OS into .build/26C62/Shared.raw, grows container to target size (default 36 GiB),
+  3. Clones OS into Shared.raw, grows container to target size (--gib or exact --bytes),
      merges Data (role D, grouped with System role S) via apfs-add-volumes.py, adds and
      inverts AppOS and SystemOS via diskutil + apfs_invert, drains the APFS reaper, and
      verifies the 4-volume container with /sbin/fsck_apfs -n, apfs_checkseal, and
      tools/_lib/shared_apfs.py inventory().
-  4. Writes .build/26C62/layout.json with exact container/volume UUIDs, bytes, and store_guid.
+  4. Writes layout.json with exact build, container/volume UUIDs, bytes, and store_guid.
 """
 
 from __future__ import annotations
@@ -63,9 +63,20 @@ XATTR_NOFOLLOW = 0x0001
 UNRESTRICTED_BOOTSTRAP_DIRS = frozenset({"Library/GPUBundles"})
 
 DEFAULT_GIB = 36
+MIN_STORE_BYTES = 22 << 30
+# grow-data-store.py single-page internal-pool bitmap limit: 3*(chunks+cibs) < 32768
+MAX_STORE_BYTES = 1354 << 30
 DEFAULT_DATA_UUID = "E7B1C4A2-8280-4A01-9D3E-6A0C00160001"
 DEFAULT_STORE_GUID = "6A0C8280-2730-4C62-9A69-000026C62006"
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,30}$")
+
+APPLE_LOCKS = tomllib.loads((ROOT / "pins/apple.lock.toml").read_text())
+APPLE_BUILD = APPLE_LOCKS["ipsw"]["build"]
+APPLE_IPSW_NAME = APPLE_LOCKS["ipsw"]["filename"]
+TRUST_PINS = {
+    v["member"]: v["trustcache_payload_sha256"]
+    for v in APPLE_LOCKS["volumes"].values()
+}
 
 TEMPLATE_REL = "System/Library/Templates/Data"
 KEEP_PREFIXES = ("private/", "Users/", "Library/Preferences/", "Library/Keychains/")
@@ -87,12 +98,6 @@ SETUP_SKIP_ITEMS = [
     "TermsOfAddress", "TextSize", "TOS", "TouchIDPrompt", "UnlockWithWatch",
     "Wallpaper", "Welcome",
 ]
-
-TRUST_PINS = {
-    "141-78788-086.dmg.aea": "bc0bd959479decc440e687e6cc00420e8fb9044f4fea0b8cff789295cd4c61b7",
-    "141-78703-088.dmg.aea": "7420762e3b96a4b8704efcfa26abaee0c2ccd9b7db386514efedb5caabf29e80",
-    "141-78526-089.dmg": "f05a6023367b26c6eb2258c41028faab48c4176909cf4b1da918b9a57d6d6284",
-}
 
 
 def log(msg: str) -> None:
@@ -219,6 +224,39 @@ def unwrap_aea_main_key(aea_path: Path, fcs_key_cache: Path | None = None) -> by
     key = l_expand(hpke_suite, secret, b"key", ctx, 32)
     nonce = l_expand(hpke_suite, secret, b"base_nonce", ctx, 12)
     return AESGCM(key).decrypt(nonce, ct, b"")
+
+
+def load_cached_plain_dmgs(cache_dir: Path) -> dict[str, Path]:
+    """Load and verify plaintext OS/SystemOS/AppOS DMGs already staged in cache_dir."""
+    locks = tomllib.loads((ROOT / "pins/apple.lock.toml").read_text())
+    plain_paths: dict[str, Path] = {}
+    for role, key in (("os", "os"), ("systemos", "systemos"), ("app", "appos")):
+        vol_cfg = locks["volumes"][key]
+        plain_name = vol_cfg["member"].removesuffix(".aea")
+        plain_out = cache_dir / plain_name
+        want_bytes = int(vol_cfg["plaintext_bytes"])
+        if not plain_out.is_file() or plain_out.is_symlink():
+            raise RuntimeError(f"missing cached plaintext DMG: {plain_out} (run `make images REMOTE=1` first)")
+        if plain_out.stat().st_size != want_bytes:
+            raise RuntimeError(f"{plain_name} size {plain_out.stat().st_size} != {want_bytes}")
+        want_sha = vol_cfg.get("plaintext_sha256")
+        if want_sha and sha256_file(plain_out) != want_sha:
+            raise RuntimeError(f"{plain_name} SHA-256 mismatch")
+        log(f"verified cached plaintext {plain_name} ({want_bytes >> 20} MiB)")
+        plain_paths[role] = plain_out
+    return plain_paths
+
+
+def resolve_store_bytes(*, gib: int | None, exact_bytes: int | None) -> int:
+    if gib is not None and exact_bytes is not None:
+        raise ValueError("specify only one of --gib or --bytes")
+    size_bytes = exact_bytes if exact_bytes is not None else (DEFAULT_GIB if gib is None else gib) * (1 << 30)
+    if size_bytes < MIN_STORE_BYTES or size_bytes > MAX_STORE_BYTES or (size_bytes % PAGE) != 0:
+        raise ValueError(
+            f"store size must be 4 KiB aligned and within "
+            f"[{MIN_STORE_BYTES >> 30} GiB, {MAX_STORE_BYTES >> 30} GiB]: {size_bytes}"
+        )
+    return size_bytes
 
 
 def unpack_ipsw_26c62(ipsw_path: Path, cache_dir: Path, fcs_key_cache: Path | None) -> dict[str, Path]:
@@ -930,7 +968,20 @@ def build_rootless_data_cdr(
             f"{restricted_rewritten} SF_RESTRICTED service roots) across {len(dirty_nodes)} B-tree leaf blocks; "
             "running fsck_apfs..."
         )
-        subprocess.run(["/sbin/fsck_apfs", "-n", str(scratch_cdr)], check=True)
+        seed_chk = subprocess.run(
+            ["/sbin/fsck_apfs", "-n", str(scratch_cdr)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        seed_warns = [
+            line for line in seed_chk.stdout.splitlines()
+            if line.lower().startswith(("warning:", "error:"))
+            and line != f"warning: {scratch_cdr}: not a valid disk name/path"
+        ]
+        if seed_warns or "appears to be OK" not in seed_chk.stdout:
+            raise RuntimeError("Data seed fsck_apfs failed: " + ("; ".join(seed_warns) or seed_chk.stdout[-512:]))
         scratch_cdr.replace(out_cdr)
 
 
@@ -947,11 +998,21 @@ def validate_layout_dict(layout: dict, *, expected_bytes: int, expected_store_gu
         raise ValueError("layout APFS volume/container UUIDs must be distinct")
     if layout.get("bytes") != expected_bytes:
         raise ValueError(f"layout bytes {layout.get('bytes')} != expected {expected_bytes}")
-    if (expected_bytes % (1 << 20)) != 0 or expected_bytes < (22 << 30):
-        raise ValueError(f"layout bytes must be >= 22 GiB and 1 MiB aligned: {expected_bytes}")
+    if (expected_bytes % PAGE) != 0 or expected_bytes < MIN_STORE_BYTES or expected_bytes > MAX_STORE_BYTES:
+        raise ValueError(
+            f"layout bytes must be 4 KiB aligned and within "
+            f"[{MIN_STORE_BYTES >> 30} GiB, {MAX_STORE_BYTES >> 30} GiB]: {expected_bytes}"
+        )
     want_guid = str(uuid.UUID(expected_store_guid)).upper()
     if layout["store_guid"] != want_guid:
         raise ValueError(f"layout store_guid {layout['store_guid']} != expected {want_guid}")
+    if "esp_guid" in layout:
+        canon_esp = str(uuid.UUID(layout["esp_guid"])).upper()
+        if layout["esp_guid"] != canon_esp:
+            raise ValueError(f"layout 'esp_guid' is not canonical uppercase UUID: {layout['esp_guid']}")
+    if "esp_serial" in layout:
+        if not isinstance(layout["esp_serial"], str) or not re.fullmatch(r"[0-9A-F]{8}", layout["esp_serial"]):
+            raise ValueError(f"layout 'esp_serial' must be 8 uppercase hex digits: {layout['esp_serial']}")
 
 
 def build_manifest_dict(shared_out: Path, layout: dict, areas: dict) -> dict:
@@ -1176,6 +1237,9 @@ def build_shared_raw(
     size_bytes: int,
     data_uuid: str,
     store_guid: str,
+    esp_guid: str | None = None,
+    esp_serial: str | None = None,
+    portable: bool = False,
     manifest_out: Path | None = None,
 ) -> dict:
     destinations = [shared_out, layout_out]
@@ -1318,6 +1382,7 @@ def build_shared_raw(
             subprocess.run(["hdiutil", "detach", ro_phys], check=True, stdout=subprocess.DEVNULL)
 
         layout = {
+            "build": APPLE_BUILD,
             "os": vol_uuids["os"],
             "data": vol_uuids["data"],
             "app": vol_uuids["app"],
@@ -1326,6 +1391,12 @@ def build_shared_raw(
             "bytes": size_bytes,
             "store_guid": str(uuid.UUID(store_guid)).upper(),
         }
+        if esp_guid:
+            layout["esp_guid"] = str(uuid.UUID(esp_guid)).upper()
+        if esp_serial:
+            layout["esp_serial"] = esp_serial.upper()
+        if portable:
+            layout["portable"] = True
         validate_layout_dict(layout, expected_bytes=size_bytes, expected_store_guid=store_guid)
 
         # Cross-check with the same inventory that generates the kernel header.
@@ -1357,20 +1428,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--ipsw",
         type=Path,
-        default=Path(os.environ.get("UNIXNU_IPSW", str(ROOT / ".build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw"))),
+        default=Path(os.environ.get("UNIXNU_IPSW", str(ROOT / ".build/ipsw" / APPLE_IPSW_NAME))),
     )
-    ap.add_argument("--gib", type=int, default=DEFAULT_GIB, help="Shared.raw size in GiB (default: 36, min: 22)")
+    ap.add_argument(
+        "--from-cache",
+        action="store_true",
+        help="reuse verified plaintext DMGs already staged in --cache-dir (e.g. from `make images REMOTE=1`)",
+    )
+    ap.add_argument("--gib", type=int, default=None, help="Shared.raw size in GiB (default: 36, range: 22..1354)")
+    ap.add_argument(
+        "--bytes",
+        dest="exact_bytes",
+        type=int,
+        default=None,
+        help="exact Shared.raw size in bytes (4 KiB aligned, mutually exclusive with --gib)",
+    )
     ap.add_argument(
         "--out",
         type=Path,
-        default=ROOT / ".build/26C62/Shared.raw",
-        help="output path for Shared.raw (default: .build/26C62/Shared.raw)",
+        default=ROOT / f".build/{APPLE_BUILD}/Shared.raw",
+        help=f"output path for Shared.raw (default: .build/{APPLE_BUILD}/Shared.raw)",
     )
     ap.add_argument(
         "--layout",
         type=Path,
-        default=ROOT / ".build/26C62/layout.json",
-        help="output path for layout.json (default: .build/26C62/layout.json)",
+        default=ROOT / f".build/{APPLE_BUILD}/layout.json",
+        help=f"output path for layout.json (default: .build/{APPLE_BUILD}/layout.json)",
     )
     ap.add_argument(
         "--manifest",
@@ -1381,7 +1464,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--cache-dir",
         type=Path,
-        default=ROOT / ".build/gaokun3/ipsw/26C62",
+        default=ROOT / f".build/gaokun3/ipsw/{APPLE_BUILD}",
         help="cache directory for unpacked IPSW DMGs and trustcaches",
     )
     ap.add_argument("--user", default="gaokun", help="initial admin short username (default: gaokun)")
@@ -1403,12 +1486,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--real-name", default="Gaokun3", help="display name for admin user")
     ap.add_argument("--data-uuid", default=DEFAULT_DATA_UUID)
     ap.add_argument("--store-guid", default=DEFAULT_STORE_GUID)
+    ap.add_argument("--esp-guid", default=None, help="optional p5 MAC27EFI GPT PARTUUID to record in layout.json")
+    ap.add_argument("--esp-serial", default=None, help="optional 8-hex-digit MAC27EFI FAT32 volume serial")
+    ap.add_argument(
+        "--portable",
+        action="store_true",
+        help="emit a portable layout (match MAC27EFI/macOS partitions by type, name and APFS container UUID without requiring fixed PARTUUIDs)",
+    )
     ap.add_argument(
         "--fcs-key-cache",
         "--fcs-key",
         dest="fcs_key_cache",
         type=Path,
-        default=ROOT / ".build/ipsw/fcs-key-26C62.pem",
+        default=ROOT / f".build/ipsw/fcs-key-{APPLE_BUILD}.pem",
         help="path to cached Apple FCS decryption key (fetched automatically if absent)",
     )
     return ap
@@ -1427,22 +1517,35 @@ def main() -> None:
         )
         data_uuid = str(uuid.UUID(args.data_uuid)).upper()
         store_guid = str(uuid.UUID(args.store_guid)).upper()
+        esp_guid = str(uuid.UUID(args.esp_guid)).upper() if args.esp_guid else (
+            "2064B796-031C-422D-BAFC-A331E5832D5C" if args.portable else None
+        )
+        esp_serial = None
+        if args.esp_serial:
+            if not re.fullmatch(r"[0-9a-fA-F]{8}", args.esp_serial) or int(args.esp_serial, 16) == 0:
+                raise ValueError(f"invalid --esp-serial {args.esp_serial!r}; expected 8 nonzero hex digits")
+            esp_serial = args.esp_serial.upper()
+        elif args.portable:
+            esp_serial = "9865FA98"
+        size_bytes = resolve_store_bytes(gib=args.gib, exact_bytes=args.exact_bytes)
     except ValueError as exc:
         raise SystemExit(f"[make_shared_apfs] {exc}") from exc
 
     ipsw_path = args.ipsw.expanduser().resolve()
-    if not ipsw_path.is_file():
-        raise SystemExit(f"[make_shared_apfs] missing IPSW: {ipsw_path}")
-    size_bytes = args.gib * (1 << 30)
-    if args.gib < 22 or (size_bytes % PAGE) != 0:
-        raise SystemExit("[make_shared_apfs] --gib must be >= 22")
+    if not args.from_cache and not ipsw_path.is_file():
+        raise SystemExit(f"[make_shared_apfs] missing IPSW: {ipsw_path} (or pass --from-cache after `make images REMOTE=1`)")
 
     try:
-        plain_paths = unpack_ipsw_26c62(
-            ipsw_path,
-            args.cache_dir.expanduser(),
-            args.fcs_key_cache.expanduser(),
-        )
+        if args.from_cache:
+            plain_paths = load_cached_plain_dmgs(args.cache_dir.expanduser())
+            inputs = list(plain_paths.values())
+        else:
+            plain_paths = unpack_ipsw_26c62(
+                ipsw_path,
+                args.cache_dir.expanduser(),
+                args.fcs_key_cache.expanduser(),
+            )
+            inputs = [ipsw_path, *plain_paths.values()]
         lib = load_apfstools()
 
         shared_out = args.out.expanduser()
@@ -1452,7 +1555,7 @@ def main() -> None:
         destinations = [shared_out, layout_out]
         if manifest_out is not None:
             destinations.append(manifest_out)
-        check_paths(destinations, [ipsw_path, *plain_paths.values()])
+        check_paths(destinations, inputs)
         with tempfile.TemporaryDirectory(prefix=".gk3-seed-", dir=shared_out.parent) as td:
             data_cdr = Path(td) / "data.seed.cdr"
             build_rootless_data_cdr(
@@ -1473,6 +1576,9 @@ def main() -> None:
                 size_bytes=size_bytes,
                 data_uuid=data_uuid,
                 store_guid=store_guid,
+                esp_guid=esp_guid,
+                esp_serial=esp_serial,
+                portable=args.portable,
                 manifest_out=manifest_out,
             )
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:

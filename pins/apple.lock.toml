@@ -1,31 +1,44 @@
-# Apple macOS 27.3 (26C62) release pins for Huawei MateBook E Go (SC8280XP).
-# Users download the official IPSW directly from Apple CDN; never redistribute Apple payloads.
-
+# macOS 27.3.1 (26C91), mac17j. Apple materials remain local.
+# Source: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/5b9963ced5759feaf18935c2f136b104ec93a083/pins/apple.lock.toml
+# The server reports the archive digest. Only selected members were checked locally.
 [ipsw]
-version = "27.3"
-build = "26C62"
+version = "27.3.1"
+build = "26C91"
 board_config = "k114cap"
 device_class = "mac17j"
-filename = "UniversalMac_27.3_26C62_Restore.ipsw"
-url = "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
-bytes = 25967679363
-sha256 = "4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87"
+filename = "UniversalMac_27.3.1_26C91_Restore.ipsw"
+url = "https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw"
+bytes = 25731481818
+sha256 = "92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8"
+manifest_sha256 = "c041140b13e70c8619aa6cddd5ec73adc9bcae198af2b1c9c48527b915fe2182"
 
 [kernelcache]
 member = "kernelcache.release.mac17j"
-uncompressed_sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+uncompressed_sha256 = "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
 
 [volumes.os]
-member = "141-78788-086.dmg.aea"
-plaintext_bytes = 14384365568
-blocks_4k = 3511808
+trustcache_payload_sha256 = "b075c7d1bd194789c2f518381d31b7f9bc627b583cacccfd5b818f818a6a784c"
+member = "141-78788-090.dmg.aea"
+member_bytes = 11274289152
+member_sha256 = "5c7cb6de73fd0618ea83e461511de603c46048411ff5d2c888e7bbfb1e741a99"
+plaintext_bytes = 14392754176
+plaintext_sha256 = "efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02"
+blocks_4k = 3513856
 
 [volumes.systemos]
-member = "141-78703-088.dmg.aea"
-plaintext_bytes = 2929721344
-blocks_4k = 715264
+trustcache_payload_sha256 = "fde0407708abb7f3e0308362405f6c41284d34fb2cf624f130364ac8d08571cd"
+member = "141-78703-092.dmg.aea"
+member_bytes = 2415919104
+member_sha256 = "5c18e5344b1b16dad78d7b54aab63cd08e1756e99ada910ff8e36e661639517f"
+plaintext_bytes = 2923429888
+plaintext_sha256 = "fb1c25bc24936addb7dbf524db6d57fb552abf5fdb4598d2631bbd28d5d2c4fc"
+blocks_4k = 713728
 
 [volumes.appos]
-member = "141-78526-089.dmg"
-plaintext_bytes = 54525952
-blocks_4k = 13312
+trustcache_payload_sha256 = "f07dafa8f3ba8078b8f7d995b881357abeaab296ea3b07913f082aa45f59fa57"
+member = "141-78526-093.dmg"
+member_bytes = 52428800
+member_sha256 = "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326"
+plaintext_bytes = 52428800
+plaintext_sha256 = "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326"
+blocks_4k = 12800

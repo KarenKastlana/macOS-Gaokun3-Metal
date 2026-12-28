@@ -1,70 +1,130 @@
-# macos-gaokun3 — reproducible build entrypoints
+# Default operations never mount, update or reboot a device.
 PYTHON ?= python3
+PY = "$(PYTHON)" -B
 
-.PHONY: check-candidates help fetch ath11k-fetch mesa slbounce plugin kernel package deploy verify logs clean local-rotate local-nm-rotate
+.PHONY: help check check-candidates check-apple check-cross check-images check-adsp check-iris
+.PHONY: doctor rust fetch image-tools images shared shared-apfs layout ath11k-fetch
+.PHONY: slbounce efi efi-pair adsp-efi audio-hal mic-hal mesa local-rotate local-nm-rotate rotate plugin kernel package build clean
 
 help:
-	@echo "  make check-candidates - Run offline Python and sanitized native tests"
-	@echo "Targets:"
-	@echo "  make fetch        - Clone/checkout pinned public upstreams into .build/{upstream,src}/"
-	@echo "  make ath11k-fetch - Prepare the pinned ath11k Wi-Fi source cache in .build/wifi/"
-	@echo "  make efi-pair     - Build matched Huawei runtime driver + DarwinBoot + UniXNU"
-	@echo "  make slbounce     - Compile the standalone runtime driver only"
-	@echo "  make mesa         - Build pinned Mesa compiler archives (requires full Xcode + Rust; run once before plugin/kernel)"
-	@echo "  make plugin       - Build arm64e NativeMetal A690 GPU plugin (M8b default; M9: tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir <new>)"
-	@echo "  make kernel       - Build ath11k Wi-Fi core, XNU kernel (26C62), and boot package"
-	@echo "  make package      - Validate and package the current candidate kernel only"
-	@echo "  make deploy       - Deploy built candidate to tablet p5 (set IP=<tablet-ip>)"
-	@echo "  make verify       - Verify installed p5 checksums (set IP=<tablet-ip>)"
-	@echo "  make logs         - Pull and decode GK3LOG.BIN from tablet (set IP=<tablet-ip>)"
-	@echo "  make clean        - Remove .build/ artifacts (keeps .build/upstream/)"
+	@echo "macos-gaokun3 (dev / macOS 27.3.1 26C91) — reproducible build targets"
+	@echo "  make check             Offline Python unit tests and sanitized C/C++ host suites"
+	@echo "  make check-apple       Build, sign and dyld-check arm64e OSK (macOS or iDroid)"
+	@echo "  make check-cross       Cross-compile XNU asm, Adreno PM4 and M9 Rust on Linux"
+	@echo "  make doctor            Preflight tools, firmware, and 26C91 inputs without downloads"
+	@echo "  make fetch             Clone/checkout pinned upstreams into .build/{upstream,src}/"
+	@echo "  make image-tools       Fetch IPSW and shared APFS helper pins only"
+	@echo "  make images            Verify local 26C91 IPSW (REMOTE=1 for Apple HTTP range fetch)"
+	@echo "  make shared-apfs       Build rootless 4-volume Shared.raw + layout.json (macOS)"
+	@echo "  make shared            Assemble Shared.raw from Data.dbr + three DMGs (macOS)"
+	@echo "  make layout            Bind an existing Shared.raw to target.json offline"
+	@echo "  make check-images      Disposable macOS 4-volume APFS smoke test"
+	@echo "  make slbounce          Compile standalone ARM64 Gaokun3SlBounce.efi (Linux/macOS)"
+	@echo "  make efi               Build matched UniXNU + DarwinBoot + SlBounce EFI set (Linux/macOS)"
+	@echo "  make adsp-efi          Build AdspTrial.efi (pass ADSP_FW=/path/to/qcadsp8280.mbn)"
+	@echo "  make audio-hal         Build signed arm64e GaokunAudio.driver CoreAudio HAL (macOS)"
+	@echo "  make mic-hal           Build signed arm64e GaokunMic.driver CoreAudio HAL (macOS)"
+	@echo "  make mesa              Build pinned Mesa compiler archives"
+	@echo "  make rotate            Generate A690 rotation shaders and queue inputs"
+	@echo "  make plugin            Build signed arm64e NativeAdrenoMetal M9 plugin"
+	@echo "  make kernel            Build ath11k, XNU 26C91 (--iris-vt by default), and boot package"
+	@echo "  make package           Re-validate and package the current candidate kernel only"
+	@echo "  make build             End-to-end preflight, tests, fetch, EFI, Mesa, M9 and kernel"
+	@echo "  make clean             Remove selected intermediates (preserve caches and receipts)"
+
+build:
+	$(PY) tools/doctor.py --bootstrap-rust
+	$(MAKE) check
+	$(MAKE) fetch
+	$(MAKE) slbounce
+	$(MAKE) mesa
+	$(MAKE) rotate
+	$(MAKE) plugin
+	$(MAKE) kernel
+
+doctor:
+	$(PY) tools/doctor.py
+
+rust:
+	PYTHONPATH=tools/_lib $(PY) -c 'from toolchain import install_rust; install_rust()'
 
 fetch:
-	$(PYTHON) tools/fetch.py
+	$(PY) tools/fetch.py
+
+image-tools:
+	$(PY) tools/fetch.py --images
+
+images: image-tools
+	$(PY) tools/_lib/prepare_images.py $(if $(filter 1,$(REMOTE)),--remote)
+
+shared:
+	$(PY) tools/storage.py assemble
+
+shared-apfs:
+	$(PY) tools/make_shared_apfs.py $(SHARED_APFS_ARGS)
+
+layout:
+	$(PY) tools/storage.py bind
+
+check:
+	$(PY) tests/check_rework.py
+
+check-candidates: check
+
+check-apple:
+	$(PY) tools/_lib/osk.py
+
+check-cross:
+	$(PY) tests/check_cross.py
+
+check-images:
+	$(PY) tests/apfs_smoke.py
+
+check-adsp:
+	$(PY) tests/check_adsp.py
+
+check-iris:
+	$(PY) tests/check_iris.py
 
 ath11k-fetch:
-	PYTHONPATH=tools/_lib $(PYTHON) -B tools/_lib/wifi/ath11k.py --fetch
-
-mesa:
-	$(PYTHON) -B tools/_lib/bootstrap_mesa.py
-
-.PHONY: efi-pair
-efi-pair:
-	$(PYTHON) -B tools/build_efi.py
+	PYTHONPATH=tools/_lib $(PY) tools/_lib/wifi/ath11k.py --fetch
 
 slbounce:
 	$(MAKE) -C efi/slbounce
 
-plugin:
-	$(PYTHON) tools/build_plugin.py
+efi:
+	$(PY) tools/build_efi.py
 
-kernel:
-	$(PYTHON) tools/build_kernel.py
+efi-pair: efi
 
-package:
-	$(PYTHON) tools/build_kernel.py --package-only
+adsp-efi:
+	$(PY) tools/build_adsp_efi.py $(if $(ADSP_FW),--firmware "$(ADSP_FW)")
 
-deploy:
-	@test -n "$(IP)" || (echo "Usage: make deploy IP=<tablet-ip>"; exit 1)
-	$(PYTHON) tools/deploy.py $(IP) update
+audio-hal:
+	$(PY) tools/build_audio_hal.py
 
-verify:
-	@test -n "$(IP)" || (echo "Usage: make verify IP=<tablet-ip>"; exit 1)
-	$(PYTHON) tools/deploy.py $(IP) verify
+mic-hal:
+	$(PY) tools/build_audio_hal.py --microphone
 
-logs:
-	@test -n "$(IP)" || (echo "Usage: make logs IP=<tablet-ip>"; exit 1)
-	$(PYTHON) tools/deploy.py $(IP) logs
+mesa:
+	$(PY) tools/_lib/bootstrap_mesa.py
 
-# Rotation shader artifacts consumed by `make kernel` (nm_kernel.py).
 local-rotate:
-	$(PYTHON) -B tools/_lib/rotate_gpu.py
+	$(PY) tools/_lib/rotate_gpu.py
 
 local-nm-rotate: local-rotate
-	$(PYTHON) -B tools/_lib/nm_air_a690.py --rotate --queue
+	$(PY) tools/_lib/nm_air_a690.py --rotate --queue
+
+rotate: local-nm-rotate
+
+plugin:
+	$(PY) tools/build_plugin.py --ws-gmem --ws-capture-fix --sync-video-planes
+
+kernel:
+	$(PY) tools/build_kernel.py --iris-vt $(if $(filter 1,$(SKIP_WIFI)),--skip-wifi)
+
+package:
+	$(PY) tools/build_kernel.py --package-only
 
 clean:
-	rm -rf .build/efi .build/native .build/nm_a690_plugin .build/pm4_a690 .build/build .build/reports
-
-check-candidates:
-	$(PYTHON) -B tests/check_rework.py
+	PYTHONPATH=tools/_lib $(PY) -c 'from paths import clean_generated; clean_generated()'

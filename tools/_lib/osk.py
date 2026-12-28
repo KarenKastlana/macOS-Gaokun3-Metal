@@ -110,58 +110,7 @@ def validate(directory, kernel=None, *, installed=False):
 def stage(out):
     with tempfile.TemporaryDirectory(dir=out) as folder:
         work = Path(folder)
-        ent = work / "agent.entitlements"
-        ent.write_bytes(plistlib.dumps(ENT))
-        sdk = sp.check_output(
-            ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
-        ).strip()
-        sp.run(
-            [
-                "xcrun",
-                "--sdk",
-                "macosx",
-                "clang",
-                "-target",
-                "arm64e-apple-macos14.0",
-                "-isysroot",
-                sdk,
-                "-fobjc-arc",
-                "-fblocks",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                SOURCE / "gaokun-osk.m",
-                "-framework",
-                "CoreFoundation",
-                "-framework",
-                "Foundation",
-                "-framework",
-                "AppKit",
-                "-framework",
-                "CoreGraphics",
-                "-framework",
-                "IOKit",
-                "-o",
-                work / EXE,
-            ],
-            check=True,
-        )
-        sp.run(
-            [
-                "codesign",
-                "--force",
-                "--sign",
-                "-",
-                "--identifier",
-                LABEL,
-                "--entitlements",
-                ent,
-                "--timestamp=none",
-                work / EXE,
-            ],
-            check=True,
-        )
+        sp.run(["/bin/sh", SOURCE / "build.sh", work.resolve()], check=True)
         (work / PLIST).write_bytes((SOURCE / PLIST).read_bytes())
         cd = validate(work)
         header = work / "GaokunOskPayload.h"
@@ -213,26 +162,6 @@ def validate_cache(directory, kernel, *, installed=False):
     )
 
 
-def check_policy():
-    with tempfile.TemporaryDirectory() as folder:
-        binary = Path(folder) / "osk-policy"
-        sp.run(
-            [
-                "xcrun",
-                "clang++",
-                "-std=c++17",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                SOURCE / "policy_test.cpp",
-                "-o",
-                binary,
-            ],
-            check=True,
-        )
-        sp.run([binary], check=True)
-
-
 if __name__ == "__main__":
-    check_policy()
-    print("Verified signed keyboard agent", stage(Path(sys.argv[1])))
+    with tempfile.TemporaryDirectory() as tmp:
+        print("Verified embedded keyboard agent", stage(Path(tmp)))

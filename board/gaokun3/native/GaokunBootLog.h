@@ -5,9 +5,8 @@
 #include "GaokunNvmeGpt.h"
 
 namespace GaokunNvme::Log {
-constexpr uint8_t marker[32] = {
+constexpr uint8_t marker[16] = {
     'G','K','3','L','O','G','0','1', 0,16,0,0, 0,4,0,0,
-    0x96,0xb7,0x64,0x20,0x1c,0x03,0x2d,0x42,0xba,0xfc,0xa3,0x31,0xe5,0x83,0x2d,0x5c
 };
 
 enum Kind : uint32_t { Start = 1, Console, Panic, Reset, Hud };
@@ -70,7 +69,7 @@ const char *checkFile(Q &q, uint64_t &next, const char *&state) {
         word(17) || word(32) != espSize || fatSectors < 2044u || fatSectors > 2056u ||
         uint64_t(fatSectors) * 128ULL < 2ULL + (espSize - dataStart) / 8ULL ||
         word(40) || word(44) != 2 ||
-        word(67) != 0x9865fa98 || memcmp(d + 71, "MAC27EFI   FAT32   ", 19)) return nullptr;
+        word(67) != GkImages::espSerial || memcmp(d + 71, "MAC27EFI   FAT32   ", 19)) return nullptr;
 #if GK3_SHARED_APFS
     memcpy(q.r.espBoot,d,512);
     q.r.espFatSectors = 0;
@@ -112,6 +111,13 @@ const char *checkFile(Q &q, uint64_t &next, const char *&state) {
     state = "marker";
     if (auto e = q.read(file, 8)) return e;
     if (memcmp(d, marker, sizeof marker)) return nullptr;
+#if GK3_PORTABLE_GPT
+    uint8_t guidOr = 0;
+    for (unsigned i = 0; i < 16; ++i) guidOr |= d[sizeof marker + i];
+    if (!guidOr) return nullptr;
+#else
+    if (memcmp(d + sizeof marker, GkImages::espGuid, 16)) return nullptr;
+#endif
 
     q.r.logFile=file;
 #if GK3_SHARED_APFS

@@ -26,9 +26,9 @@ from nvme_esp_tool import MAC27EFI_PART_GUID, wifi_paths  # noqa: E402
 import efi_pair  # noqa: E402
 
 BLS_ENTRY = "loader/entries/gaokun3-unixnu.conf"
-BLS_DATA = b"title macOS 27.3 - UniXNU\nversion 26C62\nefi /EFI/BOOT/BOOTAA64.EFI\n"
+BLS_DATA = b"title macOS 27.3.1 - UniXNU\nversion 26C91\nefi /EFI/BOOT/BOOTAA64.EFI\n"
 USB_BLS_ENTRY = "loader/entries/gaokun3-usb.conf"
-USB_BLS_DATA = b"title Gaokun3 USB - macOS 27.3\nversion 26C62\nefi /EFI/BOOT/BOOTAA64.EFI\n"
+USB_BLS_DATA = b"title Gaokun3 USB - macOS 27.3.1\nversion 26C91\nefi /EFI/BOOT/BOOTAA64.EFI\n"
 LOG_BYTES = 4 * 1024 * 1024
 
 
@@ -310,8 +310,7 @@ def main() -> None:
         copy_file(trust, out / (device_package.D31 + ".trustcache"))
     adt_out = out / (device_package.D31 + ".adt")
     if "gk8=2" in flags:
-        import device_install
-        adt_out.write_bytes(device_install._expand_cpu8_adt(adt_out.read_bytes()))
+        adt_out.write_bytes(device_package.expand_cpu8_adt(adt_out.read_bytes()))
     kernel_bytes = (root / device_package.D31).read_bytes()
     fullmem_ready = (
         adt_out.is_file()

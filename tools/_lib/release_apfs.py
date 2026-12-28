@@ -1,8 +1,9 @@
-"""Pinned release inputs and shared-container bindings for the 26C62 build."""
+"""Pinned release inputs and shared-container bindings for the selected build."""
 
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -12,76 +13,106 @@ from functools import lru_cache
 from pathlib import Path
 
 from d30 import digest, require
+from paths import SOURCES_LOCK, upstream_repo
 from stack import R, U, X, read
 
-BUILD = "26C62"
-BETA = "26C5035r"
-ACTIVE = os.getenv("GK3_OS", BUILD) == BUILD
+# The pinned UniXNU profile supplies SDK settings and ABI generator templates only.
+TEMPLATE = "26C5035r"
+BETA = TEMPLATE
+BUILD = "26C91"
+ACTIVE = True
+PINS = tomllib.loads((R / "pins/apple.lock.toml").read_text())
+VERSION = PINS["ipsw"]["version"]
+require((VERSION, PINS["ipsw"]["build"]) == ("27.3.1", BUILD), "mismatched Apple release")
+require(os.getenv("GK3_OS", BUILD) == BUILD, f"this branch only builds {BUILD}")
 ROOT = X / BUILD
 IPSW = X / "gaokun3/ipsw" / BUILD
-KC = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
-from paths import upstream_repo
-CAI = upstream_repo("UniXNU-caihong")
-REV = "d573282f5314186a851854a41bdc681a821837d5"
+KC = PINS["kernelcache"]["uncompressed_sha256"]
+CAI = upstream_repo("UniXNU-caihong-26C91")
+REV = tomllib.loads(SOURCES_LOCK.read_text())["upstream"]["olivezane/UniXNU-caihong"]["commit"]
+CANDIDATE = "candidate"
 BASE_UUID = b"84581E99-85BE-4957-AC53-2947E887B3E4"  # beta template image UUID replaced in an old D30 dump
-# Original author-layout values, kept only for legacy/beta imports where no layout.json exists.
-LEGACY_SYSTEM = b"A1F403C5-3F35-493E-9265-223E2549ECF9"
-LEGACY_DATA = "E7B1C4A2-8280-4A01-9D3E-6A0C00160001"
-LEGACY_START = 734652416
-LEGACY_BYTES = (1000214528 - LEGACY_START) * 512
-LEGACY_LAYOUT = {
-    "os": LEGACY_SYSTEM.decode(), "data": LEGACY_DATA,
-    "app": "2527723C-D740-44FD-8B73-36A950D8E9F0",
-    "systemos": "05C5971A-8372-4273-AB02-D342DD525568",
-    "container": "82E75A12-5A19-45DB-B198-4A3C5799D77B",
-    "bytes": LEGACY_BYTES,
-}
-LAYOUT_PATH = Path(os.environ.get("GK3_APFS_LAYOUT", str(ROOT / "layout.json")))
+LAYOUT_PATH = Path(os.environ.get("GK3_APFS_LAYOUT", ROOT / "layout.json")).expanduser().absolute()
 
 
-def load_layout(path=None):
-    """Load and validate a generated Shared.raw layout. UUIDs are canonicalized to uppercase.
+VOLUMES = ("os", "data", "app", "systemos", "container")
+PARTITIONS = ("store_guid", "esp_guid")
 
-    Required: os, data, app, systemos, container (APFS UUID strings), bytes (p6 store bytes).
-    A third-party layout must also set store_guid (the GPT p6 PARTUUID); the original author
-    layout may omit it and keeps the historical GPT GUID for compatibility.
-    """
+
+def normalize(layout, *, target=False, volumes=True):
+    """Normalize only the fields consumed by the driver. Do not copy disk dumps."""
+    require(isinstance(layout, dict), "APFS layout must be a JSON object")
+    keys = (VOLUMES if volumes else ()) + tuple(k for k in PARTITIONS if target or k in layout)
+    result = {}
+    for key in keys:
+        require(isinstance(layout.get(key), str), "APFS layout missing " + key)
+        try:
+            result[key] = str(uuid.UUID(layout[key])).upper()
+        except ValueError as exc:
+            raise ValueError(f"APFS layout {key} is not a UUID") from exc
+    require(len(set(result.values())) == len(keys) and all(uuid.UUID(v).int for v in result.values()),
+            "APFS layout needs distinct nonzero UUIDs")
+    if volumes:
+        require(layout.get("build", BUILD) == BUILD, "APFS layout for a different release")
+        result["build"] = BUILD
+    size = layout.get("bytes")
+    # VROOTB01 stores 4 KiB page numbers in uint32_t.
+    require(type(size) is int and 0 < size <= (1 << 44) and size % 4096 == 0,
+            "APFS layout bytes must be a positive 4 KiB multiple within 32-bit page indices")
+    result["bytes"] = size
+    if target or "esp_serial" in layout:
+        serial = layout.get("esp_serial")
+        require(isinstance(serial, str) and re.fullmatch("[a-fA-F0-9]{8}", serial) and int(serial, 16),
+                "APFS layout needs esp_serial (nonzero FAT32 volume ID, eight hex digits)")
+        result["esp_serial"] = serial.upper()
+    if layout.get("portable"):
+        require(layout["portable"] is True, "APFS layout portable flag must be boolean")
+        result["portable"] = True
+    return result
+
+
+def target_fields(fields):
+    return normalize(fields, target=True, volumes=False)
+
+
+def load_layout(path=None, *, target=False):
     path = Path(path) if path is not None else LAYOUT_PATH
-    require(path.is_file(), f"missing APFS layout {path}; create layout.json before building")
+    require(path.is_file(), f"missing APFS layout {path}; run make layout before building")
     try:
         layout = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         raise ValueError(f"invalid APFS layout JSON {path}: {exc}") from exc
-    require(isinstance(layout, dict), "APFS layout must be a JSON object")
-    for key in ("os", "data", "app", "systemos", "container"):
-        require(key in layout and isinstance(layout[key], str), "APFS layout missing " + key)
-        try:
-            layout[key] = str(uuid.UUID(layout[key])).upper()
-        except ValueError as exc:
-            raise ValueError(f"APFS layout {key} is not a UUID") from exc
-    require(type(layout.get("bytes")) is int and layout["bytes"] > 0
-            and layout["bytes"] % 4096 == 0, "APFS layout bytes must be a positive 4 KiB multiple")
-    if layout.get("store_guid") is not None:
-        require(isinstance(layout["store_guid"], str), "APFS layout store_guid must be a UUID string")
-        try:
-            layout["store_guid"] = str(uuid.UUID(layout["store_guid"])).upper()
-        except ValueError as exc:
-            raise ValueError("APFS layout store_guid is not a UUID") from exc
-    return layout
+    require(isinstance(layout, dict) and layout.get("build") == BUILD,
+            "APFS layout for a different release")
+    return normalize(layout, target=target)
 
 
-if ACTIVE:
-    LAYOUT = load_layout()
-else:
-    LAYOUT = load_layout() if LAYOUT_PATH.is_file() else dict(LEGACY_LAYOUT)
-SYSTEM = LAYOUT["os"].encode("ascii")
-DATA = LAYOUT["data"]
-START = int(LAYOUT.get("start", LEGACY_START))
-SECTORS = int(LAYOUT["bytes"]) // 512
+def binding(layout):
+    raw = json.dumps(normalize(layout, target=True), sort_keys=True, separators=(",", ":"))
+    return "GK3LAY01-" + hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def layout():
+    """Read once when a target-specific operation actually needs volume IDs."""
+    return load_layout(target=True)
+
+
+def __getattr__(name):
+    if name == "LAYOUT":
+        return layout()
+    if name == "SYSTEM":
+        return layout()["os"].encode("ascii")
+    if name == "DATA":
+        return layout()["data"]
+    if name == "SECTORS":
+        return int(layout()["bytes"]) // 512
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 TRUST = {
-    "141-78788-086.dmg.aea": "bc0bd959479decc440e687e6cc00420e8fb9044f4fea0b8cff789295cd4c61b7",
-    "141-78703-088.dmg.aea": "7420762e3b96a4b8704efcfa26abaee0c2ccd9b7db386514efedb5caabf29e80",
-    "141-78526-089.dmg": "f05a6023367b26c6eb2258c41028faab48c4176909cf4b1da918b9a57d6d6284",
+    PINS["volumes"][key]["member"]: PINS["volumes"][key]["trustcache_payload_sha256"]
+    for key in ("os", "systemos", "appos")
 }
 
 
@@ -91,7 +122,7 @@ def source(name):
 
 
 def fixture(name):
-    raw = source("scripts/abi-26C62/" + name + "-26C62.json")
+    raw = source(f"scripts/abi-{BUILD}/{name}-{BUILD}.json")
     require(json.loads(raw)["kernelcache_sha256"] == KC, "release ABI " + name)
     if name == "legacy-display":
         spec = json.loads(raw)
@@ -136,30 +167,36 @@ def fixture(name):
 
 def profile():
     base = U / "profiles/os/macos-27.3-26C5035r"
-    dest = base.with_name("macos-27.3-26C62")
+    dest = base.with_name("macos-27.3-" + BUILD)
     text = (base / "profile.toml").read_text()
     old = tomllib.loads(text)
     upstream = tomllib.loads(source("board.toml"))
-    require(upstream["kernel"]["prelink"]["kernelcache_sha256"] == KC, "release pin")
-    layout = LAYOUT
-    require(
-        layout["bytes"] == SECTORS * 512
-        and layout["os"] == SYSTEM.decode()
-        and layout["data"] == DATA,
-        "unexpected APFS layout",
-    )
+    require(upstream["kernel"]["prelink"]["kernelcache_sha256"] == KC
+            and all(upstream["ipsw"][k] == PINS["ipsw"][k] for k in ("url", "build"))
+            and upstream["ipsw"].get("version", "27.3") == VERSION,
+            "release pin")
+    target = layout()
     for key in ("kernelcache_sha256", "early_security_init"):
         text = text.replace(
             old["kernel"]["prelink"][key], upstream["kernel"]["prelink"][key]
         )
     for key in ("os", "systemos", "app"):
-        text = text.replace(old["root"][key + "_volume_uuid"], layout[key])
+        item = PINS["volumes"]["appos" if key == "app" else key]
+        require(item["plaintext_sha256"] == upstream["root"][key + "_image_sha256"],
+                "release image mismatch " + key)
+        text = text.replace(old["root"][key + "_volume_uuid"], target[key])
         text = text.replace(
             old["root"][key + "_image_sha256"], upstream["root"][key + "_image_sha256"]
         )
     text = text.replace(old["ipsw"]["url"], upstream["ipsw"]["url"]).replace(
-        BETA, BUILD
+        TEMPLATE, BUILD
     )
+    # The profile directory denotes the 27.3 family. Only the IPSW version
+    # follows the point release, not the SDK or XNU deployment target.
+    text = text.replace('"version" = "' + old["ipsw"]["version"] + '"', f'"version" = "{VERSION}"')
+    cooked = tomllib.loads(text)
+    require(all(cooked["ipsw"][k] == PINS["ipsw"][k] for k in ("url", "build", "version"))
+            and cooked["kernel"]["prelink"]["kernelcache_sha256"] == KC, "generated profile mismatch")
     if not dest.exists():
         shutil.copytree(base, dest)
     require(
@@ -224,7 +261,7 @@ def symbols():
 
 
 def verify_xhci(spec):
-    # As in caihong gen_pad_26c62_abi.py, bind opaque virtuals by site, not
+    # As in caihong ABI generation, bind opaque virtuals by site, not
     # by guessing the name of an inherited implementation.
     imports = symbols()
     from kc_image import Image
@@ -279,7 +316,7 @@ def prelink():
                 site=hex(site),
                 native_symbol=name if delta else "_unixnu_kernel_stack_shift",
                 addend=delta,
-                evidence=f"26C62 {owner} {section} {name}+{delta}, same ABI as the pinned 26C5035r fixture",
+                evidence=f"{BUILD} {owner} {section} {name}+{delta}, same ABI as the pinned 26C5035r fixture",
             )
         )
     dest = ROOT / "XnuPrelink"
@@ -289,7 +326,7 @@ def prelink():
         dirs_exist_ok=True,
         ignore=shutil.ignore_patterns(".git", "__pycache__"),
     )
-    (dest / "fixtures/fileset-26C62-symbols.json").write_text(
+    (dest / f"fixtures/fileset-{BUILD}-symbols.json").write_text(
         json.dumps(
             dict(
                 inputs=dict(kernelcache_sha256=KC, entry="com.apple.kernel"),

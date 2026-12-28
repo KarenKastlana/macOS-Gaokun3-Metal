@@ -3,7 +3,7 @@
 """Build the NativeMetal A690 GPU plugin (arm64e) from pinned upstream sources.
 
 Usage:
-    python3 tools/build_plugin.py                    # default M8b WindowServer build (--ws-tiles --ws-capture-fix)
+    python3 tools/build_plugin.py                    # default M9 build (--ws-gmem --ws-capture-fix --sync-video-planes)
     python3 tools/build_plugin.py --help             # show all plugin build options
 """
 
@@ -20,6 +20,8 @@ sys.path.insert(0, str(_LIB))
 
 import build_nm_a690_plugin as _impl
 
+DEFAULT_M9_ARGS = ("--ws-gmem", "--ws-capture-fix", "--sync-video-planes")
+
 
 def _publish_latest(work: Path, target: Path) -> None:
     bundle = work / "NativeAdrenoMetal.bundle"
@@ -34,16 +36,31 @@ def _publish_latest(work: Path, target: Path) -> None:
     print(f"[build_plugin] Published latest bundle -> {target}")
 
 
-def main() -> None:
-    argv = sys.argv[1:]
+def _has_flag(argv: list[str], *names: str) -> bool:
+    for arg in argv:
+        for name in names:
+            if arg == name or arg.startswith(name + "="):
+                return True
+    return False
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
     out_root = _ROOT / ".build/nm_a690_plugin"
-    default_work: Path | None = None
-    if not argv:
-        default_work = out_root / f"m8b-{int(time.time())}"
-        sys.argv = [sys.argv[0], "--ws-tiles", "--ws-capture-fix", "--work-dir", str(default_work)]
+    publish_work: Path | None = None
+    if _has_flag(args, "-h", "--help"):
+        sys.argv = [sys.argv[0], *args]
+    else:
+        if not args:
+            args = list(DEFAULT_M9_ARGS)
+        if not _has_flag(args, "--work-dir"):
+            tag = "m9" if "--ws-gmem" in args else ("m8b" if "--ws-tiles" in args else "custom")
+            publish_work = out_root / f"{tag}-{int(time.time())}"
+            args = [*args, "--work-dir", str(publish_work)]
+        sys.argv = [sys.argv[0], *args]
     _impl.main()
-    if default_work is not None:
-        _publish_latest(default_work, out_root)
+    if publish_work is not None:
+        _publish_latest(publish_work, out_root)
 
 
 if __name__ == "__main__":

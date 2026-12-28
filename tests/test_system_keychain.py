@@ -22,7 +22,7 @@ class KeychainBuild(unittest.TestCase):
             build_kernel.main()
             return run.call_args_list
 
-    @patch.dict(os.environ, GK3_OS="26C62")
+    @patch.dict(os.environ, GK3_OS="26C91")
     def test_separate_candidate(self):
         self.assertEqual(self.build(), [call("device.py"), call("device_package.py")])
         self.assertEqual(self.build("--system-keychain"),

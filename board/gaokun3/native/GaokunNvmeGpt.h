@@ -4,6 +4,10 @@
 #include "GaokunImages.h"
 #include "../storage/Apfs.h"
 
+#ifndef GK3_PORTABLE_GPT
+#define GK3_PORTABLE_GPT 0
+#endif
+
 namespace GaokunNvme {
 inline uint32_t crc32Update(uint32_t crc, const uint8_t *p, unsigned count) {
     while (count--) {
@@ -34,6 +38,20 @@ inline bool isMacosDataName(const uint8_t *entryBytes) {
     for (unsigned i = 0; i < sizeof(kName) - 1; ++i) {
         const uint16_t ch = static_cast<uint16_t>(uint16_t(entryBytes[56 + i * 2]) |
                             (uint16_t(entryBytes[56 + i * 2 + 1]) << 8));
+        if (ch != uint16_t(kName[i])) return false;
+    }
+    const uint16_t nul = static_cast<uint16_t>(uint16_t(entryBytes[56 + (sizeof(kName) - 1) * 2]) |
+                         (uint16_t(entryBytes[56 + (sizeof(kName) - 1) * 2 + 1]) << 8));
+    return nul == 0;
+}
+
+// Match case-insensitive UTF-16LE partition name "MAC27EFI" for portable ESP discovery.
+inline bool isMac27EfiName(const uint8_t *entryBytes) {
+    static constexpr char kName[] = "MAC27EFI";
+    for (unsigned i = 0; i < sizeof(kName) - 1; ++i) {
+        uint16_t ch = static_cast<uint16_t>(uint16_t(entryBytes[56 + i * 2]) |
+                      (uint16_t(entryBytes[56 + i * 2 + 1]) << 8));
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<uint16_t>(ch - 'a' + 'A');
         if (ch != uint16_t(kName[i])) return false;
     }
     const uint16_t nul = static_cast<uint16_t>(uint16_t(entryBytes[56 + (sizeof(kName) - 1) * 2]) |
@@ -119,9 +137,9 @@ const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLog
                     trial->data = {lo, hi-lo+1, slot, nullptr};
                 else return "usb-partitions";
             }
-            if (!trial && esp &&
-                wordPair(data + j + 4) == 0x422d031c2064b796ULL &&
-                wordPair(data + j + 6) == 0x5c2d83e531a3fcbaULL) {
+            const bool espMatch = !memcmp(eb + 16, GkImages::espGuid, 16) ||
+                                  (GK3_PORTABLE_GPT && isMac27EfiName(eb));
+            if (!trial && esp && espMatch) {
                 if (r.logEsp || hi-lo+1!=Log::espSize) return "invalid-esp";
                 r.logEsp=true;
                 r.espStart=lo;
@@ -133,7 +151,7 @@ const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLog
 #if GK3_SHARED_APFS
             const bool namedApfs = appleApfsType(data+j) && isMacosDataName(eb);
             if (namedApfs) sawMacosApfs = true;
-            if (namedApfs && !memcmp(eb+16,GkImages::storeGuid,16)) {
+            if (namedApfs && (GK3_PORTABLE_GPT || !memcmp(eb+16,GkImages::storeGuid,16))) {
 #else
             if (slot>=6 && slot<=8) {
                 const auto &im=GkImages::volumes[slot-6];

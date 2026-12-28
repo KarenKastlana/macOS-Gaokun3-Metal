@@ -10,9 +10,12 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess as sp
+import sys
 import tempfile
 import tomllib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
 from build_efi import archive, efi_pair, git, source
 from paths import BUILD, ROOT, SOURCES_LOCK, firmware_file, upstream_root
 
@@ -156,9 +159,9 @@ def build(
     has_adsp = adsp_blob is not None
     has_slpi = slpi_blob is not None
     has_nsp0 = nsp0_blob is not None
-    llvm = Path("/opt/homebrew/opt/llvm/bin/clang")
-    cc = os.getenv("CLANG", str(llvm) if llvm.is_file() else "clang")
-    ld = os.getenv("LLD_LINK", "lld-link")
+    from toolchain import llvm_tool
+    cc = os.getenv("CLANG") or str(llvm_tool("clang"))
+    ld = os.getenv("LLD_LINK") or str(llvm_tool("lld-link"))
     default_name = "AdspTrial.efi" if has_adsp else ("Nsp0Trial.efi" if has_nsp0 else "SlpiTrial.efi")
     dest_path = (output.expanduser().resolve() if output is not None else (BUILD/"efi/adsp"/default_name))
     dest_path.parent.mkdir(parents=True, exist_ok=True)

@@ -21,6 +21,9 @@ def usb_loader(data: bytes) -> bool:
 
 NAMES = ("UniXNU.efi", "DarwinBoot.efi", "Gaokun3SlBounce.efi")
 RECEIPT = "efi-pair.json"
+ESP_PATHS = ("EFI/BOOT/BOOTAA64.EFI", "EFI/UniXNU/Drivers/DarwinBoot.efi",
+             "EFI/UniXNU/Drivers/Gaokun3SlBounce.efi")
+ESP_RECEIPT = "EFI/UniXNU/Drivers/" + RECEIPT
 DRIVER_TAG = "GAOKUN3-SLBOUNCE:".encode("utf-16le")
 
 
@@ -51,7 +54,7 @@ def receipt(images):
 def read_set(paths: tuple[Path, Path, Path], *, paired: bool):
     """Validate the actual bytes to be written. The receipt detects mix-ups, not signatures."""
     images = tuple(path.read_bytes() for path in paths)
-    if not all(images):
+    if len(images) != 3 or not all(images):
         raise ValueError("empty EFI input")
     driver = images[2]
     # Explicit legacy boot-service pairs remain usable. The runtime driver
@@ -60,4 +63,6 @@ def read_set(paths: tuple[Path, Path, Path], *, paired: bool):
         path = paths[1].with_name(RECEIPT)
         if not path.is_file() or json.loads(path.read_text()) != receipt(images):
             raise ValueError("EFI files do not match the pinned EL2 handoff. Run make efi-pair and use --efi-dir .build/efi/pair")
+    elif tuple(map(subsystem, images)) != (10, 11, 11):
+        raise ValueError("invalid AArch64 EFI subsystem for a legacy loader set")
     return images

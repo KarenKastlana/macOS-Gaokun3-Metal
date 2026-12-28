@@ -473,6 +473,30 @@ class MakeSharedApfsTests(unittest.TestCase):
                     ["hdiutil", "detach", dev2], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                 )
 
+    def test_exact_bytes_from_cache_and_26c91_defaults(self) -> None:
+        self.assertEqual(msa.APPLE_BUILD, "26C91")
+        self.assertEqual(len(msa.TRUST_PINS), 3)
+        self.assertEqual(msa.resolve_store_bytes(gib=None, exact_bytes=None), 36 << 30)
+        self.assertEqual(msa.resolve_store_bytes(gib=64, exact_bytes=None), 64 << 30)
+        exact = 135967801344  # non-GiB 4 KiB aligned partition
+        self.assertEqual(msa.resolve_store_bytes(gib=None, exact_bytes=exact), exact)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            msa.resolve_store_bytes(gib=64, exact_bytes=exact)
+        with self.assertRaisesRegex(ValueError, "4 KiB"):
+            msa.resolve_store_bytes(gib=None, exact_bytes=exact + 512)
+        with self.assertRaisesRegex(ValueError, "within"):
+            msa.resolve_store_bytes(gib=1400, exact_bytes=None)
+        ap = msa.build_arg_parser()
+        parsed = ap.parse_args([
+            "--from-cache", "--bytes", str(exact),
+            "--esp-guid", "2064b796-031c-422d-bafc-a331e5832d5c",
+            "--esp-serial", "1a2b3c4d", "--no-user",
+        ])
+        self.assertTrue(parsed.from_cache)
+        self.assertEqual(parsed.exact_bytes, exact)
+        self.assertIsNone(parsed.gib)
+        self.assertEqual(parsed.esp_serial, "1a2b3c4d")
+
 
 if __name__ == "__main__":
     unittest.main()

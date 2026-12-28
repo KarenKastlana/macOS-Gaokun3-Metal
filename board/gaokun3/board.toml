@@ -4,9 +4,8 @@ schema_version = 2
 name = "gaokun3"
 soc = "sc8280xp"
 soc_source = "sc8280xp"
-# Base profile template; release_apfs.py dynamically rewrites 26C5035r -> 26C62 when GK3_OS=26C62.
-os_profile = "macos-27.3-26C5035r"
-description = "MateBook E Go SC8280XP, macOS 27.3 (26C62 via GK3_OS=26C62)"
+os_profile = "macos-27.3-26C91"
+description = "MateBook E Go SC8280XP, macOS 27.3.1 (26C91)"
 kit = "gaokun3"
 
 [arch]
@@ -39,7 +38,7 @@ include_dirs = ["soc:dts"]
 [package]
 unixnu = "../../.build/src/UniXNU"
 [package.defconfig]
-"macos-27.3-26C5035r" = "gaokun3_macos_defconfig"
+"macos-27.3-26C91" = "gaokun3_macos_defconfig"
 
 [payload]
 volume = "GAOKUN3"
@@ -61,7 +60,7 @@ vmm-present = 1
 
 [payload.runtime]
 target = "macos27"
-build = "26C5035r"
+build = "26C91"
 
 # Exact values recovered from the backed-up D30 /chosen and /product.
 [adt.chosen.u32]

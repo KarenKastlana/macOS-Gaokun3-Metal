@@ -156,8 +156,21 @@ class TestEspExportTrustcache(unittest.TestCase):
             folder.mkdir()
             root = base / "package"
             root.mkdir()
-            stub = base / "input"
-            stub.write_bytes(b"x")
+            def pe_stub(path: pathlib.Path, subsystem: int) -> None:
+                data = bytearray(0x120)
+                data[0:2] = b"MZ"
+                struct.pack_into("<I", data, 0x3C, 0x80)
+                data[0x80:0x84] = b"PE\0\0"
+                struct.pack_into("<H", data, 0x84, 0xAA64)
+                struct.pack_into("<H", data, 0x98, 0x20B)
+                struct.pack_into("<H", data, 0x98 + 68, subsystem)
+                path.write_bytes(bytes(data))
+            loader_stub = base / "loader.efi"
+            driver_stub = base / "driver.efi"
+            tcb_stub = base / "tcblaunch.exe"
+            pe_stub(loader_stub, 10)
+            pe_stub(driver_stub, 11)
+            tcb_stub.write_bytes(b"x")
             menu = (
                 '[[driver]]\npath = "Drivers/Gaokun3SlBounce.efi"\n'
                 '[[driver]]\npath = "Drivers/DarwinBoot.efi"\n'
@@ -177,9 +190,11 @@ class TestEspExportTrustcache(unittest.TestCase):
             pkg.effective.return_value = opts
             cache = folder / "Wifi.trustcache"
             dest = base / "export"
-            cmd = ["esp_export", "--output", str(dest), "--package", folder.name, "--boot-args", "gk3=1"]
-            for option in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
-                cmd += [option, str(stub)]
+            cmd = [
+                "esp_export", "--output", str(dest), "--package", folder.name, "--boot-args", "gk3=1",
+                "--loader", str(loader_stub), "--darwinboot", str(driver_stub),
+                "--slbounce", str(driver_stub), "--tcblaunch", str(tcb_stub),
+            ]
             with mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd):
                 pkg.service_trust.side_effect = FileNotFoundError(str(cache))
                 with self.assertRaises(FileNotFoundError):

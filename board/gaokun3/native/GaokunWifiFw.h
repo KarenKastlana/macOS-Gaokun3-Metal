@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "GaokunImages.h"
 
 namespace gaokun::wifi::fw {
 
@@ -18,8 +19,8 @@ constexpr uint32_t kMaxRunBytes = 262144U;
 constexpr uint32_t kMaxDirClusters = 64U;
 constexpr uint32_t kMaxNameLen = 63U;
 
-// Matches GaokunBootLog.h and tools/_lib/device_install.py MAC27EFI BPB identity.
-constexpr uint32_t kMac27EfiSerial = 0x9865fa98U;
+// Matches GaokunBootLog.h MAC27EFI BPB identity.
+constexpr uint32_t kMac27EfiSerial = GkImages::espSerial;
 constexpr char kMac27EfiLabel[19] = {
     'M','A','C','2','7','E','F','I',' ',' ',' ',
     'F','A','T','3','2',' ',' ',' '

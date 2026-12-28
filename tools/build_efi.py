@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
 from fetch import GIT, fetch_repo
 import efi_pair
 from paths import BUILD, ROOT, upstream_root
+from toolchain import llvm_tool
 
 EFI = BUILD / "efi"
 DEPS = ("MdePkg/Library/BaseFdtLib/libfdt", "MdePkg/Library/MipiSysTLib/mipisyst",
@@ -52,6 +53,30 @@ def archive(src, rev, dst, *parts):
         sp.run(["tar", "-xf", "-", "-C", dst], stdin=data, check=True)
 
 
+def environment(root, base):
+    """Isolate EDK2 tools on Linux or macOS and strip temporary path prefixes."""
+    conf = root / "package/Build/Conf"
+    env = dict(os.environ, UNIXNU_EDK2=str(base), CONF_PATH=str(conf), TARGET="DEBUG",
+               PYTHONDONTWRITEBYTECODE="1")
+    for key in ("PYTHONPATH", "UNIXNU_BUILD_DIR"):
+        env.pop(key, None)
+    if sys.platform == "darwin":
+        for key, tool in (("LLVM_PREFIX", "llvm-lib"), ("LLD_PREFIX", "lld-link")):
+            if not env.get(key):
+                env[key] = str(llvm_tool(tool).parent.parent)
+        env["CLANG_BIN"] = str(root / ".cache/toolchain") + "/"
+    else:
+        tools = env.get("CLANG_BIN") or llvm_tool("llvm-lib").parent
+        env["CLANG_BIN"] = str(Path(tools).expanduser().resolve()) + "/"
+    conf.mkdir(parents=True, exist_ok=True)
+    template = (base / "BaseTools/Conf/tools_def.template").read_text()
+    flags = "DEF(CLANGPDB_ALL_CC_FLAGS)"
+    if flags not in template:
+        raise ValueError("missing EDK2 compiler flags")
+    (conf / "tools_def.txt").write_text(template.replace(flags, f"{flags} -ffile-prefix-map={root}=gaokun3"))
+    return env
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--usb", action="store_true",
@@ -62,7 +87,7 @@ def main():
     ux, db, mu = (pins[k] for k in ("UniXNU/UniXNU", "LordCasser/DarwinBoot", "microsoft/mu_basecore"))
     unixnu = source("UniXNU", ux, [upstream_root() / "UniXNU-latest"])
     darwin = source("DarwinBoot", db)
-    hints = list((BUILD / "gaokun3/feeds").glob("mu_basecore-*"))
+    hints = [BUILD / "src/Mu_Basecore", *(BUILD / "gaokun3/feeds").glob("mu_basecore-*")]
     if os.getenv("UNIXNU_EDK2"):
         hints.insert(0, Path(os.environ["UNIXNU_EDK2"]))
     edk = source("mu_basecore", mu, hints)
@@ -88,9 +113,7 @@ def main():
         for dep in DEPS:
             rev = sp.check_output(git(edk, "rev-parse", mu["commit"] + ":" + dep), text=True).strip()
             archive(edk / dep, rev, base / dep)
-        env = dict(os.environ, UNIXNU_EDK2=str(base), TARGET="DEBUG")
-        for key in ("PYTHONPATH", "CONF_PATH", "UNIXNU_BUILD_DIR", "CLANG_BIN"):
-            env.pop(key, None)
+        env = environment(root, base)
         sp.run(["./scripts/build-unixnu.sh", "-b", "RELEASE"], cwd=root, env=env, check=True)
         sp.run(["./scripts/build-darwinboot.sh"], cwd=root, env=env, check=True)
         sp.run(["make", "-C", ROOT / "efi/slbounce", "BUILD=" + str(root / "sl")], check=True)
