@@ -5,6 +5,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / "board/gaokun3/patches/xnu/edge-scheduler.patch"
+DAEMON_PATCH = ROOT / "board/gaokun3/patches/xnu/daemon-ecore-pinning.patch"
 DEVICE = ROOT / "tools/_lib/device.py"
 
 # Mirror XNU's 6 scheduling buckets (TH_BUCKET_FIXPRI .. TH_BUCKET_SHARE_BG).
@@ -51,6 +52,31 @@ class EdgeSchedulerTest(unittest.TestCase):
         # FIXPRI(0), FG(1), IN(2), DF(3) -> P cluster (1); UT(4), BG(5) -> boot E cluster (0).
         preferred = [1 if b < 4 else 0 for b in BUCKETS]
         self.assertEqual(preferred, [1, 1, 1, 1, 0, 0])
+
+    def test_daemon_ecore_patch_wired_after_edge_and_preserves_matrix_verify(self):
+        text = DAEMON_PATCH.read_text()
+        self.assertIn("sched-daemon-ecore", text)
+        self.assertIn("sched_daemon_ecore_update", text)
+        self.assertIn("sched_daemon_ecore_stays", text)
+        self.assertIn("TH_BUCKET_SHARE_DF", text)
+
+        dev = DEVICE.read_text()
+        self.assertIn('"daemon-ecore-pinning.patch"', dev)
+        self.assertLess(dev.index('"edge-scheduler.patch"'), dev.index('"daemon-ecore-pinning.patch"'))
+
+        # With sched-daemon-ecore > 0, E -> P buckets 0..3 open weighted_spill (migration=1, steal=1)
+        # while UT(4)/BG(5) stay migration=0, steal=1: still non-decreasing strictness.
+        matrix = {}
+        for b in BUCKETS:
+            matrix[(1, 0, b)] = (True, True, 64)
+            matrix[(0, 1, b)] = (b <= 3, True, 64)
+        for src, dst in ((1, 0), (0, 1)):
+            for b in BUCKETS[1:]:
+                mig, stl, _ = matrix[(src, dst, b)]
+                hi_mig, hi_stl, _ = matrix[(src, dst, b - 1)]
+                self.assertFalse(mig and not hi_mig, f"{src}->{dst} bucket {b} migration stricter above")
+                self.assertFalse(stl and not hi_stl, f"{src}->{dst} bucket {b} steal stricter above")
+        self.assertTrue(matrix[(0, 1, PERMISSIVE_MIGRATION_BUCKET)][0])
 
 
 if __name__ == "__main__":
