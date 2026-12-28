@@ -192,6 +192,7 @@ class TestEspExportTrustcache(unittest.TestCase):
             dest = base / "export"
             cmd = [
                 "esp_export", "--output", str(dest), "--package", folder.name, "--boot-args", "gk3=1",
+                "--no-audio",
                 "--loader", str(loader_stub), "--darwinboot", str(driver_stub),
                 "--slbounce", str(driver_stub), "--tcblaunch", str(tcb_stub),
             ]
@@ -433,6 +434,56 @@ class TestNvmeEspTool(unittest.TestCase):
             self.assertIn(expected, tokens)
         # Keep headroom for AdspTrial.efi appending " gk-adsp-pre=0" (14 bytes) + NUL within 1024 B.
         self.assertLessEqual(len(entry["args"].encode()) + 15, 1024)
+
+    def test_esp_export_fails_fast_when_default_adsp_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            folder = base / "pkg"
+            root = folder / "root"
+            root.mkdir(parents=True)
+            (root / "kernel-d31.macho").write_bytes(b"kernel-without-adsp")
+            menu = (
+                b'[boot]\ndefault = "macos-27-d31"\n'
+                b'[[driver]]\npath = "Drivers/Gaokun3SlBounce.efi"\n'
+                b'[[driver]]\npath = "Drivers/DarwinBoot.efi"\n'
+                b'[[entry]]\nid = "macos-27-d31"\n'
+                b'title = "Gaokun - D39"\ntype = "xnu"\npath = "Payloads/kernel-d31.macho"\nargs = "-v"\n'
+            )
+            (root / "unixnu.toml").write_bytes(menu)
+            def pe_stub(path: pathlib.Path, subsystem: int) -> None:
+                data = bytearray(0x120)
+                data[0:2] = b"MZ"
+                struct.pack_into("<I", data, 0x3C, 0x80)
+                data[0x80:0x84] = b"PE\0\0"
+                struct.pack_into("<H", data, 0x84, 0xAA64)
+                struct.pack_into("<H", data, 0x98, 0x20B)
+                struct.pack_into("<H", data, 0x98 + 68, subsystem)
+                path.write_bytes(bytes(data))
+            loader_stub = base / "loader.efi"
+            driver_stub = base / "driver.efi"
+            tcb_stub = base / "tcblaunch.exe"
+            pe_stub(loader_stub, 10)
+            pe_stub(driver_stub, 11)
+            tcb_stub.write_bytes(b"x")
+            pkg = mock.Mock(OUT=base, MENU="unixnu.toml", D31="kernel-d31.macho")
+            pkg.package.return_value = root, {}
+            pkg.menu.return_value = menu
+            pkg.effective.return_value = {}
+            pkg.service_trust.return_value = None
+            dest = base / "export"
+            cmd = [
+                "esp_export", "--output", str(dest), "--package", folder.name, "--boot-args", "gk3=1",
+                "--loader", str(loader_stub), "--darwinboot", str(driver_stub),
+                "--slbounce", str(driver_stub), "--tcblaunch", str(tcb_stub),
+            ]
+            missing_adsp = base / "does-not-exist/AdspTrial.efi"
+            with (
+                mock.patch.dict(sys.modules, {"device_package": pkg}),
+                mock.patch.object(esp_export, "DEFAULT_SPEAKER_EFI", missing_adsp),
+                mock.patch.object(sys, "argv", cmd),
+            ):
+                with self.assertRaisesRegex(SystemExit, "AdspTrial.efi"):
+                    esp_export.main()
 
 
 if __name__ == "__main__":

@@ -2,12 +2,12 @@
 
 Huawei MateBook E Go · SC8280XP · Adreno 690 · WCN6855 · 2560×1600 dual DSI.
 
-On the `dev` branch, the default build (`make build` / [`.github/workflows/build-tablet-image.yml`](.github/workflows/build-tablet-image.yml)) enables all verified subsystems below using [board/gaokun3/daily.flags](board/gaokun3/daily.flags). See [REPRODUCE.md](REPRODUCE.md) for cloud build, Linux flashing, and local build steps.
+On the `dev` branch, the default build (`make image-all` / `make build` / [`.github/workflows/build-tablet-image.yml`](.github/workflows/build-tablet-image.yml)) enables all verified subsystems below using [board/gaokun3/daily.flags](board/gaokun3/daily.flags). Note: all hardware subsystems below are tablet-verified on `rework` (`macOS 27.3 / 26C62`); `dev` (`macOS 27.3.1 / 26C91`) has full host + iDroid compile/ABI/PAC/APFS verification and awaits final cold-boot sign-off on tablet hardware before replacing `rework`. See [REPRODUCE.md](REPRODUCE.md) for cloud build, Linux flashing, and local build steps.
 
 | Subsystem | Status on `dev` (`26C91`) | Notes and remaining limits |
 | --- | --- | --- |
 | Boot & EL2 | `UniXNU.efi` + `DarwinBoot.efi` + `Gaokun3SlBounce.efi` (with dual-boot EL1 bypass, PR #28). | Requires legacy `tcblaunch.exe`. Keep an independent Ubuntu rescue path. |
-| CPU & Power | 8 cores (`kern.sched=edge`), EPSS 6-gear LUT dynamic DVFS with 120 Hz frame-deadline wake, CPU-GPU thermal yield & LMh anti-windup (PR #58, #62), daemon E-core pinning (PR #60), 16 KiB CPU / 4 KiB GPU pages. | Full S3 suspend/resume is not yet implemented; lid/clamshell display standby + backlight fade works (PR #59). |
+| CPU & Power | 8 cores (`kern.sched=edge`), EPSS 6-gear LUT dynamic DVFS with 120 Hz frame-deadline wake, CPU-GPU thermal yield & LMh anti-windup (PR #58, #62), daemon E-core pinning enabled by default (`sched-daemon-ecore=1`, PR #60), 16 KiB CPU / 4 KiB GPU pages. | Full S3 suspend/resume is not yet implemented; lid/clamshell display standby + backlight fade works (PR #59). |
 | NVMe & APFS | Single 4-volume shared APFS container (`System`, `Data`, `AppOS`, `SystemOS`), arbitrary integer GiB (`22..1354`), built-in Portable GPT matching. | Target `macOS` partition must match the image size and `Apple_APFS` type; no manual `PARTUUID` binding required. |
 | Adreno 690 GPU | NativeMetal **M9** (`gkh=8`: GMEM binning + private UBWC4), A6XX Gen4 hardware LRZ early-Z & fast-clear (PR #56), per-process GPU page tables & alias isolation (PR #53), per-process CP ring backpressure (PR #54), full DCVS ladder (PR #61). | Built by default in `make plugin` and CI (`ubuntu-24.04-arm` + iDroid). Some workloads still fall back to SYSMEM. |
 | Panel & Rotation | 60/120 Hz switching with 32-bit UBWC4 scanout and DPU8 dual-VIG hardware rotation (`ubwc=1 drot=1 uerr=0`). | A690 still converts composited half-float frames to UBWC4 before DPU scanout. |

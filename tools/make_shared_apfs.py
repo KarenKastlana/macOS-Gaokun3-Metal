@@ -679,13 +679,20 @@ def stage_gaokun_data_overlays(
     desired_meta: dict[str, tuple[int, int, int, int]],
     *,
     audio_hal_dir: Path | None = None,
+    require_overlays: bool = True,
 ) -> list[str]:
     """Pre-install Gaokun3 runtime firmware and CoreAudio HALs into APFS Data rootlessly."""
     installed: list[str] = []
+    expected_digests: dict[str, str] = {}
 
     # 1. Iris VPU2 hardware video decode firmware (/private/var/db/gaokun-video/qcvss8280.mbn)
     vfw_src = ROOT / "firmware/qcvss8280.mbn"
-    if vfw_src.is_file():
+    if not vfw_src.is_file():
+        if require_overlays:
+            raise FileNotFoundError(
+                f"missing required Iris video firmware {vfw_src} (pass --no-overlays for diagnostic-only APFS)"
+            )
+    else:
         board_meta = json.loads((ROOT / "board/gaokun3.json").read_text(encoding="utf-8"))
         expected_sha = board_meta["firmware_sha256"]["qcvss8280.mbn"]
         if sha256_file(vfw_src) != expected_sha:
@@ -696,14 +703,20 @@ def stage_gaokun_data_overlays(
             desired_meta.setdefault(rel_dir, (0, 0, 0o755, 0))
         vfw_dst = vfw_dir / "qcvss8280.mbn"
         shutil.copyfile(vfw_src, vfw_dst)
-        desired_meta["private/var/db/gaokun-video/qcvss8280.mbn"] = (0, 0, 0o444, 0)
-        installed.append("private/var/db/gaokun-video/qcvss8280.mbn")
+        vfw_rel = "private/var/db/gaokun-video/qcvss8280.mbn"
+        desired_meta[vfw_rel] = (0, 0, 0o444, 0)
+        expected_digests[vfw_rel] = expected_sha
+        installed.append(vfw_rel)
 
     # 2. Built-in CoreAudio speaker & microphone HAL plugins (/Library/Audio/Plug-Ins/HAL/*.driver)
     bundles = _discover_hal_bundles(audio_hal_dir)
-    if audio_hal_dir is not None and len(bundles) < 2:
+    if (audio_hal_dir is not None or require_overlays) and len(bundles) < 2:
         missing = {"GaokunAudio.driver", "GaokunMic.driver"} - {b.name for b in bundles}
-        raise FileNotFoundError(f"missing HAL bundle(s) in {audio_hal_dir}: {sorted(missing)}")
+        where = str(audio_hal_dir) if audio_hal_dir is not None else ".build/{idroid-audio-out,audio-hal,mic-hal}"
+        raise FileNotFoundError(
+            f"missing required audio HAL bundle(s) {sorted(missing)} in {where}; "
+            "run 'make audio' or pass --audio-hal-dir <dir> (or --no-overlays for diagnostic-only APFS)"
+        )
     if bundles:
         hal_root = data_mnt / "Library/Audio/Plug-Ins/HAL"
         hal_root.mkdir(parents=True, exist_ok=True)
@@ -723,10 +736,19 @@ def stage_gaokun_data_overlays(
                     frp = fp.relative_to(data_mnt).as_posix()
                     mode = 0o755 if fp.parent.name == "MacOS" else 0o644
                     desired_meta[frp] = (0, 0, mode, 0)
+                    src_fp = src_bundle / fp.relative_to(dst_bundle)
+                    if src_fp.is_file() and not src_fp.is_symlink():
+                        expected_digests[frp] = sha256_file(src_fp)
             installed.append(f"Library/Audio/Plug-Ins/HAL/{src_bundle.name}")
 
+    # Verify readback SHA-256 of every staged overlay file before unmounting Data
+    for rel_file, want_sha in expected_digests.items():
+        got_sha = sha256_file(data_mnt / rel_file)
+        if got_sha != want_sha:
+            raise RuntimeError(f"staged Data overlay SHA-256 mismatch for {rel_file}: {got_sha} != {want_sha}")
+
     if installed:
-        log("pre-installed Data overlays: " + ", ".join(installed))
+        log("pre-installed & verified Data overlays: " + ", ".join(installed))
     return installed
 
 
@@ -740,6 +762,7 @@ def build_rootless_data_cdr(
     password: str | None,
     real_name: str,
     audio_hal_dir: Path | None = None,
+    require_overlays: bool = True,
 ) -> None:
     """Create a 768 MiB APFS Data volume without sudo, fixing exact UID/GID/mode/bsd_flags in APFS fsroot."""
     with tempfile.TemporaryDirectory(prefix="gk3-data-", dir=out_cdr.parent) as td_str:
@@ -976,7 +999,16 @@ def build_rootless_data_cdr(
                                     if rel_item in desired_meta:
                                         u_id, g_id, _, flg = desired_meta[rel_item]
                                         desired_meta[rel_item] = (u_id, g_id, mval, flg)
-                stage_gaokun_data_overlays(data_mnt, desired_meta, audio_hal_dir=audio_hal_dir)
+                staged_overlays = (
+                    stage_gaokun_data_overlays(
+                        data_mnt,
+                        desired_meta,
+                        audio_hal_dir=audio_hal_dir,
+                        require_overlays=require_overlays,
+                    )
+                    if require_overlays or audio_hal_dir is not None
+                    else []
+                )
                 remove_volume_logs(data_mnt)
             finally:
                 subprocess.run(["hdiutil", "detach", data_dev], check=True, stdout=subprocess.DEVNULL)
@@ -1047,6 +1079,21 @@ def build_rootless_data_cdr(
         for node in dirty_nodes:
             paddr = vol.objects[node.name][1]
             img.put(paddr, node.data)
+
+        # Verify every pre-installed Gaokun3 overlay path exists in APFS fsroot with exact uid/gid/mode.
+        for overlay_root in staged_overlays:
+            matched_paths = [p for p in desired_meta if p == overlay_root or p.startswith(overlay_root + "/")]
+            if not matched_paths:
+                raise RuntimeError(f"missing APFS overlay metadata record for {overlay_root}")
+            for rp in matched_paths:
+                ino = path_to_ino.get(rp)
+                if ino is None or ino not in inodes:
+                    raise RuntimeError(f"APFS Data fsroot missing pre-installed overlay path: {rp}")
+                node, vo = inodes[ino]
+                got_flags, got_uid, got_gid, got_mode = struct.unpack_from("<IIIH", node.data, vo + 68)
+                want_uid, want_gid, want_imode, want_flags = desired_meta[rp]
+                if (got_uid, got_gid, got_mode & 0o7777, got_flags) != (want_uid, want_gid, want_imode & 0o7777, want_flags):
+                    raise RuntimeError(f"APFS Data inode metadata mismatch for {rp}")
 
         img.map.flush()
         img.map.close()
@@ -1580,6 +1627,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="directory containing built GaokunAudio.driver & GaokunMic.driver to pre-install on Data (auto-discovered if built locally)",
     )
     ap.add_argument(
+        "--no-overlays",
+        action="store_true",
+        help="diagnostic only: skip pre-installing Iris video firmware and Audio/Mic HALs on Data",
+    )
+    ap.add_argument(
         "--fcs-key-cache",
         "--fcs-key",
         dest="fcs_key_cache",
@@ -1650,6 +1702,7 @@ def main() -> None:
                 password=password,
                 real_name=args.real_name,
                 audio_hal_dir=args.audio_hal_dir.expanduser().resolve() if args.audio_hal_dir else None,
+                require_overlays=not args.no_overlays,
             )
             layout = build_shared_raw(
                 plain_paths,

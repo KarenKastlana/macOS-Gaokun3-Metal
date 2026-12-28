@@ -15,7 +15,7 @@
 - **`efi-linux`（`ubuntu-24.04-arm`）**：编译 `UniXNU.efi`、`DarwinBoot.efi`、`Gaokun3SlBounce.efi`、`AdspTrial.efi`（读取仓库内置 `firmware/qcadsp8280.mbn`）。
 - **`darwin-userspace-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译并签名 `GaokunAudio.driver`、`GaokunMic.driver`、`libAth11kCore.a`、M9 `NativeAdrenoMetal.bundle`，并在原生 Linux 上编译校验全部 5 份内核旋转 IR3 着色器。
 - **`apfs-macos`（`macos-15`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作四卷共享 APFS 镜像 `Shared.raw`，自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
-- **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译 `26C91` XNU 内核、校验全部符号/ABI/PAC/trustcache，随后在 Linux 用 `mtools` 直接生成 1 GiB FAT32 `MAC27EFI.img.zst` 并打包发布。
+- **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：先在 Linux 宿主机校验 `tcblaunch.exe` SHA-256，然后在 iDroid 内编译 `26C91` XNU 内核并直接运行 `esp_export.py`（保留完整 `codesign` 与 `xcrun dyld_info` 签名校验），退出 iDroid 后在 Linux 校验导出清单和内核 `GK3LAY01` 布局绑定并用 `mtools` 生成 1 GiB FAT32 `MAC27EFI.img.zst` 打包发布。
 
 ### 1. 配置 `build.env` 并触发云端构建
 
@@ -26,9 +26,9 @@
 2. 在仓库 **Settings → Secrets and variables → Actions** 中按需配置：
    - `MACOS_ADMIN_PASSWORD`（**可选**）：设置后将覆盖默认初始密码 `0000`（未设置时自动使用 `build.env` 里的默认密码 `0000`，首次进入桌面后请尽快修改；如需开机首启再建账号可把 `IMAGE_NO_USER=true`）。
    - 若选用 `rclone-remote`：额外配置 `RCLONE_CONFIG_B64`（`base64` 编码的 `rclone.conf`）与 `RCLONE_DEST`。
-3. **两种触发方式**（无需修改默认分支 `rework`）：
-   - **直接编辑 [`build.env`](build.env) 并提交到 `dev`**：修改 `IMAGE_SIZE_GIB`、`IMAGE_USERNAME`、`IMAGE_OUTPUT_MODE` 等变量后推送（或直接在 GitHub 网页端提交），Actions 会自动按新配置触发完整出图。
-   - **Actions 页面手动 `workflow_dispatch`**：在对应分支点击 **Run workflow**，留空（或保持 `inherit`）的字段自动继承 `build.env`，填写的字段优先级更高、直接覆盖 `build.env`。
+3. **触发构建**（默认分支仍为 `rework` 时，`build-tablet-image.yml` 仅在 `dev` 分支存在）：
+   - **当前推荐方式：直接编辑 [`build.env`](build.env) 并提交到 `dev`**：修改 `IMAGE_SIZE_GIB`、`IMAGE_USERNAME`、`IMAGE_OUTPUT_MODE` 等变量后推送（或直接在 GitHub 网页端提交），Actions 会自动按新配置触发完整出图。
+   - **手动 `workflow_dispatch`（合入默认分支后可用）**：GitHub 要求默认分支存在该 workflow 才会显示 Run workflow 按钮；可用后，留空（或保持 `inherit`）的字段自动继承 `build.env`，填写的字段优先级更高、直接覆盖 `build.env`。
    - **全程无需填写任何 `PARTUUID`、`esp_serial` 或 LBA 偏移**。
 
 ### 2. 下载产物并在 Linux 下刷入平板
@@ -51,18 +51,20 @@
      sudo sgdisk -n 0:0:+64G -t 0:7C3457EF-0000-11AA-AA11-00306543ECAC  -c 0:macOS    /dev/nvme0n1
      sudo partprobe /dev/nvme0n1
      ```
-2. 若下载的是分片包，先合并并校验：
-   ```bash
-   cat Shared.raw.zst.part-* > Shared.raw.zst
-   sha256sum -c SHA256SUMS
-   ```
-3. 先用 `--dry-run`（默认不加 `--yes` 即只检查不写入）确认设备路径、分区容量与 SHA-256，再执行刷入：
+2. 把下载好的压缩包、分片（如有）、`layout.json`、`SHA256SUMS`、`Shared.raw.zst.sha256` 与 `flash-gaokun3.sh` 放到同一目录。脚本**默认是只读预检**（不传 `--yes` 不会改表或写盘），会自动校验设备挂载状态、同盘无重叠 GPT、全部文件与分片 SHA-256、流式解压完整性、解压后精确容量与 APFS `NXSB` 容器 UUID：
    ```bash
    chmod +x flash-gaokun3.sh
-   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6
-   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --yes
+   # 1) 只读预检（默认，不写盘、不改 GPT）
+   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir .
+   # 2) 全部预检通过后显式确认写入（含写后回读校验）
+   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir . --yes
    ```
-   仅更新内核/EFI 时可只传 `--esp-dev`（无需重写 `Shared.raw`）。
+   - 仅更新内核/EFI（保留现有 `Data` 与 APFS 容器）时使用 `--esp-only`（脚本会先核对现有 APFS 容器 UUID 与大小并自动备份旧 `MAC27EFI`）：
+     ```bash
+     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir .
+     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir . --yes
+     ```
+   - 如目标分区尚未设置 `EF00`/`MAC27EFI` 或 `AF0A`/`macOS` 标签，请先核对分区号再显式加 `--relabel-gpt` 授权 `sgdisk` 修改标签。
 
 ### 3. 首次进入 macOS 说明（已预装，无需手工拷贝）
 
@@ -202,6 +204,8 @@ make shared-apfs SHARED_APFS_ARGS="--from-cache"
 # 也可以直接用环境变量覆盖默认容量：
 # IMAGE_SIZE_GIB=128 make shared-apfs SHARED_APFS_ARGS="--from-cache"
 
+# 也可直接用一条命令从零构建整套产物（含 Shared.raw）：make image-all
+# 已有 .build/26C91/layout.json 时增量重编：make build
 # 4. 构建 Mesa、旋转着色器、M9 GPU 插件与 26C91 内核启动包
 make mesa
 make rotate

@@ -252,10 +252,13 @@ def main() -> None:
     preload_name = None
     kernel_bytes = (root / device_package.D31).read_bytes()
     speaker_path = args.speaker_efi
-    if (speaker_path is None and not args.slpi_efi and not args.nsp0_efi and
-            not args.no_audio and not trial and boot_args and DEFAULT_SPEAKER_EFI.is_file()):
-        if b"gk-spk\0" in kernel_bytes and b"gk-mic\0" in kernel_bytes:
-            speaker_path = DEFAULT_SPEAKER_EFI
+    if speaker_path is None and not args.slpi_efi and not args.nsp0_efi and not args.no_audio and not trial and boot_args:
+        require(
+            DEFAULT_SPEAKER_EFI.is_file(),
+            f"missing default {DEFAULT_SPEAKER_EFI}; run 'make adsp-efi', pass --speaker-efi, "
+            "or pass --no-audio for a non-audio diagnostic export",
+        )
+        speaker_path = DEFAULT_SPEAKER_EFI
     if speaker_path:
         require(not trial and boot_args, "speaker boot needs internal --boot-args")
         preload_app = speaker_path.read_bytes()

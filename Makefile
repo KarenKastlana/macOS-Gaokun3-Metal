@@ -3,7 +3,7 @@ PYTHON ?= python3
 PY = "$(PYTHON)" -B
 
 .PHONY: help config check check-candidates check-apple check-cross check-images check-adsp check-iris
-.PHONY: doctor rust fetch image-tools images shared shared-apfs layout ath11k-fetch
+.PHONY: doctor rust fetch image-tools images shared shared-apfs layout ath11k-fetch image-all
 .PHONY: slbounce efi efi-pair adsp-efi audio audio-hal mic-hal mesa local-rotate local-nm-rotate rotate plugin kernel package build clean
 
 help:
@@ -29,16 +29,37 @@ help:
 	@echo "  make plugin            Build signed arm64e NativeAdrenoMetal M9 plugin"
 	@echo "  make kernel            Build ath11k, XNU 26C91 (Iris VT built-in), and boot package"
 	@echo "  make package           Re-validate and package the current candidate kernel only"
-	@echo "  make build             End-to-end preflight, tests, fetch, EFI, audio, Mesa, M9 and kernel"
+	@echo "  make build             Incremental/full build against an existing .build/26C91/layout.json"
+	@echo "  make image-all         From-scratch macOS build: fetch, EFI, audio, Shared.raw, Mesa, M9, kernel"
 	@echo "  make clean             Remove selected intermediates (preserve caches and receipts)"
 
 build:
+	@test -f .build/26C91/layout.json || { \
+		echo "Error: missing .build/26C91/layout.json."; \
+		echo "  From scratch: run 'make image-all' (or 'make images REMOTE=1 && make audio && make shared-apfs')."; \
+		echo "  Existing SSD: run 'make layout' to bind an existing Shared.raw first."; \
+		exit 1; \
+	}
 	$(PY) tools/doctor.py --bootstrap-rust
 	$(MAKE) check
 	$(MAKE) fetch
 	$(MAKE) efi
 	$(MAKE) adsp-efi
 	$(MAKE) audio
+	$(MAKE) mesa
+	$(MAKE) rotate
+	$(MAKE) plugin
+	$(MAKE) kernel
+
+image-all:
+	$(PY) tools/doctor.py --bootstrap-rust
+	$(MAKE) check
+	$(MAKE) fetch
+	$(MAKE) efi
+	$(MAKE) adsp-efi
+	$(MAKE) audio
+	$(MAKE) images REMOTE=1
+	$(MAKE) shared-apfs
 	$(MAKE) mesa
 	$(MAKE) rotate
 	$(MAKE) plugin
@@ -71,8 +92,18 @@ shared-apfs:
 	user=$$($(PY) tools/_lib/build_config.py --get IMAGE_USERNAME); \
 	real=$$($(PY) tools/_lib/build_config.py --get IMAGE_REAL_NAME); \
 	no_user=$$($(PY) tools/_lib/build_config.py --get IMAGE_NO_USER); \
-	set -- --gib "$$gib"; \
-	if [ "$$no_user" = "true" ]; then set -- "$$@" --no-user; else set -- "$$@" --user "$$user" --real-name "$$real"; fi; \
+	set -- --from-cache --gib "$$gib"; \
+	if [ "$$no_user" = "true" ]; then \
+		set -- "$$@" --no-user; \
+	else \
+		if [ -n "$${MACOS_ADMIN_PASSWORD:-}" ]; then \
+			GK3_EFFECTIVE_PASSWORD="$$MACOS_ADMIN_PASSWORD"; \
+		else \
+			GK3_EFFECTIVE_PASSWORD="$$($(PY) tools/_lib/build_config.py --get IMAGE_DEFAULT_PASSWORD)"; \
+		fi; \
+		export GK3_EFFECTIVE_PASSWORD; \
+		set -- "$$@" --user "$$user" --real-name "$$real" --password-env GK3_EFFECTIVE_PASSWORD; \
+	fi; \
 	$(PY) tools/make_shared_apfs.py "$$@" $(SHARED_APFS_ARGS)
 
 layout:
