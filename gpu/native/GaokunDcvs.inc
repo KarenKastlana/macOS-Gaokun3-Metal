@@ -187,6 +187,7 @@ static void run(void *cookie,wait_result_t) {
         put(st.polls,get(st.polls)+1);
         put(st.demand,get(st.demand)+unsigned(demand));
         put(st.busy,valid ? busy : 101);
+        gaokun::publishPerfStats(busy,valid,get(st.recoveries),sample.us,false);
         put(st.cooling,policy.cooling);
         put(st.temperature,sensors ? unsigned(peak) : 0);
         if(mask==255 && peak>0 && unsigned(peak)>get(st.hottest))put(st.hottest,unsigned(peak));
