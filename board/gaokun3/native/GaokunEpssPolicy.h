@@ -396,12 +396,16 @@ struct Governor {
                 // Unmeasured swap tick (cost==0, e.g. legacy swaps without fresh
                 // frameCount): do NOT refresh lastMeasuredFrameMs so bounded decay
                 // still steps down from burst/high gears once demand subsides.
-                calmFrames = 0;
-                burstSubTargetFrames = 0;
+                // Preserve measured calm/sub-target streaks across missing
+                // measurements unless a large unmeasured burst arrives, so
+                // alternating measured + swap-only ticks cannot mutually block
+                // both measured step-down and unmeasured decay.
                 if (s.frameDelta >= 3u) {
                     frameWant = kForegroundGear;
                     extend(boostUntilMs, s.nowMs + kFrameBoostHoldMs);
                     extend(normalUntilMs, s.nowMs + kFrameBoostHoldMs + kNormalCooldownMs);
+                    calmFrames = 0;
+                    burstSubTargetFrames = 0;
                 }
             }
         }
@@ -412,10 +416,14 @@ struct Governor {
             busyWant = kBurstGear;
             extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
             extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+            calmFrames = 0;
+            burstSubTargetFrames = 0;
         } else if (s.busyPermille >= kBoostEnterPermille) {
             busyWant = kForegroundGear;
             extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
             extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+            calmFrames = 0;
+            burstSubTargetFrames = 0;
         } else if (s.busyPermille >= (currentTier >= kNormalGear ? kNormalExitPermille : kNormalEnterPermille)) {
             busyWant = kNormalGear;
         }

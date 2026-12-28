@@ -249,6 +249,83 @@ void testPostBurstDecayUnmeasuredAndMidBandFrames() {
 
     // 3. Calm frames (1,000 us < 3,480 us): decays all the way down to G1.
     assert(runAfterBurst(1000u) == gkepss::kLightGear);
+
+    // 4. Alternating measured + swap-only (cost==0) stream must NOT mutually block
+    //    measured step-down and unmeasured decay (neither at 40,000 us 60 Hz gaps
+    //    nor at 8,333 us 120 Hz gaps).
+    auto runAlternatingAfterBurst = [](uint32_t measuredCostUs, uint32_t gapUs, unsigned &g5Polls) -> unsigned {
+        gkepss::Governor gov{};
+        uint64_t t = 1000;
+        g5Polls = 0;
+        // Single 500 permille sample enters G5.
+        auto d = gov.step({t, 430, 0, 0, 500, false, false});
+        assert(d.tier == gkepss::kBurstGear);
+        t += 20;
+        unsigned tier = gov.currentTier;
+        static constexpr uint32_t kTierBigKHz[gkepss::kGearCount] = {
+            900000u, 1286400u, 1550000u, 1747200u, 2400000u, 2688000u
+        };
+        uint32_t reqBig = kTierBigKHz[gkepss::kBurstGear];
+        for (int i = 0; i < 500; ++i) {
+            const bool measured = (i & 1) == 0;
+            gkepss::Sample s{t, 430, 0, measured ? 2u : 1u, 50, false, false};
+            s.lastFrameCostUs = measured ? measuredCostUs : 0u;
+            s.lastFlushUs = measured ? (measuredCostUs / 2u) : 0u;
+            s.lastGapUs = gapUs;
+            s.requestedBigKHz = reqBig;
+            s.observedBigKHz = reqBig;
+            d = gov.step(s);
+            tier = d.tier;
+            if (tier == gkepss::kBurstGear) ++g5Polls;
+            reqBig = kTierBigKHz[tier];
+            t += 20;
+        }
+        return tier;
+    };
+
+    unsigned g5Polls = 0;
+    // Calm measured (1,000 us) alternating with swap-only at 40,000 us gap -> reaches G1 quickly.
+    assert(runAlternatingAfterBurst(1000u, 40000u, g5Polls) == gkepss::kLightGear);
+    assert(g5Polls < 20u);
+
+    // Calm measured (1,000 us) alternating with swap-only at 8,333 us gap -> reaches G1 quickly.
+    assert(runAlternatingAfterBurst(1000u, 8333u, g5Polls) == gkepss::kLightGear);
+    assert(g5Polls < 20u);
+
+    // Mid-band measured (4,000 us at 8,333 us 120 Hz gap) alternating with swap-only -> releases G5 to G4.
+    assert(runAlternatingAfterBurst(4000u, 8333u, g5Polls) == gkepss::kForegroundGear);
+    assert(g5Polls < 30u);
+
+    // Alternating stream where a real deadline miss interrupts calm progress MUST clear the streak.
+    {
+        gkepss::Governor gov{};
+        uint64_t t = 1000;
+        auto d = gov.step({t, 430, 0, 0, 500, false, false});
+        assert(d.tier == gkepss::kBurstGear);
+        t += 20;
+        // 3 calm measured frames interleaved with swap-only ticks (not yet 4 -> still G5).
+        for (int i = 0; i < 6; ++i) {
+            const bool measured = (i & 1) == 0;
+            gkepss::Sample s{t, 430, 0, measured ? 2u : 1u, 50, false, false};
+            s.lastFrameCostUs = measured ? 1000u : 0u;
+            s.lastGapUs = 8333u;
+            d = gov.step(s);
+            assert(d.tier == gkepss::kBurstGear);
+            t += 20;
+        }
+        // A real deadline miss resets calmFrames; the next calm frame must NOT immediately drop from G5.
+        gkepss::Sample miss{t, 430, 0, 2u, 50, false, false};
+        miss.lastFrameCostUs = 6000u;
+        miss.lastGapUs = 8333u;
+        d = gov.step(miss);
+        assert(d.tier == gkepss::kBurstGear);
+        t += 20;
+        gkepss::Sample calm1{t, 430, 0, 2u, 50, false, false};
+        calm1.lastFrameCostUs = 1000u;
+        calm1.lastGapUs = 8333u;
+        d = gov.step(calm1);
+        assert(d.tier == gkepss::kBurstGear);
+    }
 }
 
 void testPanelOffStandbyMediaAndStaticPin() {
