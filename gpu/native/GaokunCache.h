@@ -265,6 +265,85 @@ void retireAliases(uint32_t *blockers, unsigned &count, size_t retired,
     }
 }
 
+// Per-mapping physical alias bitmask helpers. When overflow == 0, every live
+// overlapping pair (at least one imported) has BOTH slots marked in aliased[],
+// so any unmarked slot is proven physically disjoint from all other mappings.
+inline bool aliasBit(const uint32_t *bits, size_t slot) {
+    return (bits[slot >> 5] & (1u << (slot & 31u))) != 0u;
+}
+inline void setAliasBit(uint32_t *bits, size_t slot) {
+    bits[slot >> 5] |= (1u << (slot & 31u));
+}
+inline void clearAliasBit(uint32_t *bits, size_t slot) {
+    bits[slot >> 5] &= ~(1u << (slot & 31u));
+}
+inline void recordAlias(uint32_t *blockers, uint32_t *aliased,
+                        unsigned &count, unsigned &overflow,
+                        size_t slot, uint32_t blocker) {
+    blockers[slot] = blocker;
+    if (!blocker) return;
+    ++count;
+    if (blocker == UINT32_MAX) ++overflow;
+    setAliasBit(aliased, slot);
+}
+template<class Mapping, class Check>
+void retireAliases(uint32_t *blockers, uint32_t *aliased,
+                   unsigned &count, unsigned &overflow,
+                   size_t retired, const Mapping *mappings,
+                   size_t high, size_t maxObjects, Check check) {
+    const bool wasAliased = aliasBit(aliased, retired);
+    clearAliasBit(aliased, retired);
+    if (blockers[retired]) {
+        if (blockers[retired] == UINT32_MAX && overflow) --overflow;
+        blockers[retired] = 0;
+        --count;
+    }
+    if (!count) {
+        overflow = 0;
+        const size_t words = (maxObjects + 31u) / 32u;
+        __builtin_memset(aliased, 0, words * sizeof(uint32_t));
+        return;
+    }
+    for (size_t i = 0; i < high; ++i) {
+        if (!mappings[i].memory || blockers[i] != retired + 1) continue;
+        const uint32_t next = check(mappings[i], aliased);
+        blockers[i] = next;
+        if (!next) {
+            --count;
+            clearAliasBit(aliased, i);
+        } else {
+            if (next == UINT32_MAX) ++overflow;
+            setAliasBit(aliased, i);
+        }
+    }
+    if (!count) {
+        overflow = 0;
+        const size_t words = (maxObjects + 31u) / 32u;
+        __builtin_memset(aliased, 0, words * sizeof(uint32_t));
+        return;
+    }
+    // If the retired mapping was aliased and no overflow obscures peer
+    // visibility, re-verify earlier peers (aliased && blockers == 0) so
+    // unmapping a transient alias restores per-mapping isolation immediately.
+    if (wasAliased && !overflow) {
+        const size_t words = (high + 31u) / 32u;
+        for (size_t w = 0; w < words; ++w) {
+            uint32_t bits = aliased[w];
+            while (bits) {
+                const unsigned bit = unsigned(__builtin_ctz(bits));
+                bits &= bits - 1u;
+                const size_t j = (w << 5) + bit;
+                if (j >= high || !mappings[j].memory) {
+                    clearAliasBit(aliased, j);
+                    continue;
+                }
+                if (blockers[j]) continue;
+                if (!check(mappings[j], nullptr)) clearAliasBit(aliased, j);
+            }
+        }
+    }
+}
+
 bool singleClient(const NativeAdrenoVm *vm); // caller holds the NativeAdreno publication lock
 // Only an explicitly validated, non-empty selection may omit an import.
 inline bool absent(const uint64_t *set,size_t count,uint64_t handle) {
