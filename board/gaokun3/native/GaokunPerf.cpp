@@ -5,18 +5,22 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <mach/host_info.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include "GaokunTouchStats.h"
 #include "GaokunCpu8.h"
 #include "GaokunEpss.h"
+#include "GaokunEpssPolicy.h"
 
 extern "C" {
 void gaokun_perf_start(void);
 void gaokun_input_activity(void);
+void gaokun_perf_set_panel_off(bool);
 void gaokun_frame_timing(uint64_t,uint64_t,uint64_t);
 void gaokun_perf_sample(char (*)[96]);
 #if GK3_MAIN
@@ -24,6 +28,8 @@ unsigned gaokun_gpuss_temperature(int *);
 int gaokun_cpu8_online(void);
 void gaokun_dcvs_notify_input(void);
 #endif
+host_t host_self(void);
+kern_return_t host_statistics(host_t,host_flavor_t,host_info_t,mach_msg_type_number_t *);
 extern volatile uint32_t native_legacy_swap_accepted_count;
 extern volatile uint32_t gk_ws_jit_seen;
 }
@@ -39,6 +45,52 @@ uint64_t toUs(uint64_t ticks) {
 uint64_t lastInput,pendingInput,frameCount,flushSum,copySum,lastFrame;
 uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows;
 uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
+uint32_t inputSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState;
+uint64_t nowMs() {
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+    return ns/1000000ULL;
+}
+void wakeEpss() {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&epssWakeArmed,__ATOMIC_ACQUIRE)) {
+        if (!__atomic_exchange_n(&epssWakePending,1u,__ATOMIC_ACQ_REL))
+            thread_wakeup(event_t(&epssWakePending));
+    }
+}
+void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,bool expectedPanelOff) {
+    if (!allowEarly) {
+        IOSleep(ms);
+        return;
+    }
+    auto wakeNeeded=[expectedInput,expectedPanelOff]() -> bool {
+        const bool curOff=load(panelOffState)!=0u;
+        if (curOff!=expectedPanelOff) return true;
+        if (!curOff && load(inputSeq)!=expectedInput) return true;
+        return __atomic_load_n(&epssWakePending,__ATOMIC_ACQUIRE)!=0u;
+    };
+    __atomic_store_n(&epssWakePending,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&epssWakeArmed,1u,__ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (wakeNeeded()) {
+        __atomic_store_n(&epssWakeArmed,0u,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&epssWakes,1u,__ATOMIC_RELAXED);
+        return;
+    }
+    if (assert_wait_timeout(event_t(&epssWakePending),THREAD_UNINT,ms,kMillisecondScale)==THREAD_WAITING) {
+        if (wakeNeeded()) {
+            clear_wait(current_thread(),THREAD_AWAKENED);
+            __atomic_store_n(&epssWakeArmed,0u,__ATOMIC_RELEASE);
+            __atomic_fetch_add(&epssWakes,1u,__ATOMIC_RELAXED);
+            return;
+        }
+        const wait_result_t wr=thread_block(THREAD_CONTINUE_NULL);
+        __atomic_store_n(&epssWakeArmed,0u,__ATOMIC_RELEASE);
+        if (wr==THREAD_AWAKENED) __atomic_fetch_add(&epssWakes,1u,__ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&epssWakeArmed,0u,__ATOMIC_RELEASE);
+}
 // Only the EPSS worker owns this bit. Do not trust cpus=8 or the ADT:
 // the firmware can still decline CPU_ON. The shared-domain vote is unchanged.
 bool cpu8Online;
@@ -115,10 +167,19 @@ void run(void *,wait_result_t) {
     GK_BOOT_ARG("gke",&retry,sizeof(retry));
 #endif
     gkepss::Discovery discovery{};
-    const bool ready=epss.init(0x18590000,0x4000) && sensors.init(0x0c263000,0x200) &&
-        discovery.probe(epss,little,big,l3,retry==1,[](unsigned ms){IOSleep(ms);});
-    if(retry==1)IOLog("GK3EPSS: probe=%u tries=%u domain=%u reason=%u row=%u\n",
-        unsigned(ready),discovery.tries,discovery.block,discovery.failure,discovery.where);
+    const bool mapped=epss.init(0x18590000,0x4000) && sensors.init(0x0c263000,0x200);
+    bool ready=mapped && discovery.probe(epss,little,big,l3,retry==1,[](unsigned ms){IOSleep(ms);});
+    unsigned totalTries=discovery.tries;
+    // On SC8280XP, EPSS domain 2 (P-cluster) enables only once PSCI brings up
+    // the first big core (CPU 4); if gaokun-epss starts while GK3SMP is still
+    // bringing up secondary cores, wait up to 5 s (50 x 100 ms) for Enable.
+    for (unsigned extra=0; mapped && !ready && discovery.failure==gkepss::Enable && extra<50u; ++extra) {
+        IOSleep(100u);
+        ready=discovery.probe(epss,little,big,l3,false,[](unsigned ms){IOSleep(ms);});
+        totalTries+=discovery.tries;
+    }
+    if(retry==1 || totalTries>1u)IOLog("GK3EPSS: probe=%u tries=%u domain=%u reason=%u row=%u\n",
+        unsigned(ready),totalTries,discovery.block,discovery.failure,discovery.where);
     if (!ready) {
         store(mode,8u);
         IOLog("GK3EPSS: unusable registers/LUT counts=%u/%u/%u\n",little.count,big.count,l3.count);
@@ -136,8 +197,14 @@ void run(void *,wait_result_t) {
             return;
         }
     }
-    bool hot=false,changed=false;
+    bool changed=false;
     unsigned selected=UINT32_MAX;
+    const bool staticPin=(load(epssPolicyMode)==2u);
+    gkepss::Governor gov{};
+    gkepss::CpuSampler cpuSampler{};
+    uint64_t prevFrames=load(frameCount)+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
+    uint64_t nextPropMs=0;
+    bool publishPending=false;
     for (;;) {
 #if GK3_MAIN
         if (!cpu8Online && gaokun_cpu8_online()) {
@@ -146,30 +213,64 @@ void run(void *,wait_result_t) {
             IOLog("GK3C8: epss=1 lanes=%u\n",little.lanes);
         }
 #endif
+        const uint64_t tMs=nowMs();
         const unsigned temp=gkepss::peak(sensors,retry==1);
         store(temperature,temp);
         for (unsigned i=0;i<2;++i) {
             const unsigned v=epss.read(4096*(i+1)+0x20);
             store(observed[i],v==UINT32_MAX?0u:(v&255)*19200u);
         }
-        if (temp>=720) hot=true;
-        if (temp && temp<=630) hot=false;
-        // Keep full multi-core performance OPP whenever thermals are healthy;
-        // throttling to 1.11/1.28 GHz while WindowServer renders in software
-        // creates a feedback loop where frames take >1.2s and stall indefinitely.
-        const unsigned want=(!temp || hot)?0u:2u;
-        if (want!=selected && (temp || changed)) {
-            if (!apply(policy[want])) {
+        const uint32_t curInput=load(inputSeq);
+        const uint64_t curFrames=load(frameCount)+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
+        const uint32_t frameDelta=curFrames>=prevFrames?uint32_t(curFrames-prevFrames):0u;
+        prevFrames=curFrames;
+        uint32_t curBusy=cpuSampler.lastBusyPermille;
+        host_cpu_load_info_data_t cpuInfo{};
+        mach_msg_type_number_t cpuCnt=HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(host_self(),HOST_CPU_LOAD_INFO,reinterpret_cast<host_info_t>(&cpuInfo),&cpuCnt)==KERN_SUCCESS) {
+            curBusy=cpuSampler.update({
+                cpuInfo.cpu_ticks[CPU_STATE_USER],
+                cpuInfo.cpu_ticks[CPU_STATE_SYSTEM],
+                cpuInfo.cpu_ticks[CPU_STATE_IDLE],
+                cpuInfo.cpu_ticks[CPU_STATE_NICE]
+            });
+        }
+        const bool panelOff=load(panelOffState)!=0u;
+        const gkepss::Sample sample{tMs,temp,curInput,frameDelta,curBusy,panelOff,staticPin};
+        const gkepss::Decision dec=gov.step(sample);
+        bool switched=false;
+        if (dec.tier!=selected && (temp || changed)) {
+            if (!apply(policy[dec.tier])) {
                 little.restore(); big.restore(); l3.restore();
                 store(mode,10u);
                 IOLog("GK3EPSS: vote readback failed, restored previous requests\n");
                 break;
             }
             changed=true;
-            selected=want;
+            switched=true;
+            selected=dec.tier;
+            __atomic_fetch_add(&epssSwitches,1u,__ATOMIC_RELAXED);
+            // Publish on the next tick once EPSS hardware updates observed[0..1].
+            publishPending=true;
         }
-        store(mode,!temp?7u:hot?4u:want+1);
-        IOSleep(100);
+        store(mode,dec.mode);
+        if (!switched && (publishPending || tMs>=nextPropMs)) {
+            publishPending=false;
+            nextPropMs=tMs+2000ULL;
+            if (auto *plat=IOService::getPlatform()) {
+                char info[160];
+                snprintf(info,sizeof info,
+                         "mode=%u tier=%u req=%u/%u obs=%u/%u L3=%u temp=%u busy=%u off=%u sw=%u wakes=%u",
+                         dec.mode,dec.tier,load(requested[0]),load(requested[1]),
+                         load(observed[0]),load(observed[1]),load(cacheKHz),
+                         temp,curBusy,panelOff?1u:0u,load(epssSwitches),load(epssWakes));
+                if (auto *s=OSString::withCString(info)) {
+                    plat->setProperty("GaokunEpss",s);
+                    s->release();
+                }
+            }
+        }
+        sleepOrWake(100u,gov.allowEarlyWake(staticPin,panelOff),curInput,panelOff);
     }
     thread_terminate(current_thread());
 }
@@ -212,14 +313,22 @@ extern "C" void gaokun_perf_start(void) {
     unsigned enable=0;
     if (!PE_parse_boot_argn("gaokun3-cpufreq",&enable,sizeof(enable)))
         GK_BOOT_ARG("gkfq",&enable,sizeof(enable));
-    if (enable!=1) return;
+    if (enable!=1 && enable!=2) return;
+    store(epssPolicyMode,enable);
     thread_t t=nullptr;
     if (kernel_thread_start(run,nullptr,&t)==KERN_SUCCESS) thread_deallocate(t);
+}
+extern "C" void gaokun_perf_set_panel_off(bool off) {
+    const uint32_t next=off?1u:0u;
+    if (__atomic_exchange_n(&panelOffState,next,__ATOMIC_ACQ_REL)!=next)
+        wakeEpss();
 }
 extern "C" void gaokun_input_activity(void) {
     uint64_t now=mach_absolute_time(),none=0;
     store(lastInput,now);
+    __atomic_fetch_add(&inputSeq,1u,__ATOMIC_RELEASE);
     __atomic_compare_exchange_n(&pendingInput,&none,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+    if (!load(panelOffState)) wakeEpss();
 #if GK3_MAIN
     gaokun_dcvs_notify_input();
 #endif

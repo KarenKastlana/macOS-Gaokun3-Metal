@@ -183,6 +183,38 @@ int main() {
         assert(fresh.level == 2 && fresh.reason == Demand);
     }
 
+    // Regression: active user input on the 3rd low-busy sample at L2 must NOT
+    // drop L2 -> L1 on the input sample itself, and sustained input across 312
+    // samples must stay smoothly at L2 without 2 <-> 1 oscillation; releasing
+    // input still settles cleanly to L1, and thermal limits are never bypassed.
+    {
+        Policy third{};
+        assert(third.step(2, 36000ULL, true, 5, 255, 410, true, false).level == 2);
+        assert(third.step(2, 72000ULL, true, 5, 255, 410, true, false).level == 2);
+        auto onInput = third.step(2, 108000ULL, true, 5, 255, 410, true, true);
+        assert(onInput.level == 2);
+        // Thermal hot limit still forces floorLevel even when input=true.
+        assert(third.step(2, 144000ULL, true, 5, 255, hot, true, true).level == floorLevel);
+    }
+    {
+        Policy touch{};
+        unsigned lv = 4, changes = 0, inputDrops = 0;
+        for (unsigned i = 1; i <= 312; ++i) {
+            auto d = touch.step(lv, i * 32000ULL, true, 5, 255, 410, true, true);
+            if (d.level != lv) ++changes;
+            if (lv == 2 && d.level == floorLevel) ++inputDrops;
+            lv = d.level;
+        }
+        assert(lv == 2 && changes == 2 && inputDrops == 0); // only 4 -> 3 -> 2, 0 drops to L1!
+        // Releasing input while 5% stream continues settles cleanly to L1 and stays there.
+        for (unsigned i = 313; i <= 325; ++i) {
+            auto d = touch.step(lv, i * 32000ULL, true, 5, 255, 410, true, false);
+            if (d.level != lv) ++changes;
+            lv = d.level;
+        }
+        assert(lv == floorLevel && changes == 3); // one clean 2 -> 1 drop, then steady L1!
+    }
+
     // Two-anchor ReadingWindow: early input/submit wakeups from the idle floor
     // must always resolve a valid [30 ms, 500 ms] CP counter baseline.
     ReadingWindow win{};

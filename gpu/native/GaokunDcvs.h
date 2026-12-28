@@ -193,11 +193,14 @@ struct Policy {
         }
         // Full-ladder asymmetric step-down (6->5->4->3->2->1) so low-busy
         // desktop animations (cursor blink, status bar) never hover at Level 4.
+        // Active user input resets the L2 -> floorLevel demotion streak so a
+        // touch/trackpad contact never drops to Level 1 on the input sample
+        // itself (thermal caps above have already run and are never bypassed).
         const bool low = (level == 6 && busyPct < 42) ||
                          (level == 5 && busyPct < 32) ||
                          (level == 4 && busyPct < 24) ||
                          (level == 3 && busyPct < 18) ||
-                         (level == 2 && busyPct < 12);
+                         (level == 2 && busyPct < 12 && !input);
         lowSamples = low ? lowSamples + 1 : 0;
         if (lowSamples >= 3) {
             lowSamples = 0;
