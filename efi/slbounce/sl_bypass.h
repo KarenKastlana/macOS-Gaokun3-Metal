@@ -237,27 +237,33 @@ typedef enum {
     SL_VAR_NONE = 0,
     SL_VAR_PERSISTENT = 1,
     SL_VAR_VOLATILE_INVALID = 2,
-    SL_VAR_VOLATILE_PATH = 3
+    SL_VAR_VOLATILE_PATH = 3,
+    SL_VAR_ERROR = 4
 } sl_var_kind_t;
 
-// Read GaokunSlDisable and classify it. Persistent (EFI_VARIABLE_NON_VOLATILE)
-// variables are always refused and never modified.
+// Read GaokunSlDisable and classify it. Confirmed absence (EFI_NOT_FOUND) is
+// distinguished from indeterminate read errors (SL_VAR_ERROR). Persistent
+// (EFI_VARIABLE_NON_VOLATILE) variables are always refused and never modified.
 static inline sl_var_kind_t sl_read_bypass_var(
     const EFI_RUNTIME_SERVICES *rt,
     char out_path[SL_BYPASS_MAX_PATH],
     UINTN *out_len
 ) {
     if (!rt || !rt->GetVariable) {
-        return SL_VAR_NONE;
+        return SL_VAR_ERROR;
     }
     uint32_t attr = 0;
     uint8_t raw[SL_BYPASS_MAX_PATH * 2U];
     UINTN sz = sizeof(raw);
     EFI_STATUS st = rt->GetVariable(u"GaokunSlDisable", &kGaokunSlVarGuid, &attr, &sz, raw);
-    if (EFI_ERROR(st)) {
-        // On EFI_BUFFER_TOO_SMALL, UEFI does not guarantee Attributes was
-        // populated; refuse bypass without mutating an unknown variable.
+    if (st == EFI_NOT_FOUND) {
         return SL_VAR_NONE;
+    }
+    if (EFI_ERROR(st)) {
+        // On EFI_DEVICE_ERROR or EFI_BUFFER_TOO_SMALL, UEFI does not guarantee
+        // Attributes was populated; keep the state indeterminate without
+        // mutating a possibly persistent variable.
+        return SL_VAR_ERROR;
     }
     if ((attr & EFI_VARIABLE_NON_VOLATILE) != 0U) {
         return SL_VAR_PERSISTENT;
@@ -271,19 +277,12 @@ static inline sl_var_kind_t sl_read_bypass_var(
     return SL_VAR_VOLATILE_PATH;
 }
 
-// Clear any volatile GaokunSlDisable variable; persistent NVRAM variables are
-// left untouched. Updates state->clear_failed if deletion fails.
-static inline bool sl_clear_volatile_bypass(
+// Delete a GaokunSlDisable variable already confirmed volatile by the caller.
+// Updates state->clear_failed if deletion fails.
+static inline bool sl_delete_volatile_bypass(
     sl_bypass_state_t *state,
     const EFI_RUNTIME_SERVICES *rt
 ) {
-    char dummy[SL_BYPASS_MAX_PATH];
-    UINTN dummy_len = 0;
-    sl_var_kind_t kind = sl_read_bypass_var(rt, dummy, &dummy_len);
-    if (kind == SL_VAR_NONE || kind == SL_VAR_PERSISTENT) {
-        state->clear_failed = false;
-        return true;
-    }
     if (!rt || !rt->SetVariable) {
         state->clear_failed = true;
         return false;
@@ -295,6 +294,27 @@ static inline bool sl_clear_volatile_bypass(
     }
     state->clear_failed = false;
     return true;
+}
+
+// Probe and clear any volatile GaokunSlDisable variable; persistent NVRAM
+// variables are left untouched. Indeterminate read errors keep
+// state->clear_failed latched without mutating NVRAM.
+static inline bool sl_clear_volatile_bypass(
+    sl_bypass_state_t *state,
+    const EFI_RUNTIME_SERVICES *rt
+) {
+    char dummy[SL_BYPASS_MAX_PATH];
+    UINTN dummy_len = 0;
+    sl_var_kind_t kind = sl_read_bypass_var(rt, dummy, &dummy_len);
+    if (kind == SL_VAR_NONE || kind == SL_VAR_PERSISTENT) {
+        state->clear_failed = false;
+        return true;
+    }
+    if (kind == SL_VAR_ERROR) {
+        state->clear_failed = true;
+        return false;
+    }
+    return sl_delete_volatile_bypass(state, rt);
 }
 
 static inline EFI_STATUS sl_hook_load_image(
@@ -329,8 +349,8 @@ static inline EFI_STATUS sl_hook_start_image(
     bool entered_bypass = false;
     if (state->bypass_depth == 0) {
         if (state->clear_failed) {
-            // A prior delete failed, so a stale volatile request may still be
-            // present. Clear it now and refuse bypass on this attempt.
+            // A prior read or delete failed, so a stale volatile request may
+            // still be present. Clear it now and refuse bypass on this attempt.
             (void)sl_clear_volatile_bypass(state, rt);
         } else {
             char var_path[SL_BYPASS_MAX_PATH];
@@ -341,15 +361,17 @@ static inline EFI_STATUS sl_hook_start_image(
                 UINTN img_len = 0;
                 bool matched = sl_extract_image_path(bs, image_handle, img_path, &img_len) &&
                                sl_paths_equal(img_path, img_len, var_path, var_len);
-                // Always consume/delete the volatile variable (whether matched
-                // or mismatched from an earlier entry that exited pre-LoadImage).
-                bool cleared = sl_clear_volatile_bypass(state, rt);
+                // Consume/delete the already-classified volatile variable
+                // directly (no second GetVariable read) before honoring bypass.
+                bool cleared = sl_delete_volatile_bypass(state, rt);
                 if (matched && cleared) {
                     entered_bypass = true;
                     state->bypass_depth = 1;
                 }
             } else if (kind == SL_VAR_VOLATILE_INVALID) {
-                (void)sl_clear_volatile_bypass(state, rt);
+                (void)sl_delete_volatile_bypass(state, rt);
+            } else if (kind == SL_VAR_ERROR) {
+                state->clear_failed = true;
             }
         }
     }

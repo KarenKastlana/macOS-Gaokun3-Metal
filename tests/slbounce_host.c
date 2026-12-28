@@ -106,6 +106,8 @@ static bool mock_var_present;
 static uint32_t mock_var_attr;
 static uint8_t mock_var_data[SL_BYPASS_MAX_PATH * 2U + 16U];
 static UINTN mock_var_len;
+static EFI_STATUS mock_get_var_status;
+static bool mock_get_var_fail_once;
 static EFI_STATUS mock_set_var_status;
 static bool mock_set_var_fail_once;
 static unsigned mock_get_var_calls;
@@ -117,6 +119,8 @@ static void mock_var_set(uint32_t attr, const uint8_t *data, UINTN len) {
     mock_var_attr = attr;
     mock_var_len = len;
     if (len) memcpy(mock_var_data, data, len);
+    mock_get_var_status = EFI_SUCCESS;
+    mock_get_var_fail_once = false;
     mock_set_var_status = EFI_SUCCESS;
     mock_set_var_fail_once = false;
 }
@@ -140,8 +144,12 @@ static void mock_var_reset(void) {
     mock_var_present = false;
     mock_var_attr = 0;
     mock_var_len = 0;
+    mock_get_var_status = EFI_SUCCESS;
+    mock_get_var_fail_once = false;
     mock_set_var_status = EFI_SUCCESS;
     mock_set_var_fail_once = false;
+    mock_get_var_calls = 0;
+    mock_set_var_calls = 0;
 }
 
 static EFI_STATUS EFIAPI mock_get_variable(
@@ -152,6 +160,11 @@ static EFI_STATUS EFIAPI mock_get_variable(
     assert(attr != NULL && name != NULL && guid != NULL && sz != NULL && data != NULL);
     assert(memcmp(name, expected, sizeof(expected)) == 0);
     assert(memcmp(guid, &kGaokunSlVarGuid, sizeof(EFI_GUID)) == 0);
+    if (mock_get_var_fail_once) {
+        mock_get_var_fail_once = false;
+        return MOCK_EFI_DEVICE_ERROR;
+    }
+    if (EFI_ERROR(mock_get_var_status)) return mock_get_var_status;
     if (!mock_var_present) return EFI_NOT_FOUND;
     *attr = mock_var_attr;
     if (*sz < mock_var_len) {
@@ -448,18 +461,32 @@ static void bypass_test(void) {
     assert(sl_paths_equal(norm, norm_len, kWinNorm, strlen(kWinNorm)));
 
     // 2. Variable attributes: same valid path accepted as volatile (ASCII & UCS-2),
-    //    rejected as persistent (EFI_VARIABLE_NON_VOLATILE) and never mutated.
+    //    rejected as persistent (EFI_VARIABLE_NON_VOLATILE) and never mutated;
+    //    confirmed absence (SL_VAR_NONE) is distinct from read errors (SL_VAR_ERROR).
     EFI_RUNTIME_SERVICES rt = {.GetVariable = mock_get_variable, .SetVariable = mock_set_variable};
     EFI_RUNTIME_SERVICES rt_null = {0};
-    assert(sl_read_bypass_var(NULL, norm, &norm_len) == SL_VAR_NONE);
-    assert(sl_read_bypass_var(&rt_null, norm, &norm_len) == SL_VAR_NONE);
+    assert(sl_read_bypass_var(NULL, norm, &norm_len) == SL_VAR_ERROR);
+    assert(sl_read_bypass_var(&rt_null, norm, &norm_len) == SL_VAR_ERROR);
 
     mock_var_reset();
     assert(sl_read_bypass_var(&rt, norm, &norm_len) == SL_VAR_NONE);
 
     mock_var_set_ascii(MOCK_VOLATILE_ATTR, kWinPath);
+    mock_get_var_fail_once = true;
+    assert(sl_read_bypass_var(&rt, norm, &norm_len) == SL_VAR_ERROR);
     assert(sl_read_bypass_var(&rt, norm, &norm_len) == SL_VAR_VOLATILE_PATH);
     assert(sl_paths_equal(norm, norm_len, kWinNorm, strlen(kWinNorm)));
+
+    // Oversized variable (EFI_BUFFER_TOO_SMALL) classifies as SL_VAR_ERROR and
+    // leaves persistent-or-unknown NVRAM state untouched with clear_failed latched.
+    uint8_t oversized[SL_BYPASS_MAX_PATH * 2U + 4U];
+    memset(oversized, 'A', sizeof(oversized));
+    mock_var_set(MOCK_PERSISTENT_ATTR, oversized, sizeof(oversized));
+    sl_bypass_state_t st_err = {0};
+    mock_set_var_calls = 0;
+    assert(sl_read_bypass_var(&rt, norm, &norm_len) == SL_VAR_ERROR);
+    assert(!sl_clear_volatile_bypass(&st_err, &rt) && st_err.clear_failed &&
+           mock_var_present && mock_set_var_calls == 0);
 
     mock_var_set_ucs2(MOCK_VOLATILE_ATTR, kWinPath);
     assert(sl_read_bypass_var(&rt, norm, &norm_len) == SL_VAR_VOLATILE_PATH);
@@ -540,6 +567,68 @@ static void bypass_test(void) {
                               0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
     assert(sl_hook_start_image(&fw.bypass, &fw.bs, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
     assert(fw.el2_launches == 1 && !mock_var_present && !fw.bypass.clear_failed);
+
+    // 4c. Matched volatile request in StartImage is read once and deleted
+    //     exactly once BEFORE the app runs (no redundant second GetVariable).
+    fw_init(&fw);
+    mock_var_set_ascii(MOCK_VOLATILE_ATTR, kWinPath);
+    mock_get_var_calls = 0;
+    mock_set_var_calls = 0;
+    fw.next_load_status = EFI_SUCCESS;
+    fw.next_load_img = &win_img;
+    fw.ebs_results[0] = EFI_INVALID_PARAMETER;
+    fw.ebs_results[1] = EFI_SUCCESS;
+    fw.app_body = app_ebs_retry_succeed;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.bs, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(mock_get_var_calls == 1 && mock_set_var_calls == 1 &&
+           !mock_var_present && !fw.bypass.clear_failed && fw.el2_launches == 0);
+
+    // 4d. Indeterminate EFI_DEVICE_ERROR on cleanup read keeps clear_failed
+    //     latched without touching NVRAM; failed attempt takes normal EL2 path
+    //     and recovery discards the leftover volatile request on retry.
+    fw_init(&fw);
+    mock_var_set_ascii(MOCK_VOLATILE_ATTR, kWinPath);
+    mock_get_var_fail_once = true;
+    mock_set_var_calls = 0;
+    fw.next_load_status = EFI_NOT_FOUND;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_NOT_FOUND);
+    assert(fw.bypass.clear_failed && mock_var_present && mock_set_var_calls == 0);
+    // Still failing read on StartImage keeps latch set and runs normal EL2 path.
+    mock_get_var_fail_once = true;
+    fw.next_load_status = EFI_SUCCESS;
+    fw.next_load_img = &win_img;
+    fw.ebs_results[0] = EFI_SUCCESS;
+    fw.app_body = app_el2_efi_boot;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.bs, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.el2_launches == 1 && fw.bypass.clear_failed && mock_var_present && mock_set_var_calls == 0);
+    // Next attempt recovers: deletes leftover volatile var once and still runs EL2.
+    fw.ebs_results[1] = EFI_SUCCESS;
+    assert(sl_hook_start_image(&fw.bypass, &fw.bs, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.el2_launches == 2 && !fw.bypass.clear_failed && !mock_var_present && mock_set_var_calls == 1);
+
+    // 4e. Indeterminate read error on StartImage with a persistent variable:
+    //     takes normal EL2 path, latches clear_failed, and on recovery clears
+    //     latch while leaving the persistent variable untouched.
+    fw_init(&fw);
+    mock_var_set_ascii(MOCK_PERSISTENT_ATTR, kWinPath);
+    mock_get_var_fail_once = true;
+    mock_set_var_calls = 0;
+    fw.next_load_status = EFI_SUCCESS;
+    fw.next_load_img = &win_img;
+    fw.ebs_results[0] = EFI_SUCCESS;
+    fw.ebs_results[1] = EFI_SUCCESS;
+    fw.app_body = app_el2_efi_boot;
+    assert(sl_hook_load_image(&fw.bypass, &fw.rt, fw_orig_load_image,
+                              0, NULL, NULL, NULL, 0, &img) == EFI_SUCCESS);
+    assert(sl_hook_start_image(&fw.bypass, &fw.bs, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.el2_launches == 1 && fw.bypass.clear_failed && mock_var_present && mock_set_var_calls == 0);
+    assert(sl_hook_start_image(&fw.bypass, &fw.bs, &fw.rt, fw_orig_start_image, img, NULL, NULL) == EFI_SUCCESS);
+    assert(fw.el2_launches == 2 && !fw.bypass.clear_failed && mock_var_present && mock_set_var_calls == 0);
 
     // 5. Missing Windows EFI file -> return to menu -> macOS gets EL2 bounce.
     fw_init(&fw);
