@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/_lib"))
+from wifi.ath11k import adapt_control, adapt_mainline, adapt_netdev
 from wifi.port import adapt_net
 
 
@@ -597,6 +598,377 @@ int main() {
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                             "-x", "c++", "-", "-o", exe], text=True, check=True,
                            input=harness)
+            subprocess.run([exe], check=True)
+
+    def test_wifi_association_event_patch(self):
+        patch = (ROOT / "board/gaokun3/patches/xnu/wifi-association-event.patch").read_text()
+        added = "\n".join(line[1:] for line in patch.splitlines()
+                          if line.startswith("+") and not line.startswith("+++"))
+        self.assertIn("KEV_IEEE80211_CLASS ? MCLBYTES : MLEN", added)
+        self.assertIn("m_getcl(wait, MT_DATA, 0)", added)
+        harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u_int32_t;
+#define MLEN 224u
+#define MCLBYTES 2048u
+#define KEV_VENDOR_APPLE 1u
+#define KEV_IEEE80211_CLASS 6u
+#define KEV_MSG_HEADER_SIZE 24u
+#define MT_DATA 1
+#define relaxed 0
+#define os_atomic_inc(p, order) (++*(p))
+struct kev_msg {
+  uint32_t vendor_code, kev_class, kev_subclass, event_code;
+  struct { uint32_t data_length; void *data_ptr; } dv[5];
+};
+struct mbuf { unsigned m_len; unsigned char data[MCLBYTES]; };
+static struct { unsigned kes_toobig, kes_nomem; } kevtstat;
+static unsigned small_allocs, cluster_allocs;
+static int fail_alloc;
+static struct mbuf *m_get(int wait, int type) {
+  (void)wait; (void)type; ++small_allocs;
+  return fail_alloc ? NULL : (struct mbuf *)calloc(1, sizeof(struct mbuf));
+}
+static struct mbuf *m_getcl(int wait, int type, int flags) {
+  (void)wait; (void)type; (void)flags; ++cluster_allocs;
+  return fail_alloc ? NULL : (struct mbuf *)calloc(1, sizeof(struct mbuf));
+}
+static int check_post(struct kev_msg *event_msg, int wait, unsigned *out_total) {
+  struct mbuf *m = NULL;
+  u_int32_t total_size;
+  int i;
+  u_int32_t maximum = event_msg->vendor_code == KEV_VENDOR_APPLE &&
+      event_msg->kev_class == KEV_IEEE80211_CLASS ? MCLBYTES : MLEN;
+  total_size = KEV_MSG_HEADER_SIZE;
+  for (i = 0; i < 5; i++) {
+    if (event_msg->dv[i].data_length == 0) {
+      break;
+    }
+    if (event_msg->dv[i].data_length > maximum - total_size) {
+      os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+      return EMSGSIZE;
+    }
+    total_size += event_msg->dv[i].data_length;
+  }
+  m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+  if (m == 0) {
+    os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+    return ENOMEM;
+  }
+  *out_total = total_size;
+  free(m);
+  return 0;
+}
+int main(void) {
+  char name[16] = "en0";
+  unsigned char payload[540];
+  memset(payload, 0x5a, sizeof payload);
+  unsigned total = 0;
+  struct kev_msg ev = { KEV_VENDOR_APPLE, KEV_IEEE80211_CLASS, 1, 9,
+                        {{16, name}, {540, payload}, {0, NULL}, {0, NULL}, {0, NULL}} };
+  // 540-byte macOS 27 association result allocates an mbuf cluster instead of failing EMSGSIZE.
+  assert(check_post(&ev, 0, &total) == 0 && total == 580 && cluster_allocs == 1 && small_allocs == 0);
+  // Small Wi-Fi event stays on single mbuf.
+  ev.dv[1].data_length = 4;
+  assert(check_post(&ev, 0, &total) == 0 && total == 44 && small_allocs == 1 && cluster_allocs == 1);
+  // Non-IEEE80211 540-byte event still rejected with EMSGSIZE.
+  ev.dv[1].data_length = 540; ev.kev_class = 1;
+  assert(check_post(&ev, 0, &total) == EMSGSIZE && cluster_allocs == 1);
+  // Overflow & >MCLBYTES bounds rejected safely.
+  ev.kev_class = KEV_IEEE80211_CLASS;
+  ev.dv[1].data_length = UINT32_MAX;
+  assert(check_post(&ev, 0, &total) == EMSGSIZE);
+  ev.dv[1].data_length = MCLBYTES;
+  assert(check_post(&ev, 0, &total) == EMSGSIZE);
+  // Allocation failure maps cleanly to ENOMEM.
+  ev.dv[1].data_length = 540; fail_alloc = 1;
+  assert(check_post(&ev, 0, &total) == ENOMEM && kevtstat.kes_toobig == 3 && kevtstat.kes_nomem == 1);
+  return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "wifi_assoc_ev"
+            subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1",
+                            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            "-x", "c", "-", "-o", exe], text=True, check=True,
+                           input=harness)
+            subprocess.run([exe], check=True)
+
+    def test_wifi_core_reconnect_and_bss_expire(self):
+        # Verify adapt_control(), adapt_mainline(), and adapt_netdev() compile and behave
+        # correctly under ASan/UBSan: >256 BSSs + expired BSSs + oversized IE never return
+        # -ENOBUFS, newest BSSs win, unscoped scans skip 6 GHz, begin_attempt/set_power(0)
+        # drain deferred teardown BEFORE generation++ so aborted scans reach supplicant on
+        # the old generation, and stopped_queues resets on open/close.
+        ctrl_stub = (
+            "  request->req.ssids = (void *)((u8 *)request + ssid_offset);\n"
+            "  request->req.n_ssids = ssid_bytes / 33;\n"
+            "    request->req.rates[band] = (1U << supported->n_bitrates) - 1;\n"
+            "    if (freq_bytes) continue;\n"
+            "  request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;\n"
+            "static int snapshot_build(struct cfg80211_registered_device *rdev) {\n"
+            "  snapshot_free(); struct bss_snapshot **tail = &snapshot;\n"
+            "  size_t memory = 0; unsigned count = 0;\n"
+            "  int result = 0;\n"
+            "  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);\n"
+            "  struct cfg80211_internal_bss *entry;\n"
+            "  list_for_each_entry(entry, &rdev->bss_list, list) {\n"
+            "    const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);\n"
+            "    if (!ies || !entry->pub.channel) continue;\n"
+            "    if (count == 256 || ies->len > 7800 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024) {\n"
+            "      result = -ENOBUFS; break;\n"
+            "    }\n"
+            "    struct bss_snapshot *item = kmalloc(sizeof(*item) + ies->len + 192, GFP_ATOMIC);\n"
+            "    if (!item) { result = -ENOMEM; break; }\n"
+            "    item->id = entry->id; item->length = ies->len; item->next = NULL; *tail = item; tail = &item->next;\n"
+            "    memory += sizeof(*item) + ies->len + 192; count++;\n"
+            "  }\n"
+            "  spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();\n"
+            "  if (result) snapshot_free();\n"
+            "  return result;\n"
+            "}\n"
+            "int nw_cfg80211_begin_attempt(void) {\n"
+            "  if (!owner || !primary) return -ENOTCONN;\n"
+            "  if (!radio_enabled) return -ERFKILL;\n"
+            "  rtnl_lock(); dev_close(primary); generation++; snapshot_free();\n"
+            "  int result = dev_open(primary, NULL); rtnl_unlock();\n"
+            "  return result;\n"
+            "}\n"
+            "int nw_cfg80211_set_power(int enabled) {\n"
+            "  if (!primary) return -ENODEV;\n"
+            "  if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;\n"
+            "  rtnl_lock();\n"
+            "  if (!enabled) { radio_enabled = false; dev_close(primary); }\n"
+            "  generation++; snapshot_free();\n"
+            "  int result = enabled ? dev_open(primary, NULL) : 0;\n"
+            "  if (enabled) radio_enabled = result == 0;\n"
+            "  rtnl_unlock(); return result;\n"
+            "}\n"
+        )
+        ctrl = adapt_control(ctrl_stub)
+        self.assertIn("cfg80211_bss_expire(rdev);", ctrl)
+        self.assertIn("band == NL80211_BAND_6GHZ", ctrl)
+        self.assertIn("request->req.n_ssids ?", ctrl)
+        self.assertNotIn("result = -ENOBUFS", ctrl)
+
+        snap_fn = ctrl[ctrl.index("static int snapshot_build"):ctrl.index("int nw_cfg80211_begin_attempt")]
+        attempt_fn = ctrl[ctrl.index("int nw_cfg80211_begin_attempt"):ctrl.index("int nw_cfg80211_set_power")]
+        power_fn = ctrl[ctrl.index("int nw_cfg80211_set_power"):]
+
+        ml_stub = (
+            "  struct cfg80211_internal_bss *entry;\n"
+            "  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);\n"
+            "  bss_count = 0;\n"
+            "  u64 now = lx_boottime_ns() / 1000000ULL;\n"
+            "  list_for_each_entry(entry, &rdev->bss_list, list) {\n"
+            "  case NW_CONTROL_ASSOC_RESULT: {\n"
+            "    if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) {\n"
+            "      join_waiting = false;\n"
+            "      clear_connection(NW_STA_IDLE); status.result = NW_RES_REJECTED;\n"
+            "  case NW_CONTROL_DISCONNECTED: {\n"
+            "    bool notify = status.state == NW_STA_UP;\n"
+            "    bool failed_join = join_waiting; join_waiting = false;\n"
+            "    clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;\n"
+            "    if (result) {\n"
+            "      join_waiting = false;\n"
+            "      clear_connection(NW_STA_IDLE); status.result = status_result(result);\n"
+            "    if (!result) result = nw_cfg80211_event_send(&b);\n"
+            "    if (!result) {\n"
+            "      lx_shared_spin_lock(&boundary_lock);\n"
+            "      if (!memcmp(&ui, &pending, sizeof(ui))) {\n"
+            "        memzero_explicit(&ui, sizeof(ui));\n"
+            "        if (pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;\n"
+            "        if (pending.operation == NW_CONTROL_JOIN_REQUEST) { status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++; }\n"
+            "      }\n"
+            "      lx_shared_spin_unlock(&boundary_lock);\n"
+            "    }\n"
+        )
+        ml = adapt_mainline(ml_stub)
+        self.assertEqual(ml.count("ui.operation = NW_CONTROL_DISCONNECT_REQUEST;"), 3)
+        self.assertIn("result == -ENOTCONN || result == -ERFKILL", ml)
+
+        nd_stub = (
+            "  int result = notifier_to_errno(notify_device(dev, NETDEV_PRE_UP));\n"
+            "  if (result) return result;\n"
+            "  dev->running = true;\n"
+            "  if (dev->netdev_ops && dev->netdev_ops->ndo_stop) dev->netdev_ops->ndo_stop(dev);\n"
+            "  dev->flags &= ~IFF_UP; notify_device(dev, NETDEV_DOWN); return 0;\n"
+        )
+        nd = adapt_netdev(nd_stub)
+        self.assertEqual(nd.count("dev->stopped_queues = 0;"), 2)
+
+        harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef ERFKILL
+#define ERFKILL 132
+#endif
+typedef uint8_t u8;
+typedef uint64_t u64;
+#define GFP_ATOMIC 0
+#define kmalloc(sz, f) malloc(sz)
+#define kfree(p) free(p)
+#define rcu_read_lock() do { ++g_rcu_depth; } while (0)
+#define rcu_read_unlock() do { assert(g_rcu_depth > 0); --g_rcu_depth; } while (0)
+#define rcu_dereference(p) (p)
+#define spin_lock_bh(l) do { assert(!*(l)); *(l) = 1; } while (0)
+#define spin_unlock_bh(l) do { assert(*(l)); *(l) = 0; } while (0)
+#define list_entry(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+struct list_head { struct list_head *next, *prev; };
+static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+  n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}
+static inline void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
+
+struct cfg80211_bss_ies { size_t len; };
+struct cfg80211_bss { struct cfg80211_bss_ies *ies; void *channel; };
+struct cfg80211_internal_bss {
+  struct list_head list;
+  struct cfg80211_bss pub;
+  unsigned long ts;
+  unsigned id;
+};
+struct cfg80211_registered_device { int bss_lock; struct list_head bss_list; };
+struct bss_snapshot { struct bss_snapshot *next; size_t length; unsigned id; u8 bytes[]; };
+struct net_device { bool running; bool carrier; unsigned long stopped_queues; };
+
+static int g_rcu_depth, g_rtnl_locked;
+static unsigned long jiffies = 100000;
+static struct bss_snapshot *snapshot;
+static struct net_device g_dev;
+static struct net_device *primary = &g_dev;
+static uint64_t owner = 1, generation = 10;
+static bool radio_enabled = true;
+static int g_now_calls, g_expire_calls, g_close_calls, g_open_calls, g_carrier_off_calls;
+static int g_pump_calls, g_rcu_barriers, g_pending_pumps;
+static uint64_t g_scan_done_gen;
+static bool g_drop_owner_in_pump;
+
+static void snapshot_free(void) {
+  while (snapshot) { struct bss_snapshot *n = snapshot->next; free(snapshot); snapshot = n; }
+}
+static u64 lx_now_ms(void) { ++g_now_calls; return jiffies; }
+static void cfg80211_bss_expire(struct cfg80211_registered_device *rdev) {
+  assert(rdev->bss_lock == 1);
+  ++g_expire_calls;
+  for (struct list_head *p = rdev->bss_list.next, *n = p->next; p != &rdev->bss_list; p = n, n = p->next) {
+    struct cfg80211_internal_bss *b = list_entry(p, struct cfg80211_internal_bss, list);
+    if ((long)(b->ts - (jiffies - 30000UL)) < 0) list_del(p);
+  }
+}
+static void rtnl_lock(void) { assert(!g_rtnl_locked); g_rtnl_locked = 1; }
+static void rtnl_unlock(void) { assert(g_rtnl_locked); g_rtnl_locked = 0; }
+static bool netif_running(struct net_device *d) { return d->running; }
+static int dev_close(struct net_device *d) {
+  assert(g_rtnl_locked); ++g_close_calls; d->running = false; d->stopped_queues = 0;
+  g_pending_pumps = 2; return 0;
+}
+static int dev_open(struct net_device *d, void *ext) {
+  (void)ext; assert(g_rtnl_locked); ++g_open_calls; d->stopped_queues = 0; d->running = true; return 0;
+}
+static void netif_carrier_off(struct net_device *d) { ++g_carrier_off_calls; d->carrier = false; }
+static int lx_pump(void) {
+  assert(!g_rtnl_locked);
+  ++g_pump_calls;
+  if (g_pending_pumps > 0) {
+    --g_pending_pumps;
+    if (g_pending_pumps == 0) {
+      g_scan_done_gen = generation; // must still see OLD generation!
+      if (g_drop_owner_in_pump) owner = 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+static void rcu_barrier(void) { assert(!g_rtnl_locked); ++g_rcu_barriers; }
+
+@SNAP@
+@ATTEMPT@
+@POWER@
+
+int main(void) {
+  // 1. 300 fresh BSSs + 20 expired BSSs + 1 oversized (8000 B) IE -> returns 0, never -ENOBUFS,
+  //    expires the 20 stale entries, skips oversized IE, retains newest 256 BSSs.
+  struct cfg80211_registered_device rdev = {0};
+  INIT_LIST_HEAD(&rdev.bss_list);
+  static struct cfg80211_internal_bss bss[321];
+  static struct cfg80211_bss_ies ie_small = { 128 }, ie_huge = { 8000 };
+  int dummy_chan = 1;
+  for (unsigned i = 0; i < 20; ++i) {
+    bss[i].id = i; bss[i].ts = jiffies - 60000UL;
+    bss[i].pub.ies = &ie_small; bss[i].pub.channel = &dummy_chan;
+    list_add_tail(&bss[i].list, &rdev.bss_list);
+  }
+  for (unsigned i = 20; i < 320; ++i) {
+    bss[i].id = i; bss[i].ts = jiffies - 1000UL;
+    bss[i].pub.ies = (i == 319) ? &ie_huge : &ie_small;
+    bss[i].pub.channel = &dummy_chan;
+    list_add_tail(&bss[i].list, &rdev.bss_list);
+  }
+  assert(snapshot_build(&rdev) == 0 && g_now_calls == 1 && g_expire_calls == 1 && g_rcu_depth == 0 && !rdev.bss_lock);
+  unsigned n = 0;
+  for (struct bss_snapshot *s = snapshot; s; s = s->next) {
+    if (n == 0) assert(s->id == 318); // newest valid BSS (319 skipped because ies->len > 7800)
+    ++n;
+  }
+  assert(n == 256);
+  snapshot_free();
+
+  // 2. Empty bss_list works cleanly without UB.
+  INIT_LIST_HEAD(&rdev.bss_list);
+  assert(snapshot_build(&rdev) == 0 && snapshot == NULL);
+
+  // 3. Memory budget cap (512 KiB) stops cleanly with result == 0 instead of -ENOBUFS.
+  static struct cfg80211_bss_ies ie_large = { 7000 };
+  for (unsigned i = 0; i < 120; ++i) {
+    bss[i].id = 1000 + i; bss[i].ts = jiffies - 500UL;
+    bss[i].pub.ies = &ie_large; bss[i].pub.channel = &dummy_chan;
+    list_add_tail(&bss[i].list, &rdev.bss_list);
+  }
+  assert(snapshot_build(&rdev) == 0 && snapshot != NULL);
+  unsigned big_n = 0;
+  for (struct bss_snapshot *s = snapshot; s; s = s->next) ++big_n;
+  assert(big_n > 60 && big_n < 120);
+  snapshot_free();
+
+  // 4. begin_attempt() drains lx_pump() + rcu_barrier() BEFORE generation++ so aborted scan
+  //    delivers on old generation (10), then bumps generation -> 11 and reopens cleanly.
+  g_dev.running = true; g_dev.carrier = true; g_dev.stopped_queues = 0x3;
+  generation = 10; owner = 1; radio_enabled = true; g_scan_done_gen = 0;
+  assert(nw_cfg80211_begin_attempt() == 0);
+  assert(g_scan_done_gen == 10 && generation == 11 && !g_dev.carrier && g_dev.running && g_dev.stopped_queues == 0);
+  assert(g_close_calls == 1 && g_carrier_off_calls == 1 && g_pump_calls == 3 && g_rcu_barriers == 1 && !g_rtnl_locked);
+
+  // 5. If owner drops during teardown drain, begin_attempt() fails closed with -ENOTCONN.
+  g_drop_owner_in_pump = true; g_open_calls = 0;
+  assert(nw_cfg80211_begin_attempt() == -ENOTCONN && g_open_calls == 0 && !g_rtnl_locked);
+  g_drop_owner_in_pump = false; owner = 1;
+
+  // 6. set_power(0) drains deferred teardown BEFORE generation++ and leaves radio off.
+  g_dev.running = true; g_dev.carrier = true; g_scan_done_gen = 0; generation = 20;
+  assert(nw_cfg80211_set_power(0) == 0);
+  assert(g_scan_done_gen == 20 && generation == 21 && !radio_enabled && !g_dev.running && !g_dev.carrier && !g_rtnl_locked);
+  return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "wifi_core_reconnect"
+            subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1",
+                            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            "-x", "c", "-", "-o", exe], text=True, check=True,
+                           input=harness.replace("@SNAP@", snap_fn)
+                                        .replace("@ATTEMPT@", attempt_fn)
+                                        .replace("@POWER@", power_fn))
             subprocess.run([exe], check=True)
 
 

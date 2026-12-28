@@ -5,7 +5,7 @@ import subprocess as sp
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-from .ath11k import OUT, MODULE, MODULE_REV, require
+from .ath11k import OUT, MODULE, MODULE_REV, adapt_digest, require
 from .upstream import GTS, GTS_REV, export
 
 
@@ -294,6 +294,7 @@ def objects(tree, out, cc, includes):
     archive = OUT / "libAth11kCore.a"
     report = json.loads((OUT / "ath11k.json").read_text())
     require(report["gts8wifi"] == GTS_REV and report["module"] == MODULE_REV and
+            report.get("adapt") == adapt_digest() and
             report["objects"] == 110 and not report["unresolved"] and
             report["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest(), "Rebuild ath11k-core")
     joined = out / "GaokunAthCore.o"

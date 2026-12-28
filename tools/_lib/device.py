@@ -308,7 +308,7 @@ def configure():
                     output.writelines("+" + line + "\n" for line in lines)
             f.write("cpu8.patch\n")
             f.write("pmap-slice.patch\n")
-            f.write("login-osk.patch\nwifi-service.patch\n")
+            f.write("login-osk.patch\nwifi-service.patch\nwifi-association-event.patch\n")
         if rebuild.release.ACTIVE:
             f.write("shared-apfs-firmlinks.patch\nshared-apfs-bootshim.patch\n")
             # The Darwin 26 libsystem_kernel stub stores x0/x1 back into

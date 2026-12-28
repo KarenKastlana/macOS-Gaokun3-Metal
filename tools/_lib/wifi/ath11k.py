@@ -32,6 +32,244 @@ def require(ok, reason):
         raise SystemExit(reason)
 
 
+def adapt_control(src):
+    """Harden pinned Ath12kWifi@61c3fac src/nw_cfg80211_control.c against post-standby
+    and multi-AP reconnect stalls while remaining 100% wire-compatible with the
+    immutable installed unixnu-wpa_supplicant binary:
+    1. snapshot_build(): refresh jiffies and call cfg80211_bss_expire(rdev) under
+       rdev->bss_lock before walking rdev->bss_list newest-first; skip oversized
+       single-BSS IEs (>7800 B) and cap cleanly at 256 entries / 512 KiB instead
+       of returning -ENOBUFS (which broke GET_BSS(0) and every join after 256
+       accumulated BSSs).
+    2. scan(): pass NULL ssids when n_ssids == 0, skip 6 GHz on unscoped fallback
+       scans so full scans finish well inside macOS airportd's 10.2 s join timeout,
+       and refresh jiffies before stamping scan_start.
+    3. nw_cfg80211_begin_attempt() & nw_cfg80211_set_power(0): drop carrier and
+       drain deferred mac80211/ath11k teardown work (bounded lx_pump + rcu_barrier)
+       BEFORE bumping generation++ so aborted-scan NW_CONTROL_SCAN_DONE events reach
+       the installed supplicant on the old generation and band switches match a
+       clean power cycle.
+    """
+    edits = (
+        (
+            "  request->req.ssids = (void *)((u8 *)request + ssid_offset);\n"
+            "  request->req.n_ssids = ssid_bytes / 33;",
+            "  request->req.n_ssids = ssid_bytes / 33;\n"
+            "  request->req.ssids = request->req.n_ssids ? (void *)((u8 *)request + ssid_offset) : NULL;",
+        ),
+        (
+            "    request->req.rates[band] = (1U << supported->n_bitrates) - 1;\n"
+            "    if (freq_bytes) continue;",
+            "    request->req.rates[band] = (1U << supported->n_bitrates) - 1;\n"
+            "    if (freq_bytes || band == NL80211_BAND_6GHZ) continue;",
+        ),
+        (
+            "  request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;",
+            "  (void)lx_now_ms();\n"
+            "  request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;",
+        ),
+        (
+            "  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);\n"
+            "  struct cfg80211_internal_bss *entry;\n"
+            "  list_for_each_entry(entry, &rdev->bss_list, list) {\n"
+            "    const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);\n"
+            "    if (!ies || !entry->pub.channel) continue;\n"
+            "    if (count == 256 || ies->len > 7800 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024) {\n"
+            "      result = -ENOBUFS; break;\n"
+            "    }",
+            "  (void)lx_now_ms();\n"
+            "  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);\n"
+            "  cfg80211_bss_expire(rdev);\n"
+            "  for (struct list_head *pos = rdev->bss_list.prev; pos != &rdev->bss_list; pos = pos->prev) {\n"
+            "    struct cfg80211_internal_bss *entry = list_entry(pos, struct cfg80211_internal_bss, list);\n"
+            "    const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);\n"
+            "    if (!ies || !entry->pub.channel || ies->len > 7800) continue;\n"
+            "    if (count == 256 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024)\n"
+            "      break;",
+        ),
+        (
+            "int nw_cfg80211_begin_attempt(void) {\n"
+            "  if (!owner || !primary) return -ENOTCONN;\n"
+            "  if (!radio_enabled) return -ERFKILL;\n"
+            "  rtnl_lock(); dev_close(primary); generation++; snapshot_free();\n"
+            "  int result = dev_open(primary, NULL); rtnl_unlock();\n"
+            "  return result;\n"
+            "}",
+            "int nw_cfg80211_begin_attempt(void) {\n"
+            "  if (!owner || !primary) return -ENOTCONN;\n"
+            "  if (!radio_enabled) return -ERFKILL;\n"
+            "  rtnl_lock(); dev_close(primary); netif_carrier_off(primary); snapshot_free(); rtnl_unlock();\n"
+            "  for (unsigned drain = 0; drain < 4 && lx_pump(); drain++) { }\n"
+            "  rcu_barrier();\n"
+            "  rtnl_lock();\n"
+            "  generation++; snapshot_free();\n"
+            "  if (!owner || !primary) { rtnl_unlock(); return -ENOTCONN; }\n"
+            "  if (!radio_enabled) { rtnl_unlock(); return -ERFKILL; }\n"
+            "  int result = dev_open(primary, NULL); rtnl_unlock();\n"
+            "  return result;\n"
+            "}",
+        ),
+        (
+            "int nw_cfg80211_set_power(int enabled) {\n"
+            "  if (!primary) return -ENODEV;\n"
+            "  if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;\n"
+            "  rtnl_lock();\n"
+            "  if (!enabled) { radio_enabled = false; dev_close(primary); }\n"
+            "  generation++; snapshot_free();\n"
+            "  int result = enabled ? dev_open(primary, NULL) : 0;\n"
+            "  if (enabled) radio_enabled = result == 0;\n"
+            "  rtnl_unlock(); return result;\n"
+            "}",
+            "int nw_cfg80211_set_power(int enabled) {\n"
+            "  if (!primary) return -ENODEV;\n"
+            "  if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;\n"
+            "  rtnl_lock();\n"
+            "  if (!enabled) {\n"
+            "    radio_enabled = false; dev_close(primary); netif_carrier_off(primary); snapshot_free(); rtnl_unlock();\n"
+            "    for (unsigned drain = 0; drain < 4 && lx_pump(); drain++) { }\n"
+            "    rcu_barrier();\n"
+            "    rtnl_lock();\n"
+            "  }\n"
+            "  generation++; snapshot_free();\n"
+            "  if (!primary) { rtnl_unlock(); return -ENODEV; }\n"
+            "  int result = enabled ? dev_open(primary, NULL) : 0;\n"
+            "  if (enabled) radio_enabled = result == 0;\n"
+            "  rtnl_unlock(); return result;\n"
+            "}",
+        ),
+    )
+    for old, new in edits:
+        require(src.count(old) == 1, "Ath12kWifi nw_cfg80211_control.c drift: " + old[:48])
+        src = src.replace(old, new, 1)
+    return src
+
+
+def adapt_mainline(src):
+    """Keep macOS airportd in charge of network selection after link loss/join reject
+    so unixnu-wpa_supplicant does not run autonomous background reconnect scan storms
+    during lid standby, and prefer newest-discovered BSSs in UI snapshots."""
+    edits = (
+        (
+            "  struct cfg80211_internal_bss *entry;\n"
+            "  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);\n"
+            "  bss_count = 0;\n"
+            "  u64 now = lx_boottime_ns() / 1000000ULL;\n"
+            "  list_for_each_entry(entry, &rdev->bss_list, list) {",
+            "  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);\n"
+            "  bss_count = 0;\n"
+            "  u64 now = lx_boottime_ns() / 1000000ULL;\n"
+            "  for (struct list_head *pos = rdev->bss_list.prev; pos != &rdev->bss_list; pos = pos->prev) {\n"
+            "    struct cfg80211_internal_bss *entry = list_entry(pos, struct cfg80211_internal_bss, list);",
+        ),
+        (
+            "  case NW_CONTROL_ASSOC_RESULT: {\n"
+            "    if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) {\n"
+            "      join_waiting = false;\n"
+            "      clear_connection(NW_STA_IDLE); status.result = NW_RES_REJECTED;",
+            "  case NW_CONTROL_ASSOC_RESULT: {\n"
+            "    if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) {\n"
+            "      join_waiting = false;\n"
+            "      if (!ui.operation) { memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST; }\n"
+            "      clear_connection(NW_STA_IDLE); status.result = NW_RES_REJECTED;",
+        ),
+        (
+            "  case NW_CONTROL_DISCONNECTED: {\n"
+            "    bool notify = status.state == NW_STA_UP;\n"
+            "    bool failed_join = join_waiting; join_waiting = false;\n"
+            "    clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;",
+            "  case NW_CONTROL_DISCONNECTED: {\n"
+            "    bool notify = status.state == NW_STA_UP;\n"
+            "    bool failed_join = join_waiting; join_waiting = false;\n"
+            "    if ((notify || failed_join || status.state >= NW_STA_AUTH) && !ui.operation) {\n"
+            "      memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;\n"
+            "    }\n"
+            "    clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;",
+        ),
+        (
+            "    if (result) {\n"
+            "      join_waiting = false;\n"
+            "      clear_connection(NW_STA_IDLE); status.result = status_result(result);",
+            "    if (result) {\n"
+            "      join_waiting = false;\n"
+            "      if (!ui.operation) { memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST; }\n"
+            "      clear_connection(NW_STA_IDLE); status.result = status_result(result);",
+        ),
+        (
+            "    if (!result) result = nw_cfg80211_event_send(&b);\n"
+            "    if (!result) {\n"
+            "      lx_shared_spin_lock(&boundary_lock);\n"
+            "      if (!memcmp(&ui, &pending, sizeof(ui))) {\n"
+            "        memzero_explicit(&ui, sizeof(ui));\n"
+            "        if (pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;\n"
+            "        if (pending.operation == NW_CONTROL_JOIN_REQUEST) { status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++; }\n"
+            "      }\n"
+            "      lx_shared_spin_unlock(&boundary_lock);\n"
+            "    }",
+            "    if (!result) result = nw_cfg80211_event_send(&b);\n"
+            "    bool clear_ui = !result ||\n"
+            "                    (pending.operation == NW_CONTROL_DISCONNECT_REQUEST && (result == -ENOTCONN || result == -ERFKILL));\n"
+            "    if (clear_ui) {\n"
+            "      lx_shared_spin_lock(&boundary_lock);\n"
+            "      if (!memcmp(&ui, &pending, sizeof(ui))) {\n"
+            "        memzero_explicit(&ui, sizeof(ui));\n"
+            "        if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;\n"
+            "        if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) { status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++; }\n"
+            "      }\n"
+            "      lx_shared_spin_unlock(&boundary_lock);\n"
+            "    }",
+        ),
+    )
+    for old, new in edits:
+        require(src.count(old) == 1, "Ath12kWifi nw_mainline.c drift: " + old[:48])
+        src = src.replace(old, new, 1)
+    return src
+
+
+def adapt_netdev(src):
+    """Clear stale stopped TX subqueue bits on interface open/close so reconnects
+    never inherit wedged queues."""
+    edits = (
+        (
+            "  int result = notifier_to_errno(notify_device(dev, NETDEV_PRE_UP));\n"
+            "  if (result) return result;\n"
+            "  dev->running = true;",
+            "  int result = notifier_to_errno(notify_device(dev, NETDEV_PRE_UP));\n"
+            "  if (result) return result;\n"
+            "  dev->stopped_queues = 0;\n"
+            "  dev->running = true;",
+        ),
+        (
+            "  if (dev->netdev_ops && dev->netdev_ops->ndo_stop) dev->netdev_ops->ndo_stop(dev);\n"
+            "  dev->flags &= ~IFF_UP; notify_device(dev, NETDEV_DOWN); return 0;",
+            "  if (dev->netdev_ops && dev->netdev_ops->ndo_stop) dev->netdev_ops->ndo_stop(dev);\n"
+            "  dev->stopped_queues = 0;\n"
+            "  dev->flags &= ~IFF_UP; notify_device(dev, NETDEV_DOWN); return 0;",
+        ),
+    )
+    for old, new in edits:
+        require(src.count(old) == 1, "Ath12kWifi nw_netdev.c drift: " + old[:48])
+        src = src.replace(old, new, 1)
+    return src
+
+
+def adapt_digest():
+    import inspect
+    h = hashlib.sha256()
+    for fn in (adapt_control, adapt_mainline, adapt_netdev):
+        h.update(inspect.getsource(fn).encode())
+    return h.hexdigest()
+
+
+def adapt_core(mod):
+    for rel, fn in (
+        ("src/nw_cfg80211_control.c", adapt_control),
+        ("src/nw_mainline.c", adapt_mainline),
+        ("src/nw_netdev.c", adapt_netdev),
+    ):
+        path = mod / rel
+        path.write_text(fn(path.read_text()))
+
+
 def output(*cmd):
     return sp.check_output(cmd, text=True).strip()
 
@@ -87,7 +325,7 @@ def check(temp):
     sp.run(["xcrun", "ar", "rcs", archive, *objects], check=True, env=dict(os.environ, ZERO_AR_DATE="1"))
     identity = json.loads((temp / "module/out/source-identity.json").read_text())
     report = dict(scope="host-only, no board owner or final link", target=TARGET, kernel=sha,
-                  gts8wifi=GTS_REV, module=MODULE_REV, source_lock=identity["source_lock_sha256"],
+                  gts8wifi=GTS_REV, module=MODULE_REV, adapt=adapt_digest(), source_lock=identity["source_lock_sha256"],
                   sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), objects=len(objects),
                   imports=sorted(needed), unresolved=[], collisions=[])
     result = temp / "ath11k.json"
@@ -122,6 +360,7 @@ def main():
         sp.run([sys.executable, "-B", "tools/fetch-sources.py", "--check"], cwd=mod, check=True)
         sp.run(["bash", "tools/prepare.sh"], cwd=mod, check=True)
         sp.run([sys.executable, "-B", overlay / "setup.py", mod, "--prepare"], check=True)
+        adapt_core(mod)
         recipe(gts, temp)
         check(temp)
 
