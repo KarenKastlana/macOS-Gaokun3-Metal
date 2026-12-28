@@ -69,11 +69,29 @@ def adapt(src):
 
 
 def adapt_net(src):
-    """Make APPLE80211_IOC_POWER (power=1) idempotent when the radio is already on.
-    Otherwise `nw_wifi_power(1)` unconditionally calls `clear_connection(NW_STA_IDLE)`,
-    dropping active associations or aborting in-flight auto-join scans on redundant
-    `setairportpower en0 on` / airportd power assertions.
+    """Adapt Tab S8's Gts8WifiNet.cpp for gaokun3:
+    1. Tap inbound Ethernet frames into /dev/bpf via bpf_tap_in() before stripping
+       the 14-byte header so IPConfiguration's router ARP probe completes immediately
+       instead of stalling IPv4/DNS publish for 60 s.
+    2. Make APPLE80211_IOC_POWER (power=1) idempotent when the radio is already on.
+       Otherwise `nw_wifi_power(1)` unconditionally calls `clear_connection(NW_STA_IDLE)`,
+       dropping active associations or aborting in-flight auto-join scans on redundant
+       `setairportpower en0 on` / airportd power assertions.
     """
+    rx_old = (
+        '  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);\n'
+        '  mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload'
+    )
+    rx_new = (
+        '  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);\n'
+        '  // Deliver inbound Ethernet frames to /dev/bpf before stripping the 14-byte header:\n'
+        '  // ifnet_input() does not call bpf_tap_in(), and macOS IPConfiguration\'s arp_client_detect()\n'
+        '  // reads router ARP replies via /dev/bpf (without this tap, RouterARP stalls IPv4/DNS\n'
+        '  // publish for 60 s). Lock-free early return when no BPF listener is attached.\n'
+        '  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);\n'
+        '  mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload'
+    )
+    require(src.count(rx_old) == 1, "Tab S8 wifi-net rx bpf_tap_in drift")
     old = (
         '    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; '
         'gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); '
@@ -102,7 +120,7 @@ def adapt_net(src):
     # Use the same Apple80211 notification as Tab S8's power ioctl.
     # The poller already sees a powered, idle radio. Do not cycle it.
     return (
-        src.replace(old, new)
+        src.replace(rx_old, rx_new).replace(old, new)
         + '\nextern "C" void gaokun_wifi_power_ready(void);\n'
         + 'extern "C" void gaokun_wifi_power_ready(void) {\n'
         + '  if (gIf) post_event(kEvPowerChanged, nullptr, 0);\n}\n'

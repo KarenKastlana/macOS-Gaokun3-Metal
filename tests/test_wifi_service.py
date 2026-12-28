@@ -80,13 +80,18 @@ int main(void) {
 
     def test_wifi_power_idempotent(self):
         stub = (
+            '  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);\n'
+            '  mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload\n'
             '    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; '
             'gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); '
             'if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); '
             'post_event(kEvPowerChanged, nullptr, 0); return 0; }\n'
         )
         adapted = adapt_net(stub)
-        case_body = adapted[:adapted.index('\nextern "C" void gaokun_wifi_power_ready')]
+        tap_pos = adapted.index('bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);')
+        adj_pos = adapted.index('mbuf_adj(m, 14);')
+        self.assertLess(tap_pos, adj_pos)
+        case_body = adapted[adapted.index('    case kPower: {'):adapted.index('\nextern "C" void gaokun_wifi_power_ready')]
         harness = r"""
 #include <assert.h>
 #include <errno.h>
