@@ -413,7 +413,7 @@ class GaokunCoverNub final:public IOService {
         auto *self=static_cast<GaokunCoverNub *>(p);
         thread_set_thread_name(current_thread(),"gaokun-mp-events");
         unsigned scans=0, idlePolls=0, burstKicks=0, u3Ms=0;
-        uint64_t nextOrientation=0, freq=0;
+        uint64_t nextOrientation=0, nextErrors=0, freq=0;
         unsigned lastLinks=UINT32_MAX, attempted=0;
         if(self->ssReady) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
         const bool isMp=(self->port==&gkusb::mp);
@@ -432,7 +432,9 @@ class GaokunCoverNub final:public IOService {
                             const unsigned hs=(a&3u)==3u?(a>>10)&15u:0u;
                             const unsigned ss=(b&3u)==3u?(b>>10)&15u:0u;
                             const unsigned links=(a&3u)|((b&3u)<<2)|(hs<<4)|(ss<<8)|(((b>>5)&15u)<<12);
-                            if(links!=lastLinks) {
+                            // PORTLI[15:0] counts link errors even between PLS transitions.
+                            if(links!=lastLinks || (ss && now>=nextErrors)) {
+                                nextErrors=now+5*freq;
                                 lastLinks=links;
                                 IOLog("GK3USBC-LINK %s p1=%x speed1=%u p2=%x speed2=%u pls2=%u li2=%x\n",
                                       self->port->name,a&3u,hs,b&3u,ss,(b>>5)&15u,core.read(0x438));
@@ -798,7 +800,7 @@ public:
         const auto off=(hp && uintptr_t(base+offset)>=hp && uintptr_t(base+offset)<hp+0x8000u)?unsigned(uintptr_t(base+offset)-hp):UINT32_MAX;
         const bool slot=off>gkusb::db && off<=gkusb::db+4*64 && !(off&3u) && value!=0;
         const bool ss=!isMp && hp && nubRef && nubRef->superSpeedReady();
-        if(ss && off==gkusb::portsc(2)+4u) value=gkusb::ssTimeoutsOff(value);
+        // Pass all host PORTPMSC writes through, including suspend and reset.
         if(slot) {
             if(isMp) resumeUsb2PortsIfU3(false);
             else resumePortSetIfU3(hp,1u,nubRef?nubRef->u3GuardPtr():nullptr,false,false);
@@ -818,7 +820,8 @@ public:
                     if(off==gkusb::db || ep0) {
                         pmsc=p2[1];
                         const auto clean=gkusb::ssTimeoutsOff(pmsc);
-                        if(clean!=pmsc) {
+                        if(clean!=pmsc && gkusb::ssControlActive(snap) && p2[0]==snap &&
+                           (mm[gkusb::cmd/4]&3u)==1 && !(mm[gkusb::sts/4]&(1u|gkusb::fatal))) {
                             p2[1]=clean;
                             __asm__ volatile("dsb sy":::"memory");
                         }
@@ -848,9 +851,12 @@ public:
         __asm__ volatile("dmb oshst" ::: "memory");
         AppleUSBXHCI::regWrite32(base,offset,value);
         __asm__ volatile("dsb sy" ::: "memory");
-        if(sample && sample<=12u)
-            IOLog("GK3USBC-EP0 %s n=%u ps=%x pm=%x li=%x wake=%u\n",
-                  nubRef->portName(),sample,snap,pmsc,li,counter(ssWakeRequests));
+        if(sample && sample<=12u) {
+            auto *p=reinterpret_cast<volatile uint32_t *>(hp+gkusb::portsc(2));
+            const auto after=p[0], afterLi=p[2];
+            IOLog("GK3USBC-EP0 %s n=%u ps=%x/%x pm=%x li=%x/%x wake=%u\n",
+                  nubRef->portName(),sample,snap,after,pmsc,li,afterLi,counter(ssWakeRequests));
+        }
         if(isMp) {
             if(off==gkusb::cmd && (value&1))inc(runWrites);
             if(off==gkusb::portsc(3) && (value&16))inc(portResets);
@@ -929,7 +935,7 @@ static void publishExternalUsbC() {
     const gkusb::Port *ports[2]={&gkusb::c0,&gkusb::c1};
     const char *names[2]={"usb0-c0","usb1-c1"};
     const bool superSpeed=option("gaokun-usbc-ss",1);
-    unsigned ssMask=1u; // retain C1 as the known HS recovery port in this build
+    unsigned ssMask=0; // opt in per controller with gk-ssmask
     PE_parse_boot_argn("gk-ssmask",&ssMask,sizeof(ssMask));
     IOLog("GK3USBC-AB ss=%u mask=%u\n",unsigned(superSpeed),ssMask);
     unsigned extActive=0;
@@ -1029,7 +1035,7 @@ static void publishExternalUsbC() {
             ok=budget(nub,true) && nub->attach(IOService::getPlatform());
         }
         const bool nubAttached=ok;
-        if(ok) attachCoverNubPower(nub);
+        if(ok && ssReady) attachCoverNubPower(nub);
         OSSafeReleaseNULL(window); OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(number);
         GaokunCoverHost *hc=nullptr;
         if(ok) {
@@ -1052,8 +1058,10 @@ static void publishExternalUsbC() {
         }
         if(ok && !hc->start(nub)) { ok=false; failTag="start"; }
         if(ok) {
-            hc->makeUsable();
-            (void)hc->changePowerStateTo(3);
+            if(ssReady) {
+                hc->makeUsable();
+                (void)hc->changePowerStateTo(3);
+            }
             IOLog("GK3USBC-HOST %s started irq=%u smmu=100 phy=%d %s\n",names[idx],pt.irq,phyRc,phyDiag);
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=ok(irq=%u,phy=%d%s%s) ",
                                  pt.name,pt.irq,phyRc,*phyDiag?",":"",phyDiag));

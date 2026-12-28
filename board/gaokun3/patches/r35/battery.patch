@@ -156,11 +156,11 @@
 
    // Bitwise decode matching huawei-gaokun-battery.c (discharging overrides stale charging bit)
    s.discharging = (bst & 1U) != 0;
-@@ -509,28 +525,57 @@
+@@ -509,28 +525,60 @@
    return true;
  }
 
-+static void refreshUsbOrientation() {
++static void refreshUsbOrientation(unsigned mask) {
 +  uint8_t req[3] = {0x03, 0xd3, 0};
 +  uint8_t resp[9] = {};
 +  const int rc = g_ec.ecRequest(req, sizeof(req), resp, sizeof(resp));
@@ -180,14 +180,17 @@
 +  // Like ucsi_huawei_gaokun, consume one pending connector per read.
 +  // A fresh read must precede the next ACK. A quiet snapshot can seed
 +  // the cached orientation but must not undo a delivered disconnect.
-+  const unsigned event = pending & (0U - pending);
++  // Leave masked bits pending. A C1-only bit must not block C0
++  // seeding or a later C0 event. Read fresh before every ACK.
++  const unsigned owned = pending & mask;
++  const unsigned event = owned & (0U - owned);
 +  for (unsigned port = 0; port < 2; ++port) {
 +    const unsigned bit = 1U << port;
-+    if (event ? event != bit : (seen & bit) != 0) continue;
++    if (!(mask & bit) || (event ? event != bit : (seen & bit) != 0)) continue;
 +    const uint8_t dcc = resp[4 + 2 * port];
 +    const unsigned cc = dcc & 3U, mux = (dcc >> 2) & 3U;
 +    // Do not request a USB-only retrain for a DP alternate mode.
-+    const uint32_t state = cc < 2 && mux < 2 ? (1U | (cc << 1)) : UINT32_MAX;
++    const uint32_t state = cc < 2 && mux == 1 ? (1U | (cc << 1)) : UINT32_MAX;
 +    const uint32_t old = __atomic_exchange_n(&g_usbOrientation[port], state, __ATOMIC_ACQ_REL);
 +    if (!(seen & bit) || old != state)
 +      printf("GK3USBC-EC c%u cc=%u mux=%u pending=%x\n", port, cc, mux, pending);
@@ -228,7 +231,7 @@
 
    // Register GaokunBattery metaclass late & attach to IOPlatformExpert
    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-@@ -555,141 +600,64 @@
+@@ -555,141 +603,65 @@
    }
    g_ecStage = 3;
 
@@ -259,13 +262,14 @@
 -        ++batLoop;
 -      }
 +  EcSnapshot info{};
-+  unsigned ss=1,external=1;
++  unsigned ss=1,external=1,mask=0;
++  PE_parse_boot_argn("gk-ssmask",&mask,sizeof(mask));
 +  PE_parse_boot_argn("gaokun-usbc-ss",&ss,sizeof(ss));
 +  PE_parse_boot_argn("gaokun-usbc",&external,sizeof(external));
 +  bool gotInfo=readEcInfo(info), haveLid=false;
 +  unsigned failures=0;
 +  for(unsigned tick=0;;++tick) {
-+    if(ss==1 && external==1)refreshUsbOrientation();
++    if(ss==1 && external==1 && mask && mask<=3)refreshUsbOrientation(mask);
 +    uint8_t lid=0;
 +    if(g_ec.ecReadByte(EC_LID_STATE,&lid)) {
 +      g_ecErrs=g_ecErrs+1;

@@ -14,6 +14,14 @@ constexpr uint32_t hsResumeOpmode = 1U << 10; // Linux DWC3_GUCTL1_RESUME_OPMODE
 constexpr bool useExternalSs(bool enable,unsigned mask,unsigned index) {
     return enable && mask<=3u && index<2u && (mask&(1u<<index));
 }
+// Never reset the companion while USB2 is connected or changing state.
+constexpr bool idleCompanion(uint32_t ps) {
+    return !(ps & (0x80000000u | 0x1bu));
+}
+constexpr bool ssControlActive(uint32_t ps) {
+    return (ps&0x800003fbu)==0x203u &&
+           (((ps>>10)&15u)==4u || ((ps>>10)&15u)==5u);
+}
 // Match prepareRootPort() in GaokunUsbStore.h. Only PORTPMSC of
 // the SuperSpeed companion has U1/U2 timeout fields here.
 constexpr uint32_t ssTimeoutsOff(uint32_t v) {
