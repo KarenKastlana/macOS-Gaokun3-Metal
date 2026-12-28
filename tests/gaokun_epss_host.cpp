@@ -123,15 +123,23 @@ void testPanelOffStandby() {
     assert(d.tier == 2u);
     d = gov.step({1100, 400, 2, 0, 100, true, false});
     assert(d.tier == 0u && d.mode == 1u);
-    assert(!gov.allowEarlyInputWake(false, true));
+    // Early wake MUST remain armed while panelOff so unblanking wakes EPSS immediately.
+    assert(gov.allowEarlyWake(false, true));
+    assert(!gov.allowEarlyWake(true, true));
 
     // Heavy background compute while panel off is capped at tier 1 (never tier 2).
     d = gov.step({1200, 400, 2, 0, 350, true, false});
     assert(d.tier == 1u && d.mode == 2u);
+    assert(gov.allowEarlyWake(false, true));
 
-    // Panel wakes with input -> boosts back to tier 2 immediately.
-    d = gov.step({1300, 400, 3, 0, 40, false, false});
+    // Panel unblanks even WITHOUT new input (e.g. lid open / caffeinate -u) -> wakes straight to tier 2.
+    d = gov.step({1300, 400, 2, 0, 40, false, false});
     assert(d.tier == 2u);
+    // Cools down cleanly after the unblank wake hold expires.
+    d = gov.step({1900, 400, 2, 0, 40, false, false});
+    assert(d.tier == 1u);
+    d = gov.step({3400, 400, 2, 0, 40, false, false});
+    assert(d.tier == 0u);
 }
 
 void testThermalHysteresisAndFailSafe() {

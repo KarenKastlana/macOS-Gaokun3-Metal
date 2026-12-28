@@ -58,21 +58,27 @@ void wakeEpss() {
             thread_wakeup(event_t(&epssWakePending));
     }
 }
-void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput) {
+void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,bool expectedPanelOff) {
     if (!allowEarly) {
         IOSleep(ms);
         return;
     }
+    auto wakeNeeded=[expectedInput,expectedPanelOff]() -> bool {
+        const bool curOff=load(panelOffState)!=0u;
+        if (curOff!=expectedPanelOff) return true;
+        if (!curOff && load(inputSeq)!=expectedInput) return true;
+        return __atomic_load_n(&epssWakePending,__ATOMIC_ACQUIRE)!=0u;
+    };
     __atomic_store_n(&epssWakePending,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&epssWakeArmed,1u,__ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (load(inputSeq)!=expectedInput || __atomic_load_n(&epssWakePending,__ATOMIC_ACQUIRE)) {
+    if (wakeNeeded()) {
         __atomic_store_n(&epssWakeArmed,0u,__ATOMIC_RELEASE);
         __atomic_fetch_add(&epssWakes,1u,__ATOMIC_RELAXED);
         return;
     }
     if (assert_wait_timeout(event_t(&epssWakePending),THREAD_UNINT,ms,kMillisecondScale)==THREAD_WAITING) {
-        if (load(inputSeq)!=expectedInput || __atomic_load_n(&epssWakePending,__ATOMIC_ACQUIRE)) {
+        if (wakeNeeded()) {
             clear_wait(current_thread(),THREAD_AWAKENED);
             __atomic_store_n(&epssWakeArmed,0u,__ATOMIC_RELEASE);
             __atomic_fetch_add(&epssWakes,1u,__ATOMIC_RELAXED);
@@ -245,17 +251,17 @@ void run(void *,wait_result_t) {
             if (auto *plat=IOService::getPlatform()) {
                 char info[160];
                 snprintf(info,sizeof info,
-                         "mode=%u tier=%u req=%u/%u obs=%u/%u L3=%u temp=%u busy=%u sw=%u wakes=%u",
+                         "mode=%u tier=%u req=%u/%u obs=%u/%u L3=%u temp=%u busy=%u off=%u sw=%u wakes=%u",
                          dec.mode,dec.tier,load(requested[0]),load(requested[1]),
                          load(observed[0]),load(observed[1]),load(cacheKHz),
-                         temp,curBusy,load(epssSwitches),load(epssWakes));
+                         temp,curBusy,panelOff?1u:0u,load(epssSwitches),load(epssWakes));
                 if (auto *s=OSString::withCString(info)) {
                     plat->setProperty("GaokunEpss",s);
                     s->release();
                 }
             }
         }
-        sleepOrWake(100u,gov.allowEarlyInputWake(staticPin,panelOff),curInput);
+        sleepOrWake(100u,gov.allowEarlyWake(staticPin,panelOff),curInput,panelOff);
     }
     thread_terminate(current_thread());
 }
@@ -304,15 +310,16 @@ extern "C" void gaokun_perf_start(void) {
     if (kernel_thread_start(run,nullptr,&t)==KERN_SUCCESS) thread_deallocate(t);
 }
 extern "C" void gaokun_perf_set_panel_off(bool off) {
-    store(panelOffState,off?1u:0u);
-    if (!off) wakeEpss();
+    const uint32_t next=off?1u:0u;
+    if (__atomic_exchange_n(&panelOffState,next,__ATOMIC_ACQ_REL)!=next)
+        wakeEpss();
 }
 extern "C" void gaokun_input_activity(void) {
     uint64_t now=mach_absolute_time(),none=0;
     store(lastInput,now);
     __atomic_fetch_add(&inputSeq,1u,__ATOMIC_RELEASE);
     __atomic_compare_exchange_n(&pendingInput,&none,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
-    wakeEpss();
+    if (!load(panelOffState)) wakeEpss();
 #if GK3_MAIN
     gaokun_dcvs_notify_input();
 #endif

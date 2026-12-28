@@ -84,6 +84,7 @@ struct Decision {
 struct Governor {
     bool initialized = false;
     bool hot = false;
+    bool wasPanelOff = false;
     uint32_t lastInputSeq = 0;
     uint64_t boostUntilMs = 0;
     uint64_t normalUntilMs = 0;
@@ -120,10 +121,17 @@ struct Governor {
 
         if (s.panelOff) {
             // Display is blanked: shed boost holds and stay at idle (or normal under heavy compute).
+            wasPanelOff = true;
             boostUntilMs = s.nowMs;
             normalUntilMs = s.nowMs;
             currentTier = s.busyPermille >= kStandbyBusyPermille ? 1u : 0u;
             return {currentTier, currentTier + 1u, false, false};
+        }
+
+        if (wasPanelOff) {
+            wasPanelOff = false;
+            extend(boostUntilMs, s.nowMs + kRenderBoostHoldMs);
+            extend(normalUntilMs, s.nowMs + kRenderBoostHoldMs + kNormalCooldownMs);
         }
 
         if (newInput) {
@@ -150,8 +158,11 @@ struct Governor {
         return {want, want + 1u, false, false};
     }
 
+    bool allowEarlyWake(bool staticPin, bool panelOff) const {
+        return !hot && !staticPin && (panelOff || currentTier < 2u);
+    }
     bool allowEarlyInputWake(bool staticPin, bool panelOff) const {
-        return !hot && !staticPin && !panelOff && currentTier < 2u;
+        return allowEarlyWake(staticPin, panelOff);
     }
 };
 
