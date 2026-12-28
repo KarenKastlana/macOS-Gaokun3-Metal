@@ -194,7 +194,8 @@ void run(void *,wait_result_t) {
     const bool staticPin=(load(epssPolicyMode)==2u);
     gkepss::Governor gov{};
     gkepss::CpuSampler cpuSampler{};
-    uint64_t prevFrames=load(frameCount)+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
+    uint64_t prevRawFrames=load(frameCount);
+    uint64_t prevFrames=prevRawFrames+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
     uint64_t nextPropMs=0;
     bool publishPending=false;
     for (;;) {
@@ -214,11 +215,13 @@ void run(void *,wait_result_t) {
         }
         const uint32_t curInput=load(inputSeq);
         const uint64_t rawFrameSeq=load(frameCount);
+        const bool freshTiming=(rawFrameSeq!=prevRawFrames);
+        prevRawFrames=rawFrameSeq;
         const uint64_t curFrames=rawFrameSeq+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
         const uint32_t frameDelta=curFrames>=prevFrames?uint32_t(curFrames-prevFrames):0u;
         prevFrames=curFrames;
-        const uint32_t flushUs=uint32_t(toUs(load(lastFlush)));
-        const uint32_t copyUs=uint32_t(toUs(load(lastCopy)));
+        const uint32_t flushUs=freshTiming?uint32_t(toUs(load(lastFlush))):0u;
+        const uint32_t copyUs=freshTiming?uint32_t(toUs(load(lastCopy))):0u;
         const uint32_t gapUs=uint32_t(toUs(load(lastGap)));
         unsigned gpuLevel=0u,gpuTemp=0u;
         gaokun_dcvs_thermal_state(&gpuLevel,&gpuTemp);
