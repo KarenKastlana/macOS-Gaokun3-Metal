@@ -1,0 +1,82 @@
+name: Host checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Host for this run
+        type: choice
+        default: ubuntu-24.04-arm
+        options: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Run the portable suite once. Reserve one Mac for Apple-only checks on dev.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/dev' && '["ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04"]') }}
+    name: ${{ inputs.platform || matrix.runner }}
+    runs-on: ${{ inputs.platform || matrix.runner }}
+    concurrency:
+      group: host-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.platform || matrix.runner }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+      - name: Install Linux toolchain for sanitizers and EFI
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld libclang-rt-dev mtools
+      - name: Check portable code and preview pinned inputs
+        if: runner.os == 'Linux'
+        run: |
+          make check
+          python3 -B tools/fetch.py --dry-run
+      - name: Build ARM64 EFI helper
+        if: runner.os == 'Linux' && runner.arch != 'ARM64' && github.event_name != 'workflow_dispatch'
+        run: make slbounce
+      - name: Build all three AArch64 EFI files
+        if: runner.os == 'Linux' && (runner.arch == 'ARM64' || github.event_name == 'workflow_dispatch')
+        run: |
+          sudo apt-get install -y --no-install-recommends llvm build-essential uuid-dev nasm acpica-tools python3-setuptools
+          if ! command -v rustup >/dev/null; then sudo apt-get install -y rustup; fi
+          make efi
+      - name: Upload verified AArch64 EFI pair
+        if: runner.os == 'Linux' && (runner.arch == 'ARM64' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: gaokun3-efi-pair-${{ github.run_id }}
+          path: |
+            .build/efi/pair/UniXNU.efi
+            .build/efi/pair/DarwinBoot.efi
+            .build/efi/pair/Gaokun3SlBounce.efi
+            .build/efi/pair/efi-pair.json
+          retention-days: 14
+      - name: Cross-compile XNU assembly, Adreno PM4 and NativeMetal M9 Rust without an Apple SDK
+        if: runner.os == 'Linux' && (runner.arch == 'ARM64' || github.event_name == 'workflow_dispatch')
+        run: |
+          make rust
+          make check-cross
+      - name: Check Apple SDK, linker, signing and dyld
+        if: runner.os == 'macOS'
+        run: make check-apple
+      - name: Assemble four disposable APFS volumes and reject unsealed inputs
+        if: runner.os == 'macOS'
+        run: |
+          make image-tools
+          make check-images
+      - run: git diff --exit-code

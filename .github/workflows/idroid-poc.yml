@@ -1,0 +1,417 @@
+name: Experimental iDroid Linux ARM64 build
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Which Darwin build stage to test inside iDroid on ubuntu-24.04-arm
+        type: choice
+        default: osk-and-bootshim
+        options:
+          - osk-and-bootshim
+          - audio-hal
+          - wifi-ath11k
+          - mesa-cross
+          - linux-shaders
+          - kernel-tools-probe
+          - kernel-26c91
+          - apfs-smoke
+          - toolchain-probe
+
+permissions:
+  contents: read
+
+jobs:
+  idroid:
+    name: iDroid (${{ inputs.stage || 'osk-and-bootshim+probe' }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Fetch and stage audio HAL sources on Linux host
+        if: inputs.stage == 'audio-hal'
+        run: |
+          python3 -B tools/fetch.py --audio-hal
+          python3 -B tools/fetch.py --audio-mic
+          python3 -B - <<'PY'
+          import pathlib, shutil, sys, tempfile
+          sys.path.insert(0, "tools")
+          sys.path.insert(0, "tools/_lib")
+          import board_drivers, build_audio_hal as hal, stack
+          stack.ensure_source("grayawa/Gaokun3-UniXNU", board_drivers.REF)
+          out_root = pathlib.Path(".build/idroid-stage/audio")
+          shutil.rmtree(out_root, ignore_errors=True)
+          for name, mic in (("speaker", False), ("mic", True)):
+              with tempfile.TemporaryDirectory() as td:
+                  work = pathlib.Path(td)
+                  hal.stage(work, mic=mic)
+                  shutil.copytree(work, out_root / name)
+          print("Staged speaker + mic HAL sources for iDroid")
+          PY
+
+      - name: Fetch and stage ath11k Wi-Fi + services sources on Linux host
+        if: inputs.stage == 'wifi-ath11k'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm
+          python3 -B - <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          sys.path.insert(0, "tools/_lib")
+          import fetch
+          lock = tomllib.loads(Path("pins/sources.lock.toml").read_text())
+          pin = lock["upstream"]["Jakjjeong/UniXNU-gts8wifi"]
+          fetch.fetch_repo(fetch.upstream_root() / "UniXNU-gts8wifi", pin["url"], pin["commit"])
+          xnu = lock["kernel_src"]["UniXNU/UniXNU"]
+          fetch.fetch_repo(Path(".build/src/UniXNU"), xnu["url"], xnu["commit"])
+          PY
+          PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py --fetch --stage-dir .build/idroid-stage/wifi
+
+      - name: Fetch and patch Mesa + M9 sources on Linux host
+        if: inputs.stage == 'mesa-cross' || inputs.stage == 'linux-shaders' || inputs.stage == 'kernel-26c91'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 llvm-20 lld-20 libclang-rt-20-dev ninja-build bison flex glslang-tools \
+            build-essential libdrm-dev libzstd-dev zlib1g-dev pkg-config \
+            python3-venv python3-pip curl xz-utils unzip zstd
+          /usr/lib/llvm-20/bin/clang --version
+          if ! command -v rustup >/dev/null; then sudo apt-get install -y rustup; fi
+          make rust
+          if [ "${{ inputs.stage }}" = "kernel-26c91" ] || [ "${{ inputs.stage }}" = "linux-shaders" ]; then
+            make fetch
+          fi
+          python3 -B tools/fetch.py --video-planes
+          python3 -B - <<'PY'
+          import json, subprocess, sys, tomllib
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          sys.path.insert(0, "tools/_lib")
+          import fetch
+          lock = tomllib.loads(Path("pins/sources.lock.toml").read_text())
+          subset = {"upstream": {k: lock["upstream"][k] for k in (
+              "UniXNU/UniXNU", "UniXNU/NativeMetal", "UniXNU/Adreno740",
+              "UniXNU/GopFramebuffer", "UniXNU/metal2vulkan",
+          )}}
+          fetch.fetch_all(subset, fetch.upstream_root(), Path(".build/src"), dry_run=False)
+          up = fetch.upstream_root() / "UniXNU-latest"
+          pins = json.loads((up / "scripts/data/adreno-compiler-inputs.json").read_text())
+          mesa_src = up / ".cache/mesa-work"
+          if not (mesa_src / ".git").is_dir():
+              mesa_src.mkdir(parents=True, exist_ok=True)
+              subprocess.run(["git", "init", "-q", mesa_src], check=True)
+              subprocess.run(["git", "-C", mesa_src, "fetch", "--depth=1",
+                              pins["mesa"].get("mirror", pins["mesa"]["repository"]),
+                              pins["mesa"]["commit"]], check=True)
+              subprocess.run(["git", "-C", mesa_src, "checkout", "--detach", "FETCH_HEAD"], check=True)
+              for patch in pins["patches"]:
+                  subprocess.run(["git", "-C", mesa_src, "apply", str(up / patch)], check=True)
+              spill = Path("patches/mesa-ir3-spill-oom.patch")
+              if spill.is_file():
+                  subprocess.run(["git", "-C", mesa_src, "apply", str(spill.resolve())], check=True)
+          print("Staged pinned & patched Mesa + M9 sources")
+          PY
+          if [ "${{ inputs.stage }}" = "kernel-26c91" ]; then
+            PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py \
+              --fetch --stage-dir .build/idroid-stage/wifi
+            python3 -B tools/_lib/idroid_darwin_tools.py --out .build/idroid-stage/darwin-tools
+          fi
+          python3 -m venv .build/mesa-venv
+          .build/mesa-venv/bin/pip install --quiet -r .build/upstream/UniXNU-latest/scripts/requirements-adreno-compiler.txt
+
+      - name: Build & SHA-256-verify all 5 kernel rotation shaders on native ARM64 Linux
+        if: inputs.stage == 'linux-shaders'
+        run: |
+          GK3_LLVM_BIN="/usr/lib/llvm-20/bin" \
+          PATH="/usr/lib/llvm-20/bin:$PWD/.build/mesa-venv/bin:$PATH" \
+          GK3_MESON="$PWD/.build/mesa-venv/bin/meson" \
+          PYTHONPATH=tools/_lib python3 -B tools/_lib/build_plugin_cross.py \
+            --build-kernel-shaders \
+            --work-dir .build/idroid-stage/m9-work
+
+      - name: Stage ARM64 Darwin kernel auxiliary tools on Linux host
+        if: inputs.stage == 'kernel-tools-probe'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bison flex curl xz-utils unzip
+          python3 -B tools/_lib/idroid_darwin_tools.py --out .build/idroid-stage/darwin-tools
+
+      - name: Boot headless Xcode 27.3 on ARM64 Linux via iDroid
+        if: inputs.stage != 'linux-shaders'
+        id: idroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          enable-network: "true"
+          mount-workspace: "true"
+          timeout: "1800"
+          command: |
+            set -euo pipefail
+            cd /work/workspace
+            echo "=== Darwin guest environment ==="
+            uname -a
+            xcode-select -p
+            xcrun --sdk macosx --show-sdk-path
+            stage="${{ inputs.stage || 'all-probe' }}"
+            probe_tools() {
+              echo "=== Darwin toolchain inventory ==="
+              for tool in clang clang++ ld codesign dyld_info iig migcom metal metallib lipo ar nm objdump strip python3 git make hdiutil diskutil fsck_apfs aea; do
+                path=$(xcrun -f "$tool" 2>/dev/null || command -v "$tool" 2>/dev/null || true)
+                printf "%-12s %s\n" "$tool" "${path:-MISSING}"
+              done
+              xcrun --sdk iphoneos --show-sdk-path || true
+            }
+            build_osk_and_bootshim() {
+              sh board/gaokun3/osk/build.sh --check
+              out=$(mktemp -d)
+              trap 'rm -rf "$out"' RETURN
+              sdk=$(xcrun --sdk macosx --show-sdk-path)
+              xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -isysroot "$sdk" \
+                -O2 -Wall -Wextra -Werror board/gaokun3/storage/apfs_boot_util.c \
+                -framework CoreFoundation -o "$out/apfs_boot_util"
+              codesign --force --sign - --pagesize 4096 \
+                --identifier org.gaokun3.apfs_boot_util "$out/apfs_boot_util"
+              codesign --verify --strict "$out/apfs_boot_util"
+              xcrun dyld_info -validate_only "$out/apfs_boot_util"
+              echo "PASS iDroid arm64e OSK + apfs_boot_util"
+            }
+            build_audio_hals() {
+              sdk=$(xcrun --sdk macosx --show-sdk-path)
+              for spec in "speaker:GaokunAudio:org.gaokun3.audio:" "mic:GaokunMic:org.gaokun3.microphone:-DGK3_MIC_TEST=1"; do
+                IFS=: read -r dir name bid extra <<< "$spec"
+                src="/work/workspace/.build/idroid-stage/audio/$dir"
+                bundle="$src/$name.driver"
+                exe="$bundle/Contents/MacOS/$name"
+                mkdir -p "$(dirname "$exe")"
+                cp "$src/Info.plist" "$bundle/Contents/Info.plist"
+                xcrun clang -Wall -Wextra -Werror -I"$src" $extra \
+                  -target arm64e-apple-macos27.0 -isysroot "$sdk" -O2 -g0 \
+                  -bundle -fvisibility=hidden "$src/PipaAudioPlugIn.c" \
+                  -framework CoreFoundation -framework IOKit -o "$exe"
+                codesign --force --sign - --pagesize 4096 --identifier "$bid" "$bundle"
+                codesign --verify --strict "$bundle"
+                xcrun lipo "$exe" -verify_arch arm64e
+                xcrun dyld_info -validate_only "$exe"
+                echo "PASS iDroid arm64e $name.driver"
+              done
+            }
+            build_wifi_ath11k() {
+              export PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:$PATH"
+              py=$(xcrun -f python3 2>/dev/null || command -v python3)
+              echo "Using Darwin python3: $py"
+              "$py" --version
+              GK3_SKIP_RENAME=1 PYTHONPATH=/work/workspace/tools/_lib "$py" -B \
+                /work/workspace/tools/_lib/wifi/ath11k.py \
+                --compile-dir /work/workspace/.build/idroid-stage/wifi
+              echo "PASS iDroid arm64e ath11k 110 raw objects"
+
+              # Also build macOS 27 Wi-Fi userspace services (wpa_supplicant + absentd)
+              mod=/work/workspace/.build/idroid-stage/wifi/module
+              svc=/work/workspace/.build/idroid-stage/wifi/services
+              mkdir -p "$svc"
+              (cd "$mod" && "$py" -B tools/build-supplicant.py --target macos)
+              cp "$mod/out/wpa-macos/bin/wpa_supplicant" "$svc/unixnu-wpa_supplicant"
+              strip -x "$svc/unixnu-wpa_supplicant"
+              PYTHONPATH=/work/workspace/tools/_lib "$py" -B -c 'import sys; from pathlib import Path; from wifi.services import stable_uuid; stable_uuid(Path(sys.argv[1]))' "$svc/unixnu-wpa_supplicant"
+              codesign --force --sign - --pagesize 4096 \
+                --identifier org.unixnu.wifi.supplicant --timestamp=none \
+                "$svc/unixnu-wpa_supplicant"
+              codesign --verify --strict "$svc/unixnu-wpa_supplicant"
+              xcrun dyld_info -validate_only "$svc/unixnu-wpa_supplicant"
+              echo "PASS iDroid arm64e unixnu-wpa_supplicant"
+
+              "$py" -B /work/workspace/.build/src/UniXNU/scripts/absent-service/build.py \
+                "$svc" macos27
+              codesign --verify --strict "$svc/bin/unixnu-absentd"
+              xcrun dyld_info -validate_only "$svc/bin/unixnu-absentd"
+              echo "PASS iDroid arm64e unixnu-absentd"
+            }
+            test_apfs_smoke() {
+              out=$(mktemp -d)
+              trap 'rm -rf "$out"' RETURN
+              mkdir -p "$out/src"
+              printf 'gk3-idroid-apfs-smoke\n' > "$out/src/check.txt"
+              /usr/bin/hdiutil create -size 128m -layout NONE -fs APFS -volname System \
+                -format UDTO -srcfolder "$out/src" "$out/test.cdr"
+              mv "$out/test.cdr" "$out/test.raw"
+              /sbin/fsck_apfs -n "$out/test.raw"
+              dev=$(/usr/bin/hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$out/test.raw" | awk 'NR==1{print $1}')
+              echo "Attached raw APFS container at: $dev"
+              /usr/sbin/diskutil apfs list "$dev" || true
+              /usr/bin/hdiutil detach "$dev"
+              echo "PASS iDroid APFS hdiutil/diskutil/fsck_apfs smoke"
+            }
+            case "$stage" in
+              all-probe)
+                probe_tools
+                build_osk_and_bootshim
+                ;;
+              osk-and-bootshim)
+                build_osk_and_bootshim
+                ;;
+              audio-hal)
+                build_audio_hals
+                ;;
+              wifi-ath11k)
+                probe_tools
+                build_wifi_ath11k
+                ;;
+              mesa-cross|kernel-26c91)
+                sdk=$(xcrun --sdk macosx --show-sdk-path)
+                real_sdk=$(cd "$sdk" && pwd -P)
+                mkdir -p /work/workspace/.build/idroid-stage
+                rm -rf /work/workspace/.build/idroid-stage/MacOSX27.3.sdk
+                cp -R "$real_sdk" /work/workspace/.build/idroid-stage/MacOSX27.3.sdk
+                test -f /work/workspace/.build/idroid-stage/MacOSX27.3.sdk/SDKSettings.json
+                echo "PASS iDroid exported MacOSX27.3.sdk from $real_sdk"
+                if [ "$stage" = "kernel-26c91" ]; then
+                  export PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:$PATH"
+                  py=$(xcrun -f python3 2>/dev/null || command -v python3)
+                  GK3_SKIP_RENAME=1 PYTHONPATH=/work/workspace/tools/_lib "$py" -B \
+                    /work/workspace/tools/_lib/wifi/ath11k.py \
+                    --compile-dir /work/workspace/.build/idroid-stage/wifi
+                  echo "PASS iDroid arm64e ath11k 110 raw objects"
+                fi
+                ;;
+              kernel-tools-probe)
+                source /work/workspace/.build/idroid-stage/darwin-tools/env.sh
+                python3 --version
+                python3 -c 'import tomllib; print("tomllib OK")'
+                cmake --version | head -n 1
+                ninja --version
+                dtc --version
+                unifdef -V 2>&1 | head -n 1 || true
+                llvm-objcopy --version | head -n 1
+                llvm-nm --version | head -n 1
+                llvm-ar --version | head -n 1
+                llvm-objdump --version | head -n 1
+                echo "PASS iDroid Darwin ARM64 kernel toolchain ready"
+                ;;
+              apfs-smoke)
+                test_apfs_smoke
+                ;;
+              toolchain-probe)
+                probe_tools
+                ;;
+            esac
+
+      - name: Finalize ath11k symbol rename and archive on Linux host
+        if: inputs.stage == 'wifi-ath11k'
+        run: |
+          PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py --finalize-dir .build/idroid-stage/wifi
+          ls -lh .build/wifi/libAth11kCore.a .build/wifi/ath11k.json \
+                 .build/idroid-stage/wifi/services/unixnu-wpa_supplicant \
+                 .build/idroid-stage/wifi/services/bin/unixnu-absentd
+
+      - name: Cross-compile Mesa + M9 Rust/C++ arm64e archives on native ARM64 Linux
+        if: inputs.stage == 'mesa-cross' || inputs.stage == 'kernel-26c91'
+        run: |
+          set -euo pipefail
+          export GK3_LLVM_BIN="/usr/lib/llvm-20/bin"
+          export PATH="/usr/lib/llvm-20/bin:$PWD/.build/mesa-venv/bin:$PATH"
+          export GK3_MESON="$PWD/.build/mesa-venv/bin/meson"
+          if [ "${{ inputs.stage }}" = "kernel-26c91" ]; then
+            PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py \
+              --finalize-dir .build/idroid-stage/wifi
+          fi
+          PYTHONPATH=tools/_lib python3 -B tools/_lib/build_plugin_cross.py \
+            --stage-and-cross \
+            --work-dir .build/idroid-stage/m9-work \
+            --sdk .build/idroid-stage/MacOSX27.3.sdk
+          if [ "${{ inputs.stage }}" = "kernel-26c91" ]; then
+            PYTHONPATH=tools/_lib python3 -B tools/_lib/build_plugin_cross.py \
+              --build-kernel-shaders \
+              --work-dir .build/idroid-stage/m9-work
+            # Generate synthetic portable 64 GiB layout.json + System.vroot + GaokunImages.h
+            # so kernel-26c91 can compile and verify XNU end-to-end without a 64 GiB DMG.
+            PYTHONPATH=tools/_lib python3 -B - <<'PY'
+          import hashlib, json, struct, uuid
+          from pathlib import Path
+          import shared_apfs
+          out_26 = Path(".build/26C91")
+          out_26.mkdir(parents=True, exist_ok=True)
+          layout = {
+              "build": "26C91",
+              "bytes": 64 * (1 << 30),
+              "portable": True,
+              "esp_serial": "A1B2C3D4",
+              "os": str(uuid.uuid4()).upper(),
+              "data": str(uuid.uuid4()).upper(),
+              "app": str(uuid.uuid4()).upper(),
+              "systemos": str(uuid.uuid4()).upper(),
+              "container": str(uuid.uuid4()).upper(),
+              "store_guid": str(uuid.uuid4()).upper(),
+              "esp_guid": str(uuid.uuid4()).upper(),
+          }
+          (out_26 / "layout.json").write_text(json.dumps(layout, indent=2) + "\n")
+          fields = lambda b: "{" + ",".join(map(str, b)) + "}"
+          payload = bytearray()
+          report = []
+          header = shared_apfs.target_header(layout) + [
+              "namespace GkImages {",
+              "struct Image {unsigned index,position,records; const char *uuid; uint8_t digest[48];};",
+              "constexpr Image volumes[]={",
+          ]
+          for slot, name in ((6, "os"), (7, "systemos"), (8, "app")):
+              start = len(payload)
+              payload.extend(struct.pack("<II", slot, 1) + hashlib.sha256(name.encode()).digest())
+              stamp = hashlib.sha384(name.encode()).digest()
+              header.append(f'{{{slot},{start},1,"{layout[name]}",{fields(stamp)}}},')
+              report.append({"role": name, "slot": slot, "volume": layout[name], "records": 1, "sha256": "0"*64, "apfs_blocks": 1})
+          prefix = 80
+          env = bytearray(struct.pack("<8sQQQ", b"VROOTB01", 1, 3, prefix + len(payload)))
+          pos = prefix
+          for _ in report:
+              env.extend(struct.pack("<QQ", pos, 40))
+              pos += 40
+          env.extend(payload)
+          header += [
+              "};",
+              f"constexpr unsigned hashBytes={len(payload)}, prefix={prefix};",
+              "constexpr uint8_t policyDigest[]=" + fields(hashlib.sha256(env).digest()) + ";",
+              "}",
+          ]
+          nat = Path(".build/native")
+          nat.mkdir(parents=True, exist_ok=True)
+          (nat / "GaokunImages.h").write_text("\n".join(header) + "\n")
+          (nat / "System.vroot").write_bytes(env)
+          (nat / "roots.json").write_text(json.dumps(report, indent=2) + "\n")
+          print("Staged synthetic portable 26C91 layout + System.vroot for kernel-26c91 PoC")
+          PY
+          fi
+
+      - name: Link M9 bundle (and build 26C91 XNU kernel when stage=kernel-26c91) in iDroid
+        if: inputs.stage == 'mesa-cross' || inputs.stage == 'kernel-26c91'
+        run: |
+          set -euo pipefail
+          "${{ steps.idroid.outputs.runner }}" \
+            --root "${{ steps.idroid.outputs.root }}" \
+            --ikernel "${{ steps.idroid.outputs.ikernel }}" \
+            --timeout 3600 \
+            -- /bin/bash -c '
+              set -euo pipefail
+              cd /work/workspace
+              py=$(xcrun -f python3 2>/dev/null || command -v python3)
+              PYTHONPATH=/work/workspace/tools/_lib "$py" -B \
+                /work/workspace/tools/_lib/build_plugin_cross.py \
+                --link-darwin \
+                --work-dir /work/workspace/.build/idroid-stage/m9-work \
+                --out-dir /work/workspace/.build/nm_a690_plugin
+              ls -lh /work/workspace/.build/nm_a690_plugin/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal \
+                     /work/workspace/.build/nm_a690_plugin/bundle-receipt.json
+              if [ "${{ inputs.stage }}" = "kernel-26c91" ]; then
+                . /work/workspace/.build/idroid-stage/darwin-tools/env.sh
+                export LC_ALL=C LANG=C
+                export GK3_PRESTAGED_VOLUMES=1
+                export GK3_PRESTAGED_ROTATE=1
+                python3 -B tools/build_kernel.py --skip-wifi --iris-vt
+                echo "PASS iDroid 26C91 XNU kernel (--iris-vt) + validated boot package!"
+              fi
+            '
+
+      - name: Cleanup iDroid mounts
+        if: always() && steps.idroid.outputs.cleanup != ''
+        run: bash "${{ steps.idroid.outputs.cleanup }}"
