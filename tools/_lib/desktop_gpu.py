@@ -442,7 +442,7 @@ static bool appTask() {
         sc = (ring / "NativeAdrenoSubmit.cpp").read_text()
         inc_io = '#include <IOKit/IOLib.h>\n'
         require(sc.count(inc_io) == 1, "Submit.cpp IOLib include changed")
-        sc = sc.replace(inc_io, inc_io + 'extern "C" unsigned gaokun_ttbr_mode(void);\nextern "C" IOReturn gaokun_write_ttbr0(uint64_t);\n', 1)
+        sc = sc.replace(inc_io, inc_io + 'extern "C" unsigned gaokun_ttbr_mode(void);\nextern "C" IOReturn gaokun_write_ttbr0(uint64_t);\nextern "C" void gaokun_perproc_note_submit(void);\n', 1)
         require("SubmitMaxJobs=8," in sc, "Submit.cpp SubmitMaxJobs=8 changed")
         sc = sc.replace("SubmitMaxJobs=8,", "SubmitMaxJobs=32,", 1)
         att_anc = "    vm_=vm;ring_=ring;attached_=true;stats_={};"
@@ -538,6 +538,7 @@ static bool appTask() {
         rf_anc = "    status=ring_->submitFramed(words,word_count,&value);"
         require(sub_body.count(rf_anc) == 1, "Submit.cpp submitFramed anchor changed")
         sub_body = sub_body.replace(rf_anc, (
+            "    if(avm!=vm_)gaokun_perproc_note_submit();\n"
             "    status=ensureTable(avm,clock,false);\n"
             "    if(!status)status=ring_->submitFramed(words,word_count,&value);"
         ), 1)
