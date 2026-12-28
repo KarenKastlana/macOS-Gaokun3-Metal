@@ -35,13 +35,13 @@
 +    // Require an admitted manifest even for proven WC. Map/unmap, CPU
 +    // reads of the live IOSurface and unscoped submissions are unchanged.
 +    const bool wc=mode==gkcache::scoped && gkcache::stats.wcEnabled() && plan &&
-+        !gaokun_defer_surface_flush() && cacheIsolated() && gkcache::singleClient(this);
++        !gaokun_defer_surface_flush() && cacheScopedReady() && gkcache::singleClient(this);
      bool readonlyDue=false;
      if(native_adreno_readonly_imports_owned) {
 @@ -515,4 +521,10 @@
                  if(m.jobs)gkcache::stats.add(gkcache::FullHeld);
              }
-+            if(wc && gkcache::skipFrame(gkcache::stats,m,plan->handles,plan->count,
++            if(wc && mappingIsolated(i) && gkcache::skipFrame(gkcache::stats,m,plan->handles,plan->count,
 +                                          true,writeCombinedTrusted(),gaokun_wc_pages,known,this)) {
 +                __asm__ volatile("dsb sy":::"memory");
 +                skip+=m.memory->bytes();
@@ -53,24 +53,24 @@
      if(!attached_ || poisoned_)return kIOReturnNotReady;
      if(coherentMapping(true))__atomic_thread_fence(__ATOMIC_SEQ_CST);
 +    const bool wc=gkcache::stats.wcEnabled() && references && count &&
-+        !gaokun_defer_surface_flush() && cacheIsolated() && gkcache::singleClient(this);
++        !gaokun_defer_surface_flush() && cacheScopedReady() && gkcache::singleClient(this);
      uint64_t total=0,skip=0;
      const unsigned mode=gkcache::stats.enabled();
 @@ -542,4 +556,9 @@
          if(mode) {
              total+=m.memory->bytes();
-+            if(wc && gkcache::skipFrame(gkcache::stats,m,references,count,false,writeCombinedTrusted(),gaokun_wc_pages,known)) {
++            if(wc && mappingIsolated(i) && gkcache::skipFrame(gkcache::stats,m,references,count,false,writeCombinedTrusted(),gaokun_wc_pages,known)) {
 +                __asm__ volatile("dsb sy":::"memory");
 +                skip+=m.memory->bytes();
 +                continue;
 +            }
-             if(mode==gkcache::scoped && gkcache::mayOmit(references,count,m.handle,m.memory->bytes(),m.jobs,
+             if(mode==gkcache::scoped && mappingIsolated(i) && gkcache::mayOmit(references,count,m.handle,m.memory->bytes(),m.jobs,
                      gkcache::stats.liveInputBytes,coherentMapping(true) && gaokun_defer_surface_flush())) {
 --- a/NativeAdrenoVm.h
 +++ b/NativeAdrenoVm.h
 @@ -117,5 +117,5 @@
-     bool prepareCacheIndex();
-     bool cacheIsolated() const;
+     bool mappingIsolated(size_t slot) const;
+     bool handleIsolated(uint64_t handle) const;
 -    IOReturn publishMapped(const gkcache::Plan *plan=nullptr);
 +    IOReturn publishMapped(const gkcache::Plan *plan=nullptr,bool known=false);
      /* The submit path saw a CPU-cached word that DRAM did not hold yet in a client's BO: from now on write-combined BOs are maintained
@@ -86,7 +86,7 @@
 +++ b/NativeAdrenoSubmit.cpp
 @@ -74,5 +74,6 @@
      // since submission invalidates the optimization, never the full pass.
-     const bool scoped=job.scoped && vm_->cacheIsolated() && gkcache::singleClient(vm_);
+     const bool scoped=job.scoped && vm_->cacheScopedReady() && gkcache::singleClient(vm_);
 -    if(vm_->acquireImported(scoped?job.handles:nullptr,job.count))return poison();
 +    if(vm_->acquireImported(scoped?job.handles:nullptr,job.count,
 +            scoped && gkcache::knownOwners(gkcache::stats,jobs_)))return poison();
