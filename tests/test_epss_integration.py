@@ -460,7 +460,16 @@ static void advanceScenario(bool viaWaitBlock) {
     assert(false);
 }
 
-void IOSleep(unsigned) {
+static unsigned gProbeDelaySleeps = 0;
+
+void IOSleep(unsigned ms) {
+    if (gEpssRegs[0x2000u / 4u] == 0u) {
+        assert(ms == 100u);
+        ++gProbeDelaySleeps;
+        gNowNs += uint64_t(ms) * 1000000ULL;
+        if (gProbeDelaySleeps >= 3u) gEpssRegs[0x2000u / 4u] = 1u;
+        return;
+    }
     ++gIoSleepCount;
     advanceScenario(false);
 }
@@ -513,6 +522,8 @@ static void initMockHardware() {
     setupDomain(0x0000u, kL3, 2, false);
     setupDomain(0x1000u, kLittle, 3, true);
     setupDomain(0x2000u, kBig, 3, true);
+    // Simulate early boot racing GK3SMP before CPU 4 enables EPSS domain 2.
+    gEpssRegs[0x2000u / 4u] = 0u;
     syncObservedFromVotes();
 
     // TSENS0 TM_Sn_STATUS at 0xA0 + 4*id: bit 21 VALID | 400 (40.0 C)
@@ -529,6 +540,7 @@ int main() {
         gWorkerFn(gWorkerArg, 0);
     } catch (const StopWorker &) {}
 
+    assert(gProbeDelaySleeps == 3u);
     assert(gSawPanelOffWaitArm);
     assert(gSawOffProperty1);
     assert(gSawStandbyTier1At350Busy);

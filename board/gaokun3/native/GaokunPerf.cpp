@@ -167,10 +167,19 @@ void run(void *,wait_result_t) {
     GK_BOOT_ARG("gke",&retry,sizeof(retry));
 #endif
     gkepss::Discovery discovery{};
-    const bool ready=epss.init(0x18590000,0x4000) && sensors.init(0x0c263000,0x200) &&
-        discovery.probe(epss,little,big,l3,retry==1,[](unsigned ms){IOSleep(ms);});
-    if(retry==1)IOLog("GK3EPSS: probe=%u tries=%u domain=%u reason=%u row=%u\n",
-        unsigned(ready),discovery.tries,discovery.block,discovery.failure,discovery.where);
+    const bool mapped=epss.init(0x18590000,0x4000) && sensors.init(0x0c263000,0x200);
+    bool ready=mapped && discovery.probe(epss,little,big,l3,retry==1,[](unsigned ms){IOSleep(ms);});
+    unsigned totalTries=discovery.tries;
+    // On SC8280XP, EPSS domain 2 (P-cluster) enables only once PSCI brings up
+    // the first big core (CPU 4); if gaokun-epss starts while GK3SMP is still
+    // bringing up secondary cores, wait up to 5 s (50 x 100 ms) for Enable.
+    for (unsigned extra=0; mapped && !ready && discovery.failure==gkepss::Enable && extra<50u; ++extra) {
+        IOSleep(100u);
+        ready=discovery.probe(epss,little,big,l3,false,[](unsigned ms){IOSleep(ms);});
+        totalTries+=discovery.tries;
+    }
+    if(retry==1 || totalTries>1u)IOLog("GK3EPSS: probe=%u tries=%u domain=%u reason=%u row=%u\n",
+        unsigned(ready),totalTries,discovery.block,discovery.failure,discovery.where);
     if (!ready) {
         store(mode,8u);
         IOLog("GK3EPSS: unusable registers/LUT counts=%u/%u/%u\n",little.count,big.count,l3.count);
