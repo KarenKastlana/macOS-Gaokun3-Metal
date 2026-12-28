@@ -1,0 +1,54 @@
+# macos-gaokun3（`dev` 分支 · macOS 27.3.1 / `26C91`）
+
+[English](README.md) · **简体中文**
+
+为 **华为 MateBook E Go（`gaokun3`，高通 SC8280XP / Adreno 690 / WCN6855）** 打造的简洁、开箱即用、可复现的 **macOS 27.3.1（`26C91`）** 移植仓库，基于 [UniXNU](https://github.com/UniXNU/UniXNU) 与 [NativeMetal](https://github.com/UniXNU/NativeMetal) 构建。
+
+硬件实测状态与已知边界见 [STATUS.md](STATUS.md)，完整命令清单、分区细节与首启排查见 [REPRODUCE.md](REPRODUCE.md)。
+
+## 默认开箱包含的功能
+
+所有已经过真机验证的硬件驱动和体验优化在 `dev` 分支均默认编译并启用，不再需要挑选历史变体，也不再需要手抄平板的 GPT `PARTUUID`：
+
+- **macOS 27.3.1（`26C91`）单容器四卷共享 APFS**（`System` / `Data` / `AppOS` / `SystemOS`），默认启用 **Portable GPT** 便携匹配模式（开机按容器 UUID、分区大小与主备 GPT CRC 安全识别目标分区）
+- **Adreno 690 M9 GPU**（GMEM 分块渲染 + 私有 UBWC4），默认包含进程独立 GPU 页表与别名隔离、分进程 CP 环背压、完整 DCVS 调频阶梯以及 120 Hz DPU8 双 VIG 硬件旋转
+- **Iris VPU2 VideoToolbox 视频硬解**（H.264 / HEVC Main / Main10）
+- **内置双扬声器与内置麦克风**（仓库已直接内置 `firmware/qcadsp8280.mbn` 供 `AdspTrial.efi` 打包，配套输出 `GaokunAudio.driver` 与 `GaokunMic.driver`）
+- **8 核 Edge 调度**、EPSS 三档动态 CPU/L3 调频、后台守护进程小核绑定以及合盖息屏待机
+- **WCN6855 `ath11k` Wi-Fi**（自动重连、PHY 模式、BPF 抓包）、**HX83121A SPI6 触屏**、**华为磁吸键盘盖与触控板**、**USB-C 左侧 C0 10 Gbps 高速模式**、EC 电池电量、双路背光与实体按键
+
+## 复现流程大纲
+
+你并不需要手头有一台 Mac 才能编译内核、GPU 插件、Wi-Fi 或 EFI 引导。本仓库同时支持 **GitHub Actions 云端出包** 与 **本地构建**，两者共用根目录的 [`build.env`](build.env) 配置文件和 `tools/` 下的同一套脚本。
+
+### 方式一：GitHub Actions 云端构建 + Linux 下直接刷入（推荐）
+
+1. **按需修改 [`build.env`](build.env)**：先 Fork 本仓库（如果想直接通过 Actions Artifact 下载完整 `Shared.raw.zst`，请将 Fork 设为 **Private** 私有仓库；公开仓库只会产出开源的 EFI 与驱动包，或可通过 `rclone` 把系统镜像传到你自己的网盘）。打开根目录的 `build.env`，填好想要的 APFS 容器容量（默认 `64` GiB）、初始用户名和输出方式即可。管理员初始密码默认为 `0000`，只要在仓库 Secrets 里配置了 `MACOS_ADMIN_PASSWORD` 就会自动覆盖默认值；如果希望首次开机自己走设置助理建账号，把 `IMAGE_NO_USER` 改成 `true` 即可。
+2. **触发云端出包**：在保持默认分支为 `rework` 的情况下，只要在 `dev` 分支编辑并提交 `build.env`，GitHub Actions 就会自动按里面的配置开跑。你也可以通过 `workflow_dispatch` 手动触发并临时覆盖部分变量——手动填写的非空参数优先级更高，留空或保持 `inherit` 的项则自动继承 `build.env`。
+3. **云端流水线如何工作**：所有重编译任务——包括 AArch64 EFI 三件套、`AdspTrial.efi`、扬声器/麦克风 HAL、`ath11k` Wi-Fi 核心、Mesa 与 M9 GPU 插件、5 份内核旋转着色器、完整的 `26C91` XNU 内核以及最终的 1 GiB `MAC27EFI.img.zst`——全部跑在 **ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3** 上；`macos-15` 节点仅做零编译的 `Shared.raw` 轻量 APFS 组装。
+4. **在平板的 Linux 环境下刷入**：平板进入 Ubuntu ARM64 救援系统，提前划好一个恰好 1 GiB 的 FAT32 `MAC27EFI` 分区和一个与目标 GiB 等大的 `Apple_APFS` `macOS` 分区，核对完产物里的 `SHA256SUMS` 后，直接用随包附带的 `flash-gaokun3.sh` 先预演检查分区、确认无误后再带 `--yes` 一键写入。
+5. **首次进入 macOS 收尾**：进桌面后把产物里的 `GaokunAudio.driver` 和 `GaokunMic.driver` 解压放到系统的 CoreAudio 插件目录，再把仓库自带的 `firmware/qcvss8280.mbn` 复制到 `/private/var/db/gaokun-video/` 并设好权限即可启用扬声器、麦克风与视频硬解；若沿用了默认密码 `0000`，记得进系统后及时修改。
+
+### 方式二：本地构建（macOS 宿主机 / Linux 辅助）
+
+1. **拉取依赖并准备配置**：先拉取锁定的公开上游仓库，再通过 HTTP Range 按需拉取 `26C91` 所需的 Apple DMG（不必完整下载 24 GiB 的 IPSW）。如果你想在本地长期覆盖 `build.env` 里的容量或用户名而不弄脏 Git 工作区，建一份被忽略的 `build.local.env` 即可。
+2. **组装便携式 APFS 系统镜像**：在 macOS 上读取 `build.env` 配置一键生成四卷共享的 `Shared.raw` 与配套 `layout.json`。因为默认开启 Portable GPT 模式，不需要提前去平板查分区 GUID。
+3. **依次编译引导、音视频、GPU 与内核**：编译 EFI 引导组和 `AdspTrial.efi`（自动读取仓库内置的 `firmware/qcadsp8280.mbn`）、扬声器与麦克风 HAL、Mesa 与旋转着色器、M9 GPU 插件，最后编译并自检 `26C91` XNU 内核启动包。
+4. **导出 ESP 并写入平板**：按默认全功能参数 `board/gaokun3/daily.flags` 导出 ESP 目录或打包成 1 GiB `MAC27EFI.img`，随后切到平板的 Linux 环境刷入即可。
+
+每一步的完整命令、分区参数、外置 USB-C 试启动与排障方式，请直接查阅 **[REPRODUCE.md](REPRODUCE.md)**。
+
+## 仓库目录结构
+
+- `build.env` — 本地构建与 GitHub Actions 共用的声明式默认变量（优先级：`workflow_dispatch` / 命令行环境变量 > 本地 `build.local.env` > `build.env`）
+- `board/` — SC8280XP 板级配置、设备树、A690/MSM 表、整合后的 `armcpu`/`display` 与 XNU 补丁、日用启动参数 `daily.flags` 及板级驱动源码
+- `efi/slbounce/` 与 `efi/adsp/` — 开源 `Gaokun3SlBounce.efi`（EL1→EL2 跳板，含双系统回退）与 `AdspTrial.efi` 音频预加载器
+- `firmware/` — 锁定的 GPU、Wi-Fi、Iris 视频与 ADSP（`qcadsp8280.mbn`）固件（见 [firmware/README.md](firmware/README.md)）
+- `gpu/` — NativeMetal A690 M9 PM4/AIR 兼容层、内核 GPU 驱动与旋转/UBWC4 着色器
+- `pins/` — 锁定的公开上游提交（`sources.lock.toml`）与 Apple `26C91` 元数据（`apple.lock.toml`）
+- `tools/` — 本地与云端共用的构建脚本（[命令总览](tools/README.md)、[镜像制作说明](tools/SHARED_APFS.md)、[`flash-gaokun3.sh`](tools/flash-gaokun3.sh)）
+- `.github/workflows/` — `host.yml`（ARM64 Linux 单测与 ASan/UBSan）与 `build-tablet-image.yml`（两阶段云端出图流水线）
+
+## 许可说明
+
+详见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 及各源文件头部的 SPDX 标识。分发任何固件或系统镜像前请先阅读 [firmware/README.md](firmware/README.md)。

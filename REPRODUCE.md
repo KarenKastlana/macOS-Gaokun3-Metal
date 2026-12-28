@@ -17,17 +17,19 @@
 - **`apfs-macos`（`macos-15`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作便携式 4 卷共享 APFS 镜像 `Shared.raw`（`--portable`），仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
 - **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译 `26C91` XNU 内核（默认 `--iris-vt`）、校验全部符号/ABI/PAC/trustcache，随后在 Linux 用 `mtools` 直接生成 1 GiB FAT32 `MAC27EFI.img.zst` 并打包发布。
 
-### 1. 触发云端构建
+### 1. 配置 `build.env` 并触发云端构建
 
-1. Fork 本仓库（如需通过 Actions Artifact 直接下载 `Shared.raw.zst`，请设为 **Private** 仓库；公开仓库请选择 `output_mode=efi-only` 或 `rclone-remote`）。
+本分支参考 `gaokun3/build`，通过根目录 [`build.env`](build.env) 预填构建默认参数（容量、用户名、输出模式等），优先级从高到低为：
+**`workflow_dispatch` 手动输入（非空时覆盖） > 环境变量 / `build.local.env`（本地忽略） > `build.env`**。
+
+1. Fork 本仓库（如需通过 Actions Artifact 直接下载 `Shared.raw.zst`，请设为 **Private** 仓库；公开仓库保持 `IMAGE_OUTPUT_MODE="efi-only"` 或改用 `rclone-remote`）。
 2. 在仓库 **Settings → Secrets and variables → Actions** 中按需配置：
-   - `MACOS_ADMIN_PASSWORD`：预置管理员账号密码（严禁在 `workflow_dispatch` 明文输入；如想开机首启再建账号，触发时勾选 `no_user=true` 即可）。
-   - 若选用 `output_mode=rclone-remote`：额外配置 `RCLONE_CONFIG_B64`（`base64` 编码的 `rclone.conf`）与 `RCLONE_DEST`。
-3. 在 **Actions → Build Gaokun3 macOS 27.3.1 (26C91) Tablet Image → Run workflow** 填入参数：
-   - `size_gib`：共享 APFS 容器容量（整数 GiB，范围 `22..1354`，默认 `64`）
-   - `username` / `real_name` / `no_user`：初始账号信息
-   - `output_mode`：`private-artifact`（私有仓下载全套）/ `rclone-remote`（推至个人网盘）/ `efi-only`（仅输出公开可分发的 EFI + 驱动包）
-   - **无需填写任何 `PARTUUID`、`esp_serial` 或 LBA 偏移**。
+   - `MACOS_ADMIN_PASSWORD`（**可选**）：设置后将覆盖默认初始密码 `0000`（未设置时自动使用 `build.env` 里的默认密码 `0000`，首次进入桌面后请尽快修改；如需开机首启再建账号可把 `IMAGE_NO_USER=true`）。
+   - 若选用 `rclone-remote`：额外配置 `RCLONE_CONFIG_B64`（`base64` 编码的 `rclone.conf`）与 `RCLONE_DEST`。
+3. **两种触发方式**（无需修改默认分支 `rework`）：
+   - **直接编辑 [`build.env`](build.env) 并提交到 `dev`**：修改 `IMAGE_SIZE_GIB`、`IMAGE_USERNAME`、`IMAGE_OUTPUT_MODE` 等变量后推送（或直接在 GitHub 网页端提交），Actions 会自动按新配置触发完整出图。
+   - **Actions 页面手动 `workflow_dispatch`**：在对应分支点击 **Run workflow**，留空（或保持 `inherit`）的字段自动继承 `build.env`，填写的字段优先级更高、直接覆盖 `build.env`。
+   - **全程无需填写任何 `PARTUUID`、`esp_serial` 或 LBA 偏移**。
 
 ### 2. 下载产物并在 Linux 下刷入平板
 
@@ -41,8 +43,14 @@
 在平板进入 Ubuntu ARM64 救援系统：
 
 1. **核对并准备两个目标分区**（示例为 `p5` 与 `p6`，请以实际 `lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTUUID` 为准）：
-   - `MAC27EFI` 分区：大小 **正好 1 GiB（`1,073,741,824` 字节 / `2,097,152` 扇区）**，GPT 类型 `EFI System`。
+   - `MAC27EFI` 分区：大小 **正好 1 GiB（`1,073,741,824` 字节 / `2,097,152` 扇区）**，GPT 类型 `EFI System`（`EF00`）。
    - `macOS` 分区：大小 **正好等于构建时的 `size_gib × 1,073,741,824` 字节**，GPT 类型设为 `Apple_APFS`（`7C3457EF-0000-11AA-AA11-00306543ECAC`）。
+   - 如在空闲空间新建分区，可用 `sgdisk`（示例创建 1 GiB `MAC27EFI` + 64 GiB `macOS`，操作前请先核对剩余空间与分区号）：
+     ```bash
+     sudo sgdisk -n 0:0:+1G  -t 0:EF00                                  -c 0:MAC27EFI /dev/nvme0n1
+     sudo sgdisk -n 0:0:+64G -t 0:7C3457EF-0000-11AA-AA11-00306543ECAC  -c 0:macOS    /dev/nvme0n1
+     sudo partprobe /dev/nvme0n1
+     ```
 2. 若下载的是分片包，先合并并校验：
    ```bash
    cat Shared.raw.zst.part-* > Shared.raw.zst
@@ -67,9 +75,9 @@ sudo tar -I zstd -xf GaokunAudio.driver.tar.zst -C /Library/Audio/Plug-Ins/HAL/
 sudo tar -I zstd -xf GaokunMic.driver.tar.zst   -C /Library/Audio/Plug-Ins/HAL/
 sudo killall coreaudiod
 
-# 2. 放置 Iris VPU2 解码固件（见 board/gaokun3/VIDEO.md）
-sudo mkdir -p /Library/Gaokun3/firmware
-sudo cp qcvss8280.mbn /Library/Gaokun3/firmware/qcvss8280.mbn
+# 2. 放置 Iris VPU2 解码固件（见 board/gaokun3/VIDEO.md 与 firmware/README.md）
+sudo mkdir -p /private/var/db/gaokun-video
+sudo install -o root -g wheel -m 0444 firmware/qcvss8280.mbn /private/var/db/gaokun-video/qcvss8280.mbn
 ```
 
 ---
@@ -94,24 +102,34 @@ sudo cp qcvss8280.mbn /Library/Gaokun3/firmware/qcvss8280.mbn
 - SHA-256：`92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8`
 - **推荐按需下载（无需下完 24 GiB 整包）**：运行 `make images REMOTE=1` 通过 HTTP Range 仅拉取所需的 3 份 DMG 与 `kernelcache` 并校验 SHA-256；或把本地 IPSW 放至 `.build/ipsw/UniversalMac_27.3.1_26C91_Restore.ipsw`（或设置 `UNIXNU_IPSW`）后运行 `make images`。
 - **旧版 `tcblaunch.exe`**：从 `https://github.com/gaokun3/packages/blob/main/platform/el2/tcblaunch.exe` 下载（新版 Windows 11 自带的可能无法进入 EL2）。
-- **ADSP 固件 `qcadsp8280.mbn`**：需自行提取（见 [board/gaokun3/AUDIO.md](board/gaokun3/AUDIO.md)），供 `make adsp-efi` 打包进 `AdspTrial.efi`。
+- **ADSP 固件 `qcadsp8280.mbn`**：已内置在仓库 `firmware/qcadsp8280.mbn`，`make adsp-efi` 自动读取并校验 SHA-256，无需额外下载或传参。
 
 ### 3. 一键本地构建流程
+
+如需在本机长期修改容量、用户名等默认参数且不污染 Git 状态，可新建被 `.gitignore` 忽略的 `build.local.env`，并用 `make config` 随时查看最终生效值：
+
+```bash
+cat > build.local.env <<'EOF'
+IMAGE_SIZE_GIB=96
+IMAGE_USERNAME="gaokun"
+EOF
+make config
+```
 
 ```bash
 # 1. 环境体检 & 拉取锁定上游仓库
 make doctor
 make fetch
 
-# 2. 准备 26C91 DMG 并制作便携式 64 GiB 四卷共享 APFS 镜像（默认 --portable，无需手抄 PARTUUID）
+# 2. 准备 26C91 DMG 并制作便携式四卷共享 APFS 镜像（自动读取 build.env / build.local.env）
 make images REMOTE=1
-python3 tools/make_shared_apfs.py --from-cache --portable --gib 64
-# 如需绑定特定平板分区的 PARTUUID（传统非便携模式），改用：
-# python3 tools/make_shared_apfs.py --from-cache --gib 64 --store-guid "$STORE_GUID"
+make shared-apfs SHARED_APFS_ARGS="--from-cache"
+# 也可以直接用环境变量覆盖默认容量，或传 --store-guid 绑定传统固定 PARTUUID：
+# IMAGE_SIZE_GIB=128 make shared-apfs SHARED_APFS_ARGS="--from-cache"
 
-# 3. 构建 EFI 引导组、ADSP 加载器与 Audio/Mic HAL
+# 3. 构建 EFI 引导组、ADSP 加载器（内置 firmware/qcadsp8280.mbn）与 Audio/Mic HAL
 make efi
-make adsp-efi ADSP_FW=/path/to/qcadsp8280.mbn
+make adsp-efi
 make audio-hal
 make mic-hal
 

@@ -14,7 +14,7 @@ The commands below are the user-facing entry points. Internal helpers live under
 | `python3 tools/fetch.py --video-planes` | — | Fetch the pinned TB710FU two-plane patch (consumed by `make plugin`). |
 | `python3 tools/fetch.py --audio-hal` | — | Fetch the pinned Pipa CoreAudio source without changing the normal kernel pins. |
 | `python3 tools/fetch.py --audio-mic` | — | After `make fetch`, fetch the pinned sheng input helpers. Run [the offline capture checks](../board/gaokun3/AUDIO.md#内置麦克风) with `python3 -B tests/check_mic.py`. |
-| `python3 tools/build_adsp_efi.py --firmware /path/to/qcadsp8280.mbn` | `make adsp-efi` | Build the per-entry `AdspTrial.efi` for internal speaker/microphone boot. |
+| `python3 tools/build_adsp_efi.py` | `make adsp-efi` | Build the per-entry `AdspTrial.efi` for internal speaker/microphone boot (reads `firmware/qcadsp8280.mbn` automatically). |
 | `python3 tools/build_audio_hal.py` | `make audio-hal` | Build, sign and test the output-only `GaokunAudio.driver`. |
 | `python3 tools/build_audio_hal.py --microphone` | `make mic-hal` | Build, sign and test the input-only `GaokunMic.driver`. Use `--microphone` together with `--speaker-efi` at ESP export. |
 | `python3 tools/build_audio_hal.py --mic-check` | — | Build a two-second input meter that requests macOS microphone access and prints counts and levels. |
