@@ -282,6 +282,7 @@ _Static_assert(__builtin_offsetof(EFI_LOADED_IMAGE_PROTOCOL, FilePath) == 0x20,
 #define EFI_DP_MEDIA_TYPE        0x04U
 #define EFI_DP_FILEPATH_SUBTYPE  0x04U
 #define EFI_DP_END_TYPE          0x7FU
+#define EFI_DP_END_INSTANCE      0x01U
 #define EFI_DP_END_ENTIRE        0xFFU
 
 typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;

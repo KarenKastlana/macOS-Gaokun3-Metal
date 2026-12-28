@@ -162,7 +162,7 @@ static inline bool sl_extract_dp_filepath(
     bool found_fp = false;
     bool saw_end = false;
 
-    for (UINTN nodes = 0, walked = 0; nodes < 64U && walked < 4096U; ++nodes) {
+    for (UINTN nodes = 0, walked = 0; nodes < 64U && walked + 4U <= 4096U; ++nodes) {
         uint8_t type = p[0];
         uint8_t subtype = p[1];
         uint16_t len = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
@@ -170,6 +170,9 @@ static inline bool sl_extract_dp_filepath(
             return false;
         }
         if (type == EFI_DP_END_TYPE) {
+            if (subtype != EFI_DP_END_ENTIRE || len != 4U) {
+                return false;
+            }
             saw_end = true;
             break;
         }
@@ -179,11 +182,19 @@ static inline bool sl_extract_dp_filepath(
                 return false;
             }
             const uint8_t *str = p + 4U;
-            // Stop at first UTF-16LE NUL within the node.
+            // Per UEFI 2.11 §10.3.5.4, MEDIA_FILEPATH_DP carries a NUL-terminated
+            // UTF-16LE string; reject unterminated filepath nodes.
             UINTN slen = 0;
+            bool found_nul = false;
             while (slen + 2U <= body) {
-                if (str[slen] == 0U && str[slen + 1U] == 0U) break;
+                if (str[slen] == 0U && str[slen + 1U] == 0U) {
+                    found_nul = true;
+                    break;
+                }
                 slen += 2U;
+            }
+            if (!found_nul) {
+                return false;
             }
             if (slen > 0) {
                 if (used > 0) {

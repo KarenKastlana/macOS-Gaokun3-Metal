@@ -460,6 +460,69 @@ static void bypass_test(void) {
     assert(sl_extract_dp_filepath(multi_dp, norm, &norm_len));
     assert(sl_paths_equal(norm, norm_len, kWinNorm, strlen(kWinNorm)));
 
+    // Reject malformed UEFI Device Path encodings:
+    // 1a. Unterminated MEDIA_FILEPATH_DP (missing UTF-16LE NUL).
+    {
+        uint8_t bad_dp[128];
+        UINTN slen = strlen(kWinNorm);
+        UINTN nlen = 4U + slen * 2U; // deliberately omits trailing 0x0000
+        bad_dp[0] = EFI_DP_MEDIA_TYPE;
+        bad_dp[1] = EFI_DP_FILEPATH_SUBTYPE;
+        bad_dp[2] = (uint8_t)(nlen & 0xFFU);
+        bad_dp[3] = (uint8_t)((nlen >> 8) & 0xFFU);
+        for (UINTN j = 0; j < slen; ++j) {
+            bad_dp[4U + j * 2U] = (uint8_t)kWinNorm[j];
+            bad_dp[4U + j * 2U + 1U] = 0U;
+        }
+        bad_dp[nlen + 0] = EFI_DP_END_TYPE;
+        bad_dp[nlen + 1] = EFI_DP_END_ENTIRE;
+        bad_dp[nlen + 2] = 4U;
+        bad_dp[nlen + 3] = 0U;
+        assert(!sl_extract_dp_filepath(bad_dp, norm, &norm_len));
+    }
+    // 1b. Multi-instance device path (EFI_DP_END_INSTANCE 0x01) rejected.
+    {
+        uint8_t inst_dp[256];
+        const char *one_part[1] = {kWinNorm};
+        mock_dp_init(inst_dp, sizeof(inst_dp), one_part, 1);
+        UINTN end_off = 4U + (strlen(kWinNorm) + 1U) * 2U;
+        inst_dp[end_off + 0] = EFI_DP_END_TYPE;
+        inst_dp[end_off + 1] = EFI_DP_END_INSTANCE;
+        inst_dp[end_off + 2] = 4U;
+        inst_dp[end_off + 3] = 0U;
+        // Append a valid EndEntire after the EndInstance node.
+        inst_dp[end_off + 4] = EFI_DP_END_TYPE;
+        inst_dp[end_off + 5] = EFI_DP_END_ENTIRE;
+        inst_dp[end_off + 6] = 4U;
+        inst_dp[end_off + 7] = 0U;
+        assert(!sl_extract_dp_filepath(inst_dp, norm, &norm_len));
+    }
+    // 1c. Unknown end subtype (0x00, 0x02, 0xFE) rejected.
+    {
+        static const uint8_t bad_subtypes[3] = {0x00U, 0x02U, 0xFEU};
+        for (UINTN i = 0; i < 3U; ++i) {
+            uint8_t unk_dp[128];
+            const char *one_part[1] = {kWinNorm};
+            mock_dp_init(unk_dp, sizeof(unk_dp), one_part, 1);
+            UINTN end_off = 4U + (strlen(kWinNorm) + 1U) * 2U;
+            unk_dp[end_off + 1] = bad_subtypes[i];
+            assert(!sl_extract_dp_filepath(unk_dp, norm, &norm_len));
+        }
+    }
+    // 1d. Invalid EndEntire length (len != 4: e.g. 6 or 3) rejected.
+    {
+        uint8_t bad_len_dp[128];
+        const char *one_part[1] = {kWinNorm};
+        mock_dp_init(bad_len_dp, sizeof(bad_len_dp), one_part, 1);
+        UINTN end_off = 4U + (strlen(kWinNorm) + 1U) * 2U;
+        bad_len_dp[end_off + 2] = 6U;
+        bad_len_dp[end_off + 4] = 0U;
+        bad_len_dp[end_off + 5] = 0U;
+        assert(!sl_extract_dp_filepath(bad_len_dp, norm, &norm_len));
+        bad_len_dp[end_off + 2] = 3U;
+        assert(!sl_extract_dp_filepath(bad_len_dp, norm, &norm_len));
+    }
+
     // 2. Variable attributes: same valid path accepted as volatile (ASCII & UCS-2),
     //    rejected as persistent (EFI_VARIABLE_NON_VOLATILE) and never mutated;
     //    confirmed absence (SL_VAR_NONE) is distinct from read errors (SL_VAR_ERROR).
