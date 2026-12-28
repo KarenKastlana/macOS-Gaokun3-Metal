@@ -63,7 +63,9 @@ constexpr uint32_t kNormalEnterPermille  = 125u;
 constexpr uint32_t kNormalExitPermille   = 95u;
 constexpr uint32_t kBoostEnterPermille   = 190u;
 constexpr uint32_t kBurstEnterPermille   = 280u;
-constexpr uint32_t kStandbyBusyPermille  = 250u;
+constexpr uint32_t kStandbyBusyPermille  = 300u;
+constexpr uint32_t kStandbyExitPermille  = 160u;
+constexpr uint64_t kStandbyHoldMs        = 600u;
 constexpr uint32_t kMinTickWindow        = 16u;
 
 struct GearTarget {
@@ -175,12 +177,14 @@ struct Governor {
     bool initialized = false;
     bool hot = false;
     bool wasPanelOff = false;
+    bool standbyBoost = false;
     bool gpuYield = false;
     uint32_t lastInputSeq = 0;
     uint32_t calmFrames = 0;
     uint64_t inputUntilMs = 0;
     uint64_t boostUntilMs = 0;
     uint64_t normalUntilMs = 0;
+    uint64_t standbyUntilMs = 0;
     uint64_t lastFrameMs = 0;
     uint64_t lastDecayMs = 0;
     unsigned thermalCap = kBurstGear;
@@ -230,6 +234,8 @@ struct Governor {
         if (sensorBad) {
             currentTier = kQuietGear;
             calmFrames = 0;
+            standbyBoost = false;
+            standbyUntilMs = 0;
             gpuYield = false;
             return {kQuietGear, 7u, kQuietGear, false, true, false, false};
         }
@@ -262,11 +268,19 @@ struct Governor {
             boostUntilMs = s.nowMs;
             normalUntilMs = s.nowMs;
             calmFrames = 0;
-            unsigned want = s.busyPermille >= kStandbyBusyPermille ? kNormalGear : kQuietGear;
+            if (s.busyPermille >= kStandbyBusyPermille) {
+                standbyBoost = true;
+                extend(standbyUntilMs, s.nowMs + kStandbyHoldMs);
+            } else if (standbyBoost && s.busyPermille < kStandbyExitPermille && s.nowMs >= standbyUntilMs) {
+                standbyBoost = false;
+            }
+            unsigned want = standbyBoost ? kNormalGear : kQuietGear;
             if (want > effCap) want = effCap;
             currentTier = want;
             return {want, hot ? 4u : (want ? 2u : 1u), thermalCap, hot, false, gpuYield, lmhLimited};
         }
+        standbyBoost = false;
+        standbyUntilMs = 0;
 
         if (wasPanelOff) {
             wasPanelOff = false;

@@ -189,19 +189,34 @@ void testPanelOffStandbyMediaAndStaticPin() {
     d = gov.step({1100, 400, 2, 0, 100, true, false});
     assert(d.tier == gkepss::kQuietGear && gov.allowEarlyWake(false, true));
 
-    // Heavy compute while blanked -> capped at Gear 3 (never Gear 4/5).
-    d = gov.step({1200, 400, 2, 0, 350, true, false});
+    // Steady background daemons oscillating 180..290 permille while blanked
+    // must stay at Gear 0 with ZERO switches (no 0 <-> 3 chatter).
+    for (uint64_t t = 1200; t < 2200; t += 100) {
+        const uint32_t busy = ((t / 100) & 1u) ? 290u : 180u;
+        d = gov.step({t, 400, 2, 0, busy, true, false});
+        assert(d.tier == gkepss::kQuietGear);
+    }
+
+    // Heavy compute (>=300 permille) while blanked -> capped at Gear 3 (never Gear 4/5)
+    // and holds across 170..290 permille & minimum dwell without chattering.
+    d = gov.step({2200, 400, 2, 0, 350, true, false});
     assert(d.tier == gkepss::kNormalGear && gov.allowEarlyWake(false, true));
+    d = gov.step({2400, 400, 2, 0, 100, true, false}); // inside 600 ms hold
+    assert(d.tier == gkepss::kNormalGear);
+    d = gov.step({2900, 400, 2, 0, 170, true, false}); // past hold, still >= exit 160
+    assert(d.tier == gkepss::kNormalGear);
+    d = gov.step({3000, 400, 2, 0, 150, true, false}); // < 160 past hold -> drops cleanly to Gear 0
+    assert(d.tier == gkepss::kQuietGear);
 
     // Unblank without input -> wakes immediately to Gear 4.
-    d = gov.step({1300, 400, 2, 0, 40, false, false});
+    d = gov.step({3100, 400, 2, 0, 40, false, false});
     assert(d.tier == gkepss::kForegroundGear);
 
     // Media pre-warm pulse lifts quiet CPU straight to Gear 4.
-    for (uint64_t t = 4000; t <= 4500; t += 60)
+    for (uint64_t t = 5200; t <= 5700; t += 60)
         (void)gov.step({t, 400, 2, 0, 40, false, false});
     assert(gov.currentTier == gkepss::kQuietGear);
-    gkepss::Sample media{4600, 400, 2, 0, 40, false, false};
+    gkepss::Sample media{5800, 400, 2, 0, 40, false, false};
     media.mediaBoost = true;
     d = gov.step(media);
     assert(d.tier == gkepss::kForegroundGear);
