@@ -9,7 +9,7 @@ phy = (native/'GaokunCoverPhy.cpp').read_text()
 assert 'if(ok && ssReady) attachCoverNubPower(nub);' in driver
 assert 'if(ssReady) {\n                hc->makeUsable();' in driver
 assert 'value=gkusb::ssTimeoutsOff(value)' not in driver
-assert 'unsigned ssMask=0;' in driver and 'external=1,mask=0;' in patch
+assert all('gaokun::bootarg::externalSsMask()' in s for s in (driver, patch))
 assert 'idleCompanion(core.read(portsc(1)))' in phy
 table=phy.split('constexpr QmpWrite kPcs[]={')[1].split('};')[0]
 offsets=re.findall(r'\{(0x[0-9a-f]+),',table)
@@ -21,7 +21,18 @@ body='\n'.join(s[1:] for s in patch.splitlines() if s.startswith('+'))
 refresh=body[body.index('static void refreshUsbOrientation'):].split('\n}',1)[0]+'\n}'
 call=next(s for s in body.splitlines() if 'refreshUsbOrientation(mask)' in s)
 test=r"""
+#define GK3_BOOTARG_HOST 1
+#include "GaokunBootArgs.h"
 #include "GaokunUsbLink.h"
+static int daily=0, overrideMask=-1, store=0;
+extern "C" bool PE_parse_boot_argn(const char *key,void *out,int len) {
+    if(len!=4)return false;
+    int v=!strcmp(key,"gk3")?daily:!strcmp(key,"gk-ssmask")?overrideMask:
+          !strcmp(key,"gaokun-usb-store")?store:-1;
+    if(v<0)return false;
+    *static_cast<uint32_t *>(out)=uint32_t(v);
+    return true;
+}
 #include <cassert>
 #include <cstdio>
 volatile uint32_t g_usbOrientation[2]={UINT32_MAX,UINT32_MAX};
@@ -39,6 +50,18 @@ struct Mock {
 } g_ec;
 """ + refresh + '\nvoid tick(unsigned mask,unsigned ss=1,unsigned external=1){'+call+'}\n'+r"""
 int main() {
+    using gaokun::bootarg::externalSsMask;
+    assert(externalSsMask()==0);
+    daily=1;
+    assert(externalSsMask()==1 && gkusb::useExternalSs(true,externalSsMask(),0));
+    assert(!gkusb::useExternalSs(true,externalSsMask(),1));
+    for (int m=-1;m<=4;++m) {
+        overrideMask=m;
+        store=0;
+        assert(externalSsMask()==unsigned(m<0?1:m>3?0:m));
+        for(store=1;store<=2;++store)assert(externalSsMask()==0);
+    }
+    store=0;overrideMask=-1;
     g_ec.pending=2;
     tick(0);tick(4);tick(1,0);tick(1,1,0);
     assert(!g_ec.reads && !g_ec.ack);

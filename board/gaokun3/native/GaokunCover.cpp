@@ -22,6 +22,7 @@
 #include <pexpert/pexpert.h>
 #include "OriginalUsbXhciABI.h"
 #include "GaokunUsb.h"
+#include "GaokunBootArgs.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -935,8 +936,7 @@ static void publishExternalUsbC() {
     const gkusb::Port *ports[2]={&gkusb::c0,&gkusb::c1};
     const char *names[2]={"usb0-c0","usb1-c1"};
     const bool superSpeed=option("gaokun-usbc-ss",1);
-    unsigned ssMask=0; // opt in per controller with gk-ssmask
-    PE_parse_boot_argn("gk-ssmask",&ssMask,sizeof(ssMask));
+    const unsigned ssMask=gaokun::bootarg::externalSsMask();
     IOLog("GK3USBC-AB ss=%u mask=%u\n",unsigned(superSpeed),ssMask);
     unsigned extActive=0;
     char summary[320]={};

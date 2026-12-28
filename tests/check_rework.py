@@ -63,5 +63,6 @@ def hosts(work):
 
 if __name__ == "__main__":
     sp.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", ROOT / "tests"], check=True)
+    sp.run([sys.executable, "-B", ROOT / "tests/usb_c_recovery.py"], check=True)
     with tempfile.TemporaryDirectory() as tmp:
         hosts(Path(tmp))
