@@ -434,6 +434,14 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
                     }
                     if (!livePanel->job.prepare(desktop->vm,base,livePanel->pairRequested,!livePanel->flipRequested))
                         livePanel->halt(11);
+                    else {
+                        // Presenter::prepare() already flushed LUT + sentinels via vm.map();
+                        // issueWith() flushes ro IB and acquire() invalidates rw/back outputs.
+                        (void)desktop->vm.markKernelManaged(livePanel->job.readHandle);
+                        (void)desktop->vm.markKernelManaged(livePanel->job.writeHandle);
+                        if(livePanel->job.backHandle)
+                            (void)desktop->vm.markKernelManaged(livePanel->job.backHandle);
+                    }
                     if(cohRequested && native_adreno_io_coherent) {
                         if(livePanel->job.armed && desktop->vm.coherentOutput(livePanel->job.writeHandle)) {
                             livePanel->job.coherent=true;
@@ -714,7 +722,7 @@ bool rotationReads(const void *vm,uint64_t handle) {
     if(!s || vm!=&s->vm || !handle || !gaokun::livePanel || !s->ring)return false;
     const auto &p=*gaokun::livePanel;
     return p.orderedScan && p.split && p.ubwcScanRequested && p.pendingHandle==handle &&
-           !p.job.armed && !p.job.input8 && p.job.seq && s->ring->lastSubmitted()==p.job.seq &&
+           !p.job.armed && !p.job.input8 && p.job.seq && s->ring->lastSubmitted()>=p.job.seq &&
            !p.get(p.stop) && !p.get(p.stopping) && p.get(p.ubwcScan.flips) &&
            !p.get(p.ubwcScan.restores) && !p.get(p.ubwcScan.ubwcErrors) &&
            gaokun::gaokun_live_valid() && gaokun_descriptor_isolated() &&
