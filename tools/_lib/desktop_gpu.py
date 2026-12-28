@@ -704,6 +704,8 @@ static bool appTask() {
             "                        IOLockLock(g.lock);\n"
             "                        return slept;\n"
             "                    });\n"
+            "                // BudgetExhausted / CannotSleep intentionally fall through as a\n"
+            "                // forward-progress escape hatch once ready() is re-verified under g.lock.\n"
             "                if(paced.status==gkpace::Status::Aborted || !ready()) {\n"
             "                    status=kIOReturnNotReady;\n"
             "                    handled=true;\n"

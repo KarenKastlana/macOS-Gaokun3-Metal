@@ -52,7 +52,17 @@ struct Result {
 //   bounded by leftUs on the flush epoch, reacquires g.lock, and returns false
 //   only if the caller cannot sleep.
 // The deadline is captured BEFORE the first busy() call so any display wait
-// inside beforeSubmit() counts against the same budget.
+// inside beforeSubmit() counts against the same budget, and re-checked after
+// each pause() before starting another blocking busy()/beforeSubmit() probe.
+//
+// Escape-hatch contract for callers:
+// - Status::Aborted: connection closing/draining or ring/submit/VM poisoned ->
+//   caller MUST NOT dispatch (return kIOReturnNotReady).
+// - Status::BudgetExhausted / Status::CannotSleep: the one-foreign-job FIFO
+//   bound relinquishes after kForeignBudgetUs (or in a non-sleepable context)
+//   so a wedged/stalled ring cannot livelock callers; the caller still rechecks
+//   connection lifetime and poison under g.lock before falling through to
+//   core_->dispatch().
 template <class Clock, class Busy, class Pause>
 inline Result throttleForeign(Clock now, Busy busy, Pause pause,
                               uint32_t budget = kForeignBudgetUs) {
@@ -68,6 +78,8 @@ inline Result throttleForeign(Clock now, Busy busy, Pause pause,
         if (!left) return {Status::BudgetExhausted, sleeps};
         if (!pause(epoch, left)) return {Status::CannotSleep, sleeps};
         ++sleeps;
+        // Do not start another blocking busy()/beforeSubmit() once budget is spent.
+        if (!waitLeftUs(arrival, now(), budget)) return {Status::BudgetExhausted, sleeps};
         const Probe next = busy(epoch);
         if (next == Probe::Abort) return {Status::Aborted, sleeps};
         if (next == Probe::Idle) return {Status::Idle, sleeps};

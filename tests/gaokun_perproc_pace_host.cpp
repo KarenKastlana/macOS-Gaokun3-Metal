@@ -175,6 +175,43 @@ int main() {
         assert(res.status == gkpace::Status::BudgetExhausted && res.sleeps == 0 && pauseCalls == 0);
     }
 
+    // 7d. Exact-deadline exhaustion after final pause() MUST NOT start a 251st
+    //     blocking busy()/beforeSubmit() probe (no 250 ms -> 282 ms overshoot).
+    {
+        uint64_t t = 0;
+        unsigned busyCalls = 0;
+        const auto res = gkpace::throttleForeign(
+            [&]() { return t; },
+            [&](uint32_t &epoch) {
+                ++busyCalls;
+                // A 251st call at t == 250,000 us would simulate a 32 ms scanFence wait.
+                if (t >= gkpace::kForeignBudgetUs) t += 32000;
+                epoch = busyCalls;
+                return gkpace::Probe::Busy;
+            },
+            [&](uint32_t, uint32_t left) {
+                t += left < 1000u ? left : 1000u;
+                return true;
+            },
+            gkpace::kForeignBudgetUs);
+        assert(res.status == gkpace::Status::BudgetExhausted);
+        assert(res.sleeps == 250u && busyCalls == 250u && t == gkpace::kForeignBudgetUs);
+    }
+
+    // 7e. Explicit escape-hatch dispatch policy on BudgetExhausted & CannotSleep:
+    //     dispatch proceeds only if post-unlock ready() is still true; if closed/
+    //     draining/poisoned during the final pause(), caller aborts without dispatch.
+    {
+        auto shouldDispatch = [](gkpace::Result res, bool readyNow) {
+            return res.status != gkpace::Status::Aborted && readyNow;
+        };
+        assert(shouldDispatch({gkpace::Status::BudgetExhausted, 250u}, true));
+        assert(!shouldDispatch({gkpace::Status::BudgetExhausted, 250u}, false));
+        assert(shouldDispatch({gkpace::Status::CannotSleep, 0u}, true));
+        assert(!shouldDispatch({gkpace::Status::CannotSleep, 0u}, false));
+        assert(!shouldDispatch({gkpace::Status::Aborted, 1u}, true));
+    }
+
     // 8. Concurrent clientClose() setting draining_=true (while live_ is still true)
     //    during pause() returns Aborted so runCore() skips dispatch with kIOReturnNotReady.
     {

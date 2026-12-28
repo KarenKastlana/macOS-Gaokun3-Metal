@@ -154,6 +154,7 @@ USBC_SURVEY = "gaokun-usbc-survey"
 FRAME_TRACE = "gaokun-frame-trace"
 AUDIO_SURVEY = "gaokun-audio-survey"
 CPU8 = "gk8"
+CPUFREQ = "gkfq"
 WIFI_EARLY = "gw"
 # gk-pt=1: diagnostic, make the first framed submission switch the CP to the kernel table (M0).
 GK_PT = "gk-pt"
@@ -206,6 +207,7 @@ def options(raw):
                 or token == "gaokun-cover=2"
                 or token == "gaokun-osk=2"
                 or token == CPU8 + "=2"
+                or (key == CPUFREQ and v in ("1", "2"))
                 or (key == HANDOFF_RETRY and v in ("2", "3", "4", "5", "6", "7", "8"))
                 or token == USB_STORE + "=2"
                 or token == GPU_TTBR + "=2"
@@ -504,6 +506,7 @@ def options(raw):
             GPU_DCVS,
             GPU_CACHE,
             WIFI_PROBE,
+            CPUFREQ,
             *EXPERIMENTS,
         )
         if key in values and key not in implied
@@ -710,6 +713,8 @@ def menu(release=STABLE, *, single=False, flags=""):
                         args[args.index("cpus=7")] = "cpus=8"
                     if CPU8 not in selected:
                         board[CPU8] = "2"
+            if CPUFREQ in selected:
+                args = [a for a in args if a.partition("=")[0] not in ("gaokun3-cpufreq", CPUFREQ)]
             if selected.get(PMAP_SLICE) == "1" and selected.get(DPU_PAIR) in ("8", "9"):
                 # #94238 has one byte left including NUL. Only this release's
                 # retireSwap reader accepts the compact alias for the same flag.
@@ -725,6 +730,8 @@ def menu(release=STABLE, *, single=False, flags=""):
                     token = key + "=" + PROFILE[key]
                     if token in args:
                         args.remove(token)
+                    if board.get(key) == PROFILE[key]:
+                        del board[key]
             if selected.get(NM_PROBE) == "6" and selected.get(DISPLAY_IRQ) == "1":
                 # GaokunDesktop defaults adaptive to 1. Omit only that default
                 # on the IRQ trial so irq-off reproduces #39614 byte for byte.
