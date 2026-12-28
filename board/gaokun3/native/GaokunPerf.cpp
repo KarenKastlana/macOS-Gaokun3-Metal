@@ -28,6 +28,9 @@ __attribute__((weak)) void gaokun_dcvs_thermal_state(unsigned *level,unsigned *t
     if (level) *level=0u;
     if (tempDeciC) *tempDeciC=0u;
 }
+__attribute__((weak)) bool gaokun_cpu_usage_mach(int,uint64_t *,uint64_t *) {
+    return false;
+}
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
 int gaokun_cpu8_online(void);
@@ -199,10 +202,14 @@ void run(void *,wait_result_t) {
         ladder.gear[0].eKHz,ladder.gear[0].pKHz,ladder.gear[3].eKHz,ladder.gear[3].pKHz,
         ladder.gear[4].eKHz,ladder.gear[4].pKHz,ladder.gear[5].eKHz,ladder.gear[5].pKHz);
     bool changed=false;
-    unsigned selected=UINT32_MAX;
+    unsigned selectedE=UINT32_MAX,selectedP=UINT32_MAX,selectedL=UINT32_MAX;
     const bool staticPin=(load(epssPolicyMode)==2u);
+    unsigned splitArg=1u;
+    PE_parse_boot_argn("gkfq-split",&splitArg,sizeof(splitArg));
+    const bool splitWanted=(splitArg!=0u);
     gkepss::Governor gov{};
     gkepss::CpuSampler cpuSampler{};
+    gkepss::ClusterBusySampler clusterSampler{};
     uint64_t prevRawFrames=load(frameCount);
     uint64_t prevFrames=prevRawFrames+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
     uint64_t nextPropMs=0;
@@ -211,7 +218,7 @@ void run(void *,wait_result_t) {
 #if GK3_MAIN
         if (!cpu8Online && gaokun_cpu8_online()) {
             cpu8Online=true;
-            selected=UINT32_MAX; // reapply even if the target rate didn't change
+            selectedE=selectedP=selectedL=UINT32_MAX; // reapply even if the target rate didn't change
             IOLog("GK3C8: epss=1 lanes=%u\n",little.lanes);
         }
 #endif
@@ -234,29 +241,52 @@ void run(void *,wait_result_t) {
         const uint32_t gapUs=uint32_t(toUs(load(lastGap)));
         unsigned gpuLevel=0u,gpuTemp=0u;
         gaokun_dcvs_thermal_state(&gpuLevel,&gpuTemp);
-        uint32_t curBusy=cpuSampler.lastBusyPermille;
-        host_cpu_load_info_data_t cpuInfo{};
-        mach_msg_type_number_t cpuCnt=HOST_CPU_LOAD_INFO_COUNT;
-        if (host_statistics(host_self(),HOST_CPU_LOAD_INFO,reinterpret_cast<host_info_t>(&cpuInfo),&cpuCnt)==KERN_SUCCESS) {
-            curBusy=cpuSampler.update({
-                cpuInfo.cpu_ticks[CPU_STATE_USER],
-                cpuInfo.cpu_ticks[CPU_STATE_SYSTEM],
-                cpuInfo.cpu_ticks[CPU_STATE_IDLE],
-                cpuInfo.cpu_ticks[CPU_STATE_NICE]
-            });
+        bool splitActive=false;
+        gkepss::ClusterBusySample cSample{};
+        if (splitWanted) {
+            uint64_t busyArr[gkepss::kMaxLogicalCpus]{};
+            uint64_t idleArr[gkepss::kMaxLogicalCpus]{};
+            uint8_t validMask=0;
+            for (unsigned c=0;c<gkepss::kMaxLogicalCpus;++c) {
+                if (gaokun_cpu_usage_mach(int(c),&busyArr[c],&idleArr[c]))
+                    validMask|=uint8_t(1u<<c);
+            }
+            if ((validMask&0x0fu) && (validMask&0xf0u)) {
+                cSample=clusterSampler.update(busyArr,idleArr,validMask);
+                splitActive=cSample.valid;
+            }
+        }
+        uint32_t curBusy=splitActive?cSample.totalAvgPermille:cpuSampler.lastBusyPermille;
+        if (!splitActive) {
+            host_cpu_load_info_data_t cpuInfo{};
+            mach_msg_type_number_t cpuCnt=HOST_CPU_LOAD_INFO_COUNT;
+            if (host_statistics(host_self(),HOST_CPU_LOAD_INFO,reinterpret_cast<host_info_t>(&cpuInfo),&cpuCnt)==KERN_SUCCESS) {
+                curBusy=cpuSampler.update({
+                    cpuInfo.cpu_ticks[CPU_STATE_USER],
+                    cpuInfo.cpu_ticks[CPU_STATE_SYSTEM],
+                    cpuInfo.cpu_ticks[CPU_STATE_IDLE],
+                    cpuInfo.cpu_ticks[CPU_STATE_NICE]
+                });
+            }
         }
         const bool panelOff=load(panelOffState)!=0u;
         const bool mediaBoost=(tMs<load(mediaBoostUntilMs));
         const gkepss::Sample sample{
             tMs,temp,curInput,frameDelta,curBusy,panelOff,staticPin,
             flushUs+copyUs,flushUs,gapUs,gpuTemp,gpuLevel,
-            load(observed[1]),load(requested[1]),mediaBoost
+            load(observed[1]),load(requested[1]),mediaBoost,
+            splitActive,cSample.eAvgPermille,cSample.eMaxCorePermille,
+            cSample.pAvgPermille,cSample.pMaxCorePermille
         };
         const gkepss::Decision dec=gov.step(sample);
-        store(activeGear,dec.tier);
+        store(activeGear,dec.pTier);
         bool switched=false;
-        if (dec.tier!=selected && (temp || changed)) {
-            if (!apply(ladder.gear[dec.tier])) {
+        if ((dec.eTier!=selectedE || dec.pTier!=selectedP || dec.lTier!=selectedL) && (temp || changed)) {
+            const gkepss::GearTarget target{
+                ladder.gear[dec.eTier].eSlot,ladder.gear[dec.pTier].pSlot,ladder.gear[dec.lTier].lSlot,
+                ladder.gear[dec.eTier].eKHz,ladder.gear[dec.pTier].pKHz,ladder.gear[dec.lTier].lKHz
+            };
+            if (!apply(target)) {
                 little.restore(); big.restore(); l3.restore();
                 store(mode,10u);
                 IOLog("GK3EPSS: vote readback failed, restored previous requests\n");
@@ -264,7 +294,9 @@ void run(void *,wait_result_t) {
             }
             changed=true;
             switched=true;
-            selected=dec.tier;
+            selectedE=dec.eTier;
+            selectedP=dec.pTier;
+            selectedL=dec.lTier;
             __atomic_fetch_add(&epssSwitches,1u,__ATOMIC_RELAXED);
             // Publish on the next tick once EPSS hardware updates observed[0..1].
             publishPending=true;
@@ -274,13 +306,14 @@ void run(void *,wait_result_t) {
             publishPending=false;
             nextPropMs=tMs+2000ULL;
             if (auto *plat=IOService::getPlatform()) {
-                char info[192];
+                char info[224];
                 snprintf(info,sizeof info,
-                         "mode=%u tier=%u cap=%u yld=%u lmh=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u off=%u sw=%u wakes=%u",
-                         dec.mode,dec.tier,dec.thermalCap,dec.gpuYield?1u:0u,dec.lmhLimited?1u:0u,
+                         "mode=%u tier=%u ep=%u/%u cap=%u yld=%u lmh=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u epb=%u/%u off=%u sw=%u wakes=%u",
+                         dec.mode,dec.tier,dec.eTier,dec.pTier,dec.thermalCap,dec.gpuYield?1u:0u,dec.lmhLimited?1u:0u,
                          load(requested[0]),load(requested[1]),
                          load(observed[0]),load(observed[1]),load(cacheKHz),
-                         temp,gpuTemp,curBusy,panelOff?1u:0u,load(epssSwitches),load(epssWakes));
+                         temp,gpuTemp,curBusy,cSample.eAvgPermille,cSample.pMaxCorePermille,
+                         panelOff?1u:0u,load(epssSwitches),load(epssWakes));
                 if (auto *s=OSString::withCString(info)) {
                     plat->setProperty("GaokunEpss",s);
                     s->release();

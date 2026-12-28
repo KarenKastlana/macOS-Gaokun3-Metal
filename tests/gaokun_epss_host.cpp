@@ -425,6 +425,71 @@ void testPanelOffStandbyMediaAndStaticPin() {
     assert(d.tier == gkepss::kLightGear && d.hot);
 }
 
+void testClusterBusySamplerAndDecoupledDvfs() {
+    // 1. ClusterBusySampler separates E (cpu0..3) and P (cpu4..7) accurately, even in 7-core mode.
+    gkepss::ClusterBusySampler cs{};
+    uint64_t b0[8] = {0}, i0[8] = {0};
+    auto r = cs.update(b0, i0, 0xfdu); // cpu1 offline (7-core)
+    assert(!r.valid);
+
+    // 1x P-core (cpu4) 100% busy (480k Mach ticks = 20ms), all other cores idle.
+    uint64_t b1[8] = {0, 0, 0, 0, 480000, 0, 0, 0};
+    uint64_t i1[8] = {480000, 0, 480000, 480000, 0, 480000, 480000, 480000};
+    r = cs.update(b1, i1, 0xfdu);
+    assert(r.valid && r.eAvgPermille == 0 && r.eMaxCorePermille == 0);
+    assert(r.pMaxCorePermille == 1000 && r.pAvgPermille == 250);
+
+    // 2. Single P-core 100% busy + idle E-cluster lifts P to G4 -> G5 while E stays <= G1!
+    gkepss::Governor gov{};
+    // Let boot hold settle to G0/G0.
+    for (uint64_t t = 1000; t <= 6000; t += 100) {
+        gkepss::Sample idle{};
+        idle.nowMs = t; idle.tempDeciC = 400; idle.splitClusters = true;
+        gov.step(idle);
+    }
+    gkepss::Sample pSingle{};
+    pSingle.nowMs = 6100; pSingle.tempDeciC = 400; pSingle.splitClusters = true;
+    pSingle.busyPermille = 125; pSingle.eAvgPermille = 20; pSingle.eMaxCorePermille = 40;
+    pSingle.pAvgPermille = 250; pSingle.pMaxCorePermille = 1000;
+    auto d = gov.step(pSingle);
+    assert(d.pTier == gkepss::kForegroundGear && d.eTier == gkepss::kQuietGear && d.lTier == gkepss::kForegroundGear);
+    pSingle.nowMs = 6120;
+    d = gov.step(pSingle);
+    assert(d.pTier == gkepss::kBurstGear && d.eTier == gkepss::kQuietGear && d.lTier == gkepss::kBurstGear);
+
+    // Decay back to G0/G0 on idle, including 1 E-core ~54% SPI touch polling floor (eAvg=140, eMax=540).
+    for (uint64_t t = 6200; t <= 12000; t += 100) {
+        gkepss::Sample idle{};
+        idle.nowMs = t; idle.tempDeciC = 400; idle.splitClusters = true;
+        idle.busyPermille = 75; idle.eAvgPermille = 140; idle.eMaxCorePermille = 540;
+        idle.pAvgPermille = 10; idle.pMaxCorePermille = 25;
+        d = gov.step(idle);
+    }
+    assert(d.eTier == gkepss::kQuietGear && d.pTier == gkepss::kQuietGear && d.lTier == gkepss::kQuietGear);
+
+    // 3. 3x E-core background saturation (taskpolicy -b) lifts E to G4 while idle P stays at G0!
+    gkepss::Sample eBg{};
+    eBg.nowMs = 12100; eBg.tempDeciC = 400; eBg.splitClusters = true;
+    eBg.busyPermille = 375; eBg.eAvgPermille = 750; eBg.eMaxCorePermille = 1000;
+    eBg.pAvgPermille = 15; eBg.pMaxCorePermille = 40;
+    d = gov.step(eBg);
+    assert(d.eTier == gkepss::kForegroundGear && d.pTier == gkepss::kQuietGear && d.lTier == gkepss::kForegroundGear);
+    // Even while E is at G4, allowEarlyWake stays TRUE because P is idle (< G4)!
+    assert(gov.allowEarlyWake(false, false));
+
+    // Touch input during E-core background load immediately boosts P to G4!
+    eBg.nowMs = 12120; eBg.inputSeq = 1;
+    d = gov.step(eBg);
+    assert(d.pTier == gkepss::kForegroundGear && d.eTier == gkepss::kForegroundGear);
+
+    // 4. Standby with E-core background work wakes ONLY E to G3, keeping P at G0.
+    gkepss::Sample offE{};
+    offE.nowMs = 13000; offE.tempDeciC = 400; offE.panelOff = true; offE.splitClusters = true;
+    offE.eAvgPermille = 400; offE.eMaxCorePermille = 800; offE.pAvgPermille = 10; offE.pMaxCorePermille = 20;
+    d = gov.step(offE);
+    assert(d.eTier == gkepss::kNormalGear && d.pTier == gkepss::kQuietGear && d.lTier == gkepss::kNormalGear);
+}
+
 } // namespace
 
 int main() {
@@ -436,6 +501,7 @@ int main() {
     testLmhSustainedClampBackoffAndRelease();
     testPostBurstDecayUnmeasuredAndMidBandFrames();
     testPanelOffStandbyMediaAndStaticPin();
-    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh backoff/release, unmeasured/mid-band decay, standby, staticPin)");
+    testClusterBusySamplerAndDecoupledDvfs();
+    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh backoff/release, unmeasured/mid-band decay, standby, staticPin, split E/P DVFS)");
     return 0;
 }

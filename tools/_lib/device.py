@@ -282,6 +282,7 @@ def configure():
             "user-va47.patch",
             "edge-scheduler.patch",
             "daemon-ecore-pinning.patch",
+            "cpu-recount-usage.patch",
             "desktop-metal.patch",
             public,
             "native-isa.patch",
