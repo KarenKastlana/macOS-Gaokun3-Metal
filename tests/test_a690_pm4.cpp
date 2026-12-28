@@ -1,4 +1,5 @@
-// Offline A690 (A6XX Gen4) LRZ emission & hardware boundary tests:
+// Offline A690 PM4 tests for LRZ direction, GMEM state and compute dispatch.
+// LRZ boundary cases
 // 1. A6XX 512 B fast-clear bitmap cap (exact 512 B pass vs 513/516/528 B fallback)
 // 2. StdZ (clear 1.0f + LESS) and RevZ (clear 0.0f + GREATER) emit fc_enable=1
 // 3. Mismatched direction (clear 1.0f + GREATER, clear 0.0f + LESS) disables fc_enable
@@ -478,12 +479,94 @@ static void test_gmem_full_batch_lrz() {
     std::printf("PASS test_gmem_full_batch_lrz (GMEM clear 1+LESS=0xb5b, 0+GREATER=0x239f, mismatch, reuse)\n");
 }
 
+// A690 LPAC, based on NativeMetal's pm4_a740_test.cpp indirect dispatch fixture.
+// Exercise explicit Metal bindings, inline direct/indirect VAs and segment restore.
+static void test_compute_bindless(uint32_t blocks, bool split) {
+    const std::vector<NmResourceDescriptor> resources = {
+        make_res(1, NM_RES_SHADER_BINARY, 0x20000000, blocks * 128u, 1),
+        make_res(2, NM_RES_BUFFER, 0x20010000, 4096, 1),
+    };
+    NmCommandRecord pipe{};
+    pipe.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+    pipe.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    pipe.resource_count = 1;
+    pipe.inline_args[0] = resources[0].gpu_addr.va;
+    pipe.inline_args[1] = 4;
+    pipe.inline_args[2] = 4;
+    pipe.inline_args[3] = 2;
+    pipe.inline_args[4] = 1;
+    NmCommandRecord bind{};
+    bind.opcode = NM_CMD_SET_COMPUTE_BINDLESS;
+    bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    bind.inline_args[1] = 0x20020040u;
+    NmCommandRecord direct{};
+    direct.opcode = NM_CMD_DISPATCH_COMPUTE;
+    direct.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    direct.inline_args[0] = 1ull | (1ull << 32);
+    direct.inline_args[1] = 1;
+    direct.inline_args[2] = 8ull | (8ull << 32);
+    direct.inline_args[3] = 1;
+    direct.inline_args[4] = 0x20030040u;
+    NmCommandRecord indirect{};
+    indirect.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+    indirect.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    indirect.resource_start = 1;
+    indirect.resource_count = 1;
+    indirect.inline_args[0] = resources[1].gpu_addr.va;
+    indirect.inline_args[1] = direct.inline_args[2];
+    indirect.inline_args[2] = 1ull | (0xFCull << 32);
+    indirect.inline_args[3] = 0x20040040u;
+
+    std::vector<NmCommandRecord> cmds{pipe, bind};
+    const unsigned pairs = split ? 16 : 1;
+    for (unsigned i = 0; i < pairs; ++i) {
+        cmds.push_back(direct);
+        cmds.push_back(indirect);
+    }
+    auto blob = build_batch(1, cmds, resources, {});
+    NmPm4EmitConfig cfg{};
+    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    cfg.chip_id = 0x06090000u;
+    cfg.max_dwords_per_ib = split ? 640 : 4096;
+    NmPm4SegmentedResult out{};
+    assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), 1, &cfg, &out) == NM_EMIT_OK);
+    assert((out.segment_count > 1) == split);
+    const auto writes = scan_reg_writes_words(out.words, out.word_count);
+    unsigned bases = 0, updates = 0, invalidations = 0, lpac = 0, wg = 0, wa = 0;
+    for (const auto &w : writes) {
+        if (w.reg == 0xa9e8) ++bases; // SP_CS_BINDLESS_BASE[0]
+        if (w.reg == 0xbb08 && w.val == 0x3e00) { // SP_UPDATE_CNTL.cs_bindless
+            ++updates;
+            assert(updates == bases);
+            assert(invalidations + 1 == updates);
+        }
+        if (w.reg == 0xa9c0) {
+            assert(w.val == 1);
+            ++invalidations;
+            assert(invalidations == updates);
+        }
+        if (w.reg == 0xb9d0 && w.val == 1) ++lpac;
+        if (w.reg == 0xb997 && w.val == 0xfcfcfcfc) ++wg;
+        if (w.reg == 0xab05 && w.val == blocks) ++wa;
+    }
+    assert(bases == 2 * pairs + out.segment_count);
+    assert(invalidations == bases);
+    assert(lpac == out.segment_count && wg == lpac);
+    assert(wa == (blocks > 127 ? 2 * pairs : 0));
+    std::printf("PASS compute blocks=%u segments=%u updates=%u invalidations=%u wa=%u\n",
+                blocks, unsigned(out.segment_count), updates, invalidations, wa);
+    nm_pm4_a740_result_free(&out);
+}
+
 } // namespace
 
 int main() {
     test_fc_cap_512_boundary();
     test_clear_depth_direction_guard();
     test_gmem_full_batch_lrz();
-    std::printf("ALL A690 LRZ TESTS PASSED!\n");
+    test_compute_bindless(127, false);
+    test_compute_bindless(128, false);
+    test_compute_bindless(264, true);
+    std::printf("ALL A690 PM4 TESTS PASSED!\n");
     return 0;
 }
