@@ -40,7 +40,7 @@
 
 相对于原版 Apple macOS 27.3.1（`26C91`），本仓库附加的所有引导、内核、驱动与固件均清晰隔离在两处（完整文件树与权限清单见 **[REPRODUCE.md](REPRODUCE.md#镜像附加内容总清单efi-与-apfs-文件树)**）：
 
-- **EFI 分区（`MAC27EFI`，1 GiB FAT32）**：UniXNU 引导链（`BOOTAA64.EFI`、`Gaokun3SlBounce.efi`、`DarwinBoot.efi`、`tcblaunch.exe`、`AdspTrial.efi`）、XNU 内核及配套 `.adt` / `.vroot` / `.trustcache` / `.gpuaddon`（含 M9 `NativeAdrenoMetal.bundle` 与 `apfs_boot_util`）、`WIFI_FW/`（WCN6855 固件）、Visor 菜单项与 `GK3LOG.BIN` 持久日志。
+- **EFI 分区（`MAC27EFI`，1 GiB FAT32）**：UniXNU 引导链（`BOOTAA64.EFI`、`Gaokun3SlBounce.efi`、`DarwinBoot.efi`、`tcblaunch.exe`、`AdspTrial.efi`）、XNU 内核及配套 `.adt` / `.vroot` / `.trustcache` / `.gpuaddon`（含 M9 `NativeAdrenoMetal.bundle` 与 `apfs_boot_util`）、`WIFI_FW/`（WCN6855 固件）、Visor 菜单项、`GK3LOG.BIN` 持久日志，以及刷机时按机自动生成并持久继承的 `EFI/UniXNU/IDENTITY.BIN`（本机三码）。
 - **APFS 容器（`Shared.raw`，四卷共享）**：Apple 原版 `System`、`SystemOS`、`AppOS` 保持封签不改；`Data` 卷预装 `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` 与 `/private/var/db/gaokun-video/qcvss8280.mbn`；M9 显卡包、Wi-Fi 后台服务（`unixnu-wpa_supplicant` / `unixnu-absentd`）和可选屏幕键盘由内核在启动时自动校验并挂载到位。
 
 每一步的完整命令、完整附加文件树、分区参数、外置 USB-C 试启动与排障方式，请直接查阅 **[REPRODUCE.md](REPRODUCE.md)**。

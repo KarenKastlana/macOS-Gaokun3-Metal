@@ -40,7 +40,7 @@ You do not need a local Mac to compile the kernel, GPU plugin, Wi-Fi core, or EF
 
 Everything beyond stock Apple macOS 27.3.1 (`26C91`) lives in two clean layers (see the full file tree and permissions in **[REPRODUCE.md](REPRODUCE.md#镜像附加内容总清单efi-与-apfs-文件树)**):
 
-- **EFI partition (`MAC27EFI`, 1 GiB FAT32)**: UniXNU boot chain (`BOOTAA64.EFI`, `Gaokun3SlBounce.efi`, `DarwinBoot.efi`, `tcblaunch.exe`, `AdspTrial.efi`), XNU kernel + ADT + verified root + trustcache + `gpuaddon` (M9 `NativeAdrenoMetal.bundle` + `apfs_boot_util`), `WIFI_FW/` (WCN6855 firmware), Visor entry, and `GK3LOG.BIN`.
+- **EFI partition (`MAC27EFI`, 1 GiB FAT32)**: UniXNU boot chain (`BOOTAA64.EFI`, `Gaokun3SlBounce.efi`, `DarwinBoot.efi`, `tcblaunch.exe`, `AdspTrial.efi`), XNU kernel + ADT + verified root + trustcache + `gpuaddon` (M9 `NativeAdrenoMetal.bundle` + `apfs_boot_util`), `WIFI_FW/` (WCN6855 firmware), Visor entry, `GK3LOG.BIN`, and per-device `EFI/UniXNU/IDENTITY.BIN` (Serial/MLB/ROM/ECID, auto-generated on first flash and inherited across updates).
 - **APFS container (`Shared.raw`, 4 shared volumes)**: Stock Apple `System`, `SystemOS`, and `AppOS` remain sealed and unmodified; `Data` pre-installs `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` and `/private/var/db/gaokun-video/qcvss8280.mbn`, while the kernel mounts M9 GPU (`Desktop.gpuaddon`), Wi-Fi services (`unixnu-wpa_supplicant`, `unixnu-absentd`), and optional OSK automatically at boot.
 
 For the exact commands, full file tree, partition setup, USB-C external trial boot, and troubleshooting, see **[REPRODUCE.md](REPRODUCE.md)**.

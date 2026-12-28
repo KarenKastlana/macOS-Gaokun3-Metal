@@ -64,6 +64,7 @@
      sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir .
      sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir . --yes
      ```
+   - **一机一码与升级继承（三码 / `IDENTITY.BIN`）**：云端 `MAC27EFI.img.zst` 保持通用占位（避免多人撞码）；首次刷入时，`flash-gaokun3.sh` 会自动调用同目录的 `identity.py` 为当前平板生成一套符合 Apple 2021+ 规范的 64 字节 `IDENTITY.BIN`（10 位大写序列号 + 17 位 MLB + 本地单播 ROM + 8 字节 ECID，兼容一加 `DRID` v2 格式），注入 `kernel-rw2.macho.adt`（含 V3 NVRAM `MLB`/`ROM`）并持久保存在 `MAC27EFI/EFI/UniXNU/IDENTITY.BIN`。后续 `--esp-only` 升级时会自动从旧 `MAC27EFI`（优先 `IDENTITY.BIN`，兼容读取旧版已个性化的 `.adt`）无损继承原有三码，不丢 Keychain / 登录状态；如需指定已有三码可加 `--identity <profile.bin>`。
    - 如目标分区尚未设置 `EF00`/`MAC27EFI` 或 `AF0A`/`macOS` 标签，请先核对分区号再显式加 `--relabel-gpt` 授权 `sgdisk` 修改标签。
 
 ### 3. 首次进入 macOS 说明（已预装，无需手工拷贝）
@@ -111,6 +112,7 @@ MAC27EFI/
     │   └── BOOTAA64.EFI                         # UniXNU AArch64 引导入口（make efi）
     └── UniXNU/
         ├── unixnu.toml                          # 启动菜单与全功能内核启动参数（daily.flags + gk-spk=1 gk-mic=1）
+        ├── IDENTITY.BIN                         # [刷机自动生成并持久化] 64 字节本机三码（Serial/MLB/ROM/ECID，升级自动继承）
         ├── Drivers/
         │   ├── Gaokun3SlBounce.efi              # 开源 EL1→EL2 UEFI 驱动（含双系统回退）
         │   └── DarwinBoot.efi                   # UniXNU Darwin 加载驱动

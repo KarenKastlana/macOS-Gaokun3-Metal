@@ -598,7 +598,8 @@ jobs:
           cp .build/idroid-audio-out/GaokunAudio.driver.tar.zst .build/release-out/
           cp .build/idroid-audio-out/GaokunMic.driver.tar.zst .build/release-out/
           cp tools/flash-gaokun3.sh .build/release-out/flash-gaokun3.sh
-          chmod +x .build/release-out/flash-gaokun3.sh
+          cp tools/identity.py .build/release-out/identity.py
+          chmod +x .build/release-out/flash-gaokun3.sh .build/release-out/identity.py
           (cd .build/release-out && sha256sum * > SHA256SUMS)
           ls -lh .build/release-out
 

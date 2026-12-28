@@ -17,6 +17,8 @@ The commands below are the user-facing entry points. Internal helpers live under
 | `python3 tools/build_adsp_efi.py` | `make adsp-efi` | Build the per-entry `AdspTrial.efi` for internal speaker/microphone boot (reads `firmware/qcadsp8280.mbn` automatically). |
 | `python3 tools/build_audio_hal.py` / `--microphone` | `make audio` | Build, sign and test both `GaokunAudio.driver` (speakers) and `GaokunMic.driver` (microphone); automatically pre-installed into `Data` by `make shared-apfs`. |
 | `python3 tools/build_audio_hal.py --mic-check` | — | Build a two-second input meter that requests macOS microphone access and prints counts and levels. |
+| `tools/flash-gaokun3.sh` | — | Safe Linux flashing helper (defaults to read-only preflight; pass `--yes` to write, `--esp-only` for kernel/EFI updates; auto-generates/inherits per-device `IDENTITY.BIN`). |
+| `python3 tools/identity.py` | — | Standalone pure-Python per-device identity tool (`IDENTITY.BIN` v2 `DRID` generate/inspect, pure-Python ADT + XNU V3 NVRAM patch/extract). |
 | `make check` | `make check` | Run all offline Python unit tests and ASan/UBSan C/C++ host suites. Use `make check-iris` and `make check-adsp` after fetching media dependencies. |
 
 ## Build notes

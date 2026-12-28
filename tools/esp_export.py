@@ -172,6 +172,8 @@ def main() -> None:
                          "--no-flat-panel keeps the original package artwork.")
     ap.add_argument("--no-audio", action="store_true",
                     help="disable built-in speaker/microphone AdspTrial.efi entry (diagnostics/USB only)")
+    ap.add_argument("--identity", type=Path, default=None,
+                    help="optional 64-byte IDENTITY.BIN v2 to personalize the exported ADT")
     args = ap.parse_args()
     boot_args = args.boot_args
     if boot_args is None and DAILY_FLAGS_FILE.is_file():
@@ -183,6 +185,8 @@ def main() -> None:
         ap.error("--no-audio cannot be combined with --speaker-efi")
     if args.mlb_serial and not args.serial:
         ap.error("--mlb-serial requires --serial")
+    if args.identity and (args.serial or args.mlb_serial):
+        ap.error("--identity cannot be combined with --serial / --mlb-serial")
     if any(x.startswith("gk-mic=") for x in boot_args.split()):
         ap.error("microphone is enabled automatically with AdspTrial.efi; omit gk-mic from --boot-args")
 
@@ -335,6 +339,13 @@ def main() -> None:
         sys.path.insert(0, str(device_package.U / "scripts"))
         from unixnu.devicetree import node
         adt_out.write_bytes(device_package.usb_memory_adt(adt_out.read_bytes(), node))
+    if args.identity is not None:
+        require(args.identity.is_file(), f"missing --identity file: {args.identity}")
+        sys.path.insert(0, str(ROOT / "tools"))
+        import identity as id_mod
+        prof = args.identity.read_bytes()
+        adt_out.write_bytes(id_mod.personalize_adt(adt_out.read_bytes(), prof))
+        id_mod.write_private_file(out / "EFI/UniXNU/IDENTITY.BIN", prof)
     if args.serial:
         require(adt_out.is_file(), "missing ADT for --serial injection")
         adt_out.write_bytes(device_package.adt_set_serial(adt_out.read_bytes(), args.serial, mlb=args.mlb_serial))

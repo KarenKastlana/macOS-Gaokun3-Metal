@@ -261,7 +261,7 @@ args=()
 for arg in "$@"; do
   case "$arg" in
     conv=fsync|status=progress) ;;
-    bs=4M) args+=(bs=4m) ;;
+    bs=4M) args+=(bs=4194304) ;;
     *) args+=("$arg") ;;
   esac
 done
@@ -397,6 +397,7 @@ exec "{real_dd}" "${{args[@]}}"
             "--esp-dev", str(self.esp_part),
             "--macos-dev", str(self.mac_part),
             "--dir", str(self.img_dir),
+            "--no-identity",
             "--yes",
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
@@ -411,12 +412,107 @@ exec "{real_dd}" "${{args[@]}}"
         res2 = self._run(
             "--esp-dev", str(self.esp_part),
             "--esp-only",
+            "--no-identity",
             "--backup-dir", str(bak),
             "--dir", str(self.img_dir),
             "--yes",
         )
         self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
         self.assertTrue((bak / "MAC27EFI.backup.img.zst").is_file())
+
+    @unittest.skipUnless(shutil.which("mformat") and shutil.which("mcopy"), "mtools required for FAT32 identity test")
+    def test_first_flash_generates_identity_and_esp_only_inherits_it(self) -> None:
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import identity as id_mod
+
+        # Build a real 1 GiB FAT32 MAC27EFI.img containing a minimal generic kernel-rw2.macho.adt
+        chosen = id_mod.AdtNode(
+            props=[
+                id_mod.AdtProp("name", b"chosen\0"),
+                id_mod.AdtProp("unique-chip-id", b"\x01" + bytes(7)),
+                id_mod.AdtProp("nvram-bank-size", struct.pack("<I", 8192)),
+                id_mod.AdtProp("nvram-bank-count", struct.pack("<I", 1)),
+                id_mod.AdtProp("nvram-current-bank", struct.pack("<I", 0)),
+                id_mod.AdtProp("nvram-proxy-data", b"\x00" * 8192),
+            ],
+            children=[],
+        )
+        generic_adt = id_mod.serialize_adt(
+            id_mod.AdtNode(
+                props=[id_mod.AdtProp("name", b"device-tree\0"), id_mod.AdtProp("model", b"Mac17,11\0")],
+                children=[chosen],
+            )
+        )
+        fat_raw = self.root / "real_esp.fat"
+        adt_tmp = self.root / "kernel-rw2.macho.adt"
+        adt_tmp.write_bytes(generic_adt)
+        subprocess.run(
+            [
+                "mformat", "-i", str(fat_raw), "-C", "-F", "-T", str(ESP_BYTES // 512),
+                "-c", "8", "-R", "32", "-L", "2048", "-H", "2048",
+                "-N", f"0x{self.layout['esp_serial']}", "-v", "MAC27EFI", "::",
+            ],
+            check=True,
+        )
+        for d in ("::/EFI", "::/EFI/UniXNU", "::/EFI/UniXNU/Payloads"):
+            subprocess.run(["mmd", "-i", str(fat_raw), d], check=True)
+        subprocess.run(["mcopy", "-i", str(fat_raw), str(adt_tmp), "::/EFI/UniXNU/Payloads/kernel-rw2.macho.adt"], check=True)
+        subprocess.run(["zstd", "-q", "-f", "-1", str(fat_raw), "-o", str(self.img_dir / "MAC27EFI.img.zst")], check=True)
+        fat_raw.unlink()
+        (self.img_dir / "SHA256SUMS").write_text(
+            f"{_sha256(self.img_dir / 'MAC27EFI.img.zst')}  MAC27EFI.img.zst\n"
+            f"{_sha256(self.img_dir / 'layout.json')}  layout.json\n",
+            encoding="utf-8",
+        )
+
+        # 1. First full flash generates a fresh per-device IDENTITY.BIN and patches kernel-rw2.macho.adt
+        res1 = self._run(
+            "--esp-dev", str(self.esp_part),
+            "--macos-dev", str(self.mac_part),
+            "--dir", str(self.img_dir),
+            "--yes",
+        )
+        self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+        id1_path = self.root / "id1.bin"
+        adt1_path = self.root / "adt1.bin"
+        subprocess.run(["mcopy", "-n", "-i", str(self.esp_part), "::/EFI/UniXNU/IDENTITY.BIN", str(id1_path)], check=True)
+        subprocess.run(["mcopy", "-n", "-i", str(self.esp_part), "::/EFI/UniXNU/Payloads/kernel-rw2.macho.adt", str(adt1_path)], check=True)
+        id1 = id1_path.read_bytes()
+        self.assertEqual(len(id1), 64)
+        self.assertEqual(id_mod.extract_from_adt(adt1_path.read_bytes()), id1)
+
+        # 2. Subsequent --esp-only update MUST inherit the exact same identity!
+        res2 = self._run(
+            "--esp-dev", str(self.esp_part),
+            "--esp-only",
+            "--no-backup",
+            "--dir", str(self.img_dir),
+            "--yes",
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        self.assertIn("inherit existing tablet identity", res2.stdout)
+        id2_path = self.root / "id2.bin"
+        adt2_path = self.root / "adt2.bin"
+        subprocess.run(["mcopy", "-n", "-i", str(self.esp_part), "::/EFI/UniXNU/IDENTITY.BIN", str(id2_path)], check=True)
+        subprocess.run(["mcopy", "-n", "-i", str(self.esp_part), "::/EFI/UniXNU/Payloads/kernel-rw2.macho.adt", str(adt2_path)], check=True)
+        self.assertEqual(id2_path.read_bytes(), id1)
+        self.assertEqual(id_mod.extract_from_adt(adt2_path.read_bytes()), id1)
+
+        # 3. Legacy tablet upgrade (IDENTITY.BIN absent, only personalized ADT present) STILL recovers id1!
+        subprocess.run(["mdel", "-i", str(self.esp_part), "::/EFI/UniXNU/IDENTITY.BIN"], check=True)
+        res3 = self._run(
+            "--esp-dev", str(self.esp_part),
+            "--esp-only",
+            "--no-backup",
+            "--dir", str(self.img_dir),
+            "--yes",
+        )
+        self.assertEqual(res3.returncode, 0, res3.stderr + res3.stdout)
+        self.assertIn("inherit existing tablet identity", res3.stdout)
+        id3_path = self.root / "id3.bin"
+        subprocess.run(["mcopy", "-n", "-i", str(self.esp_part), "::/EFI/UniXNU/IDENTITY.BIN", str(id3_path)], check=True)
+        self.assertEqual(id3_path.read_bytes(), id1)
 
 
 if __name__ == "__main__":

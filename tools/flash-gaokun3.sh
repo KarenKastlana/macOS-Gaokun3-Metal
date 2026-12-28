@@ -26,6 +26,8 @@ EXPLICIT_DRY_RUN=0
 RELABEL_GPT=0
 BACKUP_DIR=""
 NO_BACKUP=0
+IDENTITY_FILE=""
+NO_IDENTITY=0
 
 usage() {
   cat <<'EOF'
@@ -39,6 +41,8 @@ Options:
   --macos-dev <DEV>, --macos <DEV>  Target Apple_APFS macOS partition (e.g. /dev/nvme0n1p6)
   --esp-only                        Update MAC27EFI only (verifies existing APFS container first)
   --dir <DIR>                       Directory with MAC27EFI.img.zst, layout.json, SHA256SUMS, and Shared.raw.zst* (default: .)
+  --identity <FILE>                 Use an existing 64-byte IDENTITY.BIN v2 (default: inherit from old ESP or generate once)
+  --no-identity                     Diagnostic only: keep generic placeholder ADT without per-device Serial/MLB/ROM/ECID
   --yes                             Confirm writing after all preflight checks pass
   --dry-run                         Explicit read-only preflight (default; conflicts with --yes)
   --relabel-gpt                     Explicitly allow sgdisk to set EF00/MAC27EFI and AF0A/macOS GPT metadata
@@ -62,6 +66,11 @@ while [ $# -gt 0 ]; do
     --dir)
       [ $# -ge 2 ] || { echo "Error: --dir requires a path." >&2; exit 2; }
       IMG_DIR="$2"; shift 2 ;;
+    --identity)
+      [ $# -ge 2 ] || { echo "Error: --identity requires a file path." >&2; exit 2; }
+      [ -z "$IDENTITY_FILE" ] || { echo "Error: duplicate --identity option." >&2; exit 2; }
+      IDENTITY_FILE="$2"; shift 2 ;;
+    --no-identity) NO_IDENTITY=1; shift ;;
     --yes) DO_WRITE=1; shift ;;
     --dry-run) EXPLICIT_DRY_RUN=1; shift ;;
     --relabel-gpt) RELABEL_GPT=1; shift ;;
@@ -76,6 +85,10 @@ done
 
 if [ "$DO_WRITE" -eq 1 ] && [ "$EXPLICIT_DRY_RUN" -eq 1 ]; then
   echo "Error: --yes and --dry-run cannot be used together." >&2
+  exit 2
+fi
+if [ "$NO_IDENTITY" -eq 1 ] && [ -n "$IDENTITY_FILE" ]; then
+  echo "Error: --identity and --no-identity cannot be used together." >&2
   exit 2
 fi
 [ -n "$ESP_DEV" ] || { echo "Error: --esp-dev (or --esp) is required." >&2; usage >&2; exit 2; }
@@ -150,9 +163,73 @@ LAYOUT_JSON="$IMG_DIR/layout.json"
 SUMS_FILE="$IMG_DIR/SHA256SUMS"
 SHARED_SUMS_FILE="$IMG_DIR/Shared.raw.zst.sha256"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IDENTITY_TOOL=""
+if [ -f "$IMG_DIR/identity.py" ]; then
+  IDENTITY_TOOL="$IMG_DIR/identity.py"
+elif [ -f "$SCRIPT_DIR/identity.py" ]; then
+  IDENTITY_TOOL="$SCRIPT_DIR/identity.py"
+fi
+
 [ -f "$ESP_IMG" ] || { echo "Error: missing $ESP_IMG" >&2; exit 1; }
 [ -f "$LAYOUT_JSON" ] || { echo "Error: missing $LAYOUT_JSON" >&2; exit 1; }
 [ -f "$SUMS_FILE" ] || { echo "Error: missing $SUMS_FILE (required for integrity verification)." >&2; exit 1; }
+
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/gk3-flash.XXXXXX")"
+cleanup() {
+  if [ -d "$WORK_TMP/mnt" ] && findmnt -rn "$WORK_TMP/mnt" >/dev/null 2>&1; then
+    umount "$WORK_TMP/mnt" 2>/dev/null || true
+  fi
+  rm -rf "$WORK_TMP"
+}
+trap cleanup EXIT
+
+probe_existing_identity() {
+  local dev="$1"
+  local out_id="$2"
+  rm -f "$out_id"
+  if command -v mcopy >/dev/null 2>&1; then
+    if mcopy -n -i "$dev" "::/EFI/UniXNU/IDENTITY.BIN" "$out_id" >/dev/null 2>&1; then
+      if python3 -B "$IDENTITY_TOOL" inspect "$out_id" >/dev/null 2>&1; then
+        return 0
+      fi
+      rm -f "$out_id"
+    fi
+    local cand adt_tmp="$WORK_TMP/old.adt"
+    for cand in "EFI/UniXNU/Payloads/kernel-rw2.macho.adt" "EFI/UniXNU/Payloads/kernel-d31.macho.adt"; do
+      rm -f "$adt_tmp"
+      if mcopy -n -i "$dev" "::/$cand" "$adt_tmp" >/dev/null 2>&1; then
+        if python3 -B "$IDENTITY_TOOL" extract-adt --adt "$adt_tmp" --out "$out_id" >/dev/null 2>&1; then
+          return 0
+        fi
+      fi
+    done
+    return 1
+  fi
+  if [ "$(id -u)" -eq 0 ] && command -v mount >/dev/null 2>&1; then
+    mkdir -p "$WORK_TMP/mnt"
+    if mount -t vfat -o ro "$dev" "$WORK_TMP/mnt" >/dev/null 2>&1; then
+      local found=1
+      if [ -f "$WORK_TMP/mnt/EFI/UniXNU/IDENTITY.BIN" ] && \
+         python3 -B "$IDENTITY_TOOL" inspect "$WORK_TMP/mnt/EFI/UniXNU/IDENTITY.BIN" >/dev/null 2>&1; then
+        cp "$WORK_TMP/mnt/EFI/UniXNU/IDENTITY.BIN" "$out_id"
+        found=0
+      else
+        local cand
+        for cand in "EFI/UniXNU/Payloads/kernel-rw2.macho.adt" "EFI/UniXNU/Payloads/kernel-d31.macho.adt"; do
+          if [ -f "$WORK_TMP/mnt/$cand" ] && \
+             python3 -B "$IDENTITY_TOOL" extract-adt --adt "$WORK_TMP/mnt/$cand" --out "$out_id" >/dev/null 2>&1; then
+            found=0
+            break
+          fi
+        done
+      fi
+      umount "$WORK_TMP/mnt" >/dev/null 2>&1 || true
+      return "$found"
+    fi
+  fi
+  return 1
+}
 
 echo "[preflight] Checking target devices and mount state..."
 check_block_and_unmounted "$ESP_DEV"
@@ -533,6 +610,31 @@ CONTAINER_UUID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["co
 ESP_RAW_SHA="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["esp_raw_sha"])' "$PREFLIGHT_INFO")"
 SHARED_MODE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["shared_mode"])' "$PREFLIGHT_INFO")"
 
+RESOLVED_IDENTITY="$WORK_TMP/IDENTITY.BIN"
+IDENTITY_SUMMARY=""
+if [ "$NO_IDENTITY" -eq 1 ]; then
+  IDENTITY_SUMMARY="disabled (--no-identity, generic placeholder ADT)"
+else
+  [ -n "$IDENTITY_TOOL" ] || {
+    echo "Error: missing identity.py alongside $IMG_DIR or $SCRIPT_DIR (pass --no-identity to skip per-device identity)." >&2
+    exit 1
+  }
+  if [ -n "$IDENTITY_FILE" ]; then
+    [ -f "$IDENTITY_FILE" ] || { echo "Error: missing --identity file: $IDENTITY_FILE" >&2; exit 1; }
+    desc="$(python3 -B "$IDENTITY_TOOL" inspect "$IDENTITY_FILE")"
+    cp "$IDENTITY_FILE" "$RESOLVED_IDENTITY"
+    chmod 600 "$RESOLVED_IDENTITY"
+    IDENTITY_SUMMARY="provided $IDENTITY_FILE ($desc)"
+  elif probe_existing_identity "$ESP_DEV" "$RESOLVED_IDENTITY"; then
+    chmod 600 "$RESOLVED_IDENTITY"
+    desc="$(python3 -B "$IDENTITY_TOOL" inspect "$RESOLVED_IDENTITY")"
+    IDENTITY_SUMMARY="inherit existing tablet identity ($desc)"
+  else
+    rm -f "$RESOLVED_IDENTITY"
+    IDENTITY_SUMMARY="will generate fresh per-device IDENTITY.BIN on write"
+  fi
+fi
+
 echo "Preflight summary (ALL CHECKS PASSED):"
 echo "  MAC27EFI  : $ESP_DEV ($ESP_BYTES bytes) <- $ESP_IMG"
 if [ "$ESP_ONLY" -eq 0 ]; then
@@ -540,6 +642,7 @@ if [ "$ESP_ONLY" -eq 0 ]; then
 else
   echo "  macOS     : preserved (verified container $CONTAINER_UUID, $NEED_BYTES bytes)"
 fi
+echo "  Identity  : $IDENTITY_SUMMARY"
 if [ "$RELABEL_GPT" -eq 1 ]; then
   echo "  GPT edit  : authorized (--relabel-gpt)"
 else
@@ -549,6 +652,11 @@ fi
 if [ "$DO_WRITE" -eq 0 ]; then
   echo "[preflight] Read-only check passed. No disk or GPT changes were made. Re-run with --yes to flash."
   exit 0
+fi
+
+# Resolve/generate the final 64-byte IDENTITY.BIN before writing anything.
+if [ "$NO_IDENTITY" -eq 0 ] && [ ! -f "$RESOLVED_IDENTITY" ]; then
+  python3 -B "$IDENTITY_TOOL" generate --out "$RESOLVED_IDENTITY"
 fi
 
 # Backup existing MAC27EFI before overwriting in --esp-only mode
@@ -570,14 +678,65 @@ if [ "$RELABEL_GPT" -eq 1 ]; then
   partprobe "$ESP_DISK" 2>/dev/null || true
 fi
 
-echo "[flash] Writing $ESP_IMG -> $ESP_DEV..."
-zstd -dc "$ESP_IMG" | dd of="$ESP_DEV" bs=4M conv=fsync status=progress
+if [ "$NO_IDENTITY" -eq 0 ] && command -v mcopy >/dev/null 2>&1; then
+  echo "[identity] Personalizing MAC27EFI.img offline with per-device IDENTITY.BIN..."
+  PATCHED_ESP="$WORK_TMP/MAC27EFI.patched.img"
+  zstd -dc "$ESP_IMG" > "$PATCHED_ESP"
+  ADT_REL=""
+  for cand in "EFI/UniXNU/Payloads/kernel-rw2.macho.adt" "EFI/UniXNU/Payloads/kernel-d31.macho.adt"; do
+    if mcopy -n -i "$PATCHED_ESP" "::/$cand" "$WORK_TMP/base.adt" >/dev/null 2>&1; then
+      ADT_REL="$cand"
+      break
+    fi
+  done
+  if [ -n "$ADT_REL" ]; then
+    python3 -B "$IDENTITY_TOOL" patch-adt \
+      --identity "$RESOLVED_IDENTITY" \
+      --adt-in "$WORK_TMP/base.adt" \
+      --adt-out "$WORK_TMP/patched.adt"
+    mcopy -o -i "$PATCHED_ESP" "$WORK_TMP/patched.adt" "::/$ADT_REL"
+    mcopy -o -i "$PATCHED_ESP" "$RESOLVED_IDENTITY" "::/EFI/UniXNU/IDENTITY.BIN"
+    ESP_RAW_SHA="$(sha256sum "$PATCHED_ESP" | awk '{print $1}')"
+  else
+    echo "Warning: no kernel ADT found inside $ESP_IMG; storing IDENTITY.BIN only." >&2
+    mcopy -o -i "$PATCHED_ESP" "$RESOLVED_IDENTITY" "::/EFI/UniXNU/IDENTITY.BIN"
+    ESP_RAW_SHA="$(sha256sum "$PATCHED_ESP" | awk '{print $1}')"
+  fi
+  echo "[flash] Writing personalized MAC27EFI -> $ESP_DEV..."
+  dd if="$PATCHED_ESP" of="$ESP_DEV" bs=4M conv=fsync status=progress
+else
+  echo "[flash] Writing $ESP_IMG -> $ESP_DEV..."
+  zstd -dc "$ESP_IMG" | dd of="$ESP_DEV" bs=4M conv=fsync status=progress
+fi
 
 echo "[verify] Read-back verifying $ESP_DEV..."
 READBACK_ESP_SHA="$(dd if="$ESP_DEV" bs=4M count=256 status=none | sha256sum | awk '{print $1}')"
 if [ "$READBACK_ESP_SHA" != "$ESP_RAW_SHA" ]; then
   echo "Error: post-write readback SHA-256 mismatch on $ESP_DEV (expected $ESP_RAW_SHA, got $READBACK_ESP_SHA)!" >&2
   exit 1
+fi
+
+if [ "$NO_IDENTITY" -eq 0 ] && ! command -v mcopy >/dev/null 2>&1; then
+  echo "[identity] Personalizing mounted $ESP_DEV with per-device IDENTITY.BIN..."
+  mkdir -p "$WORK_TMP/mnt"
+  mount -t vfat "$ESP_DEV" "$WORK_TMP/mnt"
+  ADT_PATH=""
+  for cand in "EFI/UniXNU/Payloads/kernel-rw2.macho.adt" "EFI/UniXNU/Payloads/kernel-d31.macho.adt"; do
+    if [ -f "$WORK_TMP/mnt/$cand" ]; then
+      ADT_PATH="$WORK_TMP/mnt/$cand"
+      break
+    fi
+  done
+  [ -n "$ADT_PATH" ] || { echo "Error: no kernel ADT found on mounted $ESP_DEV" >&2; exit 1; }
+  python3 -B "$IDENTITY_TOOL" patch-adt \
+    --identity "$RESOLVED_IDENTITY" \
+    --adt-in "$ADT_PATH" \
+    --adt-out "$ADT_PATH"
+  cp "$RESOLVED_IDENTITY" "$WORK_TMP/mnt/EFI/UniXNU/IDENTITY.BIN"
+  python3 -B "$IDENTITY_TOOL" extract-adt --adt "$ADT_PATH" --out "$WORK_TMP/verify.id" >/dev/null
+  cmp -s "$RESOLVED_IDENTITY" "$WORK_TMP/verify.id" || { echo "Error: post-mount ADT identity readback failed" >&2; exit 1; }
+  sync
+  umount "$WORK_TMP/mnt"
 fi
 
 if [ "$ESP_ONLY" -eq 0 ]; then
