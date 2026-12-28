@@ -281,6 +281,7 @@ def configure():
         for name in (
             "user-va47.patch",
             "edge-scheduler.patch",
+            "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "desktop-metal.patch",
             public,

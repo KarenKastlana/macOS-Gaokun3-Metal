@@ -317,6 +317,75 @@ int main(void) {
             ], input=src, text=True, check=True)
             subprocess.run([exe], check=True)
 
+    def test_rt_cluster_spill_asan(self):
+        patch = (ROOT / "board/gaokun3/patches/xnu/rt-cluster-spill.patch").read_text()
+        added = "\n".join(
+            line[1:]
+            for line in patch.splitlines()
+            if line.startswith("+") and not line.startswith("+++") and not line.startswith("+#include")
+        )
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t pset_id_t;
+enum { PSET_AMP_E = 1, PSET_AMP_P = 2 };
+struct processor_set { int pset_type; };
+typedef struct processor_set *processor_set_t;
+typedef struct {
+    bool sce_migration_allowed;
+    bool sce_steal_allowed;
+    uint32_t sce_migration_weight;
+} sched_clutch_edge;
+
+static struct processor_set g_psets[2] = { { PSET_AMP_E }, { PSET_AMP_P } };
+static processor_set_t pset_array[2] = { &g_psets[0], &g_psets[1] };
+static const pset_id_t sched_num_psets = 2;
+static sched_clutch_edge g_edges[2][2];
+static uint32_t g_boot_rt_spill = 1;
+static bool g_boot_arg_present = false;
+
+static bool PE_parse_boot_argn(const char *k, uint32_t *out, size_t n) {
+    assert(strcmp(k, "sched-rt-spill") == 0 && n == sizeof(uint32_t));
+    if (g_boot_arg_present) *out = g_boot_rt_spill;
+    return g_boot_arg_present;
+}
+static void sched_rt_config_set(pset_id_t src, pset_id_t dst, sched_clutch_edge e) {
+    g_edges[src][dst] = e;
+}
+static void run_rt_spill(void) {
+    memset(g_edges, 0, sizeof(g_edges));
+@BODY@
+}
+
+int main(void) {
+    // 1. Default (no boot-arg): P -> E RT spill/steal enabled with weight 64; E -> P stays off.
+    g_boot_arg_present = false;
+    run_rt_spill();
+    assert(g_edges[1][0].sce_migration_allowed && g_edges[1][0].sce_steal_allowed && g_edges[1][0].sce_migration_weight == 64);
+    assert(!g_edges[0][1].sce_migration_allowed && !g_edges[0][1].sce_steal_allowed);
+
+    // 2. Explicit rollback sched-rt-spill=0 disables heterogeneous RT spill cleanly.
+    g_boot_arg_present = true; g_boot_rt_spill = 0;
+    run_rt_spill();
+    assert(!g_edges[1][0].sce_migration_allowed && !g_edges[1][0].sce_steal_allowed);
+    assert(!g_edges[0][1].sce_migration_allowed && !g_edges[0][1].sce_steal_allowed);
+
+    puts("PASS rt-cluster-spill under ASan/UBSan");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_rt_spill"
+            subprocess.run([
+                "clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-x", "c", "-", "-o", exe,
+            ], input=harness.replace("@BODY@", added), text=True, check=True)
+            subprocess.run([exe], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
