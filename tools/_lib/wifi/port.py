@@ -61,7 +61,11 @@ def adapt(src):
          "  const uint32_t off = gMem.va->offset(q, len);\n  return off < gMem.bytes ? gMem.pa + off : 0;"),
         ("void *heapAlloc(size_t n) {", "void *heapAlloc(size_t n) {\n  if (n > SIZE_MAX - 16) return nullptr;"),
         ("  const uint32_t o = cfgOffset(off), w", "  if (!v || !cfgValid(cfgOffset(off), size)) return EINVAL;\n  const uint32_t o = cfgOffset(off), w"),
-        ("  const uint32_t o = cfgOffset(off), at", "  if (!cfgValid(cfgOffset(off), size)) return EINVAL;\n  const uint32_t o = cfgOffset(off), at"),
+        ("  const uint32_t o = cfgOffset(off), at",
+         "  if (!cfgValid(cfgOffset(off), size)) return EINVAL;\n"
+         "  // Keep PCIe Device Control MRRS at 512 B (code 2) instead of Ath12kWifi@61c3fac's 128 B clamp.\n"
+         "  if (uint32_t(off) == 0x80000008u && size == 2 && !(v & 0x7000u)) v |= 2u << 12;\n"
+         "  const uint32_t o = cfgOffset(off), at"),
     ):
         require(code.count(old) == 1, "Tab S8 adapter drift: " + old)
         code = code.replace(old, new)
@@ -77,7 +81,20 @@ def adapt_net(src):
        Otherwise `nw_wifi_power(1)` unconditionally calls `clear_connection(NW_STA_IDLE)`,
        dropping active associations or aborting in-flight auto-join scans on redundant
        `setairportpower en0 on` / airportd power assertions.
+    3. Post APPLE80211_M_SCAN_CACHE_UPDATED (event 15) once a non-empty kScanResult
+       walk finishes (matching UniXNU-sheng#328) so airportd auto-join refreshes its
+       scan cache immediately.
+    4. Report accurate supported/active PHY modes (802.11a/b/g/n/ac/ax) from the
+       associated BSS information elements instead of hardcoding 802.11g (0x8).
     """
+    ev_old = 'enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };'
+    ev_new = 'enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15 };'
+    require(src.count(ev_old) == 1, "Tab S8 wifi-net event enum drift")
+
+    ev_log_old = '  if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);'
+    ev_log_new = '  if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);'
+    require(src.count(ev_log_old) == 1, "Tab S8 wifi-net event log drift")
+
     rx_old = (
         '  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);\n'
         '  mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload'
@@ -117,10 +134,55 @@ def adapt_net(src):
         '    }'
     )
     require(src.count(old) == 1, "Tab S8 wifi-net kPower drift")
+
+    phy_old = '  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);'
+    phy_new = (
+        '  case kPhyMode: {\n'
+        '    uint32_t active = 0;\n'
+        '    if (st.state == NW_STA_UP) {\n'
+        '      bool hasHe = false, hasVht = false, hasHt = false;\n'
+        '      nw_bss_info b{};\n'
+        '      const int count = nw_wifi_bss_count();\n'
+        '      for (int i = 0; i < count; ++i) {\n'
+        '        if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {\n'
+        '          const size_t n = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);\n'
+        '          for (size_t pos = 0; pos + 2 <= n; ) {\n'
+        '            const uint8_t id = b.ie[pos], len = b.ie[pos + 1];\n'
+        '            if (pos + 2 + len > n) break;\n'
+        '            if (id == 255 && len >= 1 && b.ie[pos + 2] == 35) hasHe = true;\n'
+        '            else if (id == 191) hasVht = true;\n'
+        '            else if (id == 45) hasHt = true;\n'
+        '            pos += 2 + len;\n'
+        '          }\n'
+        '          break;\n'
+        '        }\n'
+        '      }\n'
+        '      if (hasHe) active = 0x100u;\n'
+        '      else if (hasVht) active = 0x80u;\n'
+        '      else if (hasHt) active = 0x10u;\n'
+        '      else active = st.freq_mhz >= 4900 ? 0x2u : 0x8u;\n'
+        '    }\n'
+        '    w[0] = 1;\n'
+        '    w[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u | 0x100u;\n'
+        '    w[2] = active;\n'
+        '    return copy_out(rq, w, 12);\n'
+        '  }'
+    )
+    require(src.count(phy_old) == 1, "Tab S8 wifi-net kPhyMode drift")
+
+    scan_old = '      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record'
+    scan_new = '      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { const bool hadResults = gScanCursor > 0; gScanCursor = 0; if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0); return EIO; }   // after the last record'
+    require(src.count(scan_old) == 1, "Tab S8 wifi-net kScanResult drift")
+
     # Use the same Apple80211 notification as Tab S8's power ioctl.
     # The poller already sees a powered, idle radio. Do not cycle it.
     return (
-        src.replace(rx_old, rx_new).replace(old, new)
+        src.replace(ev_old, ev_new)
+           .replace(ev_log_old, ev_log_new)
+           .replace(rx_old, rx_new)
+           .replace(old, new)
+           .replace(phy_old, phy_new)
+           .replace(scan_old, scan_new)
         + '\nextern "C" void gaokun_wifi_power_ready(void);\n'
         + 'extern "C" void gaokun_wifi_power_ready(void) {\n'
         + '  if (gIf) post_event(kEvPowerChanged, nullptr, 0);\n}\n'

@@ -128,8 +128,10 @@ public:
         if(gAth) {
             auto handle=__atomic_load_n(&gWifiKernelRequest,__ATOMIC_ACQUIRE);
             if(!rc && set && !administrator)rc=kIOReturnNotPrivileged;
-            if(!rc && !handle)rc=kIOReturnNotReady;
-            if(!rc) {
+            if(!rc && !handle) {
+                bzero(buf,inputSize);
+                rc=preReadyRequest(q,set,*reinterpret_cast<Reply *>(buf),len);
+            } else if(!rc) {
                 uint32_t sent;
                 memcpy(&sent,buf+4,4);
                 const unsigned cap=q.len;
@@ -188,7 +190,14 @@ public:
             if(q.len>dataMax)return EINVAL;
             if(cmd==setCode && !kauth_cred_issuser(kauth_cred_get()))return EPERM;
             auto handle=__atomic_load_n(&gWifiRequest,__ATOMIC_ACQUIRE);
-            return handle?handle(cmd,arg1):ENXIO;
+            if(handle)return handle(cmd,arg1);
+            auto *reply=static_cast<Reply *>(IOMallocData(sizeof(Reply)));
+            if(!reply)return ENOMEM;
+            unsigned len=0;
+            int rc=preReadyRequest(q,cmd==setCode,*reply,len);
+            if(!rc && len)rc=copyout(reply,q.data,len);
+            IOFreeData(reply,sizeof(Reply));
+            return rc;
         }
         auto *reply=static_cast<Reply *>(IOMallocData(sizeof(Reply)));
         if(!reply)return ENOMEM;
