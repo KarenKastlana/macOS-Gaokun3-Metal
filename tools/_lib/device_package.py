@@ -981,10 +981,22 @@ def abi(folder):
         else:
             require(not hub_device_defs, "unexpected hub device ABI")
         has_hid_sensors = "_gaokun_hid_sensors_start" in nm
+        has_slpi_als = "_gaokun_slpi_als_poll_start" in nm
         hid_sensor_defs = sorted(
             n for n, _ in defs if "17IOHIDEventService" in n or "10IOHIDEvent" in n
         )
-        if has_hid_sensors:
+        if has_hid_sensors and has_slpi_als:
+            require(
+                len(hid_sensor_defs) == len(set(hid_sensor_defs)) == 61
+                and hashlib.sha256("\n".join(hid_sensor_defs).encode()).hexdigest()
+                == "57bed192c0d0544cf1ca8d6b39c57fc12d139b43f4b7b4e851dd46eea2c5c921"
+                and "__ZTV15GaokunHidSensor" in nm
+                and "__ZTV18GaokunHidSensorBus" in nm
+                and "__ZTV16GaokunSlpiAlsHid" in nm
+                and "__ZTV16GaokunSlpiAlsNub" in nm,
+                "HID event service + SLPI ALS ABI list",
+            )
+        elif has_hid_sensors:
             require(
                 len(hid_sensor_defs) == len(set(hid_sensor_defs)) == 60
                 and hashlib.sha256("\n".join(hid_sensor_defs).encode()).hexdigest()
