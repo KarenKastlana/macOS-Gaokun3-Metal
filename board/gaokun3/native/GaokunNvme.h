@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "GaokunNvmeSmart.h"
 #if GK3_SHARED_APFS
 #include "GaokunImages.h"
 #endif
@@ -49,7 +50,7 @@ struct Report {
     unsigned systemMask;
     uint32_t rwMatches, writeSlot;
     uint64_t writeStart, writeBlocks, lastLba, lastWriteLba;
-    uint32_t ioSeq, reads, writes, flushes, partitions;
+    uint32_t ioSeq, adminSeq, reads, writes, flushes, partitions;
     bool protective, headerOk, arrayOk;
     Partition parts[kMaxParts];
     const char *(*diagnose)(Report &, uint32_t *);
@@ -360,6 +361,94 @@ struct Queue {
         ++r.ioSeq; ++r.flushes;
         return nullptr;
     }
+
+    // Phase 1 (O(1) non-blocking, zero spins/sleeps): submit Admin Get Log Page
+    // (LID=0x02 SMART/Health, 512 B, NSID=0xFFFFFFFF) targeting the permanently
+    // disjoint upper half of SMMUv3-mapped device-RW page 1 (r.dma[1] + 0x800,
+    // VA pages + 1536, bytes [0x800..0x9FF]). Admin CQ uses only [0x000..0x0FF]
+    // and no APFS/LogIO path ever touches page 1, so even a late DMA after timeout
+    // is quarantined off root APFS I/O. Never modifies r.cid, r.completion, CC,
+    // CSTS, page 2, or IO SQ1/CQ1.
+    GaokunNvmeSmart::ReadStatus submitSmartLog(GaokunNvmeSmart::SmartPending &p,
+                                               uint64_t nowUs) {
+        using GaokunNvmeSmart::ReadStatus;
+        if (p.active) return ReadStatus::Pending;
+        if (!pages || !r.dma[1] || (r.dma[1] & 4095U))
+            return ReadStatus::NotReady;
+
+        const unsigned index = r.adminSeq;
+        const unsigned slot = index & 15U;
+        const unsigned next = (index + 1U) & 15U;
+        const uint16_t cid = static_cast<uint16_t>((index + 1U) & 0xffffU);
+        const uint32_t wantPhase = 1U ^ ((index >> 4) & 1U);
+
+        uint32_t *sq = pages + slot * 16U;
+        uint32_t *cqBase = pages + 1024U;
+        uint32_t *data = cqBase + (GaokunNvmeSmart::kSmartDmaOffset / 4U);
+        const uint64_t smartDma = r.dma[1] + GaokunNvmeSmart::kSmartDmaOffset;
+
+        // Clean + invalidate 512 B DMA target BEFORE doorbell so dirty cache lines
+        // cannot evict over NVMe's DMA write on non-coherent SC8280XP PCIe.
+        memset(data, 0, GaokunNvmeSmart::kSmartBytes);
+        bus.sync(data, GaokunNvmeSmart::kSmartBytes);
+
+        memset(sq, 0, 64);
+        sq[0] = (uint32_t(cid) << 16) | GaokunNvmeSmart::kAdminOpGetLogPage;
+        sq[1] = GaokunNvmeSmart::kSmartNsid;
+        sq[6] = uint32_t(smartDma);
+        sq[7] = uint32_t(smartDma >> 32);
+        sq[10] = GaokunNvmeSmart::kSmartCdw10;
+        bus.sync(sq, 64);
+        bus.write(0x1000, next);
+
+        p.active = true;
+        p.index = index;
+        p.slot = slot;
+        p.next = next;
+        p.cid = cid;
+        p.wantPhase = wantPhase;
+        p.submittedUs = nowUs ? nowUs : 1ULL;
+        return ReadStatus::Pending;
+    }
+
+    // Phase 2 (O(1) non-blocking, zero spins/sleeps): poll Admin CQ for an
+    // in-flight SMART command. Checks CQE completion BEFORE monotonic timeout so
+    // a delayed reap after an SQ1 burst still reaps an already-finished CQE.
+    GaokunNvmeSmart::ReadStatus reapSmartLog(const GaokunNvmeSmart::SmartPending &p,
+                                             uint64_t nowUs,
+                                             uint8_t out[GaokunNvmeSmart::kSmartBytes],
+                                             uint32_t *outCqeStatus = nullptr) {
+        using GaokunNvmeSmart::ReadStatus;
+        if (outCqeStatus) *outCqeStatus = 0u;
+        if (!p.active || p.slot >= 16U || !out || !pages || !r.dma[1] || (r.dma[1] & 4095U))
+            return ReadStatus::NotReady;
+
+        uint32_t *cqBase = pages + 1024U;
+        volatile uint32_t *cq = cqBase + p.slot * 4U;
+        uint32_t *data = cqBase + (GaokunNvmeSmart::kSmartDmaOffset / 4U);
+
+        bus.sync(cqBase + (p.slot & ~3U) * 4U, 64);
+        const uint32_t status = cq[3];
+        if (((status >> 16) & 1U) == p.wantPhase) {
+            if (outCqeStatus) *outCqeStatus = status;
+            if ((status & 0xffffU) != p.cid || (cq[2] >> 16) != 0U)
+                return ReadStatus::BadCqe;
+            bus.write(0x1004, p.next);
+            r.adminSeq = p.index + 1U;
+            if ((status >> 17) & 0x7ffU)
+                return ReadStatus::CommandError;
+            // Invalidate 512 B DMA target AFTER CQE completion before reading payload.
+            bus.sync(data, GaokunNvmeSmart::kSmartBytes);
+            memcpy(out, data, GaokunNvmeSmart::kSmartBytes);
+            return ReadStatus::Ok;
+        }
+        const uint64_t t = nowUs ? nowUs : 1ULL;
+        if (t >= p.submittedUs &&
+            (t - p.submittedUs) >= uint64_t(GaokunNvmeSmart::kSmartTimeoutMs) * 1000ULL) {
+            return ReadStatus::Timeout;
+        }
+        return ReadStatus::Pending;
+    }
 };
 template <typename Bus>
 const char *createIoQueues(Bus &bus, Report &r, uint32_t *pages) {
@@ -376,7 +465,10 @@ const char *createIoQueues(Bus &bus, Report &r, uint32_t *pages) {
         err=q.submit(false,6,5,r.dma[14],0x000f0002,1);
         if (!err) err=q.submit(false,7,1,r.dma[13],0x000f0002,0x00020001);
     }
-    if (!err) r.ioSeq=0;
+    if (!err) {
+        r.ioSeq=0;
+        r.adminSeq=r.logQueues ? 8u : 6u;
+    }
     return err;
 }
 
