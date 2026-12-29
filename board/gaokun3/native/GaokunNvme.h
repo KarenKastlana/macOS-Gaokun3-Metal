@@ -43,7 +43,7 @@ struct Report {
     bool espWritable;
     uint64_t espStart, logFile;
     unsigned espSlot, logCluster;
-    uint32_t logDirOffset, logTail[2], rootEnd[2];
+    uint32_t logDirOffset, logTail[2], rootEnd[2], espFatSectors;
     uint8_t espBoot[512];
 #endif
     unsigned systemMask;
@@ -101,14 +101,18 @@ inline bool espPayload(const Report &r,uint64_t lba,unsigned count,const uint8_t
         memcpy(&v,p,sizeof(v));
         return v;
     };
+    const unsigned fatSectors = r.espFatSectors;
+    if (fatSectors < 2044u || fatSectors > 2056u) return false;
+    const unsigned dataStart = 32u + 2u * fatSectors;
+    if (uint64_t(fatSectors) * 128ULL < 2ULL + (espSize - dataStart) / 8ULL) return false;
     for (unsigned i=0;i<count;++i,data+=512) {
         const uint64_t off=lba-esp+i;
-        if (off>=4128+8) continue;
+        if (off>=dataStart+8) continue;
         if (off<32) {
             // BPB pins geometry. Permit free-count/hint writes to FSInfo.
             if ((off==0 || off==6) && memcmp(data,r.espBoot,512)) return false;
-        } else if (off<4128) {
-            const unsigned fat=(off-32)/2048, first=((off-32)%2048)*128;
+        } else if (off<dataStart) {
+            const unsigned fat=(off-32)/fatSectors, first=((off-32)%fatSectors)*128;
             if (!first && get(data+8)!=r.rootEnd[fat]) return false;
             if (first>=cluster+clusters || first+128<=cluster) continue;
             for (unsigned c=first;c<first+128;++c) {
@@ -117,7 +121,7 @@ inline bool espPayload(const Report &r,uint64_t lba,unsigned count,const uint8_t
                     return false;
             }
         } else {
-            const unsigned base=(off-4128)*512;
+            const unsigned base=(off-dataStart)*512;
             for (unsigned j=0;j<512;j+=32) {
                 const uint8_t *e=data+j;
                 if (base+j<r.logDirOffset && !*e) return false;
