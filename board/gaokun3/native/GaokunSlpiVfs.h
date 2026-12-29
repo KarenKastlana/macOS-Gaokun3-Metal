@@ -44,7 +44,8 @@ inline constexpr char kDefaultLibraryPath[] =
     "/usr/lib/qcom/adsp;/vendor/etc/sensors/config;/persist/sensors/registry/registry";
 
 inline uint16_t rd16(const uint8_t *p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
 }
 
 inline uint32_t rd32(const uint8_t *p) {

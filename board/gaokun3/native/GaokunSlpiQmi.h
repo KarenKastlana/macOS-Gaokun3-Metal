@@ -56,7 +56,8 @@ inline constexpr Suid kSuidLookup{0xababababababababULL, 0xababababababababULL};
 inline constexpr Suid kBuggyTcs3701Als{0xef49dfb91c177728ULL, 0x57069a9c48dd76bdULL};
 
 inline uint16_t rd16(const uint8_t *p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
 }
 inline uint32_t rd32(const uint8_t *p) {
     return static_cast<uint32_t>(rd16(p)) | (static_cast<uint32_t>(rd16(p + 2)) << 16);
