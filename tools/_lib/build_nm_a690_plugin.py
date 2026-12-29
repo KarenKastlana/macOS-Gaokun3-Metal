@@ -149,18 +149,19 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     # and A690 supportsNonUniformThreadgroupSize=NO patch to ObjC runtime.
     weather_patch = ROOT / "gpu/native/nm-objc-weather.patch"
     subprocess.run(["patch", "-p1", "-N", "-i", str(weather_patch)], cwd=src, check=True)
+    apply_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(work_root.resolve())}
     gl_depth_patch = ROOT / "gpu/native/nm-objc-gl-depth-range.patch"
-    subprocess.run(["git", "apply", "--no-index", str(gl_depth_patch)], cwd=src, check=True)
+    subprocess.run(["git", "apply", "--no-index", str(gl_depth_patch)], cwd=src, env=apply_env, check=True)
     bicubic_patch = ROOT / "gpu/native/nm-objc-bicubic-linear.patch"
-    subprocess.run(["git", "apply", "--no-index", str(bicubic_patch)], cwd=src, check=True)
+    subprocess.run(["git", "apply", "--no-index", str(bicubic_patch)], cwd=src, env=apply_env, check=True)
     res_comp_patch = ROOT / "gpu/native/nm-objc-resource-completion.patch"
-    subprocess.run(["git", "apply", "--no-index", str(res_comp_patch)], cwd=src, check=True)
+    subprocess.run(["git", "apply", "--no-index", str(res_comp_patch)], cwd=src, env=apply_env, check=True)
     a690_props_patch = ROOT / "gpu/native/nm-objc-a690-device-props.patch"
-    subprocess.run(["git", "apply", "--no-index", str(a690_props_patch)], cwd=src, check=True)
+    subprocess.run(["git", "apply", "--no-index", str(a690_props_patch)], cwd=src, env=apply_env, check=True)
     ws_shadow_patch = ROOT / "gpu/native/nm-objc-ws-async-ro-shadow.patch"
-    subprocess.run(["git", "apply", "--no-index", str(ws_shadow_patch)], cwd=src, check=True)
+    subprocess.run(["git", "apply", "--no-index", str(ws_shadow_patch)], cwd=src, env=apply_env, check=True)
     lockfree_patch = ROOT / "gpu/native/nm-objc-lockfree-contents.patch"
-    subprocess.run(["git", "apply", "--no-index", str(lockfree_patch)], cwd=src, check=True)
+    subprocess.run(["git", "apply", "--no-index", str(lockfree_patch)], cwd=src, env=apply_env, check=True)
     mm_check = (src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text(encoding="utf-8")
     if "failed to initialize Tier-2 bindless descriptor heaps" not in mm_check:
         raise RuntimeError("nm-objc-weather.patch did not take effect on NativeAdrenoMetalV2.mm")
