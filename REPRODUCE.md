@@ -291,9 +291,14 @@ sysctl kern.gaokun_vt_boot kern.gaokun_vt_info kern.gaokun_adsp_info
 ioreg -r -c GaokunAudio -w0
 ```
 
-### 多系统 `systemd-boot` 引导提示
+### 多系统引导提示（MateBook E Go 固件特性）
 
-若使用 `systemd-boot` 而非 Visor 并列引导多系统，直接 chainload `EFI/BOOT/BOOTAA64.EFI` 可能因高地址常规内存占用导致 `DarwinBoot.efi` 的 `AllocateSpan` 返回 `EFI_OUT_OF_RESOURCES`。建议在 `systemd-boot` 菜单项通过一次性 UEFI `BootNext` 指向 `MAC27EFI` 启动项并触发热重启，由固件以干净内存图直接引导 `UniXNU`。
+MateBook E Go（`gaokun3`）原厂 UEFI 固件存在已知限制：**仅能稳定识别每个 EFI 分区的默认路径 `\EFI\BOOT\BOOTAA64.EFI`**，无法像常规 x86/ARM 机型那样可靠地通过自定义 NVRAM 路径指定单个 `.efi` 文件，一次性 UEFI `BootNext` 在该固件上也可能不生效或被忽略；同时，如果从 `systemd-boot` 直接 chainload `EFI/BOOT/BOOTAA64.EFI`，还可能因高地址常规内存占用导致 `DarwinBoot.efi` 的 `AllocateSpan` 返回 `EFI_OUT_OF_RESOURCES`。
+
+因此，最稳妥的多系统切换方式是：
+- **为 macOS 保留独立的 1 GiB `MAC27EFI` 分区**（本仓库默认布局，已直接将 `UniXNU.efi` 放在 `\EFI\BOOT\BOOTAA64.EFI`）；
+- **开机按 `F12` 从固件启动菜单切换不同 EFI 分区**（分别对应 Windows / Linux / `MAC27EFI`，由固件以干净的内存图直接加载该分区的 `\EFI\BOOT\BOOTAA64.EFI`）；
+- 若需要图形多系统菜单，可使用 Visor，不建议通过 `systemd-boot` chainload 或依赖 `BootNext`。
 
 ### 启动失败回退
 
