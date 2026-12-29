@@ -444,6 +444,8 @@ struct HxFreqHopController {
     static constexpr uint16_t kChargerNoiseThreshold = 1499U; // 0x5db (suffix[14]/[16])
     static constexpr unsigned kNoiseTriggerFrames    = 60U;   // ~500 ms @120 Hz / 1 s @60 Hz
     static constexpr unsigned kSettledConfirmFrames  = 3U;    // finish cleanly if sticky bit already clear
+    static constexpr unsigned kMaxClearAttempts      = 3U;    // bounded ClearStatus(0x06) retries
+    static constexpr uint64_t kClearRetryMs          = 100ULL;
     static constexpr uint64_t kHopCooldownMs         = 10000ULL;
     static constexpr uint64_t kDualNoisyCooldownMs   = 30000ULL;
     static constexpr uint64_t kDualNoisyWindowMs     = 60000ULL;
@@ -454,6 +456,7 @@ struct HxFreqHopController {
     bool     transportLocked    = false;
     uint8_t  targetSlot         = 0U;
     uint8_t  settledFrames      = 0U;
+    uint8_t  clearAttempts      = 0U;
     uint16_t scanFreq           = 0U;
     uint16_t noisePeak          = 0U;
     uint32_t noisyStreak        = 0U;
@@ -462,16 +465,23 @@ struct HxFreqHopController {
     uint32_t fhopAcks           = 0U;
     uint32_t fhopErrors         = 0U;
     uint64_t shiftDeadlineMs    = 0ULL;
+    uint64_t clearRetryAtMs     = 0ULL;
     uint64_t cooldownUntilMs    = 0ULL;
     uint64_t pendingCooldownMs  = kHopCooldownMs;
     uint64_t slotLastNoisyMs[2] = {0ULL, 0ULL};
     bool     slotSeenNoisy[2]   = {false, false};
 
-    void reset(bool clearTransportLock = false) {
+    void clearInFlight() {
         inFlight = false;
         settledFrames = 0U;
+        clearAttempts = 0U;
+        clearRetryAtMs = 0ULL;
         noisyStreak = 0U;
         shiftDeadlineMs = 0ULL;
+    }
+
+    void reset(bool clearTransportLock = false) {
+        clearInFlight();
         if (clearTransportLock) {
             transportLocked = false;
             cooldownUntilMs = 0ULL;
@@ -482,9 +492,7 @@ struct HxFreqHopController {
 
     void onTransportLocked() {
         transportLocked = true;
-        inFlight = false;
-        settledFrames = 0U;
-        noisyStreak = 0U;
+        clearInFlight();
     }
 
     Action observeFrame(uint64_t nowMs, bool enabled, bool icIdle, bool quiet,
@@ -498,31 +506,30 @@ struct HxFreqHopController {
         if (noisy) ++chargerNoiseFrames;
 
         if (!enabled || transportLocked) {
-            inFlight = false;
-            settledFrames = 0U;
-            noisyStreak = 0U;
+            clearInFlight();
             return None;
         }
 
         if (inFlight) {
-            if (icIdle) {
-                inFlight = false;
-                settledFrames = 0U;
+            if (icIdle || nowMs >= shiftDeadlineMs) {
+                clearInFlight();
                 return None;
             }
             if (curSlot == targetSlot) {
                 if (freqShiftDone) {
-                    if (quiet) return ClearShiftDone;
+                    if (quiet) {
+                        if (clearAttempts >= kMaxClearAttempts) {
+                            clearInFlight();
+                            return None;
+                        }
+                        if (nowMs < clearRetryAtMs) return None;
+                        return ClearShiftDone;
+                    }
                 } else if (++settledFrames >= kSettledConfirmFrames) {
-                    inFlight = false;
-                    settledFrames = 0U;
+                    clearInFlight();
                     return None;
                 }
             } else {
-                settledFrames = 0U;
-            }
-            if (nowMs >= shiftDeadlineMs) {
-                inFlight = false;
                 settledFrames = 0U;
             }
             return None;
@@ -552,6 +559,8 @@ struct HxFreqHopController {
             ++fhopCmds;
             inFlight = true;
             settledFrames = 0U;
+            clearAttempts = 0U;
+            clearRetryAtMs = 0ULL;
             noisyStreak = 0U;
             shiftDeadlineMs = nowMs + kShiftTimeoutMs;
             cooldownUntilMs = nowMs + pendingCooldownMs;
@@ -565,17 +574,18 @@ struct HxFreqHopController {
         }
     }
 
-    void onClearResult(SendStatus status) {
+    void onClearResult(SendStatus status, uint64_t nowMs) {
         if (status == SendOk) {
             ++fhopAcks;
-            inFlight = false;
-            settledFrames = 0U;
-            noisyStreak = 0U;
+            clearInFlight();
         } else if (status == SendLocked) {
             ++fhopErrors;
             onTransportLocked();
         } else {
             ++fhopErrors;
+            if (clearAttempts < 255U) ++clearAttempts;
+            clearRetryAtMs = nowMs + kClearRetryMs;
+            if (clearAttempts >= kMaxClearAttempts) clearInFlight();
         }
     }
 };

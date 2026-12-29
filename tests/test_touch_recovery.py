@@ -663,6 +663,7 @@ enum class Scenario {
     ActiveRateSwitchNoExitIdle,
     StylusNoiseGateForwardAndClear,
     ChargerNoiseFreqHopAndAck,
+    FreqHopClearRetryAllowsIdle,
     FreqHopDisabledRollback,
 };
 
@@ -888,6 +889,18 @@ void IOSleep(unsigned ms) {
         if (gH.clearStatusCalls >= 1u && !gH.stopped) triggerStop();
         return;
     }
+    if (gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
+        // Advance 20 ms per sleep slice (12 slices/poll = 252 ms/poll) while active
+        // so 3x spaced 100 ms clear retries complete and HxIdleController reaches
+        // Asked well inside the 10 s cooldown; once idleFrames>=1, stop cleanly!
+        if (gH.freqHopCalls >= 1u && gH.enterIdleCalls == 0u) gH.nowNs += 20ULL * 1000000ULL;
+        if (gH.enterIdleCalls >= 1u && GaokunTouchStats::get(gTouch.idleFrames) >= 1u && !gH.stopped) {
+            triggerStop();
+            return;
+        }
+        if (gH.enterIdleCalls >= 1u && ms == 4u) gH.mockPendingEdge = true;
+        return;
+    }
     if (gH.scenario == Scenario::FreqHopDisabledRollback) {
         if (gH.sampleCalls >= 65u && !gH.stopped) triggerStop();
         return;
@@ -956,6 +969,9 @@ int requestFreqPoint(uint8_t slot) {
 int requestClearStatus(uint8_t mask) {
     ++gH.clearStatusCalls;
     gH.lastClearMask = mask;
+    if (gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
+        return 0; // Persistent SendRetry with sticky freqShiftDone!
+    }
     if (mask & geni_frame::kClearStatusFreqShift) gH.mockMeta.freqShiftDone = false;
     return 1;
 }
@@ -984,6 +1000,7 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
         gH.scenario == Scenario::ActiveRateSwitchNoExitIdle ||
         gH.scenario == Scenario::StylusNoiseGateForwardAndClear ||
         gH.scenario == Scenario::ChargerNoiseFreqHopAndAck ||
+        gH.scenario == Scenario::FreqHopClearRetryAllowsIdle ||
         gH.scenario == Scenario::FreqHopDisabledRollback) {
         return 0; // boot idle with zero contacts
     }
@@ -1055,11 +1072,19 @@ int sampleSpi(GkContact contacts[10], bool) {
         }
         return 0;
     }
-    if (gH.scenario == Scenario::ChargerNoiseFreqHopAndAck) {
+    if (gH.scenario == Scenario::ChargerNoiseFreqHopAndAck ||
+        gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
         // Keep noisy frames on slot 0 until 0x0c switches mockMeta to slot 1!
         if (gH.freqHopCalls == 0u) {
             gH.mockMeta.freqSlot = 0u;
             gH.mockMeta.freqShiftDone = false;
+            gH.mockMeta.noiseF0 = 1800u;
+            gH.mockMeta.noiseF1 = 300u;
+        } else if (gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
+            // Keep sticky freqShiftDone=true and noisy slot 1 to verify cooldown + IDLE!
+            gH.mockPendingEdge = false;
+            gH.mockMeta.freqSlot = 1u;
+            gH.mockMeta.freqShiftDone = true;
             gH.mockMeta.noiseF0 = 1800u;
             gH.mockMeta.noiseF1 = 300u;
         }
@@ -1306,6 +1331,21 @@ int main() {
     assert(GaokunTouchStats::get(gTouch.scanFreq) == 113u);
     assert(GaokunTouchStats::get(gTouch.chargerNoiseFrames) >= 60u);
     assert(GaokunTouchStats::get(gTouch.noisePeak) == 1800u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario J2 (PR #136 review): sticky freqShiftDone + persistent 0x06 SendRetry
+    // caps retries at kMaxClearAttempts (3), exits inFlight, preserves 10 s cooldown,
+    // and allows HxIdleController to enter Asked/On cleanly!
+    resetAll(Scenario::FreqHopClearRetryAllowsIdle);
+    assert(runSpi());
+    assert(gH.freqHopCalls == 1u); // cooldown preserved despite sustained noise!
+    assert(gH.clearStatusCalls == gaokun::HxFreqHopController::kMaxClearAttempts);
+    assert(GaokunTouchStats::get(gTouch.fhopCmds) == 1u);
+    assert(GaokunTouchStats::get(gTouch.fhopAcks) == 0u);
+    assert(GaokunTouchStats::get(gTouch.fhopErrors) == gaokun::HxFreqHopController::kMaxClearAttempts);
+    assert(gH.enterIdleCalls == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleCmds) == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleFrames) >= 1u);
     assert(!gH.spiOpen && gH.closeCalls == 1u);
 
     // Scenario K: gk-touch-fhop=0 rollback disables 0x0c/0x06 while keeping telemetry live!

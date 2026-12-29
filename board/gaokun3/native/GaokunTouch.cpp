@@ -985,7 +985,8 @@ bool runSpi() {
                 const int sent=gaokun::requestClearStatus(gaokun::geni_frame::kClearStatusFreqShift);
                 hxFhop.onClearResult(sent>0 ? gaokun::HxFreqHopController::SendOk
                                    : sent<0 ? gaokun::HxFreqHopController::SendLocked
-                                            : gaokun::HxFreqHopController::SendRetry);
+                                            : gaokun::HxFreqHopController::SendRetry,
+                                     nowMs);
                 if(sent<0) hxIdle.onTransportLocked();
             }
             syncIdleStats();
