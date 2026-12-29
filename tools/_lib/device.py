@@ -282,6 +282,7 @@ def xnu_base_patches(*, assertions=False):
         (
             "edge-scheduler.patch",
             "batched-refmod-tlbi.patch",
+            "precise-user-kernel-time.patch",
             "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "fg-pcore-guard.patch",
