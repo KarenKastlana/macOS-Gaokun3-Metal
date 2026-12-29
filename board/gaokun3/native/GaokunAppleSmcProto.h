@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MIT
-// Clean-room read-only telemetry AppleSMC wire protocol & sensor encoder for SC8280XP
+// Clean-room strictly read-only measured hardware telemetry AppleSMC wire protocol,
+// extended TSENS/EC sensor encoder, and O(1) sysctl snapshot formatter for SC8280XP
 // (gaokun3) macOS 27.3. Protocol layout and type-0/type-1 client handling follow
-// sqlsec/Snapdragon-Hackintosh X1EAppleSmcProto.h (MIT). All exposed keys are read-only
-// hardware telemetry; unsupported control keys return kSmcKeyNotFound on read/info and
-// kIOReturnNotWritable on write until backed by verified hardware commands + readback.
+// sqlsec/Snapdragon-Hackintosh X1EAppleSmcProto.h (MIT).
+// Every exposed key reports real hardware measurements only; unsupported control keys
+// and unmeasured/estimated rail power keys return kSmcKeyNotFound on info/read and
+// kIOReturnNotWritable on write.
 // Strictly integer-only (-mgeneral-regs-only safe for XNU kernel builds).
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(KERNEL)
+#include <libkern/libkern.h>
+#else
+#include <stdio.h>
+#endif
 
 namespace gaokun_smc {
 
@@ -43,31 +50,57 @@ static constexpr uint32_t kTypeUi32 = fourcc('u', 'i', '3', '2'); // 4B unsigned
 
 static constexpr uint8_t  kAttrRead = 0x80u;
 
-// SMC Keys (telemetry-only, all read-only).
+// Metadata & real platform state keys (strictly read-only).
 static constexpr uint32_t kKeyCountKey = fourcc('#', 'K', 'E', 'Y');
 static constexpr uint32_t kKeyFNum     = fourcc('F', 'N', 'u', 'm');
+static constexpr uint32_t kKeymTPL     = fourcc('m', 'T', 'P', 'L'); // S2-a thermal pressure 0..4
+static constexpr uint32_t kKeyMSLD     = fourcc('M', 'S', 'L', 'D'); // EC clamshell lid closed 0/1
+static constexpr uint32_t kKeyACN      = fourcc('A', 'C', '-', 'N'); // EC AC adapter online 0/1
 
-// SC8280XP TSENS0 CPU/SoC keys (4x A78C E-cores + 4x X1C P-cores + AOSS SoC).
-static constexpr uint32_t kKeyTe05     = fourcc('T', 'e', '0', '5'); // cpu0 (tsens0[1])
-static constexpr uint32_t kKeyTe07     = fourcc('T', 'e', '0', '7'); // cpu1 (tsens0[2])
-static constexpr uint32_t kKeyTe08     = fourcc('T', 'e', '0', '8'); // cpu2 (tsens0[3])
-static constexpr uint32_t kKeyTe09     = fourcc('T', 'e', '0', '9'); // cpu3 (tsens0[4])
-static constexpr uint32_t kKeyTp00     = fourcc('T', 'p', '0', '0'); // cpu4 (tsens0[5])
-static constexpr uint32_t kKeyTp01     = fourcc('T', 'p', '0', '1'); // cpu5 (tsens0[6])
-static constexpr uint32_t kKeyTp04     = fourcc('T', 'p', '0', '4'); // cpu6 (tsens0[7])
-static constexpr uint32_t kKeyTp05     = fourcc('T', 'p', '0', '5'); // cpu7 (tsens0[8])
+// SC8280XP TSENS0/1 CPU/SoC keys (4x A78C E-cores + 4x X1C P-cores + AOSS + package).
+static constexpr uint32_t kKeyTC0P     = fourcc('T', 'C', '0', 'P'); // CPUSS package (tsens0/1[9])
+static constexpr uint32_t kKeyTC0D     = fourcc('T', 'C', '0', 'D'); // CPU die peak
+static constexpr uint32_t kKeyTe05     = fourcc('T', 'e', '0', '5'); // cpu0
+static constexpr uint32_t kKeyTe07     = fourcc('T', 'e', '0', '7'); // cpu1
+static constexpr uint32_t kKeyTe08     = fourcc('T', 'e', '0', '8'); // cpu2
+static constexpr uint32_t kKeyTe09     = fourcc('T', 'e', '0', '9'); // cpu3
+static constexpr uint32_t kKeyTp00     = fourcc('T', 'p', '0', '0'); // cpu4
+static constexpr uint32_t kKeyTp01     = fourcc('T', 'p', '0', '1'); // cpu5
+static constexpr uint32_t kKeyTp04     = fourcc('T', 'p', '0', '4'); // cpu6
+static constexpr uint32_t kKeyTp05     = fourcc('T', 'p', '0', '5'); // cpu7
 static constexpr uint32_t kKeyTs0P     = fourcc('T', 's', '0', 'P'); // SoC AOSS (tsens0[0])
+static constexpr uint32_t kKeyTs1P     = fourcc('T', 's', '1', 'P'); // Skin sensor (strictly ext[7] only)
 
-// SC8280XP TSENS2/3 GPUSS keys.
+// SC8280XP TSENS1..3 GPU / NSP / DRAM / PCIe / Wi-Fi & EC 20-ch NTC board temp keys.
 static constexpr uint32_t kKeyTg05     = fourcc('T', 'g', '0', '5'); // GPU peak
 static constexpr uint32_t kKeyTg0D     = fourcc('T', 'g', '0', 'D'); // GPU average
+static constexpr uint32_t kKeyTN0P     = fourcc('T', 'N', '0', 'P'); // Hexagon NSP
+static constexpr uint32_t kKeyTm02     = fourcc('T', 'm', '0', '2'); // LPDDR DRAM
+static constexpr uint32_t kKeyTH0x     = fourcc('T', 'H', '0', 'x'); // PCIe0 / NVMe
+static constexpr uint32_t kKeyTW0P     = fourcc('T', 'W', '0', 'P'); // PCIe1 / Wi-Fi
+static constexpr uint32_t kKeyTm0P     = fourcc('T', 'm', '0', 'P'); // EC NTC board median
+static constexpr uint32_t kKeyTm0S     = fourcc('T', 'm', '0', 'S'); // EC NTC board peak
 
-// Huawei EC battery telemetry keys.
+// Huawei EC measured battery & USB-PD electrical telemetry keys.
 static constexpr uint32_t kKeyTB0T     = fourcc('T', 'B', '0', 'T');
 static constexpr uint32_t kKeyTB1T     = fourcc('T', 'B', '1', 'T');
 static constexpr uint32_t kKeyTB2T     = fourcc('T', 'B', '2', 'T');
-static constexpr uint32_t kKeyB0AV     = fourcc('B', '0', 'A', 'V');
-static constexpr uint32_t kKeyB0AC     = fourcc('B', '0', 'A', 'C');
+static constexpr uint32_t kKeyB0AV     = fourcc('B', '0', 'A', 'V'); // Battery mV (ui16 LE)
+static constexpr uint32_t kKeyB0AC     = fourcc('B', '0', 'A', 'C'); // Battery mA (si16 LE)
+static constexpr uint32_t kKeyVB0R     = fourcc('V', 'B', '0', 'R'); // Battery V (flt)
+static constexpr uint32_t kKeyIB0R     = fourcc('I', 'B', '0', 'R'); // Battery |A| (flt)
+static constexpr uint32_t kKeyPPBR     = fourcc('P', 'P', 'B', 'R'); // Battery pack |V*I| W (flt)
+static constexpr uint32_t kKeyVD0R     = fourcc('V', 'D', '0', 'R'); // Negotiated UCSI PD V (flt)
+
+// Extended TSENS channel indices matching S2-a gaokun_tsens_ext_temperatures(int outDeciC[8]).
+static constexpr unsigned kExtCpuSs    = 0u;
+static constexpr unsigned kExtNsp      = 1u;
+static constexpr unsigned kExtDram     = 2u;
+static constexpr unsigned kExtPcieNvme = 3u;
+static constexpr unsigned kExtPcieWifi = 4u;
+static constexpr unsigned kExtAudio    = 5u;
+static constexpr unsigned kExtVideo    = 6u;
+static constexpr unsigned kExtSkin     = 7u;
 
 struct KeyDesc {
     uint32_t key;
@@ -76,29 +109,55 @@ struct KeyDesc {
     uint8_t  dataAttributes;
 };
 
+// Strictly ascending FourCC order (matches Apple SMC hardware table) and strictly read-only.
 static constexpr KeyDesc kKeyTable[] = {
-    { kKeyCountKey, 4u, kTypeUi32, kAttrRead },
-    { kKeyFNum,     1u, kTypeUi8,  kAttrRead },
-    { kKeyTe05,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTe07,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTe08,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTe09,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTp00,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTp01,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTp04,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTp05,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTs0P,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTg05,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTg0D,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTB0T,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTB1T,     4u, kTypeFlt,  kAttrRead },
-    { kKeyTB2T,     4u, kTypeFlt,  kAttrRead },
-    { kKeyB0AV,     2u, kTypeUi16, kAttrRead },
-    { kKeyB0AC,     2u, kTypeSi16, kAttrRead },
+    { kKeyCountKey, 4u, kTypeUi32, kAttrRead }, // '#KEY'
+    { kKeyACN,      1u, kTypeUi8,  kAttrRead }, // 'AC-N'
+    { kKeyB0AC,     2u, kTypeSi16, kAttrRead }, // 'B0AC'
+    { kKeyB0AV,     2u, kTypeUi16, kAttrRead }, // 'B0AV'
+    { kKeyFNum,     1u, kTypeUi8,  kAttrRead }, // 'FNum'
+    { kKeyIB0R,     4u, kTypeFlt,  kAttrRead }, // 'IB0R'
+    { kKeyMSLD,     1u, kTypeUi8,  kAttrRead }, // 'MSLD'
+    { kKeyPPBR,     4u, kTypeFlt,  kAttrRead }, // 'PPBR'
+    { kKeyTB0T,     4u, kTypeFlt,  kAttrRead }, // 'TB0T'
+    { kKeyTB1T,     4u, kTypeFlt,  kAttrRead }, // 'TB1T'
+    { kKeyTB2T,     4u, kTypeFlt,  kAttrRead }, // 'TB2T'
+    { kKeyTC0D,     4u, kTypeFlt,  kAttrRead }, // 'TC0D'
+    { kKeyTC0P,     4u, kTypeFlt,  kAttrRead }, // 'TC0P'
+    { kKeyTH0x,     4u, kTypeFlt,  kAttrRead }, // 'TH0x'
+    { kKeyTN0P,     4u, kTypeFlt,  kAttrRead }, // 'TN0P'
+    { kKeyTW0P,     4u, kTypeFlt,  kAttrRead }, // 'TW0P'
+    { kKeyTe05,     4u, kTypeFlt,  kAttrRead }, // 'Te05'
+    { kKeyTe07,     4u, kTypeFlt,  kAttrRead }, // 'Te07'
+    { kKeyTe08,     4u, kTypeFlt,  kAttrRead }, // 'Te08'
+    { kKeyTe09,     4u, kTypeFlt,  kAttrRead }, // 'Te09'
+    { kKeyTg05,     4u, kTypeFlt,  kAttrRead }, // 'Tg05'
+    { kKeyTg0D,     4u, kTypeFlt,  kAttrRead }, // 'Tg0D'
+    { kKeyTm02,     4u, kTypeFlt,  kAttrRead }, // 'Tm02'
+    { kKeyTm0P,     4u, kTypeFlt,  kAttrRead }, // 'Tm0P'
+    { kKeyTm0S,     4u, kTypeFlt,  kAttrRead }, // 'Tm0S'
+    { kKeyTp00,     4u, kTypeFlt,  kAttrRead }, // 'Tp00'
+    { kKeyTp01,     4u, kTypeFlt,  kAttrRead }, // 'Tp01'
+    { kKeyTp04,     4u, kTypeFlt,  kAttrRead }, // 'Tp04'
+    { kKeyTp05,     4u, kTypeFlt,  kAttrRead }, // 'Tp05'
+    { kKeyTs0P,     4u, kTypeFlt,  kAttrRead }, // 'Ts0P'
+    { kKeyTs1P,     4u, kTypeFlt,  kAttrRead }, // 'Ts1P'
+    { kKeyVB0R,     4u, kTypeFlt,  kAttrRead }, // 'VB0R'
+    { kKeyVD0R,     4u, kTypeFlt,  kAttrRead }, // 'VD0R'
+    { kKeymTPL,     1u, kTypeUi8,  kAttrRead }, // 'mTPL'
 };
 
 static constexpr uint32_t kKeyCount =
     static_cast<uint32_t>(sizeof(kKeyTable) / sizeof(kKeyTable[0]));
+
+constexpr bool keyTableIsValid() {
+    for (uint32_t i = 0u; i < kKeyCount; ++i) {
+        if (kKeyTable[i].dataAttributes != kAttrRead) return false;
+        if (i > 0u && kKeyTable[i - 1u].key >= kKeyTable[i].key) return false;
+    }
+    return true;
+}
+static_assert(keyTableIsValid(), "kKeyTable must be strictly ascending by FourCC and read-only");
 
 struct __attribute__((packed)) SmcParam80 {
     uint32_t key;
@@ -126,21 +185,43 @@ static_assert(offsetof(SmcParam80, data32) == 0x2cu, "SmcParam80 data32 offset")
 static_assert(offsetof(SmcParam80, bytes) == 0x30u, "SmcParam80 bytes offset");
 
 struct SensorSnapshot {
-    // TSENS0 sensors 0..9 in 0.1 C (0 = AOSS, 1..4 = cpu0..3, 5..8 = cpu4..7, 9 = cluster).
+    // TSENS0/1 sensors 0..9 in 0.1 C (0 = AOSS, 1..4 = cpu0..3, 5..8 = cpu4..7, 9 = cluster).
     int32_t  cpuDeciC[10]{};
     uint32_t cpuMask = 0u;
 
+    // Extended TSENS channels (0=cpuss, 1=nsp, 2=dram, 3=pcie0/nvme, 4=pcie1/wifi, 5=audio, 6=video, 7=skin).
+    int32_t  extDeciC[8]{};
+    uint32_t extMask = 0u;
+
     // TSENS2/3 GPUSS peak and average in 0.1 C.
     int32_t  gpuPeakDeciC = 0;
-    int32_t  gpuAvgDeciC = 0;
-    bool     gpuValid = false;
+    int32_t  gpuAvgDeciC  = 0;
+    bool     gpuValid     = false;
 
-    // EC battery telemetry.
-    bool     batValid = false;
+    // EC 20-channel NTC board temperatures in 0.1 C.
+    uint32_t ntcValidMask   = 0u;
+    int16_t  ntcMaxDeciC    = -32768;
+    int16_t  ntcMedianDeciC = -32768;
+
+    // Real thermal pressure level ('mTPL' 0..4) and clamshell lid state.
+    bool     thermalPressureValid = false;
+    uint8_t  thermalPressureLevel = 0u;
+    bool     lidClosed            = false;
+
+    // EC measured battery telemetry.
+    bool     batValid     = false;
     bool     batTempValid = false;
+    bool     batAcOnline  = false;
+    bool     batCharging  = false;
     int32_t  batTempDeciC = 0;
     uint16_t batVoltageMv = 0u;
     int16_t  batCurrentMa = 0;
+    uint8_t  batPercent   = 0u;
+
+    // UCSI negotiated USB-PD adapter telemetry (optional weak hook from S3-b).
+    bool     pdValid      = false;
+    uint32_t pdVoltageMv  = 0u;
+    uint32_t pdWatts      = 0u;
 };
 
 enum class SmcIoStatus : uint8_t {
@@ -166,6 +247,18 @@ constexpr bool isValidClientType(uint32_t type) {
 
 constexpr bool isValidStructSize(size_t inSize, size_t outSize) {
     return inSize == outSize && (inSize == kStructSize80 || inSize == kStructSize168);
+}
+
+constexpr bool isStaticKey(uint32_t key) {
+    return key == kKeyCountKey || key == kKeyFNum;
+}
+
+// Measured battery pack electrical power |V * I| in milliwatts (pure 64-bit integer math).
+constexpr uint32_t batteryPackAbsMw(uint16_t voltageMv, int16_t currentMa) {
+    const uint64_t absMa = currentMa < 0
+                               ? static_cast<uint64_t>(-static_cast<int32_t>(currentMa))
+                               : static_cast<uint64_t>(currentMa);
+    return static_cast<uint32_t>((static_cast<uint64_t>(voltageMv) * absMa + 500ULL) / 1000ULL);
 }
 
 inline void formatFourCC(uint32_t cc, char out[5]) {
@@ -247,8 +340,13 @@ inline void putFloatRatioLe(uint8_t out[4], int64_t num, uint32_t denom) {
 }
 
 inline const KeyDesc *findKey(uint32_t key) {
-    for (uint32_t i = 0; i < kKeyCount; ++i) {
-        if (kKeyTable[i].key == key) return &kKeyTable[i];
+    uint32_t lo = 0u;
+    uint32_t hi = kKeyCount;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (kKeyTable[mid].key < key) lo = mid + 1u;
+        else if (kKeyTable[mid].key > key) hi = mid;
+        else return &kKeyTable[mid];
     }
     return nullptr;
 }
@@ -259,6 +357,33 @@ inline bool readCpuTempDeciC(const SensorSnapshot &s, unsigned idx, int32_t &out
         return true;
     }
     return false;
+}
+
+inline bool readExtTempDeciC(const SensorSnapshot &s, unsigned idx, int32_t &outDeciC) {
+    if (idx < 8u && (s.extMask & (1u << idx))) {
+        outDeciC = s.extDeciC[idx];
+        return true;
+    }
+    return false;
+}
+
+inline bool readCpuDiePeakDeciC(const SensorSnapshot &s, int32_t &outDeciC) {
+    bool found = false;
+    int32_t peak = -32768;
+    if (s.extMask & (1u << kExtCpuSs)) {
+        peak = s.extDeciC[kExtCpuSs];
+        found = true;
+    }
+    for (unsigned i = 1u; i < 10u; ++i) {
+        if ((s.cpuMask & (1u << i)) == 0u) continue;
+        if (!found || s.cpuDeciC[i] > peak) {
+            peak = s.cpuDeciC[i];
+            found = true;
+        }
+    }
+    if (!found) return false;
+    outDeciC = peak;
+    return true;
 }
 
 inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
@@ -277,7 +402,7 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
     plan.key = in.key;
     plan.cmd = in.data8;
 
-    // Handle GET_KEY_FROM_INDEX (cmd 8) first: enumerate our table cleanly, then return 0xb8.
+    // Handle GET_KEY_FROM_INDEX (cmd 8): enumerate read-only table, then terminate with 0xb8.
     if (in.data8 == kCmdGetKeyFromIndex) {
         plan.isKeyEnum = true;
         plan.out.data8 = in.data8;
@@ -299,10 +424,10 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
     plan.out.key   = in.key;
     plan.out.data8 = in.data8;
 
-    // Read-only telemetry SMC: reject all write attempts unconditionally without
-    // faking in-memory control state until a verified hardware backend exists.
+    const KeyDesc *desc = findKey(in.key);
+
+    // Strictly read-only: reject all write attempts cleanly without shadow state.
     if (in.data8 == kCmdWriteKey) {
-        const KeyDesc *desc = findKey(in.key);
         plan.knownKey = (desc != nullptr);
         if (desc) {
             plan.out.dataSize       = desc->dataSize;
@@ -316,7 +441,6 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
         return plan;
     }
 
-    const KeyDesc *desc = findKey(in.key);
     if (!desc) {
         plan.knownKey   = false;
         plan.out.result = kSmcKeyNotFound;
@@ -338,7 +462,7 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
     }
 
     if (in.data8 != kCmdReadKey) {
-        plan.ioStatus = SmcIoStatus::Unsupported;
+        plan.ioStatus  = SmcIoStatus::Unsupported;
         plan.smcResult = plan.out.result;
         return plan;
     }
@@ -352,6 +476,25 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
         case kKeyFNum:
             plan.out.bytes[0] = 0u;
             break;
+        case kKeymTPL:
+            avail = snap.thermalPressureValid;
+            if (avail) plan.out.bytes[0] = snap.thermalPressureLevel > 4u ? 4u : snap.thermalPressureLevel;
+            break;
+        case kKeyMSLD:
+            plan.out.bytes[0] = snap.lidClosed ? 1u : 0u;
+            break;
+        case kKeyACN:
+            avail = snap.batValid;
+            if (avail) plan.out.bytes[0] = snap.batAcOnline ? 1u : 0u;
+            break;
+        case kKeyTC0P:
+            avail = readExtTempDeciC(snap, kExtCpuSs, dC) || readCpuTempDeciC(snap, 9u, dC);
+            if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u);
+            break;
+        case kKeyTC0D:
+            avail = readCpuDiePeakDeciC(snap, dC);
+            if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u);
+            break;
         case kKeyTe05: avail = readCpuTempDeciC(snap, 1u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTe07: avail = readCpuTempDeciC(snap, 2u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTe08: avail = readCpuTempDeciC(snap, 3u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
@@ -361,6 +504,11 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
         case kKeyTp04: avail = readCpuTempDeciC(snap, 7u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTp05: avail = readCpuTempDeciC(snap, 8u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTs0P: avail = readCpuTempDeciC(snap, 0u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTs1P:
+            // Strictly real skin sensor only; never alias to EC NTC or SoC temp.
+            avail = readExtTempDeciC(snap, kExtSkin, dC);
+            if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u);
+            break;
         case kKeyTg05:
             avail = snap.gpuValid;
             if (avail) putFloatRatioLe(plan.out.bytes, snap.gpuPeakDeciC, 10u);
@@ -368,6 +516,18 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
         case kKeyTg0D:
             avail = snap.gpuValid;
             if (avail) putFloatRatioLe(plan.out.bytes, snap.gpuAvgDeciC, 10u);
+            break;
+        case kKeyTN0P: avail = readExtTempDeciC(snap, kExtNsp, dC);      if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTm02: avail = readExtTempDeciC(snap, kExtDram, dC);     if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTH0x: avail = readExtTempDeciC(snap, kExtPcieNvme, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTW0P: avail = readExtTempDeciC(snap, kExtPcieWifi, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTm0P:
+            avail = (snap.ntcValidMask != 0u) && (snap.ntcMedianDeciC != -32768);
+            if (avail) putFloatRatioLe(plan.out.bytes, snap.ntcMedianDeciC, 10u);
+            break;
+        case kKeyTm0S:
+            avail = (snap.ntcValidMask != 0u) && (snap.ntcMaxDeciC != -32768);
+            if (avail) putFloatRatioLe(plan.out.bytes, snap.ntcMaxDeciC, 10u);
             break;
         case kKeyTB0T:
         case kKeyTB1T:
@@ -383,6 +543,31 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
             avail = snap.batValid;
             if (avail) putLe16(plan.out.bytes, static_cast<uint16_t>(snap.batCurrentMa));
             break;
+        case kKeyVB0R:
+            avail = snap.batValid && snap.batVoltageMv > 0u;
+            if (avail) putFloatRatioLe(plan.out.bytes, snap.batVoltageMv, 1000u);
+            break;
+        case kKeyIB0R: {
+            avail = snap.batValid;
+            if (avail) {
+                const int32_t absMa = snap.batCurrentMa < 0
+                                          ? -static_cast<int32_t>(snap.batCurrentMa)
+                                          : static_cast<int32_t>(snap.batCurrentMa);
+                putFloatRatioLe(plan.out.bytes, absMa, 1000u);
+            }
+            break;
+        }
+        case kKeyPPBR:
+            avail = snap.batValid && snap.batVoltageMv > 0u;
+            if (avail) {
+                putFloatRatioLe(plan.out.bytes,
+                                batteryPackAbsMw(snap.batVoltageMv, snap.batCurrentMa), 1000u);
+            }
+            break;
+        case kKeyVD0R:
+            avail = snap.pdValid && snap.pdVoltageMv > 0u;
+            if (avail) putFloatRatioLe(plan.out.bytes, snap.pdVoltageMv, 1000u);
+            break;
         default:
             avail = false;
             break;
@@ -392,6 +577,45 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
     plan.smcResult = plan.out.result;
     memcpy(outBuf, &plan.out, sizeof(plan.out));
     return plan;
+}
+
+// Deterministic O(1) measured-only snapshot formatter for sysctl hw.gaokun.telemetry.
+// Returns bytes written including NUL terminator (matching gaokun_snapshot_out contract), or 0 on overflow.
+inline int formatTelemetrySnapshot(char *text, size_t capacity,
+                                   const SensorSnapshot &s, uint32_t refusedClients,
+                                   uint32_t keyCount = kKeyCount) {
+    if (!text || capacity == 0u) return 0;
+    int32_t cpuPeak = -32768;
+    const int cpuDc  = readCpuDiePeakDeciC(s, cpuPeak) ? int(cpuPeak) : -32768;
+    const int gpuDc  = s.gpuValid ? int(s.gpuPeakDeciC) : -32768;
+    int32_t v = 0;
+    const int ddrDc  = readExtTempDeciC(s, kExtDram, v) ? int(v) : -32768;
+    const int nvmeDc = readExtTempDeciC(s, kExtPcieNvme, v) ? int(v) : -32768;
+    const int wifiDc = readExtTempDeciC(s, kExtPcieWifi, v) ? int(v) : -32768;
+    const int skinDc = readExtTempDeciC(s, kExtSkin, v) ? int(v) : -32768;
+    const int ntcMed = s.ntcValidMask ? int(s.ntcMedianDeciC) : -32768;
+    const int ntcMax = s.ntcValidMask ? int(s.ntcMaxDeciC) : -32768;
+    const int batDc  = (s.batValid && s.batTempValid) ? int(s.batTempDeciC) : -32768;
+    const unsigned mtpl = s.thermalPressureValid ? unsigned(s.thermalPressureLevel) : 0u;
+    const unsigned pbatMw = (s.batValid && s.batVoltageMv > 0u)
+                                ? unsigned(batteryPackAbsMw(s.batVoltageMv, s.batCurrentMa))
+                                : 0u;
+    const int n = snprintf(
+        text, capacity,
+        "v=1 mtpl=%u cpu=%d gpu=%d ddr=%d nvme=%d wifi=%d skin=%d ntc=%d/%d bat=%d "
+        "mv=%u ma=%d pct=%u ac=%u chg=%u lid=%u pbat=%u pd=%u/%u smc=%u/%u",
+        mtpl, cpuDc, gpuDc, ddrDc, nvmeDc, wifiDc, skinDc, ntcMed, ntcMax, batDc,
+        s.batValid ? unsigned(s.batVoltageMv) : 0u,
+        s.batValid ? int(s.batCurrentMa) : 0,
+        s.batValid ? unsigned(s.batPercent) : 0u,
+        s.batValid && s.batAcOnline ? 1u : 0u,
+        s.batValid && s.batCharging ? 1u : 0u,
+        s.lidClosed ? 1u : 0u,
+        pbatMw,
+        s.pdValid ? unsigned(s.pdWatts) : 0u,
+        s.pdValid ? unsigned(s.pdVoltageMv) : 0u,
+        unsigned(keyCount), unsigned(refusedClients));
+    return (n > 0 && static_cast<size_t>(n) < capacity) ? (n + 1) : 0;
 }
 
 } // namespace gaokun_smc
