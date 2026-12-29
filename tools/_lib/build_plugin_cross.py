@@ -225,34 +225,37 @@ def stage_and_cross(work: Path, sdk: Path, *, sync_video_planes: bool = True) ->
     ar = str(llvm_tool("llvm-ar"))
     strip = str(llvm_tool("llvm-strip"))
     meson_bin = os.environ.get("GK3_MESON") or shutil.which("meson") or "meson"
-    if not (mesa_out / "build.ninja").is_file():
-        cross_file = work / "mesa-macos27.cross"
-        flags = ["-target", "arm64e-apple-macos27.0", "-isysroot", str(sdk), "-fstack-protector-strong"]
-        link_flags = [*flags, "-fuse-ld=lld"]
-        cross_file.write_text(
-            f"[binaries]\nc = {clang!r}\ncpp = {clangxx!r}\nobjc = {clang!r}\n"
-            f"ar = {ar!r}\nstrip = {strip!r}\npkg-config = '/usr/bin/false'\n"
-            "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
-            "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
-            + "".join(f"{k} = {flags!r}\n" for k in ("c_args", "cpp_args", "objc_args"))
-            + "".join(f"{k} = {link_flags!r}\n" for k in ("c_link_args", "cpp_link_args", "objc_link_args")),
-            encoding="utf-8",
-        )
-        opts = [
-            "-Dgallium-drivers=", "-Dvulkan-drivers=freedreno", "-Dfreedreno-kmds=darwin",
-            f"-Dtu-darwin-abi-dir={upstream_root() / 'Adreno740-latest'}", "-Dplatforms=macos",
-            "-Dglx=disabled", "-Degl=disabled", "-Dgbm=disabled", "-Dopengl=false",
-            "-Dgles1=disabled", "-Dgles2=disabled", "-Dllvm=disabled", "-Dshared-glapi=disabled",
-            "-Dxmlconfig=disabled", "-Dshader-cache=enabled", "-Dtools=", "-Dbuild-tests=false",
-            "-Dvideo-codecs=", "-Dvulkan-layers=", "-Dlibunwind=disabled", "-Dlmsensors=disabled",
-            "-Dvalgrind=disabled", "-Dexpat=disabled", "-Dzstd=disabled",
-            "-Dbuildtype=release", "-Db_ndebug=true",
-            "-Dtu-builtin-source-id=gaokun3-m9-cross", "-Dtu-builtin-pack-header=",
-            "-Dtu-build-id=0000000000000000000000000000000000000000",
-        ]
-        _run([meson_bin, "setup", mesa_out, mesa_src, "--wrap-mode=nodownload", "--cross-file", cross_file, *opts])
-    _run(["ninja", "-C", mesa_out, *bnmp.MESA_COMPILER_ARCHIVES])
     mesa_archives = [mesa_out / rel for rel in bnmp.MESA_COMPILER_ARCHIVES]
+    if os.environ.get("GK3_PRESTAGED_MESA") == "1" and all(a.is_file() for a in mesa_archives):
+        print(f"[plugin-cross] Reusing prestaged Mesa {len(mesa_archives)} arm64e archives", flush=True)
+    else:
+        if not (mesa_out / "build.ninja").is_file():
+            cross_file = work / "mesa-macos27.cross"
+            flags = ["-target", "arm64e-apple-macos27.0", "-isysroot", str(sdk), "-fstack-protector-strong"]
+            link_flags = [*flags, "-fuse-ld=lld"]
+            cross_file.write_text(
+                f"[binaries]\nc = {clang!r}\ncpp = {clangxx!r}\nobjc = {clang!r}\n"
+                f"ar = {ar!r}\nstrip = {strip!r}\npkg-config = '/usr/bin/false'\n"
+                "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+                "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
+                + "".join(f"{k} = {flags!r}\n" for k in ("c_args", "cpp_args", "objc_args"))
+                + "".join(f"{k} = {link_flags!r}\n" for k in ("c_link_args", "cpp_link_args", "objc_link_args")),
+                encoding="utf-8",
+            )
+            opts = [
+                "-Dgallium-drivers=", "-Dvulkan-drivers=freedreno", "-Dfreedreno-kmds=darwin",
+                f"-Dtu-darwin-abi-dir={upstream_root() / 'Adreno740-latest'}", "-Dplatforms=macos",
+                "-Dglx=disabled", "-Degl=disabled", "-Dgbm=disabled", "-Dopengl=false",
+                "-Dgles1=disabled", "-Dgles2=disabled", "-Dllvm=disabled", "-Dshared-glapi=disabled",
+                "-Dxmlconfig=disabled", "-Dshader-cache=enabled", "-Dtools=", "-Dbuild-tests=false",
+                "-Dvideo-codecs=", "-Dvulkan-layers=", "-Dlibunwind=disabled", "-Dlmsensors=disabled",
+                "-Dvalgrind=disabled", "-Dexpat=disabled", "-Dzstd=disabled",
+                "-Dbuildtype=release", "-Db_ndebug=true",
+                "-Dtu-builtin-source-id=gaokun3-m9-cross", "-Dtu-builtin-pack-header=",
+                "-Dtu-build-id=0000000000000000000000000000000000000000",
+            ]
+            _run([meson_bin, "setup", mesa_out, mesa_src, "--wrap-mode=nodownload", "--cross-file", cross_file, *opts])
+        _run(["ninja", "-C", mesa_out, *bnmp.MESA_COMPILER_ARCHIVES])
     for a in mesa_archives:
         verify_arm64e(a)
     print(f"[plugin-cross] PASS Mesa {len(mesa_archives)} arm64e archives", flush=True)

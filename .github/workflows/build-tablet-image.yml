@@ -109,6 +109,17 @@ jobs:
             clang lld llvm build-essential uuid-dev nasm acpica-tools python3-setuptools curl
           if ! command -v rustup >/dev/null; then sudo apt-get install -y rustup; fi
 
+      - name: Restore upstream & Cargo cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .build/upstream
+          key: upstream-cargo-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py') }}
+          restore-keys: |
+            upstream-cargo-v1-
+
       - name: Build paired UniXNU + DarwinBoot + Gaokun3SlBounce EFI
         run: make efi
 
@@ -136,40 +147,39 @@ jobs:
           retention-days: 1
 
   # ============================================================================
-  # Stage A.2 — Audio/Mic HAL + Wi-Fi ath11k + M9 GPU + Rotation Shaders
-  #             (native ARM64 Linux LLVM 20 cross-compile + single iDroid setup)
+  # Stage A.2a — Audio & Mic CoreAudio HAL bundles (cached; unblocks apfs-macos)
   # ============================================================================
-  darwin-userspace-idroid:
-    name: Build Audio/Mic HAL + Wi-Fi + M9 GPU + Shaders (ARM64 Linux + iDroid)
+  audio-hal-idroid:
+    name: Build Audio & Mic HALs (ARM64 Linux + iDroid, cached)
     needs: [config]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Install Linux cross-compile toolchain (LLVM 20, Mesa deps, Rust)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-20 llvm-20 lld-20 libclang-rt-20-dev ninja-build bison flex glslang-tools \
-            build-essential libdrm-dev libzstd-dev zlib1g-dev pkg-config \
-            python3-venv python3-pip curl zstd
-          if ! command -v rustup >/dev/null; then sudo apt-get install -y rustup; fi
-          make rust
+      - name: Restore cached signed Audio & Mic HAL bundles
+        id: audio-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build/idroid-audio-cache
+          key: audio-hal-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/build_audio_hal.py', 'tools/_lib/mic_hal.py', 'tools/_lib/board_drivers.py', 'board/gaokun3/patches/pipa/audio-hal.patch') }}
 
-      - name: Fetch and stage Audio/Mic HAL, ath11k, Mesa, M9, and shader sources
+      - name: Install zstd and stage Audio/Mic HAL sources
+        if: steps.audio-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          make fetch
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl zstd
+          python3 -B tools/fetch.py --audio-hal
+          python3 -B tools/fetch.py --audio-mic
           python3 -B - <<'PY'
-          import json, pathlib, shutil, subprocess, sys, tempfile
+          import pathlib, shutil, sys, tempfile
           sys.path.insert(0, "tools")
           sys.path.insert(0, "tools/_lib")
-          import board_drivers, build_audio_hal as hal, fetch, stack
+          import board_drivers, build_audio_hal as hal, stack
           stack.ensure_source("grayawa/Gaokun3-UniXNU", board_drivers.REF)
-          # Stage speaker + mic HAL sources
           audio_root = pathlib.Path(".build/idroid-stage/audio")
           shutil.rmtree(audio_root, ignore_errors=True)
           for name, mic in (("speaker", False), ("mic", True)):
@@ -177,50 +187,22 @@ jobs:
                   work = pathlib.Path(td)
                   hal.stage(work, mic=mic)
                   shutil.copytree(work, audio_root / name)
-          # Stage pinned & patched Mesa source tree
-          up = fetch.upstream_root() / "UniXNU-latest"
-          pins = json.loads((up / "scripts/data/adreno-compiler-inputs.json").read_text())
-          mesa_src = up / ".cache/mesa-work"
-          if not (mesa_src / ".git").is_dir():
-              mesa_src.mkdir(parents=True, exist_ok=True)
-              subprocess.run(["git", "init", "-q", mesa_src], check=True)
-              subprocess.run(["git", "-C", mesa_src, "fetch", "--depth=1",
-                              pins["mesa"].get("mirror", pins["mesa"]["repository"]),
-                              pins["mesa"]["commit"]], check=True)
-              subprocess.run(["git", "-C", mesa_src, "checkout", "--detach", "FETCH_HEAD"], check=True)
-              for patch in pins["patches"]:
-                  subprocess.run(["git", "-C", mesa_src, "apply", str(up / patch)], check=True)
-              spill = pathlib.Path("patches/mesa-ir3-spill-oom.patch")
-              if spill.is_file():
-                  subprocess.run(["git", "-C", mesa_src, "apply", str(spill.resolve())], check=True)
           PY
-          PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py \
-            --fetch --stage-dir .build/idroid-stage/wifi
-          python3 -m venv .build/mesa-venv
-          .build/mesa-venv/bin/pip install --quiet \
-            -r .build/upstream/UniXNU-latest/scripts/requirements-adreno-compiler.txt
 
-      - name: iDroid pass 1 — build Audio/Mic HAL, ath11k raw objects, and export MacOSX27.3.sdk
+      - name: Build & sign arm64e GaokunAudio.driver + GaokunMic.driver inside iDroid
+        if: steps.audio-cache.outputs.cache-hit != 'true'
         id: idroid
         uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef # v1
         with:
           enable-network: "true"
           mount-workspace: "true"
-          timeout: "1800"
+          timeout: "900"
           command: |
             set -euo pipefail
             cd /work/workspace
             export PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:$PATH"
             sdk=$(xcrun --sdk macosx --show-sdk-path)
-            real_sdk=$(cd "$sdk" && pwd -P)
-
-            # 1. Export MacOSX27.3.sdk for native Linux LLVM 20 cross-compilation
-            mkdir -p /work/workspace/.build/idroid-stage /work/workspace/.build/idroid-audio-out
-            rm -rf /work/workspace/.build/idroid-stage/MacOSX27.3.sdk
-            cp -R "$real_sdk" /work/workspace/.build/idroid-stage/MacOSX27.3.sdk
-            test -f /work/workspace/.build/idroid-stage/MacOSX27.3.sdk/SDKSettings.json
-
-            # 2. Build & sign arm64e GaokunAudio.driver + GaokunMic.driver
+            mkdir -p /work/workspace/.build/idroid-audio-out
             for spec in "speaker:GaokunAudio:org.gaokun3.audio:" "mic:GaokunMic:org.gaokun3.microphone:-DGK3_MIC_TEST=1"; do
               IFS=: read -r dir name bid extra <<< "$spec"
               src="/work/workspace/.build/idroid-stage/audio/$dir"
@@ -239,33 +221,207 @@ jobs:
               xcrun dyld_info -validate_only "$exe"
             done
 
-            # 3. Compile 110 arm64e-apple-ios27.0 ath11k Wi-Fi objects
-            py=$(xcrun -f python3 2>/dev/null || command -v python3)
-            GK3_SKIP_RENAME=1 PYTHONPATH=/work/workspace/tools/_lib "$py" -B \
-              /work/workspace/tools/_lib/wifi/ath11k.py \
-              --compile-dir /work/workspace/.build/idroid-stage/wifi
+      - name: Cleanup iDroid mounts
+        if: always() && steps.idroid.outputs.cleanup != ''
+        run: bash "${{ steps.idroid.outputs.cleanup }}"
+
+      - name: Pack Audio & Mic HAL archives into cache directory
+        if: steps.audio-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p .build/idroid-audio-cache
+          tar -C .build/idroid-audio-out -cf - GaokunAudio.driver | zstd -T0 -9 -o .build/idroid-audio-cache/GaokunAudio.driver.tar.zst
+          tar -C .build/idroid-audio-out -cf - GaokunMic.driver | zstd -T0 -9 -o .build/idroid-audio-cache/GaokunMic.driver.tar.zst
+          ls -lh .build/idroid-audio-cache
+
+      - name: Upload Stage A Audio & Mic HAL bundles
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: audio-hal-stage-${{ github.run_id }}
+          path: |
+            .build/idroid-audio-cache/GaokunAudio.driver.tar.zst
+            .build/idroid-audio-cache/GaokunMic.driver.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  # ============================================================================
+  # Stage A.2b — Wi-Fi ath11k + M9 GPU + Rotation Shaders (parallel with apfs-macos)
+  #              (native ARM64 Linux LLVM 20 cross-compile + single iDroid setup)
+  # ============================================================================
+  darwin-userspace-idroid:
+    name: Build Wi-Fi + M9 GPU + Shaders (ARM64 Linux + iDroid, cached)
+    needs: [config]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Restore upstream & Cargo cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .build/upstream
+          key: upstream-cargo-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py') }}
+          restore-keys: |
+            upstream-cargo-v1-
+
+      - name: Restore cached ath11k Wi-Fi core (libAth11kCore.a)
+        id: ath11k-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .build/wifi/libAth11kCore.a
+            .build/wifi/ath11k.json
+          key: ath11k-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/_lib/wifi/ath11k.py', 'tools/_lib/wifi/upstream.py') }}
+
+      - name: Restore cached kernel rotation IR3 shaders
+        id: shaders-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .build/native/rotate
+            .build/native/rotate565
+            .build/native/rotate565_tiled
+            .build/native/rotate565_bgra
+            .build/native/ubwc4
+          key: rotate-shaders-v1-${{ hashFiles('pins/sources.lock.toml', 'patches/mesa-*.patch', 'tools/_lib/rotate_gpu.py', 'tools/_lib/rotate565_tiled.py', 'tools/_lib/nm_kernel.py', 'tools/_lib/build_plugin_cross.py', 'gpu/native/**') }}
+
+      - name: Restore cached Mesa arm64e archives & meson venv
+        id: mesa-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .build/idroid-stage/m9-work/mesa-arm64e
+            .build/mesa-venv
+          key: mesa-arm64e-v1-${{ hashFiles('pins/sources.lock.toml', 'patches/mesa-*.patch', 'tools/_lib/build_plugin_cross.py') }}
+
+      - name: Install Linux cross-compile toolchain (LLVM 20, Mesa deps, Rust)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 llvm-20 lld-20 libclang-rt-20-dev ninja-build bison flex glslang-tools \
+            build-essential libdrm-dev libzstd-dev zlib1g-dev pkg-config \
+            python3-venv python3-pip curl zstd
+          if ! command -v rustup >/dev/null; then sudo apt-get install -y rustup; fi
+          make rust
+
+      - name: Fetch and stage ath11k, Mesa, M9, and shader sources
+        env:
+          ATH11K_CACHE_HIT: ${{ steps.ath11k-cache.outputs.cache-hit }}
+          MESA_CACHE_HIT: ${{ steps.mesa-cache.outputs.cache-hit }}
+          SHADERS_CACHE_HIT: ${{ steps.shaders-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          make fetch
+          python3 -B - <<'PY'
+          import json, pathlib, subprocess, sys
+          sys.path.insert(0, "tools")
+          sys.path.insert(0, "tools/_lib")
+          import fetch
+          # Stage pinned & patched Mesa source tree
+          up = fetch.upstream_root() / "UniXNU-latest"
+          pins = json.loads((up / "scripts/data/adreno-compiler-inputs.json").read_text())
+          mesa_src = up / ".cache/mesa-work"
+          if not (mesa_src / ".git").is_dir():
+              mesa_src.mkdir(parents=True, exist_ok=True)
+              subprocess.run(["git", "init", "-q", mesa_src], check=True)
+              subprocess.run(["git", "-C", mesa_src, "fetch", "--depth=1",
+                              pins["mesa"].get("mirror", pins["mesa"]["repository"]),
+                              pins["mesa"]["commit"]], check=True)
+              subprocess.run(["git", "-C", mesa_src, "checkout", "--detach", "FETCH_HEAD"], check=True)
+              for patch in pins["patches"]:
+                  subprocess.run(["git", "-C", mesa_src, "apply", str(up / patch)], check=True)
+              spill = pathlib.Path("patches/mesa-ir3-spill-oom.patch")
+              if spill.is_file():
+                  subprocess.run(["git", "-C", mesa_src, "apply", str(spill.resolve())], check=True)
+          PY
+          if [ "$ATH11K_CACHE_HIT" != "true" ]; then
+            PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py \
+              --fetch --stage-dir .build/idroid-stage/wifi
+          else
+            echo "Cache hit: skipping ath11k staging."
+          fi
+          if [ ! -x .build/mesa-venv/bin/meson ] && { [ "$MESA_CACHE_HIT" != "true" ] || [ "$SHADERS_CACHE_HIT" != "true" ]; }; then
+            python3 -m venv .build/mesa-venv
+            .build/mesa-venv/bin/pip install --quiet \
+              -r .build/upstream/UniXNU-latest/scripts/requirements-adreno-compiler.txt
+          fi
+
+      - name: iDroid pass 1 — export MacOSX27.3.sdk and compile ath11k raw objects (if uncached)
+        id: idroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef # v1
+        env:
+          ATH11K_CACHE_HIT: ${{ steps.ath11k-cache.outputs.cache-hit }}
+        with:
+          enable-network: "true"
+          mount-workspace: "true"
+          timeout: "1800"
+          command: |
+            set -euo pipefail
+            cd /work/workspace
+            export PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:$PATH"
+            sdk=$(xcrun --sdk macosx --show-sdk-path)
+            real_sdk=$(cd "$sdk" && pwd -P)
+
+            # 1. Export MacOSX27.3.sdk for native Linux LLVM 20 cross-compilation
+            mkdir -p /work/workspace/.build/idroid-stage
+            rm -rf /work/workspace/.build/idroid-stage/MacOSX27.3.sdk
+            cp -R "$real_sdk" /work/workspace/.build/idroid-stage/MacOSX27.3.sdk
+            test -f /work/workspace/.build/idroid-stage/MacOSX27.3.sdk/SDKSettings.json
+
+            # 2. Compile 110 arm64e-apple-ios27.0 ath11k Wi-Fi objects (unless restored from cache)
+            if [ -d /work/workspace/.build/idroid-stage/wifi ]; then
+              py=$(xcrun -f python3 2>/dev/null || command -v python3)
+              GK3_SKIP_RENAME=1 PYTHONPATH=/work/workspace/tools/_lib "$py" -B \
+                /work/workspace/tools/_lib/wifi/ath11k.py \
+                --compile-dir /work/workspace/.build/idroid-stage/wifi
+            else
+              echo "Cache hit: skipping 110 ath11k compiles inside iDroid."
+            fi
 
       - name: Linux host — finalize ath11k, cross-compile Mesa + M9, and build kernel rotation shaders
+        env:
+          ATH11K_CACHE_HIT: ${{ steps.ath11k-cache.outputs.cache-hit }}
+          MESA_CACHE_HIT: ${{ steps.mesa-cache.outputs.cache-hit }}
+          SHADERS_CACHE_HIT: ${{ steps.shaders-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           export GK3_LLVM_BIN="/usr/lib/llvm-20/bin"
           export PATH="/usr/lib/llvm-20/bin:$PWD/.build/mesa-venv/bin:$PATH"
           export GK3_MESON="$PWD/.build/mesa-venv/bin/meson"
 
-          # 1. Finalize libAth11kCore.a + ath11k.json
-          PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py \
-            --finalize-dir .build/idroid-stage/wifi
+          # 1. Finalize libAth11kCore.a + ath11k.json (if uncached)
+          if [ "$ATH11K_CACHE_HIT" != "true" ]; then
+            PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py \
+              --finalize-dir .build/idroid-stage/wifi
+          else
+            test -f .build/wifi/libAth11kCore.a && test -f .build/wifi/ath11k.json
+            echo "Cache hit: reusing verified libAth11kCore.a."
+          fi
 
-          # 2. Cross-compile Mesa (14 arm64e archives) + M9 Rust/C++ static libraries
+          # 2. Cross-compile Mesa (or reuse cached 14 arm64e archives) + M9 Rust/C++ static libraries
+          if [ "$MESA_CACHE_HIT" = "true" ]; then
+            export GK3_PRESTAGED_MESA=1
+          fi
           PYTHONPATH=tools/_lib python3 -B tools/_lib/build_plugin_cross.py \
             --stage-and-cross \
             --work-dir .build/idroid-stage/m9-work \
             --sdk .build/idroid-stage/MacOSX27.3.sdk
 
-          # 3. Build & SHA-256-verify all 5 kernel rotation IR3 shader headers on Linux
-          PYTHONPATH=tools/_lib python3 -B tools/_lib/build_plugin_cross.py \
-            --build-kernel-shaders \
-            --work-dir .build/idroid-stage/m9-work
+          # 3. Build & SHA-256-verify all 5 kernel rotation IR3 shader headers on Linux (if uncached)
+          if [ "$SHADERS_CACHE_HIT" != "true" ]; then
+            PYTHONPATH=tools/_lib python3 -B tools/_lib/build_plugin_cross.py \
+              --build-kernel-shaders \
+              --work-dir .build/idroid-stage/m9-work
+          else
+            test -f .build/native/rotate/GaokunRotateIR3.inc
+            test -f .build/native/ubwc4/GaokunUbwc4IR3.inc
+            echo "Cache hit: reusing verified 5 kernel rotation IR3 shaders."
+          fi
 
       - name: iDroid pass 2 (reused) — link, PAC-rewrite, audit, and sign M9 NativeAdrenoMetal.bundle
         run: |
@@ -289,13 +445,11 @@ jobs:
         if: always() && steps.idroid.outputs.cleanup != ''
         run: bash "${{ steps.idroid.outputs.cleanup }}"
 
-      - name: Package Darwin userspace + GPU + Wi-Fi + rotation shader artifacts
+      - name: Package GPU + Wi-Fi + rotation shader artifacts
         run: |
           set -euo pipefail
           out=.build/userspace-stage
           mkdir -p "$out/rotate"
-          tar -C .build/idroid-audio-out -cf - GaokunAudio.driver | zstd -T0 -9 -o "$out/GaokunAudio.driver.tar.zst"
-          tar -C .build/idroid-audio-out -cf - GaokunMic.driver | zstd -T0 -9 -o "$out/GaokunMic.driver.tar.zst"
           tar -C .build/nm_a690_plugin -cf - NativeAdrenoMetal.bundle | zstd -T0 -9 -o "$out/NativeAdrenoMetal.bundle.tar.zst"
           cp .build/nm_a690_plugin/bundle-receipt.json "$out/"
           cp .build/wifi/libAth11kCore.a .build/wifi/ath11k.json "$out/"
@@ -308,13 +462,11 @@ jobs:
             | zstd -T0 -9 -o "$out/rotate-shaders.tar.zst"
           ls -lh "$out"
 
-      - name: Upload Stage A Darwin userspace + M9 GPU + Wi-Fi bundle
+      - name: Upload Stage A M9 GPU + Wi-Fi + rotation shader bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: darwin-userspace-stage-${{ github.run_id }}
           path: |
-            .build/userspace-stage/GaokunAudio.driver.tar.zst
-            .build/userspace-stage/GaokunMic.driver.tar.zst
             .build/userspace-stage/NativeAdrenoMetal.bundle.tar.zst
             .build/userspace-stage/bundle-receipt.json
             .build/userspace-stage/libAth11kCore.a
@@ -328,7 +480,7 @@ jobs:
   # ============================================================================
   apfs-macos:
     name: Assemble 26C91 APFS Shared.raw & policy (macos-26, no compilation)
-    needs: [config, darwin-userspace-idroid]
+    needs: [config, audio-hal-idroid]
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -397,7 +549,7 @@ jobs:
       - name: Download built Audio & Mic HAL bundles for pre-installation on Data
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: darwin-userspace-stage-${{ github.run_id }}
+          name: audio-hal-stage-${{ github.run_id }}
           path: .build/userspace-in
 
       - name: Fetch 26C91 Apple DMGs via HTTP range and assemble ready-to-boot Shared.raw
@@ -566,7 +718,7 @@ jobs:
   # ============================================================================
   kernel-idroid:
     name: Build 26C91 XNU Kernel & Ready-to-Flash ESP (ARM64 Linux + iDroid)
-    needs: [config, efi-linux, darwin-userspace-idroid, apfs-macos]
+    needs: [config, efi-linux, audio-hal-idroid, darwin-userspace-idroid, apfs-macos]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
@@ -577,6 +729,21 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+
+      - name: Restore upstream source cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build/upstream
+          key: upstream-cargo-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py') }}
+          restore-keys: |
+            upstream-cargo-v1-
+
+      - name: Restore cached iDroid Darwin auxiliary tools
+        id: darwin-tools-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build/idroid-stage/darwin-tools
+          key: darwin-tools-v1-${{ hashFiles('tools/_lib/idroid_darwin_tools.py') }}
 
       - name: Install Linux packaging + staging prerequisites
         run: |
@@ -594,6 +761,8 @@ jobs:
           path: .build/stage-in
 
       - name: Restore Stage A artifacts, verify tcblaunch.exe, and fetch pinned kernel sources on Linux host
+        env:
+          DARWIN_TOOLS_CACHE_HIT: ${{ steps.darwin-tools-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           mkdir -p .build/efi/pair .build/efi/adsp .build/nm_a690_plugin \
@@ -603,8 +772,10 @@ jobs:
           cp .build/stage-in/efi-pair-stage-${{ github.run_id }}/* .build/efi/pair/
           cp .build/stage-in/efi-adsp-stage-${{ github.run_id }}/AdspTrial.efi .build/efi/adsp/
 
+          ah=.build/stage-in/audio-hal-stage-${{ github.run_id }}
+          cp "$ah/GaokunAudio.driver.tar.zst" "$ah/GaokunMic.driver.tar.zst" .build/idroid-audio-out/
+
           us=.build/stage-in/darwin-userspace-stage-${{ github.run_id }}
-          cp "$us/GaokunAudio.driver.tar.zst" "$us/GaokunMic.driver.tar.zst" .build/idroid-audio-out/
           zstd -dc "$us/NativeAdrenoMetal.bundle.tar.zst" | tar -C .build/nm_a690_plugin -xf -
           cp "$us/bundle-receipt.json" .build/nm_a690_plugin/
           cp "$us/libAth11kCore.a" "$us/ath11k.json" .build/wifi/
@@ -621,7 +792,11 @@ jobs:
           # Fetch all pinned git repos & UniXNU submodules on Linux host (fast)
           make fetch
           PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py --fetch
-          python3 -B tools/_lib/idroid_darwin_tools.py --out .build/idroid-stage/darwin-tools
+          if [ "$DARWIN_TOOLS_CACHE_HIT" != "true" ] || [ ! -f .build/idroid-stage/darwin-tools/env.sh ]; then
+            python3 -B tools/_lib/idroid_darwin_tools.py --out .build/idroid-stage/darwin-tools
+          else
+            echo "Cache hit: reusing staged iDroid Darwin auxiliary tools."
+          fi
 
       - name: Build 26C91 XNU kernel and export signed ESP inside iDroid Xcode 27.3
         id: idroid
