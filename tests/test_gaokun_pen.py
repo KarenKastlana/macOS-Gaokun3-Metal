@@ -22,8 +22,11 @@ assert "gaokun_pen_frame" in pen_src and "gaokun_pen_diag" in pen_src and "gaoku
 assert "kTlmmSpan = 0x60000" in pen_src
 assert "gaokun_ec_is_lid_closed()" in pen_src
 assert "kGaokunPriHidPoll" in pen_src
+assert "kTlmmFallingRawLatch" in pen_src and "savedIrqCfg" in pen_src
+assert "GaokunPenIrqLatch" in pen_src and "GaokunPenCsumBad" in pen_src and "GaokunPenBusFiller" in pen_src
 
-# Host C++ verification of protocol, 4-slot pressure decode, and pure-integer HPP3 solver
+# Host C++ verification of protocol, 16-bit zero-sum checksum, 0xEC dead-bus
+# filler rejection, GPIO39 latch pacing, 4-slot pressure decode, and HPP3 solver
 test_cpp = r"""
 #include "GaokunPenProtocol.h"
 #include "GaokunPenSolver.h"
@@ -37,24 +40,193 @@ static void put16(uint8_t *p, int16_t v) {
     p[1] = uint8_t(u >> 8);
 }
 
+static void signSlaveFrame(uint8_t *frame) {
+    frame[0] = 0x5a;
+    frame[1] = 0xa5;
+    frame[2] = 0;
+    frame[3] = 0;
+    uint32_t sum = 0;
+    for (unsigned off = 4; off < ego_pen::FrameBytes; off += 2) {
+        sum += ego_pen::le16(frame + off);
+    }
+    const uint16_t csum = static_cast<uint16_t>((0x10000u - (sum & 0xffffu)) & 0xffffu);
+    frame[2] = uint8_t(csum & 0xffu);
+    frame[3] = uint8_t(csum >> 8);
+}
+
 int main() {
     using namespace ego_pen;
     using namespace ego_pen::solver;
 
-    // 1. Struct layout invariants
+    // 1. Struct layout invariants (preserve userspace gk3pend_macos & InkPDF ABI)
     static_assert(sizeof(Snapshot) == 384);
+    static_assert(sizeof(PenCtrl) == 32);
+    static_assert(sizeof(PenDiag) == 144);
     static_assert(FrameBytes == 336);
+    static_assert(kTlmmFallingRawLatch == 0x1aU);
+    static_assert((kTlmmFallingRawLatch & 1U) == 0U); // INTR_ENABLE must stay 0
 
-    // 2. Frame header validation (5a a5 + non-zero payload, no fake checksum)
+    // 2. Frame validation: 16-bit zero-sum checksum over bytes[2..335] + 0xEC filler
     uint8_t frame[FrameBytes] = {};
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameAllZero);
+    assert(!frameValid(frame, sizeof(frame)));
+    assert(classifyFrame(nullptr, sizeof(frame)) == kFrameBadHeader);
+    assert(classifyFrame(frame, FrameBytes - 1) == kFrameBadHeader);
+
+    // 5a a5 + all-zero payload -> AllZero
+    frame[0] = 0x5a; frame[1] = 0xa5;
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameAllZero);
+    assert(!frameValid(frame, sizeof(frame)));
+
+    // 0xEC dead-bus filler (both full-frame 0xEC and 5a a5 + 0xEC body)
+    memset(frame, kBusFillerByte, sizeof(frame));
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameBusFiller);
     assert(!frameValid(frame, sizeof(frame)));
     frame[0] = 0x5a; frame[1] = 0xa5;
-    assert(!frameValid(frame, sizeof(frame))); // all-zero payload rejected
-    frame[2] = 0x12; frame[3] = 0x34;          // arbitrary IC counter/header bytes
-    frame[4] = 20; frame[6] = 30;
-    put16(frame + 8 + 40 * 2, 1200);           // center of 9x9 TX1 grid
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameBusFiller);
+    assert(!frameValid(frame, sizeof(frame)));
+
+    // Floating-high 0xFF bus -> BadHeader (not filler, not zero)
+    memset(frame, 0xff, sizeof(frame));
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameBadHeader);
+    assert(!frameValid(frame, sizeof(frame)));
+
+    // Valid no-pen SPI frame (0x00FF anchors + valid two's-complement checksum)
+    memset(frame, 0, sizeof(frame));
+    frame[4] = 0xff; frame[6] = 0xff;
+    frame[4 + 83 * 2] = 0xff; frame[6 + 83 * 2] = 0xff;
+    signSlaveFrame(frame);
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameValid);
     assert(frameValid(frame, sizeof(frame)));
-    assert(!frameValid(frame, FrameBytes - 1));
+
+    // Valid pen frame + single-bit corruption rejected by 16-bit checksum
+    memset(frame, 0, sizeof(frame));
+    frame[4] = 20; frame[6] = 30;
+    put16(frame + 8 + 40 * 2, 1200);
+    signSlaveFrame(frame);
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameValid);
+    assert(frameValid(frame, sizeof(frame)));
+    frame[8 + 40 * 2] ^= 0x01; // 1-bit flip -> torn read
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameBadChecksum);
+    assert(!frameValid(frame, sizeof(frame)));
+
+    // Valid frame whose payload words sum to exact 0x10000 (checksum word == 0x0000)
+    memset(frame, 0, sizeof(frame));
+    put16(frame + 4, static_cast<int16_t>(0x8000u));
+    put16(frame + 6, static_cast<int16_t>(0x8000u));
+    signSlaveFrame(frame);
+    assert(frame[2] == 0 && frame[3] == 0);
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameValid);
+    assert(frameValid(frame, sizeof(frame)));
+
+    // Non-zero checksum word with all-zero payload must be rejected
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 0x5a; frame[1] = 0xa5; frame[2] = 0x12; frame[3] = 0x34;
+    assert(classifyFrame(frame, sizeof(frame)) == kFrameBadChecksum);
+    assert(!frameValid(frame, sizeof(frame)));
+
+    // 2b. GPIO39 TLMM falling-edge raw-status latch wait state machine
+    // (a) Active mode ignores post-read level-low and waits strictly for falling edge
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            /*fast=*/true, /*hot=*/true, /*pauseMs=*/5U, /*consecutiveBad=*/0U,
+            [&]() { return elapsed >= 4U; },
+            []() { return true; }, // stuck low immediately after read: MUST be ignored!
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitIrqHit && elapsed == 4U);
+    }
+    // (b) Active mode hits kActiveGuardMs (12 ms) when edge stalls (never blocks emitLeave)
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            true, true, 5U, 0U,
+            []() { return false; },
+            []() { return true; },
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitGuard && elapsed == kActiveGuardMs);
+    }
+    // (b2) Active mode uses shorter kGlitchGuardMs (10 ms) on lone glitch (consecutiveBad == 1)
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            true, true, 5U, 1U,
+            []() { return false; },
+            []() { return true; },
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitGuard && elapsed == kGlitchGuardMs);
+    }
+    // (c) Active mode backs off pauseMs on consecutiveBad >= 2 before edge wait
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            true, true, 5U, 2U,
+            [&]() { return elapsed >= 7U; },
+            []() { return false; },
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitIrqHit && elapsed == 7U);
+    }
+    // (d) Idle with active master (240 Hz edges): sleeps pauseMs (40 ms) first so
+    //     active-master finger scrolling NEVER wakes gaokun-pen at 240 Hz!
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            /*fast=*/false, /*hot=*/false, /*pauseMs=*/40U, /*consecutiveBad=*/0U,
+            []() { return true; }, // 240 Hz edge already latched during 40 ms sleep
+            []() { return true; },
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitIrqHit && elapsed == 40U);
+    }
+    // (e) Idle during HX83121A hardware IDLE (~1.5 s slave heartbeat): sleeps quietly
+    //     until GPIO39 falling edge fires at 1500 ms (zero SPI20 polling in between!)
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            false, false, 40U, 0U,
+            [&]() { return elapsed >= 1500U; },
+            []() { return false; },
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitIrqHit && elapsed >= 1500U && elapsed <= 1508U);
+    }
+    // (f) Idle wakes immediately (<=8 ms) on MCU pressure / hint / stop during IDLE sleep
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            false, false, 40U, 0U,
+            []() { return false; },
+            []() { return false; },
+            [&]() { return elapsed >= 200U; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitWake && elapsed >= 200U && elapsed <= 208U);
+    }
+    // (g) Idle hits guard timeout at 40 + 3500 ms if completely silent
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            false, false, 40U, 0U,
+            []() { return false; },
+            []() { return false; },
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitGuard && elapsed == 40U + kIdleGuardMs);
+    }
+    // (h) Hot mode sleeps 8 ms then wakes on post-pace level-low or edge within 20 ms
+    {
+        unsigned elapsed = 0;
+        const auto res = waitForSlaveFrame(
+            false, true, 8U, 0U,
+            []() { return false; },
+            [&]() { return elapsed >= 12U; },
+            []() { return false; },
+            [&](unsigned ms) { elapsed += ms; });
+        assert(res == kWaitIrqHit && elapsed == 12U);
+    }
 
     // 3. 4-slot USB IF#0 pressure decode (0x55 report, 11 bytes)
     uint8_t rep[11] = {0x55, 0x00, 0x00, 0x64, 0x00, 0x64, 0x00, 0xc8, 0x00, 0xc8, 0x00};
@@ -113,7 +285,7 @@ int main() {
     sm.apply(nx, ny, false);
     assert(nx > 10000 && nx <= 10100 && ny > 8000 && ny <= 8100);
 
-    puts("PASS GaokunPen protocol, 4-slot pressure, HPP3 integer solver, tilt & filters");
+    puts("PASS GaokunPen protocol, checksum, 0xEC filler, GPIO39 latch wait, 4-slot pressure & HPP3 solver (ASan/UBSan)");
     return 0;
 }
 """
@@ -123,7 +295,11 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = src.with_suffix(".exe")
     src.write_text(test_cpp)
     subprocess.run(
-        ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(native), str(src), "-o", str(exe)],
+        [
+            "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-I", str(native), str(src), "-o", str(exe),
+        ],
         check=True,
     )
     subprocess.run([str(exe)], check=True)

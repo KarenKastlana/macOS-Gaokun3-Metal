@@ -213,6 +213,15 @@ public:
         reportBuf->setLength(sizeof(r));
         return handleReport(reportBuf, kIOHIDReportTypeInput, 0) == kIOReturnSuccess;
     }
+    void reportIrqStats(bool latch, uint32_t hits, uint32_t guards,
+                        uint32_t csumBad, uint32_t busFiller) {
+        if (isInactive()) return;
+        setProperty("GaokunPenIrqLatch", unsigned(latch), 32);
+        setProperty("GaokunPenIrqHits", hits, 32);
+        setProperty("GaokunPenGuardReads", guards, 32);
+        setProperty("GaokunPenCsumBad", csumBad, 32);
+        setProperty("GaokunPenBusFiller", busFiller, 32);
+    }
 };
 OSDefineMetaClassAndStructors(GaokunPen, IOHIDDevice)
 
@@ -223,9 +232,13 @@ class Slave {
     IOMemoryMap *mapping = nullptr;
     volatile uint32_t *regs = nullptr;
     uint32_t saved[5]{}, latch[5]{};
+    uint32_t savedIrqCfg = 0;
     uint32_t halfPeriod = 1, originalReport = 0;
     uint32_t icidVal = 0, rawSelVal = 0;
+    uint32_t csumBad = 0, busFiller = 0;
+    FrameStatus lastStatus = kFrameAllZero;
     bool configured = false, changedReport = false;
+    bool irqConfigured = false, irqLatch = false;
 
     volatile uint32_t &pin(unsigned n, unsigned word = 0) { return regs[n * 1024 + word]; }
     static uint64_t ticks() {
@@ -296,6 +309,11 @@ class Slave {
 public:
     ~Slave() {
         if (changedReport) writeReg(kRawSelect, originalReport);
+        if (irqConfigured) {
+            pin(kInterrupt, 2) = savedIrqCfg;
+            pin(kInterrupt, 3) = 0u;
+            asm volatile("dsb sy" ::: "memory");
+        }
         if (configured) {
             pin(kSelect, 1) = 2;
             for (unsigned i = 0; i < 5; ++i) {
@@ -309,6 +327,10 @@ public:
     uint32_t icid() const { return icidVal; }
     uint32_t rawOutSel() const { return rawSelVal; }
     const uint32_t *savedPins() const { return saved; }
+    bool irqLatched() const { return irqLatch; }
+    uint32_t csumBadCount() const { return csumBad; }
+    uint32_t busFillerCount() const { return busFiller; }
+    FrameStatus lastFrameStatus() const { return lastStatus; }
 
     State initSlaveRegs() {
         uint8_t dummy[4] = {}, repeat = 0, increment = 0;
@@ -386,11 +408,39 @@ public:
             asm volatile("dsb sy" ::: "memory");
             if ((pin(kPins[i]) & kPinFields) != (desired & kPinFields)) return badPins;
         }
+        // Enable TLMM hardware falling-edge raw status latch on GPIO39 with
+        // INTR_ENABLE=0 (zero GIC summary IRQ delivery), mirroring GPIO175.
+        savedIrqCfg = pin(kInterrupt, 2);
+        if (savedIrqCfg != UINT32_MAX) {
+            const uint32_t cfg = (savedIrqCfg & ~kTlmmIntrCfgMask) | kTlmmFallingRawLatch;
+            pin(kInterrupt, 2) = cfg;
+            asm volatile("dsb sy" ::: "memory");
+            pin(kInterrupt, 3) = 0u;
+            asm volatile("dsb sy" ::: "memory");
+            irqConfigured = true;
+            irqLatch = ((pin(kInterrupt, 2) & kTlmmIntrCfgMask) == kTlmmFallingRawLatch);
+        }
         return initSlaveRegs();
     }
 
-    bool pending() { return (pin(kInterrupt, 1) & 1U) == 0; }
-    void frame(uint8_t *dst) { read(0x30, dst, FrameBytes); }
+    bool edgePending() { return irqLatch && ((pin(kInterrupt, 3) & 1U) != 0U); }
+    bool levelLow() { return (pin(kInterrupt, 1) & 1U) == 0U; }
+    bool pending() { return edgePending() || levelLow(); }
+    void ackPending() {
+        if (irqLatch) {
+            pin(kInterrupt, 3) = 0u;
+            asm volatile("dsb st" ::: "memory");
+        }
+    }
+    void frame(uint8_t *dst) {
+        // Clear hardware falling-edge latch right before reading 0x30 so any
+        // new edge arriving after this transfer begins is preserved.
+        ackPending();
+        read(0x30, dst, FrameBytes);
+        lastStatus = classifyFrame(dst, FrameBytes);
+        if (lastStatus == kFrameBadChecksum) ++csumBad;
+        else if (lastStatus == kFrameBusFiller) ++busFiller;
+    }
 };
 
 GaokunPen *publishPenHid() {
@@ -451,6 +501,7 @@ void worker(void *, wait_result_t) {
     int lastX = 0, lastY = 0, lastTx = 0, lastTy = 0;
     uint64_t validTime = 0, releaseAt = 0, lastActiveTime = 0, lastReinit = 0;
     uint32_t lastMcuSeq = 0;
+    uint32_t irqHits = 0, guardReads = 0, reportTicks = 0;
     uint16_t slots[4] = {};
     unsigned playIdx = 4;
     uint8_t prevFrame[FrameBytes] = {};
@@ -495,10 +546,14 @@ void worker(void *, wait_result_t) {
         for (unsigned i = 0; i < 5; ++i) gDiag.pinMux[i] = slave.savedPins()[i];
         ++gLatest.sequence;
         IOLockUnlock(gLock);
-        IOLog("GK3Pen-P4: open state=%u icid=%x sel=%x pins=%x,%x,%x,%x,%x\n",
-              unsigned(opened), slave.icid(), slave.rawOutSel(),
+        IOLog("GK3Pen-P4: open state=%u icid=%x sel=%x irqLatch=%u pins=%x,%x,%x,%x,%x\n",
+              unsigned(opened), slave.icid(), slave.rawOutSel(), unsigned(slave.irqLatched()),
               slave.savedPins()[0], slave.savedPins()[1], slave.savedPins()[2],
               slave.savedPins()[3], slave.savedPins()[4]);
+        irqHits = 0;
+        guardReads = 0;
+        reportTicks = 0;
+        if (penHid) penHid->reportIrqStats(slave.irqLatched(), 0, 0, 0, 0);
 
         if (opened != ready) {
             // Retry every 2 s in case master FW was still loading at boot.
@@ -542,26 +597,61 @@ void worker(void *, wait_result_t) {
                 isRecent(now, hintT, activeWindow) ||
                 isRecent(now, readT, activeWindow);
 
-            // The GPIO level sampled every few ms misses short ready pulses.
-            // Poll command 0x30 directly like the Linux non-IRQ path.
-            // USB pressure wakes the fast path even before the first anchor.
+            // Synchronize reads to TLMM GPIO39 falling-edge raw-status latch
+            // (0x1a, INTR_ENABLE=0) in adaptive mode 0: active pen locks onto
+            // 240 Hz falling edges, while idle waits up to 3500 ms so hardware
+            // IDLE drops bit-banged SPI20 polling from 25 Hz to ~0.33-0.67 Hz.
             const bool fast = inRange || isRecent(now, pressTime, pressMaxAge) ||
                 isRecent(now, lastActiveTime, pressMaxAge);
-            // Give the controller time to refill after a valid sample.
-            // A rejected read gets only one early follow-up; count each failure.
             const unsigned period = mode==1 ? 4U : (mode>=2 && mode<=6 ? mode : 5U);
             const unsigned pauseMs = fast ? period : (hot ? (mode==1 ? 16U : 8U) : 40U);
-            // Break idle waits on the first IF0 update. Keep active cadence unchanged.
             auto waitScan = [&](unsigned ms) {
-                if(mode==0 && !fast) {
-                    const unsigned slice=hot ? 2U : 8U;
-                    while(ms>slice) {
+                const bool busFiller = (slave.lastFrameStatus() == kFrameBusFiller);
+                if (mode == 0 && slave.irqLatched() && !busFiller) {
+                    const auto res = waitForSlaveFrame(
+                        fast, hot, ms, consecutiveBad,
+                        [&]() { return slave.edgePending(); },
+                        [&]() { return slave.levelLow(); },
+                        [&]() {
+                            if (!GaokunTouchStats::get(gTouch.ready) ||
+                                gaokun_ec_is_lid_closed() != 0U)
+                                return true;
+                            if (fast) return false;
+                            if (__atomic_load_n(&gMcuSeq, __ATOMIC_ACQUIRE) != mseq)
+                                return true;
+                            if (!hot) {
+                                if (__atomic_load_n(&gLastHintTime, __ATOMIC_ACQUIRE) != hintT ||
+                                    __atomic_load_n(&gLastSysctlRead, __ATOMIC_ACQUIRE) != readT)
+                                    return true;
+                            }
+                            return false;
+                        },
+                        [](unsigned sleepMs) { IOSleep(sleepMs); });
+                    if (res == kWaitIrqHit) ++irqHits;
+                    else if (res == kWaitGuard) ++guardReads;
+                    if (!fast && penHid && (reportTicks < 4U || (reportTicks & 15U) == 0U)) {
+                        penHid->reportIrqStats(slave.irqLatched(), irqHits, guardReads,
+                                               slave.csumBadCount(), slave.busFillerCount());
+                    }
+                    if (!fast) ++reportTicks;
+                    return;
+                }
+                if (mode == 0 && !fast) {
+                    const unsigned slice = hot ? 2U : 8U;
+                    while (ms > slice) {
                         IOSleep(slice);
-                        if(__atomic_load_n(&gMcuSeq,__ATOMIC_ACQUIRE)!=mseq)return;
-                        ms-=slice;
+                        if (__atomic_load_n(&gMcuSeq, __ATOMIC_ACQUIRE) != mseq ||
+                            !GaokunTouchStats::get(gTouch.ready) ||
+                            gaokun_ec_is_lid_closed() != 0U) return;
+                        ms -= slice;
                     }
                 }
                 IOSleep(ms);
+                if (!fast && penHid && (reportTicks < 4U || (reportTicks & 15U) == 0U)) {
+                    penHid->reportIrqStats(slave.irqLatched(), irqHits, guardReads,
+                                           slave.csumBadCount(), slave.busFillerCount());
+                }
+                if (!fast) ++reportTicks;
             };
             if (inRange && ((releaseAt && now >= releaseAt) ||
                             (validTime && now - validTime > staleLimit))) emitLeave();
