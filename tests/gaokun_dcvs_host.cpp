@@ -323,5 +323,52 @@ int main() {
         assert(quiet.level == floorLevel && quiet.reason == Quiet);
     }
 
+    // 4. Low Power Mode soft ceiling (kLowPowerMaxLevel = L3 = 500 MHz):
+    //    - Heavy load clamped to L3 when LPM ON; immediate L6 -> L3 drop even on Hold;
+    //    - LPM OFF immediately restores full L5/L6 climb;
+    //    - Stricter thermal walls (WarmMid 62.5 C -> L3, Cooling 65.0 C -> L1), Quiet, and Invalid
+    //      are strictly preserved (LPM never raises floorLevel);
+    //    - Defensive cap bounds prevent Level 0 or >6.
+    {
+        static_assert(kLowPowerMaxLevel == 3u, "LPM GPU ceiling must be L3 (500 MHz SVS_L1)");
+        Policy lpm{};
+        uint64_t t = 50000ULL;
+        // Heavy load with LPM ON clamps promotion to L3 (500 MHz).
+        auto d1 = clampDecisionForLowPower(lpm.step(floorLevel, t, true, 90, 255, 450, true), true);
+        assert(d1.level == kLowPowerMaxLevel);
+        t += 36000ULL;
+        auto d2 = clampDecisionForLowPower(lpm.step(d1.level, t, true, 95, 255, 450, true), true);
+        assert(d2.level == kLowPowerMaxLevel);
+        // LPM OFF immediately releases L3 -> L5 -> L6 under sustained load.
+        t += 36000ULL;
+        auto d3 = clampDecisionForLowPower(lpm.step(d2.level, t, true, 95, 255, 450, true), false);
+        assert(d3.level == 5u);
+        t += 36000ULL;
+        auto d4 = clampDecisionForLowPower(lpm.step(d3.level, t, true, 95, 255, 450, true), false);
+        assert(d4.level == 6u);
+        // Toggling LPM ON while busy at L6 (even on Hold without a new submit) clamps 6 -> 3 immediately.
+        t += 36000ULL;
+        auto dHold = clampDecisionForLowPower(lpm.step(6u, t, false, 95, 255, 450, true), true);
+        assert(dHold.level == kLowPowerMaxLevel && dHold.reason == Hold);
+        // Thermal caps remain strictly authoritative under LPM:
+        // Warm (60.0 C) -> L3 (tighter than L4); WarmMid (62.5 C) -> L3 Warm; Hot (65.0 C) -> L1 Cooling.
+        t += 36000ULL;
+        auto dWarm = clampDecisionForLowPower(lpm.step(4u, t, true, 95, 255, warm, true), true);
+        assert(dWarm.level == kLowPowerMaxLevel);
+        t += 36000ULL;
+        auto dMid = clampDecisionForLowPower(lpm.step(3u, t, true, 95, 255, warmMid, true), true);
+        assert(dMid.level == 3u && dMid.reason == Warm);
+        t += 36000ULL;
+        auto dHot = clampDecisionForLowPower(lpm.step(3u, t, true, 95, 255, hot, true), true);
+        assert(dHot.level == floorLevel && dHot.reason == Cooling);
+        // Invalid & Quiet remain at floorLevel (1), never raised.
+        assert(clampDecisionForLowPower({floorLevel, Invalid}, true).level == floorLevel);
+        assert(clampDecisionForLowPower({floorLevel, Quiet}, true).level == floorLevel);
+        assert(clampDecisionForLowPower({2u, Load}, true).level == 2u);
+        // Defensive bounds: cap=0 never emits Level 0 (off); cap>6 stays <=6.
+        assert(clampDecisionForLowPower({6u, Load}, true, 0u).level == floorLevel);
+        assert(clampDecisionForLowPower({6u, Load}, true, 99u).level == 6u);
+    }
+
     std::puts("PASS A690 DCVS counters, switch retirement and thermal limits");
 }

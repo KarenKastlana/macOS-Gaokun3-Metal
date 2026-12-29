@@ -4,8 +4,9 @@
 //     writes emitted by macOS thermalmonitord whenever powerd toggles
 //     com.apple.system.lowpowermode or com.apple.system.highpowermode.
 //   - Serializes transitions under gLock with strict causal ordering to weak
-//     gaokun_perf_set_low_power(bool) (EPSS Gear 3 soft ceiling).
-//   - Never touches GaokunDcvs or GaokunEpssPolicy.h; gated by gk-lpm (default 1,
+//     gaokun_perf_set_low_power(bool) (EPSS Gear 3 soft ceiling) and weak
+//     gaokun_dcvs_set_low_power(bool) (GPU DCVS L3 500 MHz soft ceiling).
+//   - Never touches GaokunEpssPolicy.h; gated by gk-lpm (default 1,
 //     rollback gk-lpm=0 returns false so AppleSMC responds kIOReturnNotWritable).
 #include "GaokunPmPolicy.h"
 #include <IOKit/IOLib.h>
@@ -23,6 +24,9 @@ uint32_t gaokun_pm_settings_mask(void);
 bool gaokun_pm_policy_on_smc_zetm(const uint8_t *payload, size_t len);
 
 __attribute__((weak)) void gaokun_perf_set_low_power(bool enabled) {
+    (void)enabled;
+}
+__attribute__((weak)) void gaokun_dcvs_set_low_power(bool enabled) {
     (void)enabled;
 }
 }
@@ -85,9 +89,10 @@ extern "C" bool gaokun_pm_policy_on_smc_zetm(const uint8_t *payload, size_t len)
     __atomic_store_n(&gSettingsMask, gPolicy.mask, __ATOMIC_RELEASE);
     __atomic_store_n(&gLowPower, nextLpm, __ATOMIC_RELEASE);
     if (changed) {
-        // gaokun_perf_set_low_power is a lockless atomic exchange + thread_wakeup;
-        // invoking it under gLock preserves strict causal order with gLowPower.
+        // Both hooks are lockless atomic exchange + thread_wakeup; invoking
+        // them under gLock preserves strict causal order with gLowPower.
         gaokun_perf_set_low_power(gPolicy.lowPower);
+        gaokun_dcvs_set_low_power(gPolicy.lowPower);
     }
     publishSnapshotLocked(__atomic_load_n(&gStatus, __ATOMIC_RELAXED), gPolicy);
     IOLockUnlock(gLock);
@@ -127,6 +132,7 @@ extern "C" void gaokun_pm_policy_start(void) {
     __atomic_store_n(&gLowPower, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gStatus, 2, __ATOMIC_RELEASE);
     gaokun_perf_set_low_power(false);
+    gaokun_dcvs_set_low_power(false);
     publishSnapshotLocked(2, gPolicy);
     IOLockUnlock(gLock);
 
