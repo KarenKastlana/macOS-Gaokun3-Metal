@@ -82,6 +82,7 @@ bool gaokun_panel_adopt(GaokunPanelRate::Report *);
 void gaokun_ec_battery_probe(void);
 void gaokun_smc_start(void);
 void gaokun_pm_policy_start(void);
+void gaokun_dpu_pcc_start(void);
 void gaokun_thermal_start(void);
 void gaokun_thermal_tick(void);
 void gaokun_buttons_probe(void);
@@ -655,6 +656,7 @@ void run(void *,wait_result_t) {
     gaokun_perf_start();
 #if GK3_MAIN
     gaokun_pm_policy_start();
+    gaokun_dpu_pcc_start();
     gaokun_smc_start();
     gaokun_thermal_start();
 #endif
