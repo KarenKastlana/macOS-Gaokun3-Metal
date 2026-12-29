@@ -139,6 +139,8 @@ static void testFirmwareErrors() {
 }
 
 int main() {
+    static_assert(gaokun::video::availability(0,0)==0 && gaokun::video::availability(0,1)==1);
+    static_assert(gaokun::video::availability(-1,1)==-1 && gaokun::video::availability(0,2)==-1);
     testFirmwareErrors();
     BootReport prior{};
     assert(prior.canRelease());

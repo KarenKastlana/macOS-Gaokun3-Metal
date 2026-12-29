@@ -11,6 +11,7 @@ from paths import firmware_file
 import iris
 import iris_decode
 import iris_vt_suite
+import iris_encode
 
 
 def hosts(work):
@@ -67,4 +68,5 @@ def iris_host(work):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         hosts(Path(tmp))
+        iris_encode.check(Path(tmp)/"encoder")
         iris_vt_suite.run(Path(tmp)/"video-host")

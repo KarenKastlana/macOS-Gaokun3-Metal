@@ -326,7 +326,12 @@ extern "C" int gaokun_video_probe_now(unsigned stage) {
     gaokun::video::SmmuAudit smmu{};
     gaokun::video::captureSnapshot(gccBus, vccBus, irisBus, snap);
     gaokun::video::auditSmmu(smmuBus, smmu);
-    const int n = gaokun::video::formatStatus(snap, smmu, stage, gVideoRow, sizeof(gVideoRow));
+    int n = gaokun::video::formatStatus(snap, smmu, stage, gVideoRow, sizeof(gVideoRow));
+    if (n && smmu.ok) {
+        const size_t left=sizeof(gVideoRow)-size_t(n);
+        const int len=snprintf(gVideoRow+n,left," mpassign=%d",gaokun::video::queryAssignSupport());
+        if (len<=0 || size_t(len)>=left) n=0;
+    }
     if (n) IOLog("%s\n", gVideoRow);
     __atomic_store_n(&gVideoBusy, false, __ATOMIC_RELEASE);
     return n ? 0 : -1;

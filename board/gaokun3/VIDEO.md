@@ -134,6 +134,32 @@ sudo sh tools/iris_vt_start.sh all
 
 阶段 13–15 按 H.264、Main、Main10 顺序，检查 `sessions=3 verified=12 exact=1 matches=f rebind=2 hwmode=f`。资格位依次为 1、2、4，同一格式后续失败会被撤销。每种格式重复三次通过后才手动执行 `sudo sysctl -w kern.gaokun_video_power=16`。H.264 是必选项。HEVC 要求两个位深都通过。
 
+## 编码准备
+
+**当前仍仅注册解码器**。不要仅打开 `QCOM_IRIS_ENABLE_ENCODER`。同机 [Linux Iris](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_buffer.c) 的编码器把 ARP 单独映射至 [CP non-pixel 域](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c)，和普通图像缓冲分开。阶段 1 在 SMMU 巡检通过时额外查询 `mpassign`。1 表示固件声明支持内存归属切换，0 表示未声明，-1 表示查询失败。查询不转移页面，不证明实际转移可行。
+
+- `python3 -B tests/check_iris.py` 包含[编码回归](../../tests/video_encode_host.c)。[适配脚本](../../tools/_lib/iris_encode.py)在独立临时目录提取锁定版本的 Gen1 报文、缓冲大小计算和 Linux ARP 回收逻辑。SCM、地址翻译和槽分配由主机模拟。覆盖可见尺寸与对齐尺寸、NV12 两个平面、时间戳、单会话与 8 个槽、映射失败及页面归还失败。单独运行可用 `python3 -B tools/_lib/iris_encode.py`。
+- 下一步先验证页表和 ARP 的归属、独立映射与回收。归还失败的页面不能重新分配。确认安全后，才进行单帧 H.264、短序列及编码后回解，再接入 QcomIris 的 VideoToolbox 编码宿主。主机报文校验不计入硬编通过数。
+
+应用侧复用 [PianoVideo 的 vtenc-probe](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/db63836ae7da5cd70731462f93905010d8fcd364/tooling/native/vtenc-probe.c)。在 Mac 上从该版本检出源码，执行以下命令。
+
+```sh
+xcrun clang -arch arm64 -O2 -fblocks -framework CoreFoundation -framework CoreMedia \
+    -framework CoreVideo -framework VideoToolbox -framework IOSurface \
+    tooling/native/vtenc-probe.c -o vtenc-probe
+codesign -fs - vtenc-probe
+```
+
+复制到平板后在其所在目录执行。它使用合成图像，不采集桌面。
+
+```sh
+./vtenc-probe --list
+./vtenc-probe --codec avc --size 1280x720 --fps 30 --frames 12 --format 420v --props none --require-hw
+./vtenc-probe --codec avc --size 1280x720 --fps 30 --frames 12 --format 420v --props none --no-hw
+```
+
+将 `avc` 换成 `hevc` 可复测 HEVC。旧版 26C62 实测两种编码在强制硬件时都返回 `-12908`，软件模式各输出 12 帧并成功回解。探针的 `PASS` 只说明该次往返通过。硬件验收还须核对 `hw=1`、Iris 编码计数、码流和回收情况，不能把回解计数算作编码。
+
 ## 关键差异与踩坑
 
 - Ubuntu 运行时设备树有 [video-firmware 子设备](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/arch/arm64/boot/dts/qcom/sc8280xp-huawei-gaokun3-el2-board.dtso)。默认 PAS 流程缺少 MP_VIDEO_VAR 时返回 `-159`。显式选择子设备后，按 [iris_firmware.c](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_firmware.c) 加载同一固件，拒绝在两条路径间自动重试。
