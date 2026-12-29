@@ -43,6 +43,7 @@ __attribute__((weak)) bool gaokun_cpu_usage_mach(int,uint64_t *,uint64_t *) {
 __attribute__((weak)) void gaokun_sched_set_pcluster_throttled(bool) {}
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
+unsigned gaokun_gpuss_temperature_cached(int *, int *);
 unsigned gaokun_gpuss_temperature_stats(int *, int *);
 int gaokun_cpu8_online(void);
 void gaokun_dcvs_notify_input(void);
@@ -169,20 +170,26 @@ Region epss{},sensors{},sensors1{};
 gaokun::thermal::ThermalZones readAggregatedZones() {
     const uint64_t curMs=nowMs();
     auto isFresh=[curMs](uint64_t updMs) -> bool {
-        return !updMs || curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
+        return curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
     };
     gaokun::thermal::TsensRaw46 raw{};
-    const bool f01=isFresh(load(raw01UpdatedMs));
-    const bool f23=isFresh(load(raw23UpdatedMs));
-    raw.m0=f01?load(rawM0):0u;
-    raw.m1=f01?load(rawM1):0u;
-    raw.m2=f23?load(rawM2):0u;
-    raw.m3=f23?load(rawM3):0u;
+    // Acquire masks before reading timestamps and slot values to match RELEASE publish order.
+    const uint32_t m0=load(rawM0);
+    const uint32_t m1=load(rawM1);
+    const bool f01=(m0 || m1) && isFresh(load(raw01UpdatedMs));
+    const uint32_t m2=load(rawM2);
+    const uint32_t m3=load(rawM3);
+    const bool f23=(m2 || m3) && isFresh(load(raw23UpdatedMs));
+    raw.m0=f01?m0:0u;
+    raw.m1=f01?m1:0u;
+    raw.m2=f23?m2:0u;
+    raw.m3=f23?m3:0u;
     for (unsigned i=0;i<gaokun::thermal::kTsens0Channels;++i) raw.t0[i]=load(rawT0[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens1Channels;++i) raw.t1[i]=load(rawT1[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens2Channels;++i) raw.t2[i]=load(rawT2[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens3Channels;++i) raw.t3[i]=load(rawT3[i]);
-    const bool skinOk=(load(tsensSkinValid)!=0u) && isFresh(load(tsensSkinUpdatedMs));
+    const bool skinValid=load(tsensSkinValid)!=0u;
+    const bool skinOk=skinValid && isFresh(load(tsensSkinUpdatedMs));
     const int32_t skinVal=load(tsensSkinDeciC);
     return gaokun::thermal::aggregateZones(raw,skinVal,skinOk);
 }
@@ -517,22 +524,30 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
         store(gpussMask,mask);
     } else {
         store(gpussMask,0u);
-        store(gpussUpdatedMs,0ULL);
         if (peak) *peak=0;
     }
     return mask;
 }
-extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
-    unsigned mask=load(gpussMask);
+// Strictly cache-only, zero-MMIO reader for AppleSMC / sysctl / post-poll callers.
+extern "C" unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC) {
+    const unsigned mask=load(gpussMask);
+    if (!mask) return 0u;
     const uint64_t tMs=nowMs();
     const uint64_t upd=load(gpussUpdatedMs);
-    if (!mask || (upd && tMs>=upd && (tMs-upd)>kMaxThermalSampleAgeMs)) {
-        int pk=0;
-        mask=gaokun_gpuss_temperature(&pk);
-    }
-    if (!mask) return 0u;
+    if (tMs>=upd && (tMs-upd)>kMaxThermalSampleAgeMs) return 0u;
     if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
     if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
+    return mask;
+}
+extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
+    unsigned mask=gaokun_gpuss_temperature_cached(peakDeciC,avgDeciC);
+    if (!mask) {
+        int pk=0;
+        mask=gaokun_gpuss_temperature(&pk);
+        if (!mask) return 0u;
+        if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
+        if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
+    }
     return mask;
 }
 extern "C" void gaokun_tsens_poll_all(void) {
@@ -563,7 +578,6 @@ extern "C" void gaokun_tsens_set_skin(int deciC,bool valid) {
         store(tsensSkinValid,1u);
     } else {
         store(tsensSkinValid,0u);
-        store(tsensSkinUpdatedMs,0ULL);
     }
 }
 extern "C" bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,

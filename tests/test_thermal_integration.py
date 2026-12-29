@@ -407,6 +407,7 @@ GaokunTouchStats gTouch{};
 extern "C" {
 void gaokun_perf_start(void);
 unsigned gaokun_cpu_temperatures(int outDeciC[10]);
+unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC);
 unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC);
 unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]);
 void gaokun_tsens_set_skin(int deciC, bool valid);
@@ -512,9 +513,17 @@ int main() {
     gTsens23[(0x1000u + 0xa0u + 4u * 9u) / 4u] = mkTsens(555); // nsp max
     for (unsigned i = 0; i < 5u; ++i) gTsens23[(0x2000u + 0xa0u + 4u * i) / 4u] = mkTsens(560 + int(i) * 10);
 
+    // Cold GPUSS cache MUST return 0 with ZERO MMIO / ZERO Region::init!
+    int gPeak = -1, gAvg = -1;
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0u);
+    assert(!gSawRoT23);
+
     gaokun_perf_start();
     assert(gWorkerFn != nullptr);
     try { gWorkerFn(gWorkerArg, 0); } catch (const StopWorker &) {}
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0u);
+    assert(!gSawRoT23);
+
     gaokun_tsens_poll_all();
     gaokun_tsens_set_skin(365, true);
 
@@ -526,7 +535,9 @@ int main() {
     assert(cpu10[0] == 400); // aoss0 from tsens0[0]
     assert(cpu10[8] == 635); // max(tsens0[8]=440, tsens1[8]=635)
 
-    int gPeak = 0, gAvg = 0;
+    gPeak = 0; gAvg = 0;
+    const unsigned gmCached = gaokun_gpuss_temperature_cached(&gPeak, &gAvg);
+    assert(gmCached == 0xffu && gPeak == 600);
     const unsigned gm = gaokun_gpuss_temperature_stats(&gPeak, &gAvg);
     assert(gm == 0xffu);
     assert(gPeak == 600); // tsens3[4] = 560 + 40 = 600
@@ -563,6 +574,7 @@ int main() {
     }
     gaokun_tsens_poll_all();
     gPeak = -1; gAvg = -1;
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0u);
     assert(gaokun_gpuss_temperature_stats(&gPeak, &gAvg) == 0u);
 
     // PR #92 regression 1b: invalidating cached skin immediately drops kExtSkin bit.
@@ -572,11 +584,28 @@ int main() {
     gaokun_tsens_set_skin(gaokun::thermal::kInvalidDeciC, false);
     assert((gaokun_tsens_ext_temperatures(ext) & (1u << gaokun::thermal::kExtSkin)) == 0u);
 
-    // PR #92 regression 1c: freshness TTL expires stale TSENS0/1 and skin samples after >10 s.
+    // PR #92 regression 1c: freshness TTL expires stale TSENS0/1, GPUSS cached, and skin samples after >10 s
+    // without touching MMIO (even when live TSENS23 registers hold valid values).
+    for (unsigned i = 1u; i <= 4u; ++i) {
+        gTsens23[(0x1000u + 0xa0u + 4u * i) / 4u] = mkTsens(520);
+        gTsens23[(0x2000u + 0xa0u + 4u * i) / 4u] = mkTsens(540);
+    }
+    gaokun_tsens_poll_all();
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0xffu && gPeak == 540);
     gaokun_tsens_set_skin(690, true);
     gNowNs += 11000ULL * 1000000ULL;
     assert(gaokun_cpu_temperatures(cpu10) == 0u);
     assert((gaokun_tsens_ext_temperatures(ext) & (1u << gaokun::thermal::kExtSkin)) == 0u);
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0u); // expired, zero MMIO re-poll!
+
+    // PR #92 regression 1d: zero-clock (t=0) sample is valid through +10 s and expires at +10.001 s.
+    gNowNs = 0ULL;
+    gaokun_tsens_poll_all();
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0xffu && gPeak == 540);
+    gNowNs = 10000ULL * 1000000ULL;
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0xffu && gPeak == 540);
+    gNowNs = 10001ULL * 1000000ULL;
+    assert(gaokun_gpuss_temperature_cached(&gPeak, &gAvg) == 0u);
     puts("PASS GaokunPerf.cpp 46-ch TSENS read-only + invalidation + staleness + power telemetry (ASan/UBSan)");
     return 0;
 }
@@ -645,7 +674,7 @@ extern "C" unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
     for (int i = 0; i < 10; ++i) outDeciC[i] = gMockCpuTemp;
     return 0x3ffu;
 }
-extern "C" unsigned gaokun_gpuss_temperature_stats(int *pk, int *av) {
+extern "C" unsigned gaokun_gpuss_temperature_cached(int *pk, int *av) {
     if (!gMockGpuValid) return 0u;
     if (pk) *pk = gMockGpuTemp;
     if (av) *av = gMockGpuTemp;

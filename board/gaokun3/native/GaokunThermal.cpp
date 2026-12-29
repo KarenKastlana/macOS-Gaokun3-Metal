@@ -42,7 +42,7 @@ __attribute__((weak)) unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
     (void)outDeciC;
     return 0u;
 }
-__attribute__((weak)) unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
+__attribute__((weak)) unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC) {
     if (peakDeciC) *peakDeciC = 0;
     if (avgDeciC) *avgDeciC = 0;
     return 0u;
@@ -196,7 +196,7 @@ LiveSample evaluateThermal(bool forcePoll) {
     }
 
     int gpuPk = 0, gpuAvg = 0;
-    if (gaokun_gpuss_temperature_stats(&gpuPk, &gpuAvg) != 0u) {
+    if (gaokun_gpuss_temperature_cached(&gpuPk, &gpuAvg) != 0u) {
         out.gpuPeak = gpuPk;
         out.gpuValid = true;
         foldMax(out.socValid, out.socMax, true, gpuPk);
