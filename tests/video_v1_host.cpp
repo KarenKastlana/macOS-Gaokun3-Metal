@@ -163,6 +163,17 @@ void testPrerequisiteGates() {
             reg.second = saved;
         }
         iris.forbidAccess = false;
+        for (uint32_t validL : {0x25u, 0x34u, 0x39u, 0x45u}) {
+            vcc.regs[7].second = validL;
+            captureSnapshot(gcc, vcc, iris, s, true);
+            assert(s.irisRead);
+        }
+        for (uint32_t badL : {0x00u, 0x53u, 0x57u, UINT32_MAX}) {
+            vcc.regs[7].second = badL;
+            captureSnapshot(gcc, vcc, iris, s, true);
+            assert(!s.irisRead);
+        }
+        vcc.regs[7].second = 0x25u;
         captureSnapshot(gcc, vcc, iris, s, true);
         assert(s.irisRead);
         iris.regs[0].second = 0;

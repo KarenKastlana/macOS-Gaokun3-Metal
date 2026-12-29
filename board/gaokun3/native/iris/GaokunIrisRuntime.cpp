@@ -8,10 +8,14 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <sys/errno.h>
+#ifdef KERNEL
+#include <pexpert/pexpert.h>
+#endif
 #include "QcomIrisDevice.h"
 #include "GaokunIrisLive.h"
 #include "GaokunIrisRuntime.h"
 #include "GaokunVideoHfi.h"
+#include "GaokunVideoPower.h"
 #include "GaokunPinnedDma.h"
 #include "GaokunVideoBoard.h"
 
@@ -23,6 +27,15 @@ extern "C" volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped, vt_
 extern "C" volatile int32_t vt_host_error_value;
 extern "C" bool gaokun_iris_hevc_enabled();
 extern "C" int gaokun_vt_info_read(char *,size_t);
+extern "C" int gaokun_video_dvfs_read(char *,size_t);
+extern "C" void gk_iris_notify_media_burst(void);
+#ifndef GK_IRIS_CUSTOM_PERF_HOOKS
+extern "C" __attribute__((weak)) void gaokun_perf_notify_media_burst(unsigned) {}
+extern "C" __attribute__((weak)) void gaokun_dcvs_notify_submit(void) {}
+#else
+extern "C" void gaokun_perf_notify_media_burst(unsigned);
+extern "C" void gaokun_dcvs_notify_submit(void);
+#endif
 
 namespace {
 using namespace gaokun::video;
@@ -46,6 +59,92 @@ bool installed=false, online=false;
 // Keep observed test qualifications distinct from registered capabilities.
 unsigned mask=0, offered=0;
 unsigned qualified() {return __atomic_load_n(&mask,__ATOMIC_ACQUIRE);}
+int gVccDvfsCached=-1, gMediaBurstCached=-1;
+struct DvfsStats {
+    uint32_t coreMHz=0, sourceMHz=0, demandMHz=0;
+    uint32_t switches=0, errors=0, bursts=0;
+} dvfs{};
+
+bool vccDvfsEnabled() {
+    int v=__atomic_load_n(&gVccDvfsCached,__ATOMIC_ACQUIRE);
+    if (v<0) {
+        uint32_t arg=1u;
+#ifdef KERNEL
+        PE_parse_boot_argn("gk-vcc-dvfs",&arg,sizeof(arg));
+#endif
+        v=arg!=0u ? 1 : 0;
+        __atomic_store_n(&gVccDvfsCached,v,__ATOMIC_RELEASE);
+    }
+    return v!=0;
+}
+bool mediaBurstEnabled() {
+    int v=__atomic_load_n(&gMediaBurstCached,__ATOMIC_ACQUIRE);
+    if (v<0) {
+        uint32_t arg=1u;
+#ifdef KERNEL
+        PE_parse_boot_argn("gk-media-burst",&arg,sizeof(arg));
+#endif
+        v=arg!=0u ? 1 : 0;
+        __atomic_store_n(&gMediaBurstCached,v,__ATOMIC_RELEASE);
+    }
+    return v!=0;
+}
+uint64_t nowMs() {
+#ifdef KERNEL
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+    return ns/1000000ULL;
+#else
+    return mach_absolute_time()/1000000ULL;
+#endif
+}
+uint32_t computeVideoDemandLocked(uint64_t now) {
+    uint64_t total=0;
+    for (auto *s:owner.api.sessions) {
+        if (!s || s->g1.closing || s->state==QcomIrisDeinit || s->state==QcomIrisError) continue;
+        const uint32_t w=s->src_width ? s->src_width : s->dst_width;
+        const uint32_t h=s->src_height ? s->src_height : s->dst_height;
+        if (!w || !h) continue;
+        auto &g=s->g1;
+        if (!g.rate_window_ms || now<g.rate_window_ms) {
+            g.rate_window_ms=now;
+        } else if (now-g.rate_window_ms>=500ULL) {
+            const uint64_t elapsed=now-g.rate_window_ms;
+            if (g.queued_frames) {
+                const uint64_t fps=(uint64_t(g.queued_frames)*1000ULL+elapsed/2ULL)/elapsed;
+                g.measured_fps=fps==0u ? 1u : (fps>kVideoMaxFps ? kVideoMaxFps : uint32_t(fps));
+            } else {
+                g.measured_fps=0u;
+            }
+            const uint64_t bps=(uint64_t(g.queued_bytes)*1000ULL)/elapsed;
+            g.measured_bps=bps>kVideoMaxBytesPerSec ? uint32_t(kVideoMaxBytesPerSec) : uint32_t(bps);
+            g.measured_peak_bytes=g.queued_peak_bytes;
+            g.queued_frames=g.queued_bytes=g.queued_peak_bytes=0u;
+            g.rate_window_ms=now;
+            g.rate_measured=true;
+        }
+        if (g.rate_measured && g.measured_fps==0u && g.queued_frames==0u) {
+            g.rate_window_ms=now;
+            continue;
+        }
+        SessionDemand d{};
+        d.width=w;
+        d.height=h;
+        d.tenBit=(s->caps[QcomIrisCapBitDepth].value==0xa000au || g.depth==HFI_BITDEPTH_10);
+        if (g.rate_measured && g.measured_fps>0u) {
+            d.fps=g.measured_fps;
+            d.bytesPerSec=g.measured_bps;
+            d.peakFrameBytes=g.queued_peak_bytes>g.measured_peak_bytes
+                ? g.queued_peak_bytes : g.measured_peak_bytes;
+        } else {
+            d.fps=0u; // unmeasured / resuming from pause -> conservative kVideoDefaultFps
+            d.peakFrameBytes=g.queued_peak_bytes;
+        }
+        total+=calculateSessionCoreHz(d);
+        if (total>=kVideoMaxCoreHz) return kVideoMaxCoreHz;
+    }
+    return uint32_t(total);
+}
 
 uint64_t deadline(unsigned ms) {
     uint64_t end=0;
@@ -204,20 +303,53 @@ int publishAtBoot() {
     // Never set diagnostic bits on behalf of the automatic path.
     return attach(7);
 }
-int pump(gen1::iris_core &core) {
+int pump(gen1::iris_core &core, const VideoShutdown *clocks) {
     IOLockLock(owner.lock);
     owner.api.state=QcomIrisCoreInit;
     owner.transport=&core;
     owner.running=true; owner.starting=false;
     ++owner.cycles;
     IOLockWakeup(owner.lock,&owner,false);
+    VideoClockGovernor gov{};
+    gov.enabled=vccDvfsEnabled();
+    const uint32_t initSrcHz=(clocks && clocks->run.cc.mvs0_hz) ? clocks->run.cc.mvs0_hz : kVideoDefaultSourceHz;
+    const uint32_t initDiv=(clocks && clocks->run.cc.mvs0_div) ? clocks->run.cc.mvs0_div : 3u;
+    gov.reset(initSrcHz);
+    bool clocksDisabled=false;
+    __atomic_store_n(&dvfs.sourceMHz,initSrcHz/1000000u,__ATOMIC_RELEASE);
+    __atomic_store_n(&dvfs.coreMHz,(initSrcHz/initDiv)/1000000u,__ATOMIC_RELEASE);
     uint64_t idle=0;
     bool more=false;
     while (!owner.fault) {
         if (owner.api.usage || sessions() || owner.leases) idle=0;
         else if (!idle) idle=deadline(QCOM_IRIS_AUTOSUSPEND_MS);
         else if (mach_absolute_time()>=idle) break;
+        const uint64_t tMs=nowMs();
+        const uint32_t demandHz=computeVideoDemandLocked(tMs);
+        __atomic_store_n(&dvfs.demandMHz,demandHz/1000000u,__ATOMIC_RELEASE);
+        const uint32_t targetHz=gov.step(tMs,demandHz);
+        const bool needRate=clocks && !clocksDisabled && gov.enabled &&
+                            clocks->run.cc.configured && clocks->run.cc.controller_on &&
+                            targetHz!=clocks->run.cc.mvs0_hz;
         IOLockUnlock(owner.lock);
+        // Single-writer VideoCC scaling runs outside owner.lock on the sole
+        // gaokun-iris thread that owns clocks->io and clocks->run.
+        if (needRate) {
+            if (clocks->run.setRate(clocks->io,targetHz)) {
+                const uint32_t div=clocks->run.cc.mvs0_div ? clocks->run.cc.mvs0_div : 3u;
+                __atomic_store_n(&dvfs.sourceMHz,targetHz/1000000u,__ATOMIC_RELEASE);
+                __atomic_store_n(&dvfs.coreMHz,(targetHz/div)/1000000u,__ATOMIC_RELEASE);
+                __atomic_fetch_add(&dvfs.switches,1u,__ATOMIC_RELAXED);
+            } else {
+                clocksDisabled=true;
+                __atomic_fetch_add(&dvfs.errors,1u,__ATOMIC_RELAXED);
+                if (clocks->run.cc.failed_step!=Sm8550VideoStepRate) {
+                    IOLockLock(owner.lock);
+                    abortCore(0x30007);
+                    break;
+                }
+            }
+        }
         // A full batch can share one IRQ. Give submitters a turn, then
         // continue draining without depending on a second interrupt.
         if (more) IOSleep(1);
@@ -228,6 +360,9 @@ int pump(gen1::iris_core &core) {
         // As in waitMessage(), recheck the producer index on timeout.
         if (irq || more || pending(core)) more=!drainMessages(core);
     }
+    __atomic_store_n(&dvfs.coreMHz,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&dvfs.sourceMHz,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&dvfs.demandMHz,0u,__ATOMIC_RELEASE);
     owner.transport=nullptr;
     owner.winding=true; owner.running=false;
     const bool ok=!owner.fault;
@@ -266,6 +401,7 @@ extern "C" int qcom_iris_core_get(qcom_iris_core *c) {
                 owner.starting=false;return -ENOMEM;
             }
             thread_deallocate(t);
+            gk_iris_notify_media_burst();
         }
         IOLockSleepDeadline(owner.lock,&owner,until,THREAD_UNINT);
     }
@@ -313,6 +449,25 @@ void QcomIrisDeviceRelease(QcomIrisBuffer *b) {
     *b={};
 }
 #include "IrisDeviceInternals.inc"
+extern "C" void gk_iris_notify_media_burst(void) {
+    if (!mediaBurstEnabled()) return;
+    __atomic_fetch_add(&dvfs.bursts,1u,__ATOMIC_RELAXED);
+    gaokun_perf_notify_media_burst(180u);
+    gaokun_dcvs_notify_submit();
+}
+extern "C" int gaokun_video_dvfs_read(char *out,size_t cap) {
+    if (!out || !cap) return 0;
+    const int n=snprintf(out,cap,
+        "GK3VDVFS en=%u burst=%u mhz=%u src=%u req=%u sw=%u err=%u bursts=%u",
+        unsigned(vccDvfsEnabled()),unsigned(mediaBurstEnabled()),
+        __atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&dvfs.sourceMHz,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&dvfs.demandMHz,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&dvfs.switches,__ATOMIC_RELAXED),
+        __atomic_load_n(&dvfs.errors,__ATOMIC_RELAXED),
+        __atomic_load_n(&dvfs.bursts,__ATOMIC_RELAXED));
+    return n>0 && size_t(n)<cap ? n+1 : 0;
+}
 extern "C" int gaokun_vt_info_read(char *out,size_t cap) {
     if (!out || !cap) return 0;
     if (gaokun::video::runtime::published()) {

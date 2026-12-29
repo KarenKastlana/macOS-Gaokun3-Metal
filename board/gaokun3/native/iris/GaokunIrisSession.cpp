@@ -6,6 +6,8 @@
 #include "GaokunVideoDecode.h"
 #include <sys/errno.h>
 
+extern "C" __attribute__((weak)) void gk_iris_notify_media_burst(void) {}
+
 namespace {
 using Session = qcom_iris_session;
 using namespace gaokun::video;
@@ -212,7 +214,15 @@ int queue(Session *s,bool in,uint32_t index,uint64_t addr,uint32_t size,uint32_t
     auto c=channel(s);
     gk_gen1_buffer b{in ? QcomIrisBufInput : QcomIrisBufOutput,index,uint32_t(addr),size,offset,bytes,timestamp};
     const int rc=gk_gen1_queue(&c,&b);
-    if (!rc) slot={b.address,size,timestamp};
+    if (!rc) {
+        slot={b.address,size,timestamp};
+        if (in) {
+            ++s->g1.queued_frames;
+            const uint32_t avail=UINT32_MAX-s->g1.queued_bytes;
+            s->g1.queued_bytes+=bytes<avail ? bytes : avail;
+            if (bytes>s->g1.queued_peak_bytes) s->g1.queued_peak_bytes=bytes;
+        }
+    }
     return rc;
 }
 } // namespace
@@ -359,7 +369,10 @@ extern "C" int qcom_iris_session_open(Session *s) {
     iris_inst inst{s->session_id,DECODER};
     const auto pkt=session_open_packet(&inst,s->codec==QcomIrisCodecH264 ? HFI_VIDEO_CODEC_H264 : HFI_VIDEO_CODEC_HEVC);
     const int rc=submit(s,&pkt,sizeof(pkt),HFI_MSG_SYS_SESSION_INIT);
-    if (!rc) s->state=QcomIrisInit;
+    if (!rc) {
+        s->state=QcomIrisInit;
+        gk_iris_notify_media_burst();
+    }
     return rc;
 }
 extern "C" int qcom_iris_session_set_cap(Session *s,qcom_iris_cap id,int64_t value) {
@@ -399,6 +412,7 @@ extern "C" int qcom_iris_decoder_start_output(Session *s,uint32_t width,uint32_t
     g.seeking=g.changing=false;
     s->sub_state=0;
     s->state=QcomIrisStreaming;
+    gk_iris_notify_media_burst();
     return 0;
 }
 extern "C" int qcom_iris_session_queue_input(Session *s,uint32_t index,uint64_t addr,uint32_t bytes,
@@ -447,6 +461,10 @@ extern "C" int qcom_iris_session_stop(Session *s,bool input) {
         // Keep the Gen1 session alive across a two-port seek. A final
         // close still performs STOP + RELEASE before freeing workspaces.
         s->sub_state &= QcomIrisSubFirstIpsc|QcomIrisSubInputPause|QcomIrisSubDrc|QcomIrisSubDrcLast;
+        g.rate_window_ms=0;
+        g.queued_frames=g.queued_bytes=g.queued_peak_bytes=0;
+        g.measured_fps=g.measured_bps=g.measured_peak_bytes=0;
+        g.rate_measured=false;
         g.seeking=true;
         s->state=QcomIrisInit;
         return 0;

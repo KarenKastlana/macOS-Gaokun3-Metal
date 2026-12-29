@@ -123,7 +123,7 @@ unsigned prepareIdle() {
     }
     return 5;
 }
-__attribute__((noinline)) int decodeFrame(gkusb::Window &dev, unsigned stage, FrameArena *mem, BootReport &r, const gen1::Clip &clip) {
+__attribute__((noinline)) int decodeFrame(gkusb::Window &dev, unsigned stage, FrameArena *mem, BootReport &r, const gen1::Clip &clip, const VideoShutdown *clocks = nullptr) {
     if (stage<7 || !r.separate || (stage<=15 && !mem)) return -226;
 #if GK3_IRIS_VT
     if (stage>15 && stage!=runtime::serviceStage) return -226;
@@ -147,8 +147,10 @@ __attribute__((noinline)) int decodeFrame(gkusb::Window &dev, unsigned stage, Fr
         rc=gen1::probe(core,5);
         if (!rc) {
 #if GK3_IRIS_VT
-            if (stage==runtime::serviceStage) rc=runtime::pump(core);
+            if (stage==runtime::serviceStage) rc=runtime::pump(core,clocks);
             else
+#else
+            (void)clocks;
 #endif
             {
                 rc=gen1::selectErrors(core);
@@ -321,7 +323,7 @@ int testBoot(unsigned stage, void *uc, uint32_t iova, BootReport &r, FirmwareDom
                 if (!shutdown.hardwareMode(true)) rc=-265;
                 else {
                     r.dec.mode|=2;
-                    rc=decodeFrame(dev,stage,frames,r,clip);
+                    rc=decodeFrame(dev,stage,frames,r,clip,&shutdown);
                 }
             }
         }
