@@ -618,6 +618,62 @@ void testClusterStaleExpiryAndRollbackRejoin() {
     }
 }
 
+void testThermalAndLmhPClusterThrottleSignal() {
+    gkepss::Governor gov{};
+    auto mkSample = [](uint64_t t, uint32_t temp, uint32_t reqP, uint32_t obsP, uint32_t obsE,
+                       bool panelOff = false) {
+        gkepss::Sample s{};
+        s.nowMs = t;
+        s.tempDeciC = temp;
+        s.requestedBigKHz = reqP;
+        s.observedBigKHz = obsP;
+        s.observedLittleKHz = obsE;
+        s.panelOff = panelOff;
+        s.splitClusters = true;
+        s.splitFresh = true;
+        s.eAvgPermille = 500;
+        s.pMaxCorePermille = 50;
+        return s;
+    };
+
+    // 1. Split DVFS normal case: E busy at 1.67 GHz, P idle at 0.90 GHz (no LMh gap), cool 45 C.
+    //    MUST NOT false-trigger pClusterThrottled!
+    auto d = gov.step(mkSample(1000, 450, 900000, 900000, 1670400));
+    assert(!d.lmhLimited && !d.pClusterThrottled);
+
+    // 2. Mild LMh clamp where P is STILL faster than E (req 2.8 GHz, obs P 2.4 GHz > obs E 1.45 GHz):
+    //    lmhLimited is true, but pClusterThrottled stays false so Stir-the-Pot still shares P cores.
+    d = gov.step(mkSample(1020, 520, 2800000, 2400000, 1450000));
+    assert(d.lmhLimited && !d.pClusterThrottled);
+
+    // 3. Severe LMh inversion: req P 2.4 GHz actively clamped to 1.29 GHz < obs E 1.67 GHz -> throttled!
+    d = gov.step(mkSample(1040, 560, 2400000, 1286400, 1670400));
+    assert(d.lmhLimited && d.pClusterThrottled);
+    // Holds through cooldown while P remains <= E:
+    d = gov.step(mkSample(1500, 560, 1670400, 1550000, 1670400));
+    assert(d.pClusterThrottled);
+    // Clears immediately once P visibly recovers above E + kLmhGapKHz:
+    d = gov.step(mkSample(1520, 560, 2400000, 2112000, 1670400));
+    assert(!d.pClusterThrottled);
+
+    // 4. Severe joint thermal cap (>= 73.0 C -> kLightGear): asserts pClusterThrottled,
+    //    holds with 2.5 C hysteresis at 71.0 C, clears at <= 70.5 C (kThermCap1Exit).
+    d = gov.step(mkSample(2000, 730, 1286400, 1286400, 1113600));
+    assert(d.thermalCap == gkepss::kLightGear && d.pClusterThrottled);
+    d = gov.step(mkSample(2020, 710, 1286400, 1286400, 1113600));
+    assert(d.thermalCap == gkepss::kLightGear && d.pClusterThrottled);
+    d = gov.step(mkSample(2040, 705, 1550000, 1550000, 1450000));
+    assert(d.thermalCap == gkepss::kBalancedGear && !d.pClusterThrottled);
+
+    // 5. Panel-off and sensorBad always clear pClusterThrottled so scheduler is never stuck paused.
+    d = gov.step(mkSample(3000, 740, 1286400, 1286400, 1113600, false));
+    assert(d.pClusterThrottled);
+    d = gov.step(mkSample(3020, 740, 1286400, 1286400, 1113600, true));
+    assert(!d.pClusterThrottled);
+    d = gov.step(mkSample(3040, 0, 1286400, 1286400, 1113600, false));
+    assert(d.sensorBad && !d.pClusterThrottled);
+}
+
 } // namespace
 
 int main() {
@@ -631,6 +687,7 @@ int main() {
     testPanelOffStandbyMediaAndStaticPin();
     testClusterBusySamplerAndDecoupledDvfs();
     testClusterStaleExpiryAndRollbackRejoin();
-    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh backoff/release, unmeasured/mid-band decay, standby, staticPin, split E/P DVFS, stale expiry & rollback/rejoin)");
+    testThermalAndLmhPClusterThrottleSignal();
+    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh backoff/release, unmeasured/mid-band decay, standby, staticPin, split E/P DVFS, stale expiry, rollback/rejoin & thermal STP backoff)");
     return 0;
 }

@@ -308,6 +308,7 @@ struct Sample {
     uint32_t eMaxCorePermille = 0;
     uint32_t pAvgPermille = 0;
     uint32_t pMaxCorePermille = 0;
+    uint32_t observedLittleKHz = 0;
 };
 
 struct Decision {
@@ -321,6 +322,7 @@ struct Decision {
     unsigned eTier = kQuietGear;
     unsigned pTier = kQuietGear;
     unsigned lTier = kQuietGear;
+    bool pClusterThrottled = false;
 };
 
 struct Governor {
@@ -340,6 +342,7 @@ struct Governor {
     uint64_t standbyUntilMs = 0;
     uint64_t lmhHoldUntilMs = 0;
     uint64_t lmhHoldDurationMs = kLmhHoldMs;
+    uint64_t pLmhInvertUntilMs = 0;
     uint64_t lastFrameMs = 0;
     uint64_t lastMeasuredFrameMs = 0;
     uint64_t lastDecayMs = 0;
@@ -412,8 +415,9 @@ struct Governor {
             lmhHasPriorHold = false;
             lmhHoldUntilMs = 0;
             lmhHoldDurationMs = kLmhHoldMs;
+            pLmhInvertUntilMs = 0;
             return {kQuietGear, 7u, kQuietGear, false, true, false, false,
-                    kQuietGear, kQuietGear, kQuietGear};
+                    kQuietGear, kQuietGear, kQuietGear, false};
         }
 
         // GPU-priority thermal yield: protect Adreno 690 from its 60/65 C thermal wall.
@@ -451,6 +455,17 @@ struct Governor {
         }
         const bool lmhLimited = lmhGap || lmhLatched;
 
+        // Pause Edge Stir-the-Pot swaps onto P when severe thermal throttling
+        // caps both clusters to Gear 1 or active LMh pulls observed P below E.
+        if (lmhGap && s.observedLittleKHz > 0u && s.observedBigKHz < s.observedLittleKHz) {
+            extend(pLmhInvertUntilMs, s.nowMs + kLmhHoldMs);
+        } else if (s.observedBigKHz > 0u && s.observedLittleKHz > 0u &&
+                   s.observedBigKHz >= s.observedLittleKHz + kLmhGapKHz) {
+            pLmhInvertUntilMs = 0;
+        }
+        const bool pLmhInverted = lmhLimited && (s.nowMs < pLmhInvertUntilMs);
+        const bool pThrottled = (!s.panelOff) && (thermalCap <= kLightGear || pLmhInverted);
+
         unsigned eEffCap = thermalCap;
         if (gpuYield && eEffCap > kNormalGear) eEffCap = kNormalGear;
         unsigned effCap = eEffCap;
@@ -460,7 +475,7 @@ struct Governor {
             const unsigned want = kForegroundGear < thermalCap ? kForegroundGear : thermalCap;
             currentTier = currentETier = currentPTier = want;
             return {want, hot ? 4u : 3u, thermalCap, hot, false, false, lmhLimited,
-                    want, want, want};
+                    want, want, want, pThrottled};
         }
 
         if (s.panelOff) {
@@ -477,6 +492,7 @@ struct Governor {
             lmhHasPriorHold = false;
             lmhHoldUntilMs = 0;
             lmhHoldDurationMs = kLmhHoldMs;
+            pLmhInvertUntilMs = 0;
             if (s.splitClusters) {
                 if (s.splitFresh) {
                     if (s.eAvgPermille >= kStandbyBusyPermille || s.eMaxCorePermille >= kEMaxNormalPermille) {
@@ -504,7 +520,7 @@ struct Governor {
                 currentPTier = pWant;
                 currentTier = lWant;
                 return {lWant, hot ? 4u : (lWant ? 2u : 1u), thermalCap, hot, false, gpuYield, lmhLimited,
-                        eWant, pWant, lWant};
+                        eWant, pWant, lWant, false};
             }
             if (s.busyPermille >= kStandbyBusyPermille) {
                 standbyBoost = true;
@@ -516,7 +532,7 @@ struct Governor {
             if (want > effCap) want = effCap;
             currentTier = currentETier = currentPTier = want;
             return {want, hot ? 4u : (want ? 2u : 1u), thermalCap, hot, false, gpuYield, lmhLimited,
-                    want, want, want};
+                    want, want, want, false};
         }
         standbyBoost = eStandbyBoost = pStandbyBoost = false;
         standbyUntilMs = eStandbyUntilMs = pStandbyUntilMs = 0;
@@ -709,7 +725,7 @@ struct Governor {
             currentTier = lWant;
             const unsigned outMode = hot ? 4u : (lWant >= kForegroundGear ? 3u : (lWant >= kBalancedGear ? 2u : 1u));
             return {lWant, outMode, thermalCap, hot, false, gpuYield, lmhLimited,
-                    eWant, pWant, lWant};
+                    eWant, pWant, lWant, pThrottled};
         }
 
         // Fallback or gkfq-split=0: clear split burst streaks so stale streaks cannot leak across modes.
@@ -769,7 +785,7 @@ struct Governor {
         currentTier = currentETier = currentPTier = want;
         const unsigned outMode = hot ? 4u : (want >= kForegroundGear ? 3u : (want >= kBalancedGear ? 2u : 1u));
         return {want, outMode, thermalCap, hot, false, gpuYield, lmhLimited,
-                want, want, want};
+                want, want, want, pThrottled};
     }
 
     unsigned pollIntervalMs(bool staticPin, bool panelOff) const {

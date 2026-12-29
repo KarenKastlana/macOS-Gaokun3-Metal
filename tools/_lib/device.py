@@ -255,6 +255,7 @@ def xnu_base_patches(*, assertions=False):
             "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "fg-pcore-guard.patch",
+            "thermal-stp-backoff.patch",
             "cpu-recount-usage.patch",
             "vm-bind-group-unbind.patch",
             "desktop-metal.patch",
