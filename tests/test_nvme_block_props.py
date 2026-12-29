@@ -16,7 +16,8 @@ STUBS = {
     "GaokunImages.h": """#pragma once
 #include <stdint.h>
 namespace GkImages {
-constexpr uint64_t storeSectors = (36ULL << 30) / 512;
+constexpr uint64_t storeBytes = 36ULL << 30;
+constexpr uint64_t storeSectors = storeBytes / 512;
 template <typename Q>
 inline const char *read(Q &q, uint64_t lba, uint64_t count, const uint8_t **src, unsigned &n) {
     return q.readImage(lba, count, src, n);

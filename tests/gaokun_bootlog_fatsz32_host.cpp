@@ -55,7 +55,7 @@ static void setupEsp(MockQueue &q, uint32_t fatSectors) {
     put32(bpb, 36, fatSectors);
     put32(bpb, 44, 2);
     bpb[48] = 1; bpb[50] = 6;
-    put32(bpb, 67, 0x9865fa98u);
+    put32(bpb, 67, GkImages::espSerial);
     memcpy(bpb + 71, "MAC27EFI   FAT32   ", 19);
     bpb[510] = 85; bpb[511] = 170;
     q.putSector(esp, bpb);
@@ -90,6 +90,7 @@ static void setupEsp(MockQueue &q, uint32_t fatSectors) {
 
     uint8_t hdr[512]{};
     memcpy(hdr, marker, sizeof(marker));
+    memcpy(hdr + sizeof(marker), GkImages::espGuid, 16);
     q.putSector(esp + dataStart + 8ULL, hdr);
 }
 
