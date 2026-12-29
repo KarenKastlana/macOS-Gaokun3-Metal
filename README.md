@@ -6,6 +6,11 @@ Clean, batteries-included port of **macOS 27.3.1 (`26C91`)** for the **Huawei Ma
 
 See [STATUS.md](STATUS.md) for measured hardware status and remaining limits, and [REPRODUCE.md](REPRODUCE.md) for exact commands, recovery steps, and first-boot checks.
 
+## Direct Download (Ready-to-Flash Images)
+
+- **Full Ready-to-Flash Image Pack (OneDrive)**: **[gaokun3-macos](https://1drv.ms/f/c/ff4d884b3727a25f/IgAhRIXHimFdSImZo9s0NRxPAXo-RRgZsYwvMbfz1JMewUs?e=gWlAYa)** — contains `MAC27EFI.img.zst`, 2 GiB split `Shared.raw.zst.part-*`, `flash-gaokun3.sh`, `identity.py`, `SHA256SUMS`, and `README-FLASH.txt` (no fork or Mac required; download all files in the latest `gaokun3-26C91-*` folder into one directory on Linux and flash with `flash-gaokun3.sh`).
+- **Open-Source EFI + Drivers Pack (GitHub Actions)**: Download `gaokun3-26C91-esp-*` directly from the latest green run of **Build ready-to-flash tablet image** under [Actions](https://github.com/gaokun3/macos/actions/workflows/build-tablet-image.yml).
+
 ## What Works Out of the Box
 
 Every verified hardware and user-experience improvement is built and enabled by default—no extra feature flags or manual GPT `PARTUUID` binding required:

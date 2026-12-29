@@ -6,6 +6,11 @@
 
 硬件实测状态与已知边界见 [STATUS.md](STATUS.md)，完整命令清单、分区细节与首启排查见 [REPRODUCE.md](REPRODUCE.md)。
 
+## 直接下载（开箱即用成品镜像）
+
+- **完整开箱即用镜像包（OneDrive 网盘）**：**[gaokun3-macos](https://1drv.ms/f/c/ff4d884b3727a25f/IgAhRIXHimFdSImZo9s0NRxPAXo-RRgZsYwvMbfz1JMewUs?e=gWlAYa)** —— 包含 `MAC27EFI.img.zst`、2 GiB 分片 `Shared.raw.zst.part-*`、`flash-gaokun3.sh`、`identity.py`、`SHA256SUMS` 与 `README-FLASH.txt`。无需 Fork、无需 Mac，进入最新 `gaokun3-26C91-*` 目录将全部文件下载到平板 Linux 同一文件夹后即可直接刷入。
+- **纯 EFI + 驱动包（GitHub Actions）**：可在 [Actions](https://github.com/gaokun3/macos/actions/workflows/build-tablet-image.yml) 最新通过的构建底部直接下载 `gaokun3-26C91-esp-*`。
+
 ## 默认开箱包含的功能
 
 所有已经过真机验证的硬件驱动和体验优化在 `dev` 分支均默认编译并启用，不再需要挑选历史变体，也不再需要手抄平板的 GPT `PARTUUID`：
