@@ -81,6 +81,8 @@ bool gaokun_panel_lease(bool);
 bool gaokun_panel_adopt(GaokunPanelRate::Report *);
 void gaokun_ec_battery_probe(void);
 void gaokun_smc_start(void);
+void gaokun_thermal_start(void);
+void gaokun_thermal_tick(void);
 void gaokun_buttons_probe(void);
 bool gaokun_input_init(void);
 void gaokun_bl_stats(char *,size_t);
@@ -652,8 +654,12 @@ void run(void *,wait_result_t) {
     gaokun_perf_start();
 #if GK3_MAIN
     gaokun_smc_start();
+    gaokun_thermal_start();
 #endif
     for (;;) {
+#if GK3_MAIN
+        gaokun_thermal_tick();
+#endif
         Sample now{};
         proc_iterate(1,visit,&now,nullptr,nullptr);
         // This worker owns the snapshot until the synchronous journal write.
