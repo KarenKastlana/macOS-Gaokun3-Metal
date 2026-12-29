@@ -1,8 +1,12 @@
 # Gaokun3 视频硬解
 
-SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。默认内核保留诊断接口。编码关闭，ARP 域保持原状。
+SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。默认内核保留诊断接口。编码关闭，ARP 域保持原状。
 
 ## 真机结果
+
+`82ca9e6f` 的 3840×2160 VP9 8 位和 10 位各跑 10 次，每次 30 帧。600 帧的 VT 硬件属性、VPU 计数、时间戳与可见像素校验全部通过。第一版 8 位同片 7 次里有 5 次像素不一致，错误计数仍为零。XNU 在此机对至少 8 MiB 的整块请求会换用整核缓存操作，Iris 改用最多 1 MiB 一段的 IOKit 范围同步。短片结果不代表持续 4K60。同步失败时立即结束受影响的会话，归还尚未交付的表面并解除映射，避免将失效缓冲重新入队。
+
+10 位 VP9 的 1080p 播放检查原本在主线程等待 GPU 读回和两次校验，四轮中两轮只取到 89/90 帧。改用最多保留四帧的串行校验队列，溢出判失败。相同样片随后连续五轮 90/90，未发现旧帧。单独的 VT 强制硬解仍需核对硬件标记和会话计数。
 
 自动版 `872e766c` 两次重启都自动注册成功。第二次在应用使用前读到 `st=6 pos=23/23 sessions=2 rel=1 off=1`，此时 `runs=0 maps=0 bytes=0`。第一次锁屏期间观察到 `WallpaperAerials` 打开 VT 服务，驱动收到并交付 480 帧。随后 H.264、HEVC Main、Main10 的 1080p 强制硬解各 90 帧通过软解对照。回收后 `in=out=pic=750 sessions=7/7 maps=0 bytes=0`。锁屏计数不包含逐帧视觉检查。
 
@@ -16,7 +20,7 @@ SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 
 
 - 强制硬解只统计独立工具报告 `hardware=1` 且 `in/out/pic` 增量与帧数相等的会话。2,164 帧的 PTS 和可见像素 SHA-256 与 FFmpeg 软解一致，包括 1080p 和 B 帧。
 - 播放器读取窗口可见状态以及 AVPlayer 的输出。独立回读 A690 的两张纹理，894 帧均与 CPU 读取的同一像素缓冲和软件参考相符。无重复或旧帧。这个检查不能覆盖面板扫描时的瞬态闪烁。
-- 三种格式交替及重复播放的一次启动中，`in=out=pic=1752`，会话 `34/34`，`maps=bytes=0`，错误和丢帧计数均为零。播放器可能额外开预读会话，不能用全局计数代替独立工具逐帧验收。Safari/WebKit、系统壁纸、4K 和长时间连续播放仍需单测。
+- 三种格式交替及重复播放的一次启动中，`in=out=pic=1752`，会话 `34/34`，`maps=bytes=0`，错误和丢帧计数均为零。播放器可能额外开预读会话，不能用全局计数代替独立工具逐帧验收。Safari/WebKit、系统壁纸、4K 实时播放和长时间连续播放仍需单测。
 
 ## 构建和启用
 
@@ -63,12 +67,20 @@ sysctl -n kern.gaokun_vt_info
 - `up=1 mask=7 pv=2` 表示三种格式已开放。这里的 `mask` 是公开的格式集合，自动初始化不生成帧验证记录。播放前 `runs=0` 是正常状态。有些进程会缓存首次查询结果，必要时重新启动播放器。
 - 要关闭自动注册，移除 `gk-vt=1` 后重启。要跑完整回归，保留 `gk-vfw=1`，按下文准备样本，在手动模式执行[启用脚本](../../tools/iris_vt_start.sh)。服务注册后独占设备到下次重启。
 
+### VP9 硬解
+
+在现有 `gk-vfw=1 gk-vt=1` 后追加 `gk-vp9=1`，重启后应看到 `up=1 mask=1f pv=2`。去掉 `gk-vp9=1` 重启即可恢复三种原有格式。开机自检与手动诊断的范围不变。核对结果时单独排除其他播放器或系统预览同时开启会话的测试。
+
+复用 QcomIris 的 VP9 原始帧和超帧传递、[一加平板采用的 vpcC 校验](https://github.com/lenzhang/UniXNU-xiaomipad8pro/tree/3365412ecd7bfe63fd7a7c83e309a25c8bec6119)和同机 Linux 的 Gen1 缓冲计算。测试范围为 MP4 中带 `vpcC` 的 4:2:0 Profile 0（8 位 NV12）与 Profile 2（10 位 P010）。应用需在查询能力前调用 `VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)`。实测跳过注册会返回 `-12906`。注册可能额外产生一帧探测，检查工具在注册完成后才取计数基线。
+
+复测时将下方 FFmpeg 命令的 `-c:v libx265 -tag:v hvc1` 换成 `-c:v libvpx-vp9 -tag:v vp09 -speed 5` 并删除 `-bf 3`。8 位另改用 `yuv420p`，检查和播放时均去掉 `--p010`。浏览器能否选用这一路径需要单独核实。
+
 ### 上电前返回 `-102`
 
 先读 `kern.gaokun_video_info` 和 `kern.gaokun_vt_info`。旧版阶段 17 遇到温度拒绝会锁定 `up=0 fault=66`，其中 `66` 是十六进制的 102。旧日志没有保存当时的温度和通道有效位，仅凭稍后读到的温度无法排除采样不完整。
 
-- `tsens=有效位/峰值` 记录本次 GPUSS 采样，`vpu_dC` 是 TSENS2 第 8 路视频温度，温度单位为 0.1°C。`mtpl` 是系统热压力。有效位必须为 `ff`，GPUSS 峰值必须为正。
-- 手动诊断仍要求 GPUSS 不超过 55°C。自动注册和应用开流沿用板级 DCVS 的 65°C 热阈值，GPU 和视频单元均需低于该值，系统热压力须低于 3。视频温度或系统热压力不可用时，回到原来的 55°C 限制。频率上限仍为 444 MHz。
+- `tsens=有效位/峰值` 记录本次 GPUSS 采样，`vpu_dC` 是 TSENS2 第 8 路视频温度，温度单位为 0.1°C。`mtpl` 通常是系统热压力。有效位必须为 `ff`，GPUSS 峰值必须为正。
+- 手动诊断仍要求 GPUSS 不超过 55°C。自动注册和应用开流要求 GPU、视频单元均低于板级 SoC 首档升温阈值 75°C，热压力低于 3。`gk-therm=0` 时单独对传感器快照套用同一组阈值，`mtpl` 显示本次即时档位，不发布系统热压力。缺视频温度、缺压力或快照不全时，GPU 和已知的视频温度均不得超过 55°C。已知高压档位仍会拦截。频率上限仍为 444 MHz。
 - 只有尚未上电、没有活跃会话和 DMA 资源的温度拒绝允许重试。开机阶段由桌面任务在至少 5 秒后重查。运行时服务保持注册，至少 1 秒后由下一次打开重查。已经退到软件解码的播放器可能需要重新开流。固件、映射和时钟故障仍按原策略停止。
 - 复测应在温度允许后重新打开同一短片，确认 `runs` 增加、`in/out/pic` 同步增长、`fault=0`，停止播放后 `maps=0 bytes=0`。不要将软件回落或单独的 `up=1` 计作成功。
 
@@ -85,6 +97,14 @@ xcrun clang -arch arm64 -O2 -fobjc-arc -fblocks tests/gaokun_vt_check.m \
 xcrun clang -arch arm64 -O2 -fobjc-arc -fblocks tests/gaokun_vt_play.m \
     -framework Metal -framework Cocoa -framework AVKit -framework QuartzCore -framework IOSurface \
     -framework AVFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o gaokun-vt-play
+```
+
+VP9 4K 强制硬解复测使用如下无音频短片。10 位时将 `yuv420p` 换为 `yuv420p10le`，测试命令加 `--p010`。
+
+```sh
+ffmpeg -f lavfi -i testsrc2=s=3840x2160:r=30 -frames:v 30 -an -pix_fmt yuv420p \
+    -c:v libvpx-vp9 -threads 6 -row-mt 1 -tile-columns 2 -speed 6 -auto-alt-ref 0 \
+    -lag-in-frames 0 -b:v 0 -crf 34 -tag:v vp09 -movflags +faststart clip.mp4
 ```
 
 在平板已登录桌面执行。先用[强制硬解检查](../../tests/gaokun_vt_check.m)核对 VT 硬件属性、回调和计数，再用[播放检查](../../tests/gaokun_vt_play.m)核对纹理复用。保持窗口可见。播放检查适用于短于 20 秒的动态测试图，静止或重复画面会被标成旧帧。
@@ -133,6 +153,32 @@ sudo sh tools/iris_vt_start.sh all
 帧诊断额外复用 [Linux Venus 的调试队列](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/venus/hfi_cmds.c)请求 ERROR 和 FATAL 级消息。超时时也会检查 SFR。仅保留 `fwdiag=请求已发/消息类型/队列关键词/SFR关键词/无效包数`，不打印固件原文。两个关键词字段是十六进制位图，从低到高依次是 hung、BSE WD、VSP 1、VPP 1、CCE 1、timeout、assert、memory、buffer、corrupt、parse、unsupported、fatal、watchdog、slice、page fault。匹配到词只提供线索，零值也不能证明固件正常。常规 VT 播放不开调试队列。
 
 阶段 13–15 按 H.264、Main、Main10 顺序，检查 `sessions=3 verified=12 exact=1 matches=f rebind=2 hwmode=f`。资格位依次为 1、2、4，同一格式后续失败会被撤销。每种格式重复三次通过后才手动执行 `sudo sysctl -w kern.gaokun_video_power=16`。H.264 是必选项。HEVC 要求两个位深都通过。
+
+## 编码准备
+
+**当前仍仅注册解码器**。不要仅打开 `QCOM_IRIS_ENABLE_ENCODER`。同机 [Linux Iris](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_buffer.c) 的编码器把 ARP 单独映射至 [CP non-pixel 域](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c)，和普通图像缓冲分开。阶段 1 在 SMMU 巡检通过时额外查询 `mpassign`。1 表示固件声明支持内存归属切换，0 表示未声明，-1 表示查询失败。查询不转移页面，不证明实际转移可行。
+
+- `python3 -B tests/check_iris.py` 包含[编码回归](../../tests/video_encode_host.c)。[适配脚本](../../tools/_lib/iris_encode.py)在独立临时目录提取锁定版本的 Gen1 报文、缓冲大小计算和 Linux ARP 回收逻辑。SCM、地址翻译和槽分配由主机模拟。覆盖可见尺寸与对齐尺寸、NV12 两个平面、时间戳、单会话与 8 个槽、映射失败及页面归还失败。单独运行可用 `python3 -B tools/_lib/iris_encode.py`。
+- 下一步先验证页表和 ARP 的归属、独立映射与回收。归还失败的页面不能重新分配。确认安全后，才进行单帧 H.264、短序列及编码后回解，再接入 QcomIris 的 VideoToolbox 编码宿主。主机报文校验不计入硬编通过数。
+
+应用侧复用 [PianoVideo 的 vtenc-probe](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/db63836ae7da5cd70731462f93905010d8fcd364/tooling/native/vtenc-probe.c)。在 Mac 上从该版本检出源码，执行以下命令。
+
+```sh
+xcrun clang -arch arm64 -O2 -fblocks -framework CoreFoundation -framework CoreMedia \
+    -framework CoreVideo -framework VideoToolbox -framework IOSurface \
+    tooling/native/vtenc-probe.c -o vtenc-probe
+codesign -fs - vtenc-probe
+```
+
+复制到平板后在其所在目录执行。它使用合成图像，不采集桌面。
+
+```sh
+./vtenc-probe --list
+./vtenc-probe --codec avc --size 1280x720 --fps 30 --frames 12 --format 420v --props none --require-hw
+./vtenc-probe --codec avc --size 1280x720 --fps 30 --frames 12 --format 420v --props none --no-hw
+```
+
+将 `avc` 换成 `hevc` 可复测 HEVC。旧版 26C62 实测两种编码在强制硬件时都返回 `-12908`，软件模式各输出 12 帧并成功回解。探针的 `PASS` 只说明该次往返通过。硬件验收还须核对 `hw=1`、Iris 编码计数、码流和回收情况，不能把回解计数算作编码。
 
 ## 关键差异与踩坑
 

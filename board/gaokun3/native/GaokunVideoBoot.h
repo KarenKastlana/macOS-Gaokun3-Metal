@@ -50,6 +50,12 @@ struct BootReport {
     }
 };
 void queryBootServices(BootReport &);
+// Only the stage-1 survey asks if the firmware advertises the operation.
+// This does not establish permission to transfer pages or use the encoder.
+int queryAssignSupport();
+constexpr int availability(int64_t rc, uint64_t value) {
+    return rc || value>1 ? -1 : static_cast<int>(value);
+}
 
 // The capability query is independent of the video clocks and queue mappings.
 // Stage 4 still tests allocation and teardown if the launch path is unavailable.

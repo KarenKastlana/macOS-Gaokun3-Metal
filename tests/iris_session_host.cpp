@@ -118,12 +118,12 @@ struct Fixture {
         f.flags=last ? HFI_BUFFERFLAG_EOS : 0;
         return gk_iris_reply(&s,&f,sizeof f);
     }
-    void exercise(bool ten) {
-        start(ten ? QcomIrisCodecHevc : QcomIrisCodecH264);
+    void exercise(bool ten,bool vp9=false) {
+        start(vp9 ? QcomIrisCodecVp9 : ten ? QcomIrisCodecHevc : QcomIrisCodecH264);
         assert(!qcom_iris_session_queue_input(&s,2,0x40000000,0x10000,0,256,12345,0));
         assert(qcom_iris_session_queue_input(&s,2,0x40000000,0x10000,0,256,12345,0));
         assert(!sequence(ten ? HFI_BITDEPTH_10 : 0) && changed==1 && stream.supported);
-        assert(stream.crop_width==382 && stream.crop_height==252 && stream.output_min_count==5);
+        assert(stream.crop_width==382 && stream.crop_height==252 && stream.output_min_count==(vp9 ? 4 : 5));
         assert(stream.bit_depth==(ten ? 0xa000au : 0x80008u));
         assert(!qcom_iris_decoder_start_output(&s,stream.output_width,stream.output_height));
         assert(!ebd() && returned==1 && last.index==2 && last.timestamp==12345);
@@ -171,6 +171,11 @@ int main() {
     assert(qcom_iris_session_close(&f.s) && retired);
     retired=0;
     puts("PASS Gen1 seek, first IPSC, in-flight DRC close and lost-ack quarantine");
+    f={}; f.exercise(false,true);
+    f={}; f.exercise(true,true);
+    f={}; f.start(QcomIrisCodecVp9);
+    assert(f.sequence(0x40004) && !f.changed);
+    assert(!qcom_iris_session_close(&f.s) && f.count==f.free);
     f={}; f.init(QcomIrisCodecAv1);assert(qcom_iris_session_open(&f.s) && !f.sent);
     f={}; f.init();f.s.encoder=true;assert(qcom_iris_session_open(&f.s) && !f.sent);
     f={}; f.start();

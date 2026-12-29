@@ -19,7 +19,8 @@ constexpr qcom_iris_buffer inputTypes[]={QcomIrisBufPersist,QcomIrisBufBin,QcomI
 bool valid(const Session *s) {
     return s && s->ops && s->ops->send && s->ops->allocate && s->ops->release &&
            s->ops->wait && s->ops->signal && s->session_id && !s->encoder &&
-           (s->codec==QcomIrisCodecH264 || s->codec==QcomIrisCodecHevc) && s->num_vpp_pipe==4;
+           (s->codec==QcomIrisCodecH264 || s->codec==QcomIrisCodecHevc ||
+            s->codec==QcomIrisCodecVp9) && s->num_vpp_pipe==4;
 }
 int fail(Session *s,uint32_t error) {
     qcom_iris_session_fail(s,error);
@@ -194,7 +195,7 @@ int notify(Session *s) {
     info.output_min_count=s->output_min_count;
     info.bit_depth=ten ? Depth10 : Depth8;
     info.profile=g.profile;info.level=g.level;info.color_info=g.color;
-    info.supported=g.progressive && (!ten || s->codec==QcomIrisCodecHevc) && info.output_size &&
+    info.supported=g.progressive && (!ten || s->codec!=QcomIrisCodecH264) && info.output_size &&
                    info.output_min_count && info.output_min_count<=32;
     if (s->ops->settings_change) s->ops->settings_change(s->ops->context,s,&info);
     return info.supported ? 0 : -ENOTSUP;
@@ -367,7 +368,9 @@ extern "C" void qcom_iris_session_handle(Session *s,const void *data) {
 extern "C" int qcom_iris_session_open(Session *s) {
     if (!valid(s) || s->state!=QcomIrisDeinit) return -EINVAL;
     iris_inst inst{s->session_id,DECODER};
-    const auto pkt=session_open_packet(&inst,s->codec==QcomIrisCodecH264 ? HFI_VIDEO_CODEC_H264 : HFI_VIDEO_CODEC_HEVC);
+    const uint32_t codec=s->codec==QcomIrisCodecH264 ? HFI_VIDEO_CODEC_H264 :
+                         s->codec==QcomIrisCodecVp9 ? HFI_VIDEO_CODEC_VP9 : HFI_VIDEO_CODEC_HEVC;
+    const auto pkt=session_open_packet(&inst,codec);
     const int rc=submit(s,&pkt,sizeof(pkt),HFI_MSG_SYS_SESSION_INIT);
     if (!rc) {
         s->state=QcomIrisInit;

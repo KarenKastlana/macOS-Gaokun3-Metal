@@ -77,7 +77,7 @@ class TestGpuMenu(unittest.TestCase):
         self.assertNotIn("gk-vt", self.arguments(trial))
         args = self.arguments(trial + " gk-vt=1")
         self.assertEqual(args["gk-vt"], "1")
-        for bad in ("gk-vt=1", "gk-vfw=0 gk-vt=1", "gk-vfw=1 gk-vt=2",
+        for bad in ("gk-vp9=1", "gk-vfw=1 gk-vt=1 gk-vp9=2", "gk-vt=1", "gk-vfw=0 gk-vt=1", "gk-vfw=1 gk-vt=2",
                     "gk-vfw=1 gk-vt=1 gk-vt=0"):
             with self.assertRaises(ValueError):
                 package.options(bad)
@@ -89,6 +89,13 @@ class TestGpuMenu(unittest.TestCase):
                 package.validate_video_options(args, kernel)
             kernel.write_bytes(old + b"gk-vt\0gaokun_vt_boot\0")
             package.validate_video_options(args, kernel)
+
+            self.assertNotIn("gk-vp9", args)
+            vp9 = self.arguments(trial + " gk-vt=1 gk-vp9=1")
+            with self.assertRaises(ValueError):
+                package.validate_video_options(vp9, kernel)
+            kernel.write_bytes(kernel.read_bytes() + b"gk-vp9\0")
+            package.validate_video_options(vp9, kernel)
 
     def test_daily_c0_superspeed_and_usb_boot_fallback(self):
         mask = package.USB_SS_MASK

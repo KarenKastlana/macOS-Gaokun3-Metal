@@ -13,17 +13,19 @@ static_assert(SM8550_VIDEO_CC_BASE == kVideoccBasePa && SM8550_VIDEO_CC_SIZE == 
 
 inline constexpr int kVideoThermalHold = -102;
 
-// Keep manual bring-up at the original cold threshold. The VT service can
-// also start in the board's warm band with fresh video and pressure readings.
-// dcvs::hot is a conservative admission boundary, not a VPU trip point.
+// For VT, stop at the first board SoC escalation on either local sensor.
+// Manual probes and incomplete snapshots keep the original cold limit.
 constexpr bool canStartVideo(unsigned gpuMask, int gpu, bool service,
                              int video, uint32_t pressure) {
     if (gpuMask!=0xffu || gpu<1) return false;
     if (!service) return gpu<=dcvs::cool;
-    if (gpu>=dcvs::hot || video>=dcvs::hot) return false;
+    constexpr int warmLimit=thermal::PressureGovernor::kSocEsc[0];
+    if (gpu>=warmLimit || video>=warmLimit) return false;
+    if (video!=thermal::kInvalidDeciC && video<1) return false;
     if (pressure!=UINT32_MAX && pressure>=thermal::kLevelTrapping) return false;
-    if (video==thermal::kInvalidDeciC || pressure==UINT32_MAX) return gpu<=dcvs::cool;
-    return video>0;
+    if (video==thermal::kInvalidDeciC || pressure==UINT32_MAX)
+        return gpu<=dcvs::cool && video<=dcvs::cool;
+    return true;
 }
 
 inline bool firmwareRoute(const SmmuAudit &a) {

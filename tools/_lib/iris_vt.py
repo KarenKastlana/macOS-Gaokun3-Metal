@@ -49,7 +49,7 @@ def stage(out: Path) -> Path:
     # The board selects the offered formats after firmware bring-up or
     # explicit frame tests. No Gen2 or encoder fallback.
     host=(root/"VtHost.cpp").read_text()
-    for required in ("gaokun_iris_hevc_enabled()", "vp9Offered() { return false; }",
+    for required in ("gaokun_iris_hevc_enabled()", "vp9Offered() {return gaokun_iris_vp9_enabled();}",
                      "av1Offered() { return false; }", "if (!vtVerbose()) return;"):
         if required not in host:
             raise ValueError("missing VT gate " + required)

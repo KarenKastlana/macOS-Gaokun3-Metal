@@ -306,10 +306,10 @@ static int attach(unsigned codecs) {
     return 0;
 }
 int publish() { return attach(qualified()); }
-int publishAtBoot() {
+int publishAtBoot(bool vp9) {
     // H.264, HEVC Main and Main10 were validated for this exact firmware.
     // Never set diagnostic bits on behalf of the automatic path.
-    return attach(7);
+    return attach(vp9 ? 31u : 7u); // Bits 3/4: VP9 Profile 0 / Profile 2.
 }
 int pump(gen1::iris_core &core, const VideoShutdown *clocks) {
     IOLockLock(owner.lock);
@@ -388,6 +388,9 @@ bool reclaim() {
 }
 } // namespace gaokun::video::runtime
 
+extern "C" bool gaokun_iris_vp9_enabled() {
+    return __atomic_load_n(&online,__ATOMIC_ACQUIRE) && (offered&24u)==24u;
+}
 extern "C" bool gaokun_iris_hevc_enabled() {
     return __atomic_load_n(&online,__ATOMIC_ACQUIRE) && (offered&6)==6;
 }
