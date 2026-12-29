@@ -146,6 +146,27 @@ inline const OSMetaClass *OSMetaClass::getMetaClassWithName(const OSSymbol *sym)
     return nullptr;
 }
 """,
+    "libkern/c++/OSArray.h": r"""
+#pragma once
+#include <libkern/c++/OSMetaClass.h>
+#include <vector>
+class OSArray : public OSObject {
+public:
+    std::vector<OSObject *> items;
+    ~OSArray() override {
+        for (auto *o : items) if (o) o->release();
+    }
+    static OSArray *withCapacity(unsigned) { return new OSArray(); }
+    bool setObject(const OSObject *v) {
+        if (!v) return false;
+        v->retain();
+        items.push_back(const_cast<OSObject *>(v));
+        return true;
+    }
+    unsigned getCount() const { return static_cast<unsigned>(items.size()); }
+    OSObject *getObject(unsigned i) const { return i < items.size() ? items[i] : nullptr; }
+};
+""",
     "libkern/c++/OSBoolean.h": r"""
 #pragma once
 #include <libkern/c++/OSMetaClass.h>
@@ -800,6 +821,7 @@ int main() {
 #include <string.h>
 #include <thread>
 #include <vector>
+#include <libkern/c++/OSArray.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/thread.h>
@@ -855,6 +877,16 @@ static bool gSawInvalidClearedAll = false;
 static bool gConcurrentMode = false;
 static bool gIdentityNtcMode = false;
 static bool gNtcInvalidStatusMode = false;
+static bool gCellVoltageMode = false;
+static uint16_t gMockPackMv = 8463U;
+static uint16_t gMockCell0Mv = 4233U;
+static uint16_t gMockCell1Mv = 4230U;
+static bool gMockFailCellRead = false;
+static bool gCellSawValidDischarge = false;
+static bool gCellSawSkewOmitted = false;
+static bool gCellSawErrFailOpen = false;
+static bool gCellSawValidCharge = false;
+static bool gCellSawAbsentCleared = false;
 static bool gSmartChargeMode = false;
 static const char *gSmartChargeSubMode = nullptr;
 static uint8_t gSmartChgE4[4] = {0x01U, 0x48U, 0x5FU, 0x64U};
@@ -936,6 +968,49 @@ void IODelay(unsigned us) { gNowNs.fetch_add(uint64_t(us) * 1000ULL, std::memory
 void IOSleep(unsigned ms) {
     gNowNs.fetch_add(uint64_t(ms) * 1000000ULL, std::memory_order_relaxed);
     if (ms <= 3U) return; // ignore 3ms EC pacing sleep
+    if (gCellVoltageMode) {
+        auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+        assert(bat != nullptr);
+        auto *bd = dynamic_cast<OSDictionary *>(bat->properties->getObject("BatteryData"));
+        if (gLidConsumed == 1U) {
+            assert(bd != nullptr);
+            auto *cv = dynamic_cast<OSArray *>(bd->getObject("CellVoltage"));
+            assert(cv != nullptr && cv->getCount() == 2U);
+            assert(dynamic_cast<OSNumber *>(cv->getObject(0))->unsigned32BitValue() == 4233U);
+            assert(dynamic_cast<OSNumber *>(cv->getObject(1))->unsigned32BitValue() == 4230U);
+            gCellSawValidDischarge = true;
+            // Next status poll (tick 20): inject skewed cells (3000+3000 != 8463).
+            gMockCell0Mv = 3000U; gMockCell1Mv = 3000U;
+        } else if (gLidConsumed == 21U) {
+            assert(bd != nullptr);
+            assert(dynamic_cast<OSNumber *>(bd->getObject("Voltage"))->unsigned32BitValue() == 8463U);
+            assert(bd->getObject("CellVoltage") == nullptr);
+            gCellSawSkewOmitted = true;
+            // Next status poll (tick 40): inject EC I2C error on 0x5A (fail-open!).
+            gMockCell0Mv = 4233U; gMockCell1Mv = 4230U;
+            gMockFailCellRead = true;
+        } else if (gLidConsumed == 41U) {
+            assert(bd != nullptr);
+            assert(dynamic_cast<OSNumber *>(bd->getObject("Voltage"))->unsigned32BitValue() == 8463U);
+            assert(bd->getObject("CellVoltage") == nullptr);
+            gCellSawErrFailOpen = true;
+            // Next status poll (tick 60): valid 2S AC charge (4315 + 4315 == 8630).
+            gMockFailCellRead = false;
+            gMockPackMv = 8630U; gMockCell0Mv = 4315U; gMockCell1Mv = 4315U;
+        } else if (gLidConsumed == 61U) {
+            assert(bd != nullptr);
+            auto *cv = dynamic_cast<OSArray *>(bd->getObject("CellVoltage"));
+            assert(cv != nullptr && cv->getCount() == 2U);
+            assert(dynamic_cast<OSNumber *>(cv->getObject(0))->unsigned32BitValue() == 4315U);
+            assert(dynamic_cast<OSNumber *>(cv->getObject(1))->unsigned32BitValue() == 4315U);
+            gCellSawValidCharge = true;
+        } else if (gLidConsumed == 81U) {
+            assert(bd == nullptr);
+            gCellSawAbsentCleared = true;
+        }
+        if (gLidConsumed >= gLidFeed.size()) throw StopLoop{};
+        return;
+    }
     if (gSmartChargeMode) {
         bool en = false, ver = false;
         uint8_t sp = 0U, ep = 0U;
@@ -1128,8 +1203,21 @@ static uint8_t ecRegValue(uint8_t reg) {
         case 0x82U: return 0x01; // EC_BAT_STATUS: discharging
         // EC_BAT_STATUS_START = 0x90 (14 bytes: pct, mV, cap, full, ?, mA, temp_dK)
         case 0x90U: return 80;   case 0x91U: return 0;    // 80%
-        case 0x92U: return gBatMode == BatMode::InvalidVoltage ? 0 : 0x88;
-        case 0x93U: return gBatMode == BatMode::InvalidVoltage ? 0 : 0x2C; // 11400 mV or 0 (invalid)
+        case 0x92U:
+            if (gBatMode == BatMode::InvalidVoltage) return 0;
+            return gCellVoltageMode ? static_cast<uint8_t>(gMockPackMv & 0xFFU) : 0x88;
+        case 0x93U:
+            if (gBatMode == BatMode::InvalidVoltage) return 0;
+            return gCellVoltageMode ? static_cast<uint8_t>((gMockPackMv >> 8) & 0xFFU) : 0x2C;
+        case 0x5AU:
+            if (gCellVoltageMode) {
+                if (gMockFailCellRead) { gFailCurrentXfer = true; return 0; }
+                return static_cast<uint8_t>(gMockCell0Mv & 0xFFU);
+            }
+            return 0;
+        case 0x5BU: return gCellVoltageMode ? static_cast<uint8_t>((gMockCell0Mv >> 8) & 0xFFU) : 0;
+        case 0x5CU: return gCellVoltageMode ? static_cast<uint8_t>(gMockCell1Mv & 0xFFU) : 0;
+        case 0x5DU: return gCellVoltageMode ? static_cast<uint8_t>((gMockCell1Mv >> 8) & 0xFFU) : 0;
         case 0x94U: return 0xA0; case 0x95U: return 0x0F; // 4000 mAh
         case 0x96U: return 0x88; case 0x97U: return 0x13; // 5000 mAh full
         case 0x9AU: return 0x50; case 0x9BU: return 0xFB; // -1200 mA
@@ -1254,8 +1342,21 @@ int main(int argc, char **argv) {
     gConcurrentMode = (argc > 1 && !strcmp(argv[1], "--concurrent"));
     gIdentityNtcMode = (argc > 1 && !strcmp(argv[1], "--ntc-and-identity"));
     gNtcInvalidStatusMode = (argc > 1 && !strcmp(argv[1], "--ntc-invalid-status"));
+    gCellVoltageMode = (argc > 1 && !strcmp(argv[1], "--cell-voltage"));
     gSmartChargeMode = (argc > 1 && !strncmp(argv[1], "--smart-charge", 14));
     if (gSmartChargeMode && argv[1][14] == '-') gSmartChargeSubMode = argv[1] + 15;
+
+    if (gCellVoltageMode) {
+        for (int i = 0; i < 80; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+        gLidFeed.push_back({false, 0x02, BatMode::Absent}); // tick 80: clears BatteryData
+        gaokun_ec_battery_probe();
+        assert(gThreadFn != nullptr);
+        try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+        assert(gCellSawValidDischarge && gCellSawSkewOmitted && gCellSawErrFailOpen &&
+               gCellSawValidCharge && gCellSawAbsentCleared);
+        puts("PASS generated GaokunEcBattery EC 0x5A/0x5C BatteryData.CellVoltage + skew/fail-open/absent suite");
+        return 0;
+    }
 
     if (gSmartChargeMode) {
         if (!gSmartChargeSubMode) {
@@ -1430,8 +1531,10 @@ int main(int argc, char **argv) {
         gaokun_ec_battery_probe();
         assert(gThreadFn != nullptr);
         std::atomic<bool> done{false};
+        std::atomic<bool> readerReady{false};
         std::atomic<uint64_t> ntcReads{0};
         auto ntcReader = [&]() {
+            readerReady.store(true, std::memory_order_release);
             while (!done.load(std::memory_order_acquire)) {
                 int16_t ch[20]{}, mx = 0, med = 0;
                 const uint32_t mask = gaokun_ec_ntc_telemetry(ch, &mx, &med);
@@ -1445,6 +1548,7 @@ int main(int argc, char **argv) {
             }
         };
         std::thread nr(ntcReader);
+        while (!readerReady.load(std::memory_order_acquire)) std::this_thread::yield();
         try {
             gThreadFn(gThreadArg, 0);
         } catch (const StopLoop &) {}
@@ -1630,6 +1734,7 @@ int main(int argc, char **argv) {
             subprocess.run([exe, "--concurrent"], check=True)
             subprocess.run([exe, "--ntc-and-identity"], check=True)
             subprocess.run([exe, "--ntc-invalid-status"], check=True)
+            subprocess.run([exe, "--cell-voltage"], check=True)
             subprocess.run([exe, "--smart-charge"], check=True)
             for mode in (
                 "--smart-charge-repro-a",

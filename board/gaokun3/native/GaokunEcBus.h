@@ -23,6 +23,15 @@ constexpr uint8_t  kEcBatModelReg  = 0x11U; // 0x11..0x1F (15 B ASCII)
 constexpr size_t   kEcBatStrRawLen = 15U;
 constexpr size_t   kEcBatStrBufLen = 16U;
 
+// Huawei EC 2S battery per-cell voltage registers (0x02/0x80, LE16 mV).
+// Live fw=0x303 confirmed 0x5A + 0x5C == pack voltage (0x92) across discharge & AC charge.
+constexpr uint8_t  kEcBatCell0Reg         = 0x5AU; // 0x5A..0x5B (LE16 mV)
+constexpr uint8_t  kEcBatCell1Reg         = 0x5CU; // 0x5C..0x5D (LE16 mV)
+constexpr size_t   kEcBatCellsRawLen      = 4U;
+constexpr uint16_t kEcBatCellMinMv        = 2500U;
+constexpr uint16_t kEcBatCellMaxMv        = 4600U;
+constexpr uint16_t kEcBatCellSumMaxDiffMv = 200U;
+
 // Huawei EC 20-channel NTC thermal command (huawei-gaokun-ec.c: EC_TEMP_REG).
 constexpr uint8_t  kEcTempCmd       = 0x61U;
 constexpr size_t   kNtcChannelCount = 20U;
@@ -168,6 +177,17 @@ constexpr uint32_t maxCapacityPercent(uint16_t fullMah, uint16_t designMah) {
                          static_cast<uint64_t>(designMah);
     if (pct == 0ULL) return 1U;
     return pct > 100ULL ? 100U : static_cast<uint32_t>(pct);
+}
+
+// Validate measured 2S per-cell voltages (mV) against physical LiHV cell bounds and pack voltage.
+constexpr bool validCellVoltages2S(uint16_t cell0Mv, uint16_t cell1Mv, uint16_t packMv) {
+    if (packMv == 0U) return false;
+    if (cell0Mv < kEcBatCellMinMv || cell0Mv > kEcBatCellMaxMv) return false;
+    if (cell1Mv < kEcBatCellMinMv || cell1Mv > kEcBatCellMaxMv) return false;
+    const uint32_t sum = uint32_t(cell0Mv) + uint32_t(cell1Mv);
+    const uint32_t diff = sum >= uint32_t(packMv) ? (sum - uint32_t(packMv))
+                                                  : (uint32_t(packMv) - sum);
+    return diff <= kEcBatCellSumMaxDiffMv;
 }
 
 // Upstream huawei-gaokun-ec.c decodes EC_TEMP_REG (0x61) as unsigned le16 (0.1 C).
