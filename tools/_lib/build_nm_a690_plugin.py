@@ -108,12 +108,6 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     air_cpp = src / "cpp/air-to-nir/src"
     for f in (cabi, frontend, gen6_dir / "ir3_pipeline.cpp", ROOT / "gpu/nativemetal_a690_fill.inc"):
         shutil.copyfile(f, air_cpp / f.name)
-    ir3_pipe = air_cpp / "ir3_pipeline.cpp"
-    ir3_txt = ir3_pipe.read_text(encoding="utf-8")
-    for k, v in air_a690.compiler_env().items():
-        if k.startswith("NM_AIR_"):
-            ir3_txt = must_replace(ir3_txt, f'std::getenv("{k}")', json.dumps(v), f"ir3_pipeline {k}")
-    ir3_pipe.write_text(ir3_txt, encoding="utf-8")
 
     # Apply Weather/VFX Tier-2 bindless eager-init, safe MTLResourceID{0}, argbuf sync,
     # and A690 supportsNonUniformThreadgroupSize=NO patch to ObjC runtime.
