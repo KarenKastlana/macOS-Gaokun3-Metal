@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Host ASan/UBSan unit test for GaokunAppleSmcProto.h (wire layout, pure-integer
-// IEEE-754 encoder, #KEY enumeration, cmd 8/9/5/6, TSENS + EC telemetry keys).
+// IEEE-754 encoder, #KEY enumeration, cmd 8/9/5/6 read-only contract, TSENS + EC telemetry).
 #include "GaokunAppleSmcProto.h"
 #include <cassert>
 #include <cmath>
@@ -42,16 +42,6 @@ static void testFloatEncoder() {
         const uint32_t diff = gBits >= eBits ? (gBits - eBits) : (eBits - gBits);
         assert(diff <= 1u);
     }
-
-    // Power watts range: 0.000 W .. 65.000 W in uW.
-    const int64_t wattsUw[] = {0, 125000, 1500000, 8703LL * 1200LL, 12884LL * 3390LL, 65000000LL};
-    for (int64_t uW : wattsUw) {
-        uint8_t le[4]{};
-        putFloatRatioLe(le, uW, 1000000u);
-        const float got = decodeLeFloat(le);
-        const float expected = static_cast<float>(static_cast<double>(uW) / 1000000.0);
-        assert(fabsf(got - expected) <= 1e-4f);
-    }
 }
 
 static void testProtocolAndSensors() {
@@ -81,40 +71,57 @@ static void testProtocolAndSensors() {
     snap.batTempValid = true;
     snap.batTempDeciC = 253; // TB0T/TB1T/TB2T: 25.3 C
     snap.batVoltageMv = 8703u;
-    snap.batCurrentMa = -1250; // discharging 10.87875 W
+    snap.batCurrentMa = -1250;
 
     // 1. Read #KEY -> UI32 BE kKeyCount.
     SmcParam80 in{}, out{};
     in.key = kKeyCountKey;
     in.data8 = kCmdReadKey;
-    auto plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap, false);
+    auto plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap);
     assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcSuccess);
     assert(out.dataSize == 4u && out.dataType == kTypeUi32);
     assert(decodeBe32(out.bytes) == kKeyCount);
 
-    // 2. Enumerate every index via cmd 8 and verify 0xb8 past end.
+    // 2. Enumerate every index via cmd 8 and verify every exposed key is strictly read-only,
+    //    and enumeration terminates with 0xb8.
     for (uint32_t i = 0; i < kKeyCount; ++i) {
         memset(&in, 0, sizeof(in));
         in.data8 = kCmdGetKeyFromIndex;
         in.data32 = i;
-        plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap, false);
+        plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap);
         assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcSuccess);
         assert(out.key == kKeyTable[i].key);
+        assert(kKeyTable[i].dataAttributes == kAttrRead);
     }
     memset(&in, 0, sizeof(in));
     in.data8 = kCmdGetKeyFromIndex;
     in.data32 = kKeyCount;
-    plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap, false);
+    plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap);
     assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyIndexOutOfBounds && out.key == 0u);
 
-    // 3. Verify FNum, CPU, GPU, Battery, and Power reads.
     auto readKey = [&](uint32_t k, const SensorSnapshot &s) {
         memset(&in, 0, sizeof(in));
         in.key = k;
         in.data8 = kCmdReadKey;
-        return evaluateStructCall(&in, sizeof(in), &out, sizeof(out), s, false);
+        return evaluateStructCall(&in, sizeof(in), &out, sizeof(out), s);
+    };
+    auto infoKey = [&](uint32_t k, const SensorSnapshot &s) {
+        memset(&in, 0, sizeof(in));
+        in.key = k;
+        in.data8 = kCmdGetKeyInfo;
+        return evaluateStructCall(&in, sizeof(in), &out, sizeof(out), s);
+    };
+    auto writeKey = [&](uint32_t k, uint32_t sz, uint8_t b0, uint8_t b1) {
+        memset(&in, 0, sizeof(in));
+        in.key = k;
+        in.data8 = kCmdWriteKey;
+        in.dataSize = sz;
+        in.bytes[0] = b0;
+        in.bytes[1] = b1;
+        return evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap);
     };
 
+    // 3. Verify FNum, CPU, GPU, and Battery telemetry reads.
     plan = readKey(kKeyFNum, snap);
     assert(out.result == kSmcSuccess && out.dataSize == 1u && out.dataType == kTypeUi8 && out.bytes[0] == 0u);
 
@@ -142,43 +149,63 @@ static void testProtocolAndSensors() {
     plan = readKey(kKeyB0AC, snap);
     assert(out.result == kSmcSuccess && out.dataType == kTypeSi16 && static_cast<int16_t>(decodeLe16(out.bytes)) == -1250);
 
-    plan = readKey(kKeyPSTR, snap);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 10.87875f) < 0.001f);
+    // 4. Unsupported control keys (CHLS/BSEC/BSCL/BSEI) and unmeasured power keys (PSTR/PDTR)
+    //    must be unavailable on info/read and rejected with NotWritable on write.
+    const uint32_t unsupported[] = {
+        fourcc('C','H','L','S'), fourcc('B','S','E','C'),
+        fourcc('B','S','C','L'), fourcc('B','S','E','I'),
+        fourcc('P','S','T','R'), fourcc('P','D','T','R'),
+    };
+    for (uint32_t k : unsupported) {
+        plan = infoKey(k, snap);
+        assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
+        plan = readKey(k, snap);
+        assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
+        plan = writeKey(k, 2u, 80u, 1u);
+        assert(plan.ioStatus == SmcIoStatus::NotWritable && out.result == kSmcKeyNotFound);
+        // Confirm write did not create any shadow state on subsequent read.
+        plan = readKey(k, snap);
+        assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
+    }
 
-    // 4. Unavailable sensor returns kSmcKeyNotFound (0x84) instead of synthetic zero.
+    // 5. All known telemetry keys also reject writes with NotWritable.
+    plan = writeKey(kKeyFNum, 1u, 1u, 0u);
+    assert(plan.ioStatus == SmcIoStatus::NotWritable && out.result == kSmcNotWritable);
+    plan = writeKey(kKeyTp00, 4u, 0u, 0u);
+    assert(plan.ioStatus == SmcIoStatus::NotWritable && out.result == kSmcNotWritable);
+
+    // 6. Absent telemetry returns kSmcKeyNotFound (0x84) instead of synthetic values.
     SensorSnapshot empty{};
-    plan = readKey(kKeyTp00, empty);
-    assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
-    plan = readKey(kKeyTg05, empty);
-    assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
-    plan = readKey(kKeyTB1T, empty);
-    assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
+    const uint32_t dynamicKeys[] = {
+        kKeyTe05, kKeyTe07, kKeyTe08, kKeyTe09,
+        kKeyTp00, kKeyTp01, kKeyTp04, kKeyTp05,
+        kKeyTs0P, kKeyTg05, kKeyTg0D,
+        kKeyTB0T, kKeyTB1T, kKeyTB2T, kKeyB0AV, kKeyB0AC,
+    };
+    for (uint32_t k : dynamicKeys) {
+        plan = readKey(k, empty);
+        assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
+    }
+    // Partial battery telemetry: valid battery with missing temp or zero voltage hides only invalid fields.
+    SensorSnapshot partialBat{};
+    partialBat.batValid = true;
+    partialBat.batTempValid = false;
+    partialBat.batVoltageMv = 0u;
+    partialBat.batCurrentMa = 0;
+    plan = readKey(kKeyTB0T, partialBat);
+    assert(out.result == kSmcKeyNotFound);
+    plan = readKey(kKeyB0AV, partialBat);
+    assert(out.result == kSmcKeyNotFound);
+    plan = readKey(kKeyB0AC, partialBat);
+    assert(out.result == kSmcSuccess && static_cast<int16_t>(decodeLe16(out.bytes)) == 0);
 
-    // 5. Write privilege and RO enforcement.
-    memset(&in, 0, sizeof(in));
-    in.key = kKeyChls;
-    in.data8 = kCmdWriteKey;
-    in.dataSize = 2u;
-    in.bytes[0] = 80u;
-    in.bytes[1] = 1u;
-    plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap, false);
-    assert(plan.ioStatus == SmcIoStatus::NotPrivileged);
-    plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap, true);
-    assert(plan.ioStatus == SmcIoStatus::Success && plan.writeAction == SmcWriteAction::WriteChls &&
-           plan.writeChlsSoc == 80u && plan.writeChlsFlags == 1u);
-
-    in.key = kKeyFNum;
-    in.dataSize = 1u;
-    plan = evaluateStructCall(&in, sizeof(in), &out, sizeof(out), snap, true);
-    assert(plan.ioStatus == SmcIoStatus::NotWritable);
-
-    // 6. 168-byte struct calls accepted cleanly.
+    // 7. 168-byte struct calls accepted cleanly.
     uint8_t in168[168]{}, out168[168]{};
     SmcParam80 req{};
     req.key = kKeyFNum;
     req.data8 = kCmdGetKeyInfo;
     memcpy(in168, &req, sizeof(req));
-    plan = evaluateStructCall(in168, sizeof(in168), out168, sizeof(out168), snap, false);
+    plan = evaluateStructCall(in168, sizeof(in168), out168, sizeof(out168), snap);
     assert(plan.ioStatus == SmcIoStatus::Success && plan.smcResult == kSmcSuccess);
 }
 

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Clean-room AppleSMC wire protocol & sensor encoder for SC8280XP (gaokun3) macOS 27.3.
-// Protocol layout and type-0/type-1 client handling follow sqlsec/Snapdragon-Hackintosh
-// X1EAppleSmcProto.h (MIT), extended with real TSENS CPU/GPU thermal and EC battery keys.
+// Clean-room read-only telemetry AppleSMC wire protocol & sensor encoder for SC8280XP
+// (gaokun3) macOS 27.3. Protocol layout and type-0/type-1 client handling follow
+// sqlsec/Snapdragon-Hackintosh X1EAppleSmcProto.h (MIT). All exposed keys are read-only
+// hardware telemetry; unsupported control keys return kSmcKeyNotFound on read/info and
+// kIOReturnNotWritable on write until backed by verified hardware commands + readback.
 // Strictly integer-only (-mgeneral-regs-only safe for XNU kernel builds).
 #pragma once
 
@@ -21,6 +23,7 @@ static constexpr uint8_t  kCmdGetKeyInfo          = 9u;
 
 static constexpr uint8_t  kSmcSuccess             = 0x00u;
 static constexpr uint8_t  kSmcKeyNotFound         = 0x84u;
+static constexpr uint8_t  kSmcNotWritable         = 0x85u;
 static constexpr uint8_t  kSmcKeyIndexOutOfBounds = 0xb8u;
 
 static constexpr size_t   kStructSize80           = 80u;
@@ -37,12 +40,10 @@ static constexpr uint32_t kTypeUi8  = fourcc('u', 'i', '8', ' '); // 1B unsigned
 static constexpr uint32_t kTypeUi16 = fourcc('u', 'i', '1', '6'); // 2B unsigned LE (B0AV)
 static constexpr uint32_t kTypeSi16 = fourcc('s', 'i', '1', '6'); // 2B signed LE (B0AC)
 static constexpr uint32_t kTypeUi32 = fourcc('u', 'i', '3', '2'); // 4B unsigned BE (#KEY)
-static constexpr uint32_t kTypeHex  = fourcc('h', 'e', 'x', '_'); // raw hex bytes
 
-static constexpr uint8_t  kAttrRead      = 0x80u;
-static constexpr uint8_t  kAttrReadWrite = 0xC0u;
+static constexpr uint8_t  kAttrRead = 0x80u;
 
-// SMC Keys.
+// SMC Keys (telemetry-only, all read-only).
 static constexpr uint32_t kKeyCountKey = fourcc('#', 'K', 'E', 'Y');
 static constexpr uint32_t kKeyFNum     = fourcc('F', 'N', 'u', 'm');
 
@@ -61,20 +62,12 @@ static constexpr uint32_t kKeyTs0P     = fourcc('T', 's', '0', 'P'); // SoC AOSS
 static constexpr uint32_t kKeyTg05     = fourcc('T', 'g', '0', '5'); // GPU peak
 static constexpr uint32_t kKeyTg0D     = fourcc('T', 'g', '0', 'D'); // GPU average
 
-// Huawei EC battery & system power keys.
+// Huawei EC battery telemetry keys.
 static constexpr uint32_t kKeyTB0T     = fourcc('T', 'B', '0', 'T');
 static constexpr uint32_t kKeyTB1T     = fourcc('T', 'B', '1', 'T');
 static constexpr uint32_t kKeyTB2T     = fourcc('T', 'B', '2', 'T');
 static constexpr uint32_t kKeyB0AV     = fourcc('B', '0', 'A', 'V');
 static constexpr uint32_t kKeyB0AC     = fourcc('B', '0', 'A', 'C');
-static constexpr uint32_t kKeyPSTR     = fourcc('P', 'S', 'T', 'R');
-static constexpr uint32_t kKeyPDTR     = fourcc('P', 'D', 'T', 'R');
-
-// Power management / charge-limit compatibility keys (powerd / PerfPowerServices).
-static constexpr uint32_t kKeyChls     = fourcc('C', 'H', 'L', 'S');
-static constexpr uint32_t kKeyBsec     = fourcc('B', 'S', 'E', 'C');
-static constexpr uint32_t kKeyBscl     = fourcc('B', 'S', 'C', 'L');
-static constexpr uint32_t kKeyBsei     = fourcc('B', 'S', 'E', 'I');
 
 struct KeyDesc {
     uint32_t key;
@@ -84,30 +77,24 @@ struct KeyDesc {
 };
 
 static constexpr KeyDesc kKeyTable[] = {
-    { kKeyCountKey, 4u, kTypeUi32, kAttrRead      },
-    { kKeyFNum,     1u, kTypeUi8,  kAttrRead      },
-    { kKeyTe05,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTe07,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTe08,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTe09,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTp00,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTp01,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTp04,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTp05,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTs0P,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTg05,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTg0D,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTB0T,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTB1T,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyTB2T,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyB0AV,     2u, kTypeUi16, kAttrRead      },
-    { kKeyB0AC,     2u, kTypeSi16, kAttrRead      },
-    { kKeyPSTR,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyPDTR,     4u, kTypeFlt,  kAttrRead      },
-    { kKeyChls,     2u, kTypeHex,  kAttrReadWrite },
-    { kKeyBsec,     1u, kTypeUi8,  kAttrRead      },
-    { kKeyBscl,     1u, kTypeUi8,  kAttrReadWrite },
-    { kKeyBsei,     1u, kTypeUi8,  kAttrRead      },
+    { kKeyCountKey, 4u, kTypeUi32, kAttrRead },
+    { kKeyFNum,     1u, kTypeUi8,  kAttrRead },
+    { kKeyTe05,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTe07,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTe08,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTe09,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTp00,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTp01,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTp04,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTp05,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTs0P,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTg05,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTg0D,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTB0T,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTB1T,     4u, kTypeFlt,  kAttrRead },
+    { kKeyTB2T,     4u, kTypeFlt,  kAttrRead },
+    { kKeyB0AV,     2u, kTypeUi16, kAttrRead },
+    { kKeyB0AC,     2u, kTypeSi16, kAttrRead },
 };
 
 static constexpr uint32_t kKeyCount =
@@ -154,40 +141,23 @@ struct SensorSnapshot {
     int32_t  batTempDeciC = 0;
     uint16_t batVoltageMv = 0u;
     int16_t  batCurrentMa = 0;
-
-    // Power-management compatibility state.
-    uint8_t  chlsSoc = 0u;
-    uint8_t  chlsFlags = 0u;
-    bool     shipEnabled = false;
-    bool     shipHeld = false;
 };
 
 enum class SmcIoStatus : uint8_t {
     Success = 0,
     BadArgument,
-    NotPrivileged,
     NotWritable,
     Unsupported,
 };
 
-enum class SmcWriteAction : uint8_t {
-    None = 0,
-    WriteChls,
-    WriteBscl,
-};
-
 struct SmcCallPlan {
-    SmcIoStatus    ioStatus       = SmcIoStatus::Success;
-    uint32_t       key            = 0u;
-    uint8_t        cmd            = 0u;
-    uint8_t        smcResult      = kSmcSuccess;
-    bool           knownKey       = false;
-    bool           isKeyEnum      = false;
-    SmcWriteAction writeAction    = SmcWriteAction::None;
-    uint8_t        writeChlsSoc   = 0u;
-    uint8_t        writeChlsFlags = 0u;
-    uint8_t        writeBsclVal   = 0u;
-    SmcParam80     out{};
+    SmcIoStatus ioStatus  = SmcIoStatus::Success;
+    uint32_t    key       = 0u;
+    uint8_t     cmd       = 0u;
+    uint8_t     smcResult = kSmcSuccess;
+    bool        knownKey  = false;
+    bool        isKeyEnum = false;
+    SmcParam80  out{};
 };
 
 constexpr bool isValidClientType(uint32_t type) {
@@ -234,7 +204,6 @@ inline uint32_t encodeFloat32Bits(int64_t num, uint32_t denom) {
                            : static_cast<uint64_t>(num);
     uint64_t b = denom;
 
-    // Normalize a/b into [1, 2) tracking binary exponent exp2.
     int32_t exp2 = 0;
     while (a >= (b << 1)) {
         if (b <= (UINT64_MAX >> 1)) b <<= 1;
@@ -247,7 +216,6 @@ inline uint32_t encodeFloat32Bits(int64_t num, uint32_t denom) {
         --exp2;
     }
 
-    // Extract 24-bit significand (implicit leading 1 + 23 fraction bits) via long division.
     uint32_t mant = 0u;
     for (int bit = 23; bit >= 0; --bit) {
         if (a >= b) {
@@ -259,7 +227,6 @@ inline uint32_t encodeFloat32Bits(int64_t num, uint32_t denom) {
             else b >>= 1;
         }
     }
-    // Round to nearest, ties to even: compare remaining 2*a against b.
     const bool gtHalf = (a > (b >> 1)) || ((a == (b >> 1)) && ((b & 1ULL) == 0ULL) && ((mant & 1u) != 0u));
     if (gtHalf) {
         ++mant;
@@ -291,28 +258,12 @@ inline bool readCpuTempDeciC(const SensorSnapshot &s, unsigned idx, int32_t &out
         outDeciC = s.cpuDeciC[idx];
         return true;
     }
-    // Fallback for Ts0P (idx 0): use cluster sensor 9 or average of available CPU sensors.
-    if (idx == 0u) {
-        if (s.cpuMask & (1u << 9)) {
-            outDeciC = s.cpuDeciC[9];
-            return true;
-        }
-        int64_t sum = 0;
-        unsigned cnt = 0;
-        for (unsigned i = 1u; i <= 8u; ++i) {
-            if (s.cpuMask & (1u << i)) { sum += s.cpuDeciC[i]; ++cnt; }
-        }
-        if (cnt > 0u) {
-            outDeciC = static_cast<int32_t>(sum / int64_t(cnt));
-            return true;
-        }
-    }
     return false;
 }
 
 inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
                                       void *outBuf, size_t outSize,
-                                      const SensorSnapshot &snap, bool isAdmin) {
+                                      const SensorSnapshot &snap) {
     SmcCallPlan plan{};
     if (!inBuf || !outBuf || !isValidStructSize(inSize, outSize)) {
         plan.ioStatus = SmcIoStatus::BadArgument;
@@ -345,9 +296,25 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
         return plan;
     }
 
-    plan.out.key    = in.key;
-    plan.out.data8  = in.data8;
-    plan.out.result = kSmcSuccess;
+    plan.out.key   = in.key;
+    plan.out.data8 = in.data8;
+
+    // Read-only telemetry SMC: reject all write attempts unconditionally without
+    // faking in-memory control state until a verified hardware backend exists.
+    if (in.data8 == kCmdWriteKey) {
+        const KeyDesc *desc = findKey(in.key);
+        plan.knownKey = (desc != nullptr);
+        if (desc) {
+            plan.out.dataSize       = desc->dataSize;
+            plan.out.dataType       = desc->dataType;
+            plan.out.dataAttributes = desc->dataAttributes;
+        }
+        plan.out.result = desc ? kSmcNotWritable : kSmcKeyNotFound;
+        plan.smcResult  = plan.out.result;
+        plan.ioStatus   = SmcIoStatus::NotWritable;
+        memcpy(outBuf, &plan.out, sizeof(plan.out));
+        return plan;
+    }
 
     const KeyDesc *desc = findKey(in.key);
     if (!desc) {
@@ -359,6 +326,7 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
     }
 
     plan.knownKey           = true;
+    plan.out.result         = kSmcSuccess;
     plan.out.dataSize       = desc->dataSize;
     plan.out.dataType       = desc->dataType;
     plan.out.dataAttributes = desc->dataAttributes;
@@ -366,27 +334,6 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
     if (in.data8 == kCmdGetKeyInfo) {
         plan.smcResult = kSmcSuccess;
         memcpy(outBuf, &plan.out, sizeof(plan.out));
-        return plan;
-    }
-
-    if (in.data8 == kCmdWriteKey) {
-        if (desc->dataAttributes != kAttrReadWrite) {
-            plan.ioStatus = SmcIoStatus::NotWritable;
-        } else if (!isAdmin) {
-            plan.ioStatus = SmcIoStatus::NotPrivileged;
-        } else if (in.dataSize != desc->dataSize) {
-            plan.ioStatus = SmcIoStatus::BadArgument;
-        } else if (in.key == kKeyChls) {
-            plan.writeAction    = SmcWriteAction::WriteChls;
-            plan.writeChlsSoc   = in.bytes[0];
-            plan.writeChlsFlags = in.bytes[1];
-        } else if (in.key == kKeyBscl) {
-            plan.writeAction  = SmcWriteAction::WriteBscl;
-            plan.writeBsclVal = in.bytes[0];
-        } else {
-            plan.ioStatus = SmcIoStatus::NotWritable;
-        }
-        plan.smcResult = plan.out.result;
         return plan;
     }
 
@@ -435,30 +382,6 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
         case kKeyB0AC:
             avail = snap.batValid;
             if (avail) putLe16(plan.out.bytes, static_cast<uint16_t>(snap.batCurrentMa));
-            break;
-        case kKeyPSTR:
-        case kKeyPDTR: {
-            avail = snap.batValid && snap.batVoltageMv > 0u;
-            if (avail) {
-                int64_t ma = snap.batCurrentMa;
-                if (ma < 0) ma = -ma;
-                const int64_t uW = static_cast<int64_t>(snap.batVoltageMv) * ma;
-                putFloatRatioLe(plan.out.bytes, uW, 1000000u);
-            }
-            break;
-        }
-        case kKeyChls:
-            plan.out.bytes[0] = snap.chlsSoc;
-            plan.out.bytes[1] = snap.chlsFlags;
-            break;
-        case kKeyBsec:
-            plan.out.bytes[0] = 1u;
-            break;
-        case kKeyBscl:
-            plan.out.bytes[0] = snap.shipEnabled ? 1u : 0u;
-            break;
-        case kKeyBsei:
-            plan.out.bytes[0] = snap.shipEnabled ? (snap.shipHeld ? 2u : 1u) : 0u;
             break;
         default:
             avail = false;

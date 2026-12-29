@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Clean-room AppleSMC IOKit service for SC8280XP (gaokun3) macOS 27.3.
+// Clean-room read-only telemetry AppleSMC IOKit service for SC8280XP (gaokun3) macOS 27.3.
 // Registers AppleSMCFamily / AppleSMC / AppleSMCClient via late metaclass init,
 // accepting type-0 (libSMC / PerfPowerServices / Stats.app) and type-1 (powerd)
 // user clients with zero refused clients and real SC8280XP TSENS + EC telemetry.
@@ -41,12 +41,11 @@ namespace {
 
 inline IOReturn toIoReturn(gaokun_smc::SmcIoStatus st) {
     switch (st) {
-        case gaokun_smc::SmcIoStatus::Success:       return kIOReturnSuccess;
-        case gaokun_smc::SmcIoStatus::BadArgument:   return kIOReturnBadArgument;
-        case gaokun_smc::SmcIoStatus::NotPrivileged: return kIOReturnNotPrivileged;
-        case gaokun_smc::SmcIoStatus::NotWritable:   return kIOReturnNotWritable;
+        case gaokun_smc::SmcIoStatus::Success:     return kIOReturnSuccess;
+        case gaokun_smc::SmcIoStatus::BadArgument: return kIOReturnBadArgument;
+        case gaokun_smc::SmcIoStatus::NotWritable: return kIOReturnNotWritable;
         case gaokun_smc::SmcIoStatus::Unsupported:
-        default:                                     return kIOReturnUnsupported;
+        default:                                   return kIOReturnUnsupported;
     }
 }
 
@@ -63,9 +62,6 @@ public:
         if (!IOService::init(dictionary)) return false;
         fLock = IOLockAlloc();
         if (!fLock) return false;
-        fChlsSoc = 0u;
-        fChlsFlags = 0u;
-        fShipEnabled = false;
         fRefusedClientCount = 0u;
         return true;
     }
@@ -83,7 +79,7 @@ public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            IOUserClient **handler) override;
 
-    IOReturn handleStructCall(task_t task, const void *inBuf, size_t inSize,
+    IOReturn handleStructCall(const void *inBuf, size_t inSize,
                               void *outBuf, size_t outSize) {
         if (!inBuf || !outBuf || !gaokun_smc::isValidStructSize(inSize, outSize))
             return kIOReturnBadArgument;
@@ -120,66 +116,19 @@ public:
             }
         }
 
-        if (fLock) {
-            IOLockLock(fLock);
-            snap.chlsSoc = fChlsSoc;
-            snap.chlsFlags = fChlsFlags;
-            snap.shipEnabled = fShipEnabled;
-            snap.shipHeld = false;
-            IOLockUnlock(fLock);
-        }
-
-        bool isAdmin = false;
-        if (peek.data8 == gaokun_smc::kCmdWriteKey) {
-            isAdmin = (IOUserClient::clientHasPrivilege(
-                reinterpret_cast<void *>(task ? task : current_task()),
-                kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
-        }
-
         const gaokun_smc::SmcCallPlan plan =
-            gaokun_smc::evaluateStructCall(inBuf, inSize, outBuf, outSize, snap, isAdmin);
-        IOReturn ioStatus = toIoReturn(plan.ioStatus);
-
-        if (ioStatus == kIOReturnSuccess) {
-            if (plan.writeAction == gaokun_smc::SmcWriteAction::WriteChls) {
-                if (fLock) {
-                    IOLockLock(fLock);
-                    fChlsSoc = plan.writeChlsSoc;
-                    fChlsFlags = plan.writeChlsFlags;
-                    IOLockUnlock(fLock);
-                }
-                memcpy(outBuf, &plan.out, sizeof(plan.out));
-            } else if (plan.writeAction == gaokun_smc::SmcWriteAction::WriteBscl) {
-                if (fLock) {
-                    IOLockLock(fLock);
-                    fShipEnabled = (plan.writeBsclVal != 0u);
-                    IOLockUnlock(fLock);
-                }
-                memcpy(outBuf, &plan.out, sizeof(plan.out));
-            }
-        }
-        return ioStatus;
+            gaokun_smc::evaluateStructCall(inBuf, inSize, outBuf, outSize, snap);
+        return toIoReturn(plan.ioStatus);
     }
 
 private:
     IOLock   *fLock = nullptr;
-    uint8_t   fChlsSoc = 0u;
-    uint8_t   fChlsFlags = 0u;
-    bool      fShipEnabled = false;
     uint32_t  fRefusedClientCount = 0u;
 };
 
 class AppleSMCClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleSMCClient)
 public:
-    bool initWithTask(task_t owningTask, void *securityID, UInt32 type,
-                      OSDictionary *properties) override {
-        if (!IOUserClient::initWithTask(owningTask, securityID, type, properties))
-            return false;
-        fTask = owningTask;
-        return true;
-    }
-
     bool start(IOService *provider) override {
         if (!IOUserClient::start(provider)) return false;
         fOwner = OSDynamicCast(AppleSMC, provider);
@@ -200,15 +149,13 @@ public:
         if (selector == 0u || selector == 1u) return kIOReturnSuccess;
         if (selector == 2u) {
             if (!fOwner || !args) return kIOReturnBadArgument;
-            return fOwner->handleStructCall(fTask,
-                                            args->structureInput, args->structureInputSize,
+            return fOwner->handleStructCall(args->structureInput, args->structureInputSize,
                                             args->structureOutput, args->structureOutputSize);
         }
         return kIOReturnUnsupported;
     }
 
 private:
-    task_t    fTask = TASK_NULL;
     AppleSMC *fOwner = nullptr;
 };
 
@@ -295,5 +242,6 @@ extern "C" void gaokun_smc_start(void) {
     g_smc->setName("AppleSMC");
     g_smc->setProperty("smc-keys", static_cast<unsigned long long>(gaokun_smc::kKeyCount), 32u);
     g_smc->registerService();
-    IOLog("GaokunAppleSmc: registered AppleSMC (%u keys)\n", static_cast<unsigned>(gaokun_smc::kKeyCount));
+    IOLog("GaokunAppleSmc: registered AppleSMC (%u read-only telemetry keys)\n",
+          static_cast<unsigned>(gaokun_smc::kKeyCount));
 }
