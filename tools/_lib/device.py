@@ -251,6 +251,7 @@ def xnu_base_patches(*, assertions=False):
     patches.extend(
         (
             "edge-scheduler.patch",
+            "batched-refmod-tlbi.patch",
             "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "fg-pcore-guard.patch",
