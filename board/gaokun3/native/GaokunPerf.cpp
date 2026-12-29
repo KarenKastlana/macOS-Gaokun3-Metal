@@ -63,10 +63,6 @@ uint64_t lastInput,pendingInput,frameCount,flushSum,copySum,lastFrame;
 uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows,mediaBoostUntilMs;
 uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
 uint32_t perfPowerReady,clusterBusyPermille[2];
-int32_t tsens0DeciC[10];
-uint32_t tsens0Mask;
-int32_t tsensExtDeciC[gaokun::thermal::kExtCount];
-uint32_t tsensExtMask;
 int32_t tsensSkinDeciC;
 uint32_t tsensSkinValid;
 int16_t rawT0[gaokun::thermal::kTsens0Channels];
@@ -158,7 +154,11 @@ struct Region {
 };
 // One mapping of the containing native page, never alias the 4 KiB domains.
 Region epss{},sensors{},sensors1{};
-void publishAggregatedZones() {
+// Compute aggregated thermal zones locally on read from per-bank atomic snapshots.
+// Each bank stores valid decoded int16_t values BEFORE publishing its mask bit (RELEASE),
+// and never overwrites valid slots with invalid sentinels — eliminating cross-thread
+// clobbering and torn -32768 reads between gaokun-epss, gaokun-dcvs, and gaokun-session.
+gaokun::thermal::ThermalZones readAggregatedZones() {
     gaokun::thermal::TsensRaw46 raw{};
     raw.m0=load(rawM0);
     raw.m1=load(rawM1);
@@ -170,11 +170,7 @@ void publishAggregatedZones() {
     for (unsigned i=0;i<gaokun::thermal::kTsens3Channels;++i) raw.t3[i]=load(rawT3[i]);
     const bool skinOk=load(tsensSkinValid)!=0u;
     const int32_t skinVal=load(tsensSkinDeciC);
-    const auto z=gaokun::thermal::aggregateZones(raw,skinVal,skinOk);
-    for (unsigned i=0;i<10u;++i) store(tsens0DeciC[i],z.cpu10[i]);
-    store(tsens0Mask,z.cpu10Mask);
-    for (unsigned i=0;i<gaokun::thermal::kExtCount;++i) store(tsensExtDeciC[i],z.ext[i]);
-    store(tsensExtMask,z.extMask);
+    return gaokun::thermal::aggregateZones(raw,skinVal,skinOk);
 }
 struct Domain : gkepss::Table {
     bool set(unsigned n) const {
@@ -307,7 +303,6 @@ void run(void *,wait_result_t) {
                 }
                 store(rawM1,m1);
             }
-            publishAggregatedZones();
         }
         for (unsigned i=0;i<2;++i) {
             const unsigned v=epss.read(4096*(i+1)+0x20);
@@ -496,7 +491,6 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
         store(gpussAvgDeciC,int32_t(sum/int64_t(count)));
         store(gpussMask,mask);
     }
-    publishAggregatedZones();
     return mask;
 }
 extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
@@ -518,23 +512,22 @@ extern "C" void gaokun_tsens_poll_all(void) {
 extern "C" void gaokun_tsens_poll_all(void) {}
 #endif
 extern "C" unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
-    const uint32_t mask=load(tsens0Mask);
+    const auto z=readAggregatedZones();
     if (outDeciC) {
-        for (unsigned i=0;i<10u;++i) outDeciC[i]=load(tsens0DeciC[i]);
+        for (unsigned i=0;i<10u;++i) outDeciC[i]=z.cpu10[i];
     }
-    return mask;
+    return z.cpu10Mask;
 }
 extern "C" unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]) {
-    const uint32_t mask=load(tsensExtMask);
+    const auto z=readAggregatedZones();
     if (outDeciC) {
-        for (unsigned i=0;i<gaokun::thermal::kExtCount;++i) outDeciC[i]=load(tsensExtDeciC[i]);
+        for (unsigned i=0;i<gaokun::thermal::kExtCount;++i) outDeciC[i]=z.ext[i];
     }
-    return mask;
+    return z.extMask;
 }
 extern "C" void gaokun_tsens_set_skin(int deciC,bool valid) {
     store(tsensSkinDeciC,int32_t(deciC));
     store(tsensSkinValid,valid?1u:0u);
-    publishAggregatedZones();
 }
 extern "C" bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,
                                             uint32_t *eBusyPermille,uint32_t *pBusyPermille) {

@@ -119,6 +119,7 @@ void notifyRootDomain(uint32_t level, uint64_t tMs) {
     if (!root || !gLock) return;
 
     IOLockLock(gLock);
+    const int32_t prevNotified = gIopm.lastNotified;
     const IopmDecision d = gIopm.step(level, tMs);
     IOLockUnlock(gLock);
 
@@ -127,6 +128,10 @@ void notifyRootDomain(uint32_t level, uint64_t tMs) {
             root->systemPowerEventOccurred(event, d.warningValue);
             event->release();
             IOLog("GaokunThermal: mTPL=%u -> IOPM thermal warning=%u\n", level, d.warningValue);
+        } else {
+            IOLockLock(gLock);
+            if (gIopm.lastNotified == int32_t(d.warningValue)) gIopm.lastNotified = prevNotified;
+            IOLockUnlock(gLock);
         }
     }
     if (d.sendOverTemp) {
@@ -240,8 +245,15 @@ LiveSample evaluateThermal(bool forcePoll) {
 
 void publishProperty(const LiveSample &s) {
     const uint64_t tMs = nowMs();
-    if (gLastPropMs && tMs >= gLastPropMs && (tMs - gLastPropMs) < 1800ULL) return;
-    gLastPropMs = tMs;
+    if (gLock) {
+        IOLockLock(gLock);
+        if (gLastPropMs && tMs >= gLastPropMs && (tMs - gLastPropMs) < 1800ULL) {
+            IOLockUnlock(gLock);
+            return;
+        }
+        gLastPropMs = tMs;
+        IOLockUnlock(gLock);
+    }
     IOService *plat = IOService::getPlatform();
     if (!plat) return;
 
