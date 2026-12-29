@@ -8,7 +8,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <vector>
 
+#include "Himax/GaokunGeniFrame.h"
 #include "Himax/GaokunSpiRetry.h"
 #include "Himax/HimaxFrame.h"
 #include "hx-algo.h"
@@ -211,6 +213,203 @@ void testOfflineRecoveryBackoff() {
     assert(pol.resyncs == 0U && pol.consecutiveFailures == 0U);
 }
 
+void testScanMailboxEnterIdleAndQuietChecks() {
+    // 1. ScanMailbox::enterIdle() writes zeroed slots+ptr on first use, then valid 0x0a cmd + checksum.
+    gaokun::geni_frame::ScanMailbox mb{};
+    std::vector<uint32_t> writeAddrs;
+    std::vector<std::vector<uint8_t>> writeData;
+    unsigned readCount = 0U;
+    auto doWrite = [&](uint32_t addr, const uint8_t *p, size_t len) -> bool {
+        writeAddrs.push_back(addr);
+        writeData.emplace_back(p, p + len);
+        return true;
+    };
+    auto doRead = [&](uint32_t addr, uint8_t *p, size_t len) -> bool {
+        assert(addr == 0x10007550U + 16U * mb.slot);
+        assert(len == 16U);
+        memset(p, 0, len);
+        ++readCount;
+        return true;
+    };
+
+    assert(mb.enterIdle(doWrite, doRead) == gaokun::geni_frame::ScanMailbox::Sent);
+    assert(mb.initialized && !mb.failed && mb.slot == 1U && readCount == 1U);
+    // 4 writes: slots zero (80 B), ptr zero (4 B), packet body (16 B), trigger header (4 B).
+    assert(writeAddrs.size() == 4U);
+    assert(writeAddrs[0] == 0x10007550U && writeData[0].size() == 80U);
+    assert(writeAddrs[1] == 0x1000753cU && writeData[1].size() == 4U);
+    assert(writeAddrs[2] == 0x10007550U && writeData[2].size() == 16U);
+    assert(writeData[2][0] == 0x00U && writeData[2][1] == 0x00U &&
+           writeData[2][2] == 0x0aU && writeData[2][3] == 0x00U && writeData[2][4] == 0x00U);
+    // Verify 16-bit two's-complement checksum over full packet with 0xa8 0x8a header.
+    uint8_t fullPkt[16];
+    memcpy(fullPkt, writeData[2].data(), 16U);
+    fullPkt[0] = writeData[3][0];
+    fullPkt[1] = writeData[3][1];
+    assert(fullPkt[0] == 0xa8U && fullPkt[1] == 0x8aU);
+    uint32_t sum = 0U;
+    for (unsigned i = 0; i < 16U; i += 2U)
+        sum += uint32_t(fullPkt[i]) | (uint32_t(fullPkt[i + 1U]) << 8);
+    assert((sum & 0xffffU) == 0U);
+
+    // Subsequent commands skip zero-init and wrap cleanly across all 5 slots (1->2->3->4->0).
+    for (unsigned expectSlot = 1U; expectSlot <= 4U; ++expectSlot) {
+        assert(mb.slot == expectSlot);
+        assert(mb.enterIdle(doWrite, doRead) == gaokun::geni_frame::ScanMailbox::Sent);
+    }
+    assert(mb.slot == 0U);
+    assert(mb.scan120(doWrite, doRead) == gaokun::geni_frame::ScanMailbox::Sent);
+    assert(mb.slot == 1U);
+
+    // Transport failure latches Uncertain until clear().
+    auto failRead = [](uint32_t, uint8_t *, size_t) -> bool { return false; };
+    assert(mb.enterIdle(doWrite, failRead) == gaokun::geni_frame::ScanMailbox::Reply);
+    assert(mb.failed);
+    assert(mb.enterIdle(doWrite, doRead) == gaokun::geni_frame::ScanMailbox::Uncertain);
+    assert(mb.clear(doWrite));
+    assert(!mb.failed && mb.slot == 0U);
+
+    // 2. gk_hx_frame_quiet() rejects fw_finger, zone_count, active tracks, touch_active, and start debounce.
+    struct hx_algo algo{};
+    gk_hx_begin(&algo);
+    assert(gk_hx_frame_quiet(&algo));
+    algo.fw_finger = true;
+    assert(!gk_hx_frame_quiet(&algo));
+    algo.fw_finger = false;
+    algo.zone_count = 1U;
+    assert(!gk_hx_frame_quiet(&algo));
+    algo.zone_count = 0U;
+    algo.tracks[3].active = true;
+    assert(!gk_hx_frame_quiet(&algo));
+    algo.tracks[3].active = false;
+    algo.touch_active = true;
+    assert(!gk_hx_frame_quiet(&algo));
+    algo.touch_active = false;
+    algo.touch_start_frames = 1U;
+    assert(!gk_hx_frame_quiet(&algo));
+    algo.touch_start_frames = 0U;
+    assert(gk_hx_frame_quiet(&algo));
+    assert(!gk_hx_frame_quiet(nullptr));
+}
+
+void testHxIdleControllerAndExtendedWait() {
+    gaokun::HxIdleController ctl{};
+
+    // 1. Disabled (gk-touch-idle=0): never requests 0x0a and never enables extended wait.
+    assert(!ctl.observeFrame(0ULL, false, false, true, false));
+    assert(!ctl.observeFrame(10000ULL, false, false, true, false));
+    assert(!ctl.observeFrame(10000ULL, false, true, true, false));
+    assert(ctl.state == gaokun::HxIdleController::Busy && ctl.idleFrames == 1U);
+    assert(!ctl.useExtendedWait(false, false, 0U));
+
+    // 2. Normal 3000 ms quiet hold -> send 0x0a -> Asked enables extended wait immediately
+    // (protects 3-6 s IDLE-entry silence without spurious SPI reads/resyncs).
+    ctl = {};
+    assert(!ctl.observeFrame(1000ULL, true, false, true, false));
+    assert(ctl.state == gaokun::HxIdleController::Wait && ctl.deadlineMs == 4000ULL);
+    assert(!ctl.useExtendedWait(true, false, 0U));
+    assert(!ctl.observeFrame(3999ULL, true, false, true, false));
+    assert(ctl.observeFrame(4000ULL, true, false, true, false)); // exact 3000 ms -> request!
+    ctl.onSendResult(gaokun::HxIdleController::SendOk);
+    assert(ctl.state == gaokun::HxIdleController::Asked && ctl.idleCmds == 1U);
+    assert(ctl.cascadeIdle());
+    assert(ctl.useExtendedWait(true, false, 0U));
+    assert(!ctl.useExtendedWait(true, true, 0U));  // busy disables extended wait
+    assert(!ctl.useExtendedWait(true, false, 1U)); // any failure disables extended wait
+
+    // Retry every 100 ms up to 8x while IC keeps scanning, then 1000 ms give-up -> restart 3000 ms wait.
+    for (unsigned r = 2U; r <= gaokun::HxIdleController::kMaxRequests; ++r) {
+        const uint64_t t = 4000ULL + (r - 1U) * 100ULL;
+        assert(!ctl.observeFrame(t - 1ULL, true, false, true, false));
+        assert(ctl.observeFrame(t, true, false, true, false));
+        ctl.onSendResult(gaokun::HxIdleController::SendOk);
+        assert(ctl.requests == r);
+    }
+    // 8th request sets 1000 ms give-up window (4700 + 1000 = 5700).
+    assert(!ctl.observeFrame(5699ULL, true, false, true, false));
+    assert(!ctl.observeFrame(5700ULL, true, false, true, false)); // gives up & restarts 3000 ms wait!
+    assert(ctl.state == gaokun::HxIdleController::Wait && ctl.requests == 0U && ctl.deadlineMs == 8700ULL);
+    assert(!ctl.useExtendedWait(true, false, 0U));
+
+    // Transient SendRetry (bus busy) increments idleCmdErrors without locking or entering Asked.
+    assert(ctl.observeFrame(8700ULL, true, false, true, false));
+    ctl.onSendResult(gaokun::HxIdleController::SendRetry);
+    assert(ctl.idleCmdErrors == 1U && !ctl.transportLocked && ctl.state == gaokun::HxIdleController::Wait);
+
+    // Next retry succeeds, IC responds with fw[0]==1 -> state On & extended wait active!
+    assert(!ctl.cascadeIdle());
+    assert(ctl.observeFrame(8800ULL, true, false, true, false));
+    ctl.onSendResult(gaokun::HxIdleController::SendOk);
+    assert(ctl.state == gaokun::HxIdleController::Asked && ctl.cascadeIdle() && ctl.useExtendedWait(true, false, 0U));
+    assert(!ctl.observeFrame(8810ULL, true, true, true, false));
+    assert(ctl.state == gaokun::HxIdleController::On && ctl.icIdle && ctl.cascadeIdle() && ctl.idleFrames == 1U);
+    assert(ctl.useExtendedWait(true, false, 0U));
+    assert(!ctl.useExtendedWait(true, true, 0U));  // busy disables extended wait
+    assert(!ctl.useExtendedWait(true, false, 1U)); // any failure disables extended wait
+
+    // Periodic 3 s IC IDLE heartbeat keeps On.
+    assert(!ctl.observeFrame(11810ULL, true, true, true, false));
+    assert(ctl.state == gaokun::HxIdleController::On && ctl.idleFrames == 2U);
+
+    // Pen activity within 3000 ms immediately forces Busy even if frame reported idle!
+    assert(!ctl.observeFrame(11820ULL, true, true, true, true));
+    assert(ctl.state == gaokun::HxIdleController::Busy && !ctl.useExtendedWait(true, false, 0U));
+
+    using Idle=gaokun::HxIdleController;
+    auto gap=ctl;
+    assert(gap.onGap(-1,true,false,false)==Idle::WaitForEdge);
+    assert(gap.onGap(-1,true,false,false)==Idle::WaitForEdge);
+    assert(gap.onGap(-1,true,false,false)==Idle::FallBack);
+    assert(gap.idleFallbacks==1 && gap.idleMisses==3);
+    for (int rc:{-2,-10}) assert(gap.onGap(rc,true,false,false)==Idle::Normal);
+    assert(gap.onGap(-1,true,true,false)==Idle::Normal);
+    assert(gap.onGap(-1,true,false,true)==Idle::Normal);
+    assert(gap.onGap(-1,false,false,false)==Idle::Normal);
+    assert(gap.onGap(-1,true,false,false)==Idle::WaitForEdge);
+    assert(!gap.observeFrame(11840,true,true,true,false) && !gap.missingIdle);
+    // Finger wake (quiet=false, fw[0]=0) forces Busy & clears cascadeIdle; re-entering quiet starts fresh 3000 ms wait.
+    assert(!ctl.observeFrame(12000ULL, true, false, false, false));
+    assert(ctl.state == gaokun::HxIdleController::Busy && !ctl.cascadeIdle());
+    assert(!ctl.observeFrame(12008ULL, true, false, true, false));
+    assert(ctl.state == gaokun::HxIdleController::Wait && !ctl.cascadeIdle() && ctl.deadlineMs == 15008ULL);
+
+    // Self-wake by IC (On -> frameIcIdle=false, quiet=true) restarts 3000 ms Wait cleanly.
+    assert(!ctl.observeFrame(15010ULL, true, true, true, false));
+    assert(ctl.state == gaokun::HxIdleController::On && ctl.cascadeIdle());
+    assert(!ctl.observeFrame(15020ULL, true, false, true, false));
+    assert(ctl.state == gaokun::HxIdleController::Wait && !ctl.cascadeIdle() && ctl.deadlineMs == 18020ULL);
+
+    // SendLocked (ScanMailbox::Uncertain) permanently suppresses retries across transient
+    // reset() calls until reset(true) (openSpi / restartRaw) clears transportLocked!
+    assert(ctl.observeFrame(18020ULL, true, false, true, false));
+    ctl.onSendResult(gaokun::HxIdleController::SendLocked);
+    assert(ctl.transportLocked && ctl.idleCmdErrors == 2U && ctl.state == gaokun::HxIdleController::Busy && !ctl.cascadeIdle());
+    assert(!ctl.observeFrame(25000ULL, true, false, true, false));
+    assert(!ctl.observeFrame(40000ULL, true, false, true, false));
+    ctl.reset(); // transient glitch keeps transportLocked!
+    assert(ctl.transportLocked);
+    assert(!ctl.observeFrame(50000ULL, true, false, true, false));
+    ctl.reset(true); // openSpi / restartRaw unlocks!
+    assert(!ctl.transportLocked && ctl.state == gaokun::HxIdleController::Busy && !ctl.icIdle && !ctl.cascadeIdle() && ctl.requests == 0U);
+    assert(!ctl.observeFrame(50000ULL, true, false, true, false));
+    assert(ctl.state == gaokun::HxIdleController::Wait && ctl.deadlineMs == 53000ULL);
+
+    // 3. waitForIdleReport() wakes on 4 ms slice when predicate flips, or returns false at guard expiry.
+    unsigned slept = 0U, calls = 0U;
+    bool woke = gaokun::waitForIdleReport(
+        gaokun::HxIdleController::kIcIdleGuardMs, gaokun::HxIdleController::kIcIdleStepMs,
+        [&]() { return slept >= 12U; },
+        [&](unsigned ms) { assert(ms == 4U); slept += ms; ++calls; });
+    assert(woke && slept == 12U && calls == 3U && gaokun::HxIdleController::kIcIdleGuardMs == 7500U);
+
+    slept = 0U; calls = 0U;
+    woke = gaokun::waitForIdleReport(
+        10U, 4U,
+        []() { return false; },
+        [&](unsigned ms) { slept += ms; ++calls; });
+    assert(!woke && slept == 10U && calls == 3U); // 4 + 4 + 2 ms
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +419,8 @@ int main() {
     testPalmDoesNotWakeStarting();
     testPaceWarmAndIdlePolicy();
     testOfflineRecoveryBackoff();
-    puts("PASS gaokun_touch_latency_host (debouncing wake, aged start, noise guard, 120/60Hz idle pace, offline backoff)");
+    testScanMailboxEnterIdleAndQuietChecks();
+    testHxIdleControllerAndExtendedWait();
+    puts("PASS gaokun_touch_latency_host (debouncing wake, aged start, noise guard, 120/60Hz idle pace, offline backoff, HX83121A IDLE)");
     return 0;
 }

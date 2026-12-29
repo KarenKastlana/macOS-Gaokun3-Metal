@@ -5,6 +5,7 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -348,7 +349,17 @@ int main() {
             "GaokunPen.inc": r"""#pragma once
 namespace ego_pen {
 inline bool nearby = false;
+inline bool idleHold = false;
+inline bool cascadeIdle = false;
+inline bool sawCascadeIdle = false;
+inline unsigned forgetCalls = 0u;
 inline bool palmActive() { return nearby; }
+inline bool recentForIdleHold() { return idleHold; }
+inline void setCascadeIdle(bool idle) {
+    cascadeIdle = idle;
+    if (idle) sawCascadeIdle = true;
+}
+inline void forgetSlaveFrames() { ++forgetCalls; }
 inline void start() {}
 }
 """,
@@ -627,7 +638,6 @@ uint32_t gaokun_ec_is_lid_closed(void) { return 0u; }
 
 GaokunRuntimeRate gRuntimeRate{};
 GaokunPanelHandoff gPanelHandoff{};
-void gaokun_refresh_idle(bool (*)(void *), void *) {}
 bool gaokun_refresh_lost_touch() { return false; }
 
 namespace {
@@ -637,6 +647,10 @@ enum class Scenario {
     OnlineFaultControl,
     MidResyncStopRace,
     PenProximity,
+    IdleEnter6sSilenceAndWake,
+    IdleDisabledRollback,
+    IdleMailboxLockedNoSpam,
+    IdleRateSwitchEarlyWake,
 };
 
 struct HarnessState {
@@ -649,9 +663,28 @@ struct HarnessState {
     unsigned closeCalls = 0;
     unsigned sampleCalls = 0;
     unsigned sleepCalls = 0;
+    unsigned sleep4Calls = 0;
+    unsigned enterIdleCalls = 0;
     unsigned reportsBeforeStop = 0;
     unsigned reportsAfterStop = 0;
     unsigned reportSpiAfterStop = 0;
+    uint64_t nowNs = 1000000ULL;
+    bool bootTouchIdleDisable = false;
+    bool bootLiveRate = false;
+    bool mockFrameIdle = false;
+    bool mockFrameQuiet = true;
+    bool mockPendingEdge = false;
+    bool sawIdleOn = false;
+    unsigned blankEdges = 0;
+    unsigned sampleCallsDuringSilence = 0;
+    unsigned silenceSleptMs = 0;
+    bool inSilenceWindow = false;
+    unsigned refreshIdleCalls = 0;
+    bool cascadeIdleInsideRefresh = true;
+    bool switchDown = false, silentSwitch = false;
+    unsigned afterSwitchWait = 0;
+    unsigned waitingScans = 0;
+    bool didReprobe = false;
     std::vector<std::vector<uint8_t>> sentReports;
     bool failResyncOpen = false;
     bool offlineRecoverNext = false;
@@ -673,13 +706,24 @@ static IOService gMatchToken{};
 static OSMetaClass gHidMeta(sizeof(IOHIDDevice));
 
 static void triggerStop() {
-    if (!gH.stopped && gH.activeTouch) {
+    if (!gH.stopped) {
         gH.stopped = true;
-        gH.activeTouch->stop(gH.provider);
+        if (gH.activeTouch) gH.activeTouch->stop(gH.provider);
+        else GaokunTouchStats::set(gTouch.ready, 0u);
     }
 }
 
 } // namespace
+
+void gaokun_refresh_idle(bool (*fn)(void *), void *arg) {
+    ++gH.refreshIdleCalls;
+    // Verify cascadeIdle was already cleared BEFORE touching the master IC!
+    gH.cascadeIdleInsideRefresh = ego_pen::cascadeIdle;
+    const unsigned target = gRuntimeRate.claim();
+    // The real restoreOnTouchLoss path never calls postScan at 60 Hz.
+    const bool ok = target==60u || !fn || fn(arg);
+    gRuntimeRate.complete(ok && target ? target : 60u, ok ? 0u : 1u);
+}
 
 void gaokun_test_on_set_property(const char *key) {
     if (gH.stopped && key && !strncmp(key, "GaokunTouch", 11))
@@ -712,6 +756,14 @@ IOReturn IOHIDDevice::handleReport(IOMemoryDescriptor *desc, IOHIDReportType, IO
 
 extern "C" bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     if (!out || len < 4) return false;
+    if (!strcmp(arg, "gk-touch-idle") && gH.bootTouchIdleDisable) {
+        *static_cast<uint32_t *>(out) = 0u;
+        return true;
+    }
+    if (!strcmp(arg, "gk-pair") && gH.bootLiveRate) {
+        *static_cast<uint32_t *>(out) = 3u; // GaokunPanelMode::runtime(3) == true
+        return true;
+    }
     if (!strcmp(arg, "gaokun-touch-geni") || !strcmp(arg, "gaokun-digitizer") ||
         !strcmp(arg, "gaokun-touch-recover")) {
         *static_cast<uint32_t *>(out) = 1u;
@@ -720,11 +772,78 @@ extern "C" bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     return false;
 }
 
-uint64_t mach_absolute_time(void) { return 1000000ULL; }
+uint64_t mach_absolute_time(void) { return gH.nowNs; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *r) { *r = t; }
 
-void IOSleep(unsigned) {
+void IOSleep(unsigned ms) {
     ++gH.sleepCalls;
+    gH.nowNs += uint64_t(ms) * 1000000ULL;
+    if (ms == 4u) ++gH.sleep4Calls;
+    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake) {
+        // Jump past 3000 ms quiet delay so 0x0a fires on frame 2 -> state Asked (2).
+        if (gH.enterIdleCalls == 0u && gH.sampleCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return;
+        }
+        // After 0x0a was sent (state == Asked), hold GPIO175 completely silent
+        // for a FULL 6000 ms (matching Linux himax_hx83121a_pen.c IDLE-entry gap)!
+        if (gH.inSilenceWindow) {
+            gH.silenceSleptMs += ms;
+            if (gH.silenceSleptMs >= 6000u) {
+                gH.inSilenceWindow = false;
+                gH.mockFrameIdle = true;   // first fw[0]==1 heartbeat arrives at 6000 ms!
+                gH.mockPendingEdge = true;
+            }
+            return;
+        }
+        // Once IC confirmed hardware IDLE (state==On) and entered 4 ms wait again,
+        // simulate a finger touch waking GPIO175 immediately!
+        if (gH.sawIdleOn && !gH.mockPendingEdge && gH.reportsBeforeStop == 0u && ms == 4u) {
+            gH.mockPendingEdge = true;
+            return;
+        }
+        if (gH.sawIdleOn && gH.reportsBeforeStop >= 1u && !gH.stopped) {
+            triggerStop();
+        }
+        return;
+    }
+    if (gH.scenario == Scenario::IdleDisabledRollback) {
+        if (gH.sampleCalls == 1u) gH.nowNs += 5000ULL * 1000000ULL;
+        if (gH.sampleCalls >= 3u && !gH.stopped) triggerStop();
+        return;
+    }
+    if (gH.scenario == Scenario::IdleMailboxLockedNoSpam) {
+        // Advance >10 s across several quiet polls; SendLocked must suppress all retries!
+        gH.nowNs += 3500ULL * 1000000ULL;
+        if (gH.sampleCalls >= 6u && !gH.stopped) triggerStop();
+        return;
+    }
+    if (gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
+        if (gH.enterIdleCalls == 0u && gH.sampleCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return;
+        }
+        // Once in Asked/On 4 ms extended wait, trigger a 60->120 Hz display switch!
+        if (gH.enterIdleCalls == 1u && gH.refreshIdleCalls == 0u && ms == 4u) {
+            assert(gRuntimeRate.request(gH.switchDown ? 60u : 120u));
+            return;
+        }
+        if (gH.refreshIdleCalls >= 1u && ms==4u && !gH.stopped) {
+            gH.afterSwitchWait+=ms;
+            if(gH.switchDown && gH.waitingScans==0) {
+                if(gH.afterSwitchWait>=3000u) gH.mockPendingEdge=true;
+                return;
+            }
+            if(!gH.switchDown && !gH.didReprobe) {
+                gH.mockPendingEdge=!gH.silentSwitch;
+                return;
+            }
+        }
+        if (gH.refreshIdleCalls >= 1u && !gH.stopped && (gH.switchDown || gH.didReprobe)) {
+            triggerStop();
+        }
+        return;
+    }
     if (gH.scenario == Scenario::PenProximity && gH.sampleCalls >= 3u) {
         triggerStop();
     } else if (gH.scenario == Scenario::StopWithActiveContact && gH.reportsBeforeStop >= 1 && !gH.stopped) {
@@ -749,19 +868,50 @@ bool openSpi() {
     return true;
 }
 bool geniTrunks() { return true; }
-bool geniPending() { return false; }
+bool geniPending() { return gH.mockPendingEdge; }
 void geniAckPending() {}
 bool geniIrqLatched() { return false; }
 bool geniStartingContact() { return false; }
+bool geniFrameIdle() { return gH.mockFrameIdle; }
+bool geniFrameQuiet() { return gH.mockFrameQuiet; }
+int requestEnterIdle() {
+    ++gH.enterIdleCalls;
+    if (gH.scenario == Scenario::IdleMailboxLockedNoSpam) {
+        return -1; // ScanMailbox::Uncertain / failed latched
+    }
+    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake) {
+        // IC enters silent IDLE scan immediately (no fw[0]==1 heartbeat for 6000 ms!)
+        gH.inSilenceWindow = true;
+        gH.silenceSleptMs = 0u;
+        return 1;
+    }
+    gH.mockFrameIdle = true;
+    return 1;
+}
 bool requestScan120() { return false; }
-bool reprobeScan120() { return false; }
-bool armRawScan120() { return false; }
-bool restoreRawScan60() { return false; }
-int sampleScan120(GkContact[10], bool) { return 0; }
+bool reprobeScan120() { gH.didReprobe = true; return true; }
+bool armRawScan120() { return true; }
+bool restoreRawScan60() { return true; }
+int sampleScan120(GkContact contacts[10], bool) {
+    if(gH.switchDown) return sampleSpi(contacts,false);
+    // First probe fails once inside resumeScan120 so reprobeScan120() executes!
+    if (gH.scenario == Scenario::IdleRateSwitchEarlyWake && !gH.didReprobe && !gH.switchDown) {
+        assert(gH.mockPendingEdge);
+        gH.mockPendingEdge=false;
+        return -1;
+    }
+    return 0;
+}
 
 int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
     assert(gH.spiOpen);
     hdr[0] = 0xa55a; hdr[1] = 0;
+    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake ||
+        gH.scenario == Scenario::IdleDisabledRollback ||
+        gH.scenario == Scenario::IdleMailboxLockedNoSpam ||
+        gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
+        return 0; // boot idle with zero contacts
+    }
     if (gH.offlineRecoverNext) {
         gH.offlineRecoverNext = false;
         gH.didRecoverOffline = true;
@@ -775,6 +925,42 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
 int sampleSpi(GkContact contacts[10], bool) {
     assert(gH.spiOpen);
     ++gH.sampleCalls;
+    if (gH.switchDown && gH.refreshIdleCalls) {
+        assert(gH.mockPendingEdge && gH.afterSwitchWait>=3000u);
+        gH.mockPendingEdge=false;
+        ++gH.waitingScans;
+        gH.mockFrameIdle=true;
+        return 0;
+    }
+    if (gH.inSilenceWindow) {
+        ++gH.sampleCallsDuringSilence;
+        return -1; // empty EVENT_STACK during silence would trip resync if polled!
+    }
+    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake) {
+        if (gH.mockPendingEdge) {
+            gH.mockPendingEdge = false;
+            if (!gH.sawIdleOn) {
+                // First heartbeat at 6000 ms carries fw[0]==1 (quiet) -> state On!
+                gH.sawIdleOn = true;
+                return 0;
+            }
+            if (gH.blankEdges) {
+                --gH.blankEdges;
+                return -1;
+            }
+            // Subsequent GPIO175 edge is a real finger touch waking from IDLE!
+            gH.mockFrameIdle = false;
+            gH.mockFrameQuiet = false;
+            contacts[0] = {1200, 800, 1, false};
+            return 1;
+        }
+        return 0;
+    }
+    if (gH.scenario == Scenario::IdleDisabledRollback ||
+        gH.scenario == Scenario::IdleMailboxLockedNoSpam ||
+        gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
+        return 0;
+    }
     if (gH.scenario == Scenario::PenProximity) {
         // DOWN, pen enters (cancel + lift), pen stays (silent), pen leaves (new DOWN).
         if (gH.sampleCalls == 1u) assert(gH.reportsBeforeStop == 1u);
@@ -809,6 +995,10 @@ static void resetAll(Scenario sc) {
     gH = HarnessState{};
     gH.scenario = sc;
     ego_pen::nearby = false;
+    ego_pen::idleHold = false;
+    ego_pen::cascadeIdle = false;
+    ego_pen::sawCascadeIdle = false;
+    ego_pen::forgetCalls = 0u;
     gTouch = GaokunTouchStats{};
     g_i2c = MockI2cBus{};
     gRuntimeRate = GaokunRuntimeRate{};
@@ -856,7 +1046,97 @@ int main() {
     assert(gH.stopped && gH.reportsBeforeStop == 4u && gH.reportsAfterStop == 0u);
     assert(!gH.spiOpen && gH.closeCalls == 1u);
 
-    puts("PASS real GaokunTouch.cpp runSpi() stop-with-active-contact, online-fault, mid-resync stop race and pen proximity (ASan/UBSan)");
+    // Scenario E: Real GaokunTouch.cpp survives a FULL 6000 ms silent Asked -> On
+    // IDLE-entry gap with 0 spurious SPI reads, 0 errors, 0 resyncs, receives first
+    // fw[0]==1 heartbeat at 6 s, then wakes immediately on finger touch back to Busy!
+    resetAll(Scenario::IdleEnter6sSilenceAndWake);
+    assert(runSpi());
+    assert(gH.stopped);
+    assert(gH.enterIdleCalls == 1u);
+    assert(gH.silenceSleptMs == 6000u);
+    assert(gH.sampleCallsDuringSilence == 0u);
+    assert(GaokunTouchStats::get(gTouch.recoveries) == 0u);
+    assert(gH.sawIdleOn);
+    assert(ego_pen::sawCascadeIdle);
+    assert(!ego_pen::cascadeIdle); // cleared on finger wake & shutdown
+    assert(ego_pen::forgetCalls >= 1u);
+    assert(gH.sleep4Calls >= 1500u); // >=6000 ms in 4 ms slices
+    assert(gH.reportsBeforeStop == 1u && gH.reportsAfterStop == 0u);
+    assert(GaokunTouchStats::get(gTouch.idleEnabled) == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleCmds) == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleFrames) == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleCmdErrors) == 0u);
+    assert(GaokunTouchStats::get(gTouch.idleState) == 0u); // woke back to Busy on finger!
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // A latched edge does not guarantee a new stack. Discard two
+    // incomplete reports, then require exactly one real finger wake.
+    resetAll(Scenario::IdleEnter6sSilenceAndWake);
+    gH.blankEdges=2;
+    assert(runSpi());
+    assert(!gH.blankEdges && gH.reportsBeforeStop==1);
+    assert(GaokunTouchStats::get(gTouch.idleMisses)==2);
+    assert(!GaokunTouchStats::get(gTouch.idleFallbacks));
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls==1u);
+
+    // Scenario F: gk-touch-idle=0 rollback sends zero 0x0a commands, never uses 4 ms idle sleep,
+    // and never flags cascadeIdle to the pen driver.
+    resetAll(Scenario::IdleDisabledRollback);
+    gH.bootTouchIdleDisable = true;
+    assert(runSpi());
+    assert(gH.enterIdleCalls == 0u && gH.sleep4Calls == 0u);
+    assert(!ego_pen::sawCascadeIdle && !ego_pen::cascadeIdle);
+    assert(GaokunTouchStats::get(gTouch.idleEnabled) == 0u);
+    assert(GaokunTouchStats::get(gTouch.idleCmds) == 0u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario G: ScanMailbox::Uncertain (-1) latches transportLocked so enterIdle
+    // is NEVER spammed across >10 s of quiet frames!
+    resetAll(Scenario::IdleMailboxLockedNoSpam);
+    assert(runSpi());
+    assert(gH.enterIdleCalls == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleCmds) == 0u);
+    assert(GaokunTouchStats::get(gTouch.idleCmdErrors) == 1u);
+    assert(!ego_pen::sawCascadeIdle && !ego_pen::cascadeIdle);
+    assert(GaokunTouchStats::get(gTouch.recoveries) == 0u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario H: Display 60->120 Hz rate switch during IDLE extended wait wakes
+    // within 4 ms, clears cascadeIdle BEFORE gaokun_refresh_idle(), and calls
+    // forgetSlaveFrames() when reprobeScan120() restarts the master IC!
+    resetAll(Scenario::IdleRateSwitchEarlyWake);
+    gH.bootLiveRate = true;
+    gRuntimeRate.enable();
+    assert(runSpi());
+    assert(gH.enterIdleCalls == 1u);
+    assert(gH.refreshIdleCalls == 1u);
+    assert(!gH.cascadeIdleInsideRefresh); // MUST already be false inside gaokun_refresh_idle!
+    assert(gH.didReprobe);
+    assert(ego_pen::forgetCalls >= 2u); // once on reprobeScan120 + once on closeSpi
+    assert(GaokunTouchStats::get(gTouch.idleState) == 0u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    resetAll(Scenario::IdleRateSwitchEarlyWake);
+    gH.bootLiveRate=true;
+    // A silent but still owned bus gets one bounded wait and a checked
+    // restart. No read may be issued on a fabricated pre-restart edge.
+    gH.silentSwitch=true;
+    gRuntimeRate.enable();
+    assert(runSpi());
+    assert(gH.afterSwitchWait==gaokun::HxIdleController::kIcIdleGuardMs);
+    assert(gH.didReprobe && gRuntimeRate.hz()==120 && gH.refreshIdleCalls==1);
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+
+    resetAll(Scenario::IdleRateSwitchEarlyWake);
+    gH.bootLiveRate=true;
+    gH.switchDown=true;
+    gRuntimeRate.complete(120U,0);
+    assert(runSpi());
+    assert(gH.enterIdleCalls==1 && gH.refreshIdleCalls==1 && gH.waitingScans==1);
+    assert(gRuntimeRate.hz()==60 && !gH.didReprobe);
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    puts("PASS real GaokunTouch.cpp runSpi() stop/fault/resync/pen + HX83121A 6s-IDLE, rollback, mailbox-lock & rate-switch (ASan/UBSan)");
     return 0;
 }
 """
@@ -892,6 +1172,35 @@ int main() {
                 src, "-o", exe,
             ], check=True)
             subprocess.run([exe], check=True)
+
+    def test_device_package_whitelists_touch_idle_switch(self):
+        env = dict(os.environ)
+        if not (ROOT / ".build/26C62/layout.json").is_file():
+            env.setdefault("GK3_OS", "26C5035r")
+        subprocess.run(
+            [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {str(ROOT / 'tools/_lib')!r}); "
+                "import device_package as dp\n"
+                "from pathlib import Path\n"
+                "assert dp.TOUCH_IDLE == 'gk-touch-idle'\n"
+                "daily = (Path('board/gaokun3/configs/rework-daily.args')).read_text().strip()\n"
+                "assert 'gk-touch-idle' not in daily\n"
+                "for v in ('0', '1'):\n"
+                "    assert dp.effective(f'gk-touch-idle={v}').get('gk-touch-idle') == v\n"
+                "for bad in ('gk-touch-idle=2', 'gk-touch-idle=-1', 'gk-touch-idle=abc', "
+                "            'gk-touch-idle=0 gk-touch-idle=1'):\n"
+                "    try:\n"
+                "        dp.effective(bad)\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise AssertionError(f'expected rejection for {bad}')\n",
+            ],
+            cwd=ROOT,
+            env=env,
+            check=True,
+        )
 
 
 if __name__ == "__main__":
