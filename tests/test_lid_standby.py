@@ -1810,7 +1810,7 @@ int main(int argc, char **argv) {
             layout = Path(work) / "layout.json"
             volumes = {k: str(uuid.uuid4()) for k in ("os", "data", "app", "systemos", "container")}
             layout.write_text(json.dumps(dict(volumes, bytes=4096)))
-            env = {"GK3_OS": "26C62", "GK3_APFS_LAYOUT": str(layout)}
+            env = {"GK3_APFS_LAYOUT": str(layout)}
             with mock.patch.dict(os.environ, env):
                 import device_package as package
 

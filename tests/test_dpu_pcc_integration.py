@@ -23,19 +23,12 @@ class TestDpuPccIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             stage = Path(td) / "GopFramebuffer"
             shutil.copytree(gop_src, stage, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            apply_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(td).resolve())}
             for p in (
-                "scale.patch",
-                "landscape.patch",
-                "producer-fence.patch",
-                "hw-color.patch",
-                "parallel-present.patch",
-                "gpu-fence.patch",
-                "frame-trace.patch",
-                "interrupt-wake.patch",
-                "live-rotate.patch",
-                "swap-dispatch.patch",
+                "gaokun3-display.patch",
+                "dcvs-fence-complete.patch",
             ):
-                subprocess.run(["git", "apply", "--no-index", str(disp / p)], cwd=stage, check=True)
+                subprocess.run(["git", "apply", "--no-index", str(disp / p)], cwd=stage, env=apply_env, check=True)
             patched = (stage / "NativeLegacyDisplay.cpp").read_text()
             self.assertIn("gaokun_dpu_set_color_matrix", patched)
             self.assertIn("gaokun_dpu_set_display_matrix", patched)
@@ -91,7 +84,7 @@ class TestDpuPccIntegration(unittest.TestCase):
         if cai is None or not sheng.is_file():
             return
         env = dict(os.environ)
-        env["GK3_OS"] = "26C5035r"  # avoids requiring local APFS layout.json in clean worktrees
+        env.pop("GK3_OS", None)
         env["GK3_UPSTREAM_DIR"] = str(cai.parent)
         out = subprocess.check_output(
             [
@@ -459,8 +452,7 @@ int main(int argc, char **argv) {
 
     def test_device_package_whitelists_gk_pcc_modes(self):
         env = dict(os.environ)
-        if not (ROOT / ".build/26C62/layout.json").is_file():
-            env.setdefault("GK3_OS", "26C5035r")
+        env.pop("GK3_OS", None)
         subprocess.run(
             [
                 sys.executable, "-c",

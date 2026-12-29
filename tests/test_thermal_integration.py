@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 PERF_STUB_HEADERS = {
+    "IOKit/IOKitKeys.h": "#pragma once\n",
     "IOKit/IOLib.h": r"""
 #pragma once
 #include <stdint.h>

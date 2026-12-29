@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/_lib"))
 import desktop_gpu  # noqa: E402
+import native as native_gpu  # noqa: E402
 from tests.test_gpu_appusage_stage import SUBMIT_STUB_HEADERS as APPUSAGE_STUBS  # noqa: E402
 
 HARNESS = r"""
@@ -43,6 +44,7 @@ extern "C" void gaokun_publish_window(bool) {}
 extern "C" bool gaokun_pt_take(uint64_t *) { return false; }
 extern "C" unsigned gk_display_submit = 0u;
 extern "C" void gaokun_appusage_note_complete(uint64_t, uint64_t) {}
+extern "C" void gaokun_flush_lookup_fence(uint32_t) {}
 
 namespace gkcache {
 Counters stats{};
@@ -84,7 +86,6 @@ int main() {
     NativeAdrenoRingCache cache{nullptr, ringPublish, ringAcquire};
 
     NativeAdrenoRing ring;
-    assert(ring.setGeneration(6) == kIOReturnSuccess);
     assert(ring.attach(&io, &cache, ringBuf, sizeof(ringBuf), 0x100000ULL,
                        scratchBuf, sizeof(scratchBuf), 0x200000ULL) == kIOReturnSuccess);
 
@@ -130,15 +131,14 @@ class TestGpuStatusStage(unittest.TestCase):
             tmp = Path(td)
             ring = tmp / "ring"
             stub = tmp / "stub"
-            ring.mkdir()
             stub.mkdir()
 
-            adreno650 = ROOT / ".build/upstream/Adreno650"
-            if not adreno650.is_dir():
-                self.skipTest("Adreno650 upstream source not present")
+            adreno650 = ROOT / ".build/src/Adreno650"
+            adreno740 = ROOT / ".build/src/Adreno740"
+            if not adreno650.is_dir() or not adreno740.is_dir():
+                self.skipTest("Adreno650/Adreno740 upstream source not present")
 
-            for f in ("NativeAdrenoRing.h", "NativeAdrenoRing.cpp", "NativeAdrenoCpInit.h"):
-                shutil.copyfile(adreno650 / f, ring / f)
+            native_gpu.patch(ring)
             desktop_gpu.core(ring)
 
             for rel, content in APPUSAGE_STUBS.items():
@@ -147,6 +147,9 @@ class TestGpuStatusStage(unittest.TestCase):
                 p = stub / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(content)
+            (stub / "IOKit/IOLib.h").write_text(
+                APPUSAGE_STUBS["IOKit/IOLib.h"] + "\ninline void IODelay(unsigned) {}\n"
+            )
             (stub / "IOKit/IOReturn.h").write_text('#pragma once\n#include <IOKit/IOLib.h>\n')
             (stub / "IOKit/IOTypes.h").write_text('#pragma once\n#include <IOKit/IOLib.h>\n')
             (ring / "NativeAdrenoVm.h").unlink()
@@ -155,7 +158,7 @@ class TestGpuStatusStage(unittest.TestCase):
             pm4_dir = ROOT / ".build/src/UniXNU/kits/AdrenoPM4"
             pm4_o = tmp / "AdrenoPM4.o"
             subprocess.run(
-                ["xcrun", "clang", "-c", "-fsanitize=address,undefined",
+                ["clang", "-c", "-fsanitize=address,undefined",
                  "-I", str(pm4_dir), str(pm4_dir / "AdrenoPM4.c"), "-o", str(pm4_o)],
                 check=True,
             )
@@ -165,12 +168,13 @@ class TestGpuStatusStage(unittest.TestCase):
             exe = tmp / "status_test"
             subprocess.run(
                 [
-                    "xcrun", "clang++", "-std=c++20",
+                    "clang++", "-std=c++20",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     "-I", str(stub), "-I", str(ring), "-I", str(pm4_dir),
                     "-I", str(ROOT / "gpu/native"),
                     str(harness),
                     str(ring / "NativeAdrenoRing.cpp"),
+                    str(ring / "NativeAdrenoPreempt.cpp"),
                     str(ring / "NativeAdrenoSubmit.cpp"),
                     str(pm4_o),
                     "-o", str(exe),

@@ -737,9 +737,12 @@ extern "C" void gaokun_perf_sample(char (*rows)[96]) {
     const uint64_t n=load(frameCount);
     snprintf(rows[0],96,"EPSS mode=%u per=%x req=%u/%u state=%u/%u L3=%u temp_dC=%u",load(mode),load(perCpu),
         load(requested[0]),load(requested[1]),load(observed[0]),load(observed[1]),load(cacheKHz),load(temperature));
-    snprintf(rows[1],96,"FRAME n=%llu flushUs=%llu copyUs=%llu gapUs=%llu",n,toUs(load(lastFlush)),toUs(load(lastCopy)),toUs(load(lastGap)));
-    snprintf(rows[2],96,"COST flushSumUs=%llu copySumUs=%llu inputN=%llu nextUs=%llu",toUs(load(flushSum)),toUs(load(copySum)),
-        load(inputWindows),toUs(load(inputGap)));
+    snprintf(rows[1],96,"FRAME n=%llu flushUs=%llu copyUs=%llu gapUs=%llu",
+        (unsigned long long)n,(unsigned long long)toUs(load(lastFlush)),
+        (unsigned long long)toUs(load(lastCopy)),(unsigned long long)toUs(load(lastGap)));
+    snprintf(rows[2],96,"COST flushSumUs=%llu copySumUs=%llu inputN=%llu nextUs=%llu",
+        (unsigned long long)toUs(load(flushSum)),(unsigned long long)toUs(load(copySum)),
+        (unsigned long long)load(inputWindows),(unsigned long long)toUs(load(inputGap)));
     const auto get=GaokunTouchStats::get;
     snprintf(rows[3],96,"TP ready=%u match=%u irq=%u pkt=%u tip=%u hid=%u down=%u up=%u",get(gTouch.ready),get(gTouch.matched),
         get(gTouch.low),get(gTouch.packets),get(gTouch.contacts),get(gTouch.reports),get(gTouch.down),get(gTouch.up));

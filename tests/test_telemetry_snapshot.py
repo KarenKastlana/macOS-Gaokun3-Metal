@@ -86,8 +86,14 @@ class OSObject {
 public:
     mutable int refs = 1;
     virtual ~OSObject() = default;
+    virtual void free() {}
     virtual void retain() const { ++refs; }
-    virtual void release() const { if (--refs <= 0) delete this; }
+    virtual void release() const {
+        if (--refs <= 0) {
+            const_cast<OSObject *>(this)->free();
+            delete this;
+        }
+    }
 };
 class OSDictionary : public OSObject {};
 struct OSMetaClass {
@@ -174,7 +180,7 @@ public:
     std::string name;
 
     virtual bool init(OSDictionary * = nullptr) { return true; }
-    virtual void free() {}
+    void free() override {}
     virtual bool attach(IOService *) { return true; }
     virtual void detach(IOService *) {}
     virtual bool start(IOService *) { return true; }
