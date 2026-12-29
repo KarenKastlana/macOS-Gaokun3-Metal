@@ -877,13 +877,20 @@ static bool appTask() {
             + "#include <libkern/c++/OSArray.h>\n"
             + "#include <libkern/c++/OSDictionary.h>\n"
             + "#include <libkern/c++/OSNumber.h>\n"
-            + "#include <libkern/c++/OSSerializer.h>\n"
+            + "#include <libkern/c++/OSSerialize.h>\n"
             + "#include <libkern/c++/OSString.h>\n"
             + 'extern "C" int proc_selfpid(void);\n'
             + 'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
             + 'extern "C" void ml_gpu_stat_update(uint64_t);\n'
             + "static bool gkGpuStatEnabled() {\n"
-            + '    unsigned en=1u; (void)PE_parse_boot_argn("gk-gpustat",&en,sizeof(en)); return en!=0u;\n'
+            + "    static uint32_t state=0u;\n"
+            + "    uint32_t s=__atomic_load_n(&state,__ATOMIC_RELAXED);\n"
+            + "    if(!s) {\n"
+            + '        unsigned en=1u; (void)PE_parse_boot_argn("gk-gpustat",&en,sizeof(en));\n'
+            + "        s=en?2u:1u;\n"
+            + "        __atomic_store_n(&state,s,__ATOMIC_RELAXED);\n"
+            + "    }\n"
+            + "    return s==2u;\n"
             + "}\n"
             + "static bool serializeClientAppUsage(void *target,void *,OSSerialize *s) {\n"
             + "    const auto *ledger=static_cast<const gaokun::appusage::ClientLedger *>(target);\n"
@@ -960,7 +967,7 @@ static bool appTask() {
 
         pc_close_end = "    if(!status)terminate();\n    return status;"
         require(pc.count(pc_close_end) == 1, "Publish.cpp clientClose return changed")
-        pc = pc.replace(pc_close_end, "    flushCoalitionGpuTime();\n    if(!status)terminate();\n    return status;", 1)
+        pc = pc.replace(pc_close_end, '    flushCoalitionGpuTime();\n    if(!status){removeProperty("AppUsage");terminate();}\n    return status;', 1)
 
         pc_free = "void AGXDeviceUserClient::free()\n{"
         require(pc.count(pc_free) == 1, "Publish.cpp free() changed")

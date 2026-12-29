@@ -37,12 +37,16 @@ class TestGpuAppUsageStage(unittest.TestCase):
             uc_h = (ring / "NativeAdrenoUserClient.h").read_text()
             uc_c = (ring / "NativeAdrenoUserClient.cpp").read_text()
 
+            self.assertIn("#include <libkern/c++/OSSerialize.h>", pub)
             self.assertIn('setProperty("IOUserClientCreator",creator)', pub)
             self.assertIn('setProperty("AppUsage",ser)', pub)
             self.assertIn("OSSerializer::forTarget(&accounting_,&serializeClientAppUsage,nullptr)", pub)
             self.assertIn("ownerTask_ && current_task()==ownerTask_", pub)
             self.assertIn("ml_gpu_stat_update(deltaNs)", pub)
             self.assertIn('removeProperty("AppUsage")', pub)
+            self.assertEqual(pub.count('removeProperty("AppUsage")'), 2)
+            self.assertIn('if(!status){removeProperty("AppUsage");terminate();}', pub)
+            self.assertIn("__atomic_load_n(&state,__ATOMIC_RELAXED)", pub)
             self.assertIn("detachAccounting(&accounting_)", pub)
             self.assertIn("gk-gpustat", pub)
 
