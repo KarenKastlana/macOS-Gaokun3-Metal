@@ -264,6 +264,17 @@ class TestGpuMenu(unittest.TestCase):
         kernel.read_bytes.return_value = scan + cpu
         package.validate_gpu_options(package.effective(M9 + " gpu-ttbr=1"), kernel)
 
+    def test_par_perproc_rollback_switch(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-par-perproc", self.arguments(daily))
+        self.assertNotIn("gk-par-perproc", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{daily} gk-par-perproc={value}")["gk-par-perproc"], value)
+            self.assertEqual(self.arguments(f"{UBWC} gk-par-perproc={value}")["gk-par-perproc"], value)
+        for bad in ("gk-par-perproc=2", "gk-par-perproc=yes", "gk-par-perproc=0 gk-par-perproc=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
 
 if __name__ == "__main__":
     unittest.main()
