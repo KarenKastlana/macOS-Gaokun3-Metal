@@ -175,6 +175,11 @@ struct SpiResyncPolicy {
         consecutiveRecoveries = true;
     }
 
+    void reset() {
+        consecutiveFailures = 0U;
+        resyncs = 0U;
+    }
+
     SpiLoopAction onSample(int rc) {
         if (rc >= 0) {
             // himax-spi-core.c:1831 clears check_recoveries on a valid
@@ -256,6 +261,80 @@ bool waitForReport(unsigned limit,Pending pending,Sleep sleep,bool fine=false) {
         limit-=step;
     }
     return false;
+}
+
+// Bounded exponential backoff for automatic SPI re-probe after transient
+// resync exhaustion when I2C fallback is unavailable (e.g. rc=-8 on gaokun3).
+// Never terminates the touch worker thread while gTouch.ready != 0.
+struct SpiOfflineRecovery {
+    static constexpr unsigned kInitialBackoffMs = 500U;
+    static constexpr unsigned kMaxBackoffMs     = 5000U;
+    static constexpr unsigned kSleepSliceMs     = 100U;
+    unsigned attempts = 0U;
+
+    void reset() { attempts = 0U; }
+
+    // 500 -> 1000 -> 2000 -> 4000 -> 5000 -> 5000 ... ms
+    unsigned nextBackoffMs() {
+        const unsigned shift = attempts < 4U ? attempts : 4U;
+        unsigned delay = kInitialBackoffMs << shift;
+        if (delay > kMaxBackoffMs) delay = kMaxBackoffMs;
+        if (attempts < 0x7fffffffU) ++attempts;
+        return delay;
+    }
+
+    // Rate-limit offline failure logs: attempts 1..3 and every 12th thereafter (~1/min at 5 s).
+    static bool shouldLog(unsigned attempt) {
+        return attempt <= 3U || (attempt % 12U) == 0U;
+    }
+};
+
+template <class IsReady, class SleepMs>
+inline bool sleepWhileReady(unsigned totalMs, IsReady isReady, SleepMs sleepMs) {
+    while (totalMs > 0U) {
+        if (!isReady()) return false;
+        const unsigned slice = totalMs < SpiOfflineRecovery::kSleepSliceMs
+                                   ? totalMs
+                                   : SpiOfflineRecovery::kSleepSliceMs;
+        sleepMs(slice);
+        totalMs -= slice;
+    }
+    return isReady();
+}
+
+// Re-probe SPI with bounded backoff while isReady() holds. Caller must have closed
+// SPI beforehand; openSpi() owns cleanup on false, while this helper closes SPI
+// whenever openSpi() succeeded but sampleFirst() failed. Returns >= 0 on recovery
+// or -1 if isReady() turned false.
+template <class IsReady, class LidClosed, class OpenSpi, class SampleFirst,
+          class CloseSpi, class OnAttempt, class SleepMs>
+inline int recoverSpiOffline(SpiOfflineRecovery &state,
+                             IsReady isReady,
+                             LidClosed lidClosed,
+                             OpenSpi openSpi,
+                             SampleFirst sampleFirst,
+                             CloseSpi closeSpi,
+                             OnAttempt onAttempt,
+                             SleepMs sleepMs) {
+    while (isReady()) {
+        const unsigned delayMs = state.nextBackoffMs();
+        if (!sleepWhileReady(delayMs, isReady, sleepMs)) return -1;
+        while (isReady() && lidClosed()) {
+            if (!sleepWhileReady(SpiOfflineRecovery::kSleepSliceMs, isReady, sleepMs))
+                return -1;
+        }
+        if (!isReady()) return -1;
+        const unsigned attempt = state.attempts;
+        if (!openSpi()) {
+            onAttempt(attempt, false, -10);
+            continue;
+        }
+        const int rc = sampleFirst();
+        if (rc >= 0) return rc;
+        closeSpi();
+        onAttempt(attempt, true, rc);
+    }
+    return -1;
 }
 
 } // namespace gaokun
