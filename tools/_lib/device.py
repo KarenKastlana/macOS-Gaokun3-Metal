@@ -195,6 +195,7 @@ def modules(tree, out, cc):
             adsp_obj = out / (adsp_src.stem + ".o")
             cc(tree, adsp_src, adsp_obj, [*includes, *adsp_incs])
             extra.append(adsp_obj)
+        extra.append(compile_obj(SOURCE / "GaokunIpcc.cpp"))
         audio_service = adsp_build.output_service(out)
         adsp_driver_obj = out / "GaokunAdsp.o"
         cc(tree, SOURCE / "GaokunAdsp.cpp", adsp_driver_obj, [*includes, *adsp_incs])
@@ -282,6 +283,7 @@ def xnu_base_patches(*, assertions=False):
         (
             "edge-scheduler.patch",
             "batched-refmod-tlbi.patch",
+            "precise-user-kernel-time.patch",
             "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "fg-pcore-guard.patch",

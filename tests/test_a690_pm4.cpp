@@ -1008,6 +1008,54 @@ static void test_a690_indirect_draw_gmem() {
     std::printf("PASS test_a690_indirect_draw_gmem (non-indexed & indexed indirect draw in 4 MiB GMEM)\n");
 }
 
+
+static void test_a690_mismatched_offset_copybuf_a2d() {
+    auto run_copy_buf = [](uint64_t src_va, uint64_t dst_va, uint64_t bytes) {
+        constexpr uint64_t as_gen = 93u;
+        const std::vector<NmResourceDescriptor> ress = {
+            make_res(1u, NM_RES_BUFFER, src_va & ~4095ULL, bytes + 4096u, as_gen),
+            make_res(2u, NM_RES_BUFFER, dst_va & ~4095ULL, bytes + 4096u, as_gen),
+        };
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_BUFFER;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_start = 0u;
+        c.resource_count = 2u;
+        c.inline_args[0] = src_va;
+        c.inline_args[1] = dst_va;
+        c.inline_args[2] = bytes;
+        auto blob = build_batch(as_gen, {c}, ress, {});
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u;
+        cfg.max_bo_refs_per_ib = 64u;
+        cfg.max_relocs_per_ib = 256u;
+        cfg.max_segments = 16u;
+        cfg.chip_id = 0x06090000u;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &out) == NM_EMIT_OK);
+        return out;
+    };
+
+    // Disjoint 4B-aligned buffers with mismatched mod-64 offsets (4 vs 60) -> A2D CP_BLIT (0x2C), no CP_MEMCPY (0x75)
+    {
+        auto out = run_copy_buf(0x20000004ULL, 0x3000003CULL, 65548ULL);
+        assert(count_pkt7_op(out.words, out.word_count, 0x2Cu) >= 2u);
+        assert(count_pkt7_op(out.words, out.word_count, 0x75u) == 0u);
+        nm_pm4_a740_result_free(&out);
+    }
+    // Opt-out via NATIVE_METAL_DISABLE_A690_LINEAR_A2D=1 -> reverts to CP_MEMCPY
+    {
+        setenv("NATIVE_METAL_DISABLE_A690_LINEAR_A2D", "1", 1);
+        auto out = run_copy_buf(0x20000004ULL, 0x3000003CULL, 65548ULL);
+        unsetenv("NATIVE_METAL_DISABLE_A690_LINEAR_A2D");
+        assert(count_pkt7_op(out.words, out.word_count, 0x2Cu) == 0u);
+        assert(count_pkt7_op(out.words, out.word_count, 0x75u) >= 1u);
+        nm_pm4_a740_result_free(&out);
+    }
+    std::printf("PASS test_a690_mismatched_offset_copybuf_a2d (A2D interleaved CopyBuf + opt-out)\n");
+}
+
 int main() {
     test_fc_cap_512_boundary();
     test_clear_depth_direction_guard();
@@ -1016,6 +1064,7 @@ int main() {
     test_compute_bindless(128, false);
     test_compute_bindless(264, true);
     test_unaligned_linear_rows_a2d();
+    test_a690_mismatched_offset_copybuf_a2d();
     test_a690_msaa4x_gmem_resolve();
     test_a690_indirect_draw_gmem();
     std::printf("ALL A690 PM4 TESTS PASSED!\n");

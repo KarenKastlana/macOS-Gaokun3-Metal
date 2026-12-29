@@ -18,6 +18,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include "GaokunGpuPerfStats.h"
+#include "GaokunGpuIfpc.h"
 #include <sys/errno.h>
 #if GK3_MAIN
 #include <mach/mach_time.h>
@@ -88,9 +89,12 @@ void gaokun_acquire_sample(unsigned *,unsigned *);
 void gaokun_gpu_sample(char (*)[96]);
 void gaokun_client_sample(char *,size_t);
 bool native_adreno_fences(uint32_t *,uint32_t *);
+bool gaokun_ifpc_active(void);
+void gaokun_ifpc_stats(gaokun::ifpc::BurstLeaseStats *);
 }
 
 namespace gaokun {
+void armIfpc(Platform &, NativeAdrenoRing &);
 namespace {
 constexpr uint64_t limit=sqeVa+0xb000;
 // SC8280XP, as recorded by MSM_GET_PARAM in board/a690-msm.json.
@@ -119,7 +123,10 @@ void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uin
     perfstats::Snapshot snap{};
     if (!perfTracker.observe(busyPct, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
         return;
-    auto *dict = OSDictionary::withCapacity(4);
+    ifpc::BurstLeaseStats ifpcStats{};
+    gaokun_ifpc_stats(&ifpcStats);
+    const bool showIfpc = (ifpcStats.active || ifpcStats.sets || ifpcStats.errs);
+    auto *dict = OSDictionary::withCapacity(showIfpc ? 12 : 4);
     if (!dict) return;
     auto putNum = [&](const char *key, uint64_t val, unsigned bits) {
         if (auto *num = OSNumber::withNumber(val, bits)) {
@@ -132,6 +139,16 @@ void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uin
     putNum("In use system memory", snap.inUseBytes, 64);
     putNum("Alloc system memory", snap.allocBytes, 64);
     putNum("recoveryCount", snap.recoveryCount, 32);
+    if (showIfpc) {
+        putNum("GaokunIfpcActive", ifpcStats.active, 32);
+        putNum("GaokunIfpcOobHeld", ifpcStats.oobHeld, 32);
+        putNum("GaokunIfpcSets", ifpcStats.sets, 32);
+        putNum("GaokunIfpcClears", ifpcStats.clears, 32);
+        putNum("GaokunIfpcGxOff", ifpcStats.gxWasOff, 32);
+        putNum("GaokunIfpcErrs", ifpcStats.errs, 32);
+        putNum("GaokunIfpcWaitUsMax", ifpcStats.setWaitUsMax, 32);
+        putNum("GaokunIfpcWaitUsTotal", ifpcStats.setWaitUsTotal, 32);
+    }
     acc->setProperty("PerformanceStatistics", dict);
     dict->release();
 }
@@ -347,9 +364,10 @@ int attachDesktopBank(Device &d,const ArmSmmu4KRange *fixed,size_t count) {
     if(!rc)rc=s.vm.installCp(fixed,count);
     if(!rc)gaokun::perproc::saveCpFixed(fixed,count,d.lease.asids[0],d.lease.asids[1]);
     const size_t leaves=s.smmu.stateHandle()->tables.leaf_pages;
+    const size_t expectedLeaves=A690GmuEnableIfpc ? 22u : 21u;
     gaokun_gpu_log("CB0 dynamic rc=%x tables=%lu leaves=%lu",unsigned(rc),
         (unsigned long)s.pages.pageCount(),(unsigned long)leaves);
-    return rc || leaves!=21 || s.smmu.observe() ? -208:0;
+    return rc || leaves!=expectedLeaves || s.smmu.observe() ? -208:0;
 }
 int startDesktop(Platform &,Cp &,NativeAdrenoRingClock,int (*)(void *,uint32_t,uint32_t *));
 int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void *,uint32_t,uint32_t *)) {
@@ -498,8 +516,25 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
     auto &s=*desktop;
     s.ring=&cp.ring;
     s.platform=&p;
-    const NativeAdrenoTimeIo time{&p,read};
-    if(s.submit.attach(&s.vm,s.ring) || s.timer.attach(&time,NativeAdrenoTimeCp))return -210;
+    // Under IFPC (gk-ifpc=1), read GMU_ALWAYS_ON_COUNTER (CX/AO domain) for
+    // NativeAdrenoMethodGetTimestamp so timestamp queries never wake GX.
+    auto readGmuAoTimer = [](void *ctx, uint32_t off, uint32_t *out) -> int {
+        auto &plat = *static_cast<Platform *>(ctx);
+        if (!out || (off != NativeAdrenoTimer::gmuLowOffset() && off != NativeAdrenoTimer::gmuHighOffset()) ||
+            !plat.held || !plat.clocksAllowed || faulted(plat.events) ||
+            !plat.device || plat.device->poisoned || plat.device->owner.healthy(&plat))
+            return -1;
+        auto &gmuIo = plat.io[2];
+        if (!gmuIo.read32 || !gmuIo.barrier || gmuIo.read32(gmuIo.cookie, off, out) ||
+            gmuIo.barrier(gmuIo.cookie))
+            return -1;
+        return 0;
+    };
+    const NativeAdrenoTimeIo time = A690GmuEnableIfpc
+        ? NativeAdrenoTimeIo{&p, readGmuAoTimer}
+        : NativeAdrenoTimeIo{&p, read};
+    const uint32_t timerSource = A690GmuEnableIfpc ? NativeAdrenoTimeGmu : NativeAdrenoTimeCp;
+    if(s.submit.attach(&s.vm,s.ring) || s.timer.attach(&time,timerSource))return -210;
     // IOBufferMemoryDescriptor and vm_map_enter_upl_range both allocate in
     // KMEM_RANGE_ID_DATA_SHARED. Its size changes on every physical boot.
     // Bound only the up-front reservation, not the user VA or the CB0 lease.
@@ -575,9 +610,6 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
         __atomic_store_n(&gkcache::requested,cache,__ATOMIC_RELEASE);
     }
 #endif
-    auto rc=native_adreno_publish(&s.vm,&s.submit,s.ring,&clock,&s.timer,&info,34,36);
-    auto *parent=native_adreno_published_service();
-    if(rc || !parent || !parent->getRegistryEntryID())return -215;
     gaokun::perproc::initPerProc(s,*p.device,clock);
     // gk-pt=1 (diagnostic, M0): make the first framed submission switch the CP explicitly to the kernel's own
     // table (TTBR0 root with the bank ASID), exercising a6xx_set_pagetable Gen6 packets before another table exists.
@@ -587,6 +619,13 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
         s.ring->useTable(ttbr);
         gaokun_gpu_log("GKPT arm ttbr=%llx asid=%u",(unsigned long long)ttbr,unsigned(s.smmu.configuration()->asid));
     }
+    // Arm IFPC strictly before registering NativeAdrenoGpu / AGXAccelerator or
+    // publishing `desktop` so CP_SET_MARKER framing, shadow RPTR mode, and
+    // gIfpcLock/gIfpcActive are immutable before any client or DCVS worker starts.
+    armIfpc(p,cp.ring);
+    auto rc=native_adreno_publish(&s.vm,&s.submit,s.ring,&clock,&s.timer,&info,34,36);
+    auto *parent=native_adreno_published_service();
+    if(rc || !parent || !parent->getRegistryEntryID())return -215;
     gaokun_gpu_log("NativeAdrenoGPU registered chip=%x gmem=%u",info.chip_id,info.gmem_bytes);
     auto *acc=native_adreno_accelerator_allocate();
     if(!acc || !acc->init() || !acc->attach(parent))return -216;

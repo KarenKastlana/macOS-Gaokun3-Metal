@@ -14,6 +14,7 @@
 #include "../GaokunGeniSpi.h"
 #include "GaokunGeniFrame.h"
 #include "GaokunHimaxRate.h"
+#include "GaokunTouchPitchPalm.h"
 #endif
 extern "C" {
 #include "himax_protocol.h"
@@ -163,6 +164,19 @@ struct Spi {
         }
         irqIntrCfg=at(irq,2);
         claimed=true;
+#if GK3_MAIN
+        // Read-only hardware panel vendor probe (sc8280xp-huawei-gaokun3.dts
+        // panel-id-gpios: GPIO102=id0, GPIO91=id1). Trust only pins already
+        // configured by UEFI as GPIO inputs; never mutate them.
+        const uint32_t pid0Ctl=at(102u,0), pid1Ctl=at(91u,0);
+        auto pitch=gaokun::touch_opt::PanelPitchKind::Even;
+        if(!((pid0Ctl|pid1Ctl)&(out|mux))) {
+            const uint32_t a=at(102u,1), b=at(91u,1);
+            if(a!=~0u && b!=~0u)
+                pitch=gaokun::touch_opt::classifyPanelPitch(uint8_t(a&1u),uint8_t(b&1u));
+        }
+        GaokunTouchStats::set(gTouch.panelPitch,unsigned(pitch));
+#endif
         return configureGpioSpiPins();
     }
 #if GK3_MAIN

@@ -20,8 +20,10 @@
 #include "GaokunNvmeBlock.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <kern/thread.h>
@@ -85,6 +87,7 @@ namespace Pcie = GaokunNvme::Pcie;
 IOBufferMemoryDescriptor *pinned = nullptr;
 IOBufferMemoryDescriptor *tableMemory = nullptr;
 Pcie::Trace dmaTrace = {};
+GaokunNvmeSmart::IdentifyPages gNvmeIdentifyPages = {};
 const char *prepareSmmu(GaokunNvme::Report &r);
 struct Bus {
     IOMemoryMap *window = nullptr;
@@ -157,7 +160,8 @@ struct Bus {
             return "dma-range";
         }
         pinned = buf;
-        const char *result = GaokunNvme::identify(*this, r, pages, translate ? prepareSmmu : nullptr);
+        const char *result = GaokunNvme::identify(*this, r, pages, translate ? prepareSmmu : nullptr,
+                                                  &gNvmeIdentifyPages);
         if (translate && tableMemory && dmaTrace.configured) {
             Bus smmu = {};
             if (smmu.map(Pcie::kBase, Pcie::kMapBytes)) {
@@ -541,7 +545,7 @@ struct NvmeSmartPoller {
         if (rc == GaokunNvmeSmart::ReadStatus::Ok && raw) {
             GaokunNvmeSmart::SmartSample sample{};
             GaokunNvmeSmart::parseSmartLog(raw, doneUs, sample);
-            gNvmeSmartCache.publish(sample);
+            gNvmeSmartCache.publish(sample, raw);
             if (!state.loggedBoot) {
                 state.loggedBoot = true;
                 printf("[GAOKUN-NVME] smart comp=%d s1=%d s2=%d mask=0x%x spare=%u%% used=%u%% poh=%llu cycles=%llu cw=0x%x\n",
@@ -638,7 +642,8 @@ void storageReady() {
 template <typename QueueT, typename SmartPoller = GaokunNvmeBlock::NoopSmartPoller>
 const char *publishVerifiedBlockDevice(QueueT &queue, GaokunNvme::Report &r,
                                        const char *deviceName, bool isInternalNvme,
-                                       SmartPoller *smart = nullptr) {
+                                       SmartPoller *smart = nullptr,
+                                       bool smartEnabled = false) {
     if (!GkImages::setup()) return "auth-memory";
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -647,7 +652,8 @@ const char *publishVerifiedBlockDevice(QueueT &queue, GaokunNvme::Report &r,
     if (OSMetaClass::postModLoad(handle)) return "meta-init";
     auto *device = OSTypeAlloc(GaokunNvmeBlock);
     IOService *provider = IOService::getPlatform();
-    if (!device || !provider || !device->init(nullptr) || !device->configure(r, isInternalNvme) || !device->attach(provider)) {
+    if (!device || !provider || !device->init(nullptr) ||
+        !device->configure(r, isInternalNvme, smartEnabled) || !device->attach(provider)) {
         if (device) device->release();
         return "attach";
     }
@@ -692,6 +698,7 @@ const char *publish(GaokunNvme::Report &r, uint32_t *pages) {
     struct Lifetime {
         ~Lifetime() {
             __atomic_store_n(&nvmeSmartQuiesce, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gNvmeIdentifyPages.ready, 0u, __ATOMIC_RELEASE);
             gNvmeSmartCache.invalidate();
             __atomic_store_n(&publishedEspSlot, 0U, __ATOMIC_RELEASE);
             __atomic_store_n(&logging, 0, __ATOMIC_RELEASE);
@@ -699,8 +706,178 @@ const char *publish(GaokunNvme::Report &r, uint32_t *pages) {
             __atomic_clear(&recording, __ATOMIC_RELEASE);
         }
     } lifetime;
-    return publishVerifiedBlockDevice(queue, r, "GaokunNVMe", true, &smart);
+    return publishVerifiedBlockDevice(queue, r, "GaokunNVMe", true, &smart, smartArg != 0u);
 }
+
+} // namespace
+
+// Read-only NVMeSMARTLib.plugin UserClient (type=0xc). Strictly serves cached
+// O(1) seqlock SMART data (35 s staleness -> kIOReturnOffline) and immutable
+// boot-captured Identify Controller/Namespace pages; zero MMIO, zero Admin SQ
+// commands, zero mutating/vendor selectors.
+class GaokunNvmeSmartUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(GaokunNvmeSmartUserClient)
+    task_t fTask = TASK_NULL;
+    uint32_t fAttached = 0u;
+
+    __attribute__((noinline)) IOReturn writeUserBuffer(uint64_t userVA,
+                                                       const void *src,
+                                                       uint32_t len) {
+        return GaokunNvmeSmart::writeUserDescriptor(
+            userVA, src, len,
+            fTask, current_task(), kernel_task,
+            static_cast<uint32_t>(kIODirectionIn),
+            kIOReturnSuccess, kIOReturnNotPermitted, kIOReturnBadArgument,
+            kIOReturnNoMemory, kIOReturnVMError,
+            [](uint64_t va, uint32_t n, uint32_t dir, task_t task) {
+                return IOMemoryDescriptor::withAddressRange(
+                    static_cast<mach_vm_address_t>(va),
+                    static_cast<mach_vm_size_t>(n),
+                    static_cast<IOOptionBits>(dir), task);
+            });
+    }
+
+    __attribute__((noinline)) IOReturn copySmartRawToUser(uint64_t userVA, uint32_t len) {
+        uint8_t raw[GaokunNvmeSmart::kSmartBytes]{};
+        if (!gNvmeSmartCache.readFreshRaw(nvmeNowUs(), raw))
+            return kIOReturnOffline;
+        return writeUserBuffer(userVA, raw, len);
+    }
+
+public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type,
+                      OSDictionary *properties) override {
+        if (!owningTask || owningTask == kernel_task ||
+            type != GaokunNvmeSmart::kSmartUserClientType) {
+            return false;
+        }
+        if (!IOUserClient::initWithTask(owningTask, securityID, type, properties))
+            return false;
+        fTask = owningTask;
+        __atomic_store_n(&fAttached, 0u, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    bool start(IOService *provider) override {
+        auto *blk = OSDynamicCast(GaokunNvmeBlock, provider);
+        if (!blk || !blk->isSmartExposed()) return false;
+        if (!IOUserClient::start(provider)) return false;
+        setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+        __atomic_store_n(&fAttached, 1u, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    IOReturn clientClose() override {
+        __atomic_store_n(&fAttached, 0u, __ATOMIC_RELEASE);
+        if (!isInactive()) terminate();
+        return kIOReturnSuccess;
+    }
+
+    bool willTerminate(IOService *provider, IOOptionBits options) override {
+        __atomic_store_n(&fAttached, 0u, __ATOMIC_RELEASE);
+        return IOUserClient::willTerminate(provider, options);
+    }
+
+    void stop(IOService *provider) override {
+        __atomic_store_n(&fAttached, 0u, __ATOMIC_RELEASE);
+        IOUserClient::stop(provider);
+    }
+
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *, OSObject *, void *) override {
+        using namespace GaokunNvmeSmart;
+        if (!args) return kIOReturnBadArgument;
+        if (isInactive() || !__atomic_load_n(&fAttached, __ATOMIC_ACQUIRE))
+            return kIOReturnNotAttached;
+        if (!fTask || fTask == kernel_task || current_task() != fTask)
+            return kIOReturnNotPermitted;
+        if (!__atomic_load_n(&internalPublished, __ATOMIC_ACQUIRE) ||
+            NvmeSmartPoller::quiesced()) {
+            return kIOReturnOffline;
+        }
+        const bool idReady = __atomic_load_n(&gNvmeIdentifyPages.ready, __ATOMIC_ACQUIRE) != 0u;
+        const bool hasOol = (args->structureInputDescriptor != nullptr) ||
+                            (args->structureOutputDescriptor != nullptr);
+        if (selector == kSelGetIdentifyData && !idReady) {
+            // Still validate basic struct shape before reporting offline.
+            if (hasOol || args->structureOutputSize != 0u || args->scalarInputCount != 0u ||
+                args->scalarOutputCount != 0u || !args->structureInput ||
+                args->structureInputSize != 12u) {
+                return kIOReturnBadArgument;
+            }
+            uint64_t userVA = 0ULL;
+            memcpy(&userVA, args->structureInput, 8u);
+            if (!validUserRange(userVA, kIdentifyBytes)) return kIOReturnBadArgument;
+            return kIOReturnOffline;
+        }
+        const UcPlan plan = planSmartUserClientCall(
+            selector,
+            args->scalarInput, args->scalarInputCount,
+            args->structureInput, args->structureInputSize,
+            args->scalarOutputCount, args->structureOutputSize,
+            hasOol,
+            idReady ? gNvmeIdentifyPages.nsid : 0u);
+        switch (plan.action) {
+            case UcAction::RejectUnsupported:
+                return kIOReturnUnsupported;
+            case UcAction::RejectBadArg:
+                return kIOReturnBadArgument;
+            case UcAction::CopySmartRaw:
+                return copySmartRawToUser(plan.userVA, plan.copyBytes);
+            case UcAction::CopyIdentifyCtrl:
+                if (!idReady) return kIOReturnOffline;
+                return writeUserBuffer(plan.userVA, gNvmeIdentifyPages.controller, kIdentifyBytes);
+            case UcAction::CopyIdentifyNs:
+                if (!idReady) return kIOReturnOffline;
+                return writeUserBuffer(plan.userVA, gNvmeIdentifyPages.ns, kIdentifyBytes);
+            case UcAction::ReturnCriticalWarning: {
+                if (!args->scalarOutput) return kIOReturnBadArgument;
+                SmartSample s{};
+                if (!gNvmeSmartCache.readFresh(nvmeNowUs(), s))
+                    return kIOReturnOffline;
+                args->scalarOutput[0] = (s.criticalWarning != 0u) ? 1ULL : 0ULL;
+                args->scalarOutputCount = 1u;
+                return kIOReturnSuccess;
+            }
+        }
+        return kIOReturnUnsupported;
+    }
+};
+
+OSDefineMetaClassAndStructors(GaokunNvmeSmartUserClient, IOUserClient)
+
+IOReturn GaokunNvmeBlock::openSmartUserClient(GaokunNvmeBlock *provider,
+                                              task_t owningTask, void *securityID,
+                                              UInt32 type, OSDictionary *properties,
+                                              IOUserClient **handler) {
+    if (!handler) return kIOReturnBadArgument;
+    *handler = nullptr;
+    if (!provider || !provider->isSmartExposed() ||
+        type != GaokunNvmeSmart::kSmartUserClientType) {
+        return kIOReturnUnsupported;
+    }
+    if (!owningTask || owningTask == kernel_task)
+        return kIOReturnNotPermitted;
+    auto *uc = OSTypeAlloc(GaokunNvmeSmartUserClient);
+    if (!uc) return kIOReturnNoMemory;
+    if (!uc->initWithTask(owningTask, securityID, type, properties)) {
+        uc->release();
+        return kIOReturnBadArgument;
+    }
+    if (!uc->attach(provider)) {
+        uc->release();
+        return kIOReturnError;
+    }
+    if (!uc->start(provider)) {
+        uc->detach(provider);
+        uc->release();
+        return kIOReturnError;
+    }
+    *handler = uc;
+    return kIOReturnSuccess;
+}
+
+namespace {
 
 #if GK3_SHARED_APFS
 const char *serveUsbSharedStore() {

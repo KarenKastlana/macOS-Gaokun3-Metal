@@ -22,7 +22,7 @@ class GaokunNvmeBlock : public IOBlockStorageDevice {
     Request *head = nullptr, *tail = nullptr;
     uint64_t capacity = 0;
     uint32_t sector = 0;
-    bool online = false, rwEnabled = false;
+    bool online = false, rwEnabled = false, smartExposed = false;
     char model[41] = {};
     char firmware[9] = {};
     uint8_t writeScratch[8192] = {};
@@ -36,7 +36,13 @@ class GaokunNvmeBlock : public IOBlockStorageDevice {
     }
 
 public:
-    bool configure(const GaokunNvme::Report &r, bool isInternalNvme) {
+    bool isSmartExposed() const { return smartExposed; }
+
+    static IOReturn openSmartUserClient(GaokunNvmeBlock *provider, task_t owningTask,
+                                        void *securityID, UInt32 type,
+                                        OSDictionary *properties, IOUserClient **handler);
+
+    bool configure(const GaokunNvme::Report &r, bool isInternalNvme, bool smartEnabled = false) {
         worker = current_thread();
         lock = IOLockAlloc();
         capacity = r.blocks;
@@ -85,11 +91,39 @@ public:
                 dev->release();
             }
         }
+        smartExposed = false;
+        if (isInternalNvme && smartEnabled) {
+            if (auto *plugIns = OSDictionary::withCapacity(1)) {
+                if (setStr(plugIns, GaokunNvmeSmart::kSmartPlugInTypeUuid,
+                           GaokunNvmeSmart::kSmartPlugInName)) {
+                    setProperty(GaokunNvmeSmart::kPropCfPlugInTypes, plugIns);
+                    setProperty(GaokunNvmeSmart::kPropNvmeSmartCapable, kOSBooleanTrue);
+                    smartExposed = true;
+                }
+                plugIns->release();
+            }
+        }
 #if GK3_SHARED_APFS
         if (r.espWritable) setProperty("GaokunEspWritable",kOSBooleanTrue);
 #endif
         online = lock && capacity && sector && (4096 % sector == 0);
         return online;
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override {
+        if (smartExposed && type == GaokunNvmeSmart::kSmartUserClientType) {
+            return openSmartUserClient(this, owningTask, securityID, type, properties, handler);
+        }
+        return IOBlockStorageDevice::newUserClient(owningTask, securityID, type, properties, handler);
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override {
+        if (smartExposed && type == GaokunNvmeSmart::kSmartUserClientType) {
+            return openSmartUserClient(this, owningTask, securityID, type, nullptr, handler);
+        }
+        return IOBlockStorageDevice::newUserClient(owningTask, securityID, type, handler);
     }
 
     void free() override {

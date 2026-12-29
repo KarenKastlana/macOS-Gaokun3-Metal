@@ -83,6 +83,42 @@ def pinned_unixnu_script(name: str) -> bytes:
                                     PINS["UniXNU-latest"] + ":scripts/" + name])
 
 
+def stage_gmem_layout(layout: str) -> str:
+    """Keep Rust's hazard/fusion tile count in sync with the FD690 emitter."""
+    layout = must_replace(layout, "    if chip_id == ADRENO750_CHIP_ID {",
+                          """    if chip_id == native_metal_schema::ADRENO690_CHIP_ID {
+        0x003e_0000 // 4 MiB minus the 128 KiB CCU reservation
+    } else if chip_id == ADRENO750_CHIP_ID {""", "A690 usable GMEM")
+    layout = must_replace(layout, "    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;",
+                          """    let (mut tile_align_w, limit_w, limit_h) =
+        if chip_id == native_metal_schema::ADRENO690_CHIP_ID {
+            (64u32, 1024u32, 1024u32)
+        } else {
+            (ADRENO740_TILE_ALIGN_W, ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
+        };""", "A690 planning geometry")
+    for axis in ("W", "H"):
+        layout = must_replace(layout, f"ADRENO740_TILE_MAX_{axis}.min(",
+                              f"limit_{axis.lower()}.min(", "A690 tile limit " + axis)
+    return layout
+
+
+def stage_memoryless(mm: str) -> str:
+    # Check the actual attachment after any single-sample resolve swap. Keep
+    # real tokens for late store actions and the planner's legal fallback.
+    for anchor, texture, load, store in (
+        ("        dst.store_action = cStore;", "tex", "dst.load_action", "cStore"),
+        ("        rp.depth_stencil.store_action = dStore;", "dtex", "rp.depth_stencil.load_action", "dStore"),
+        ("        const uint32_t sLoad = nm_v2_map_load_action(stencilAtt.loadAction);",
+         "stex", "sLoad", "sStore"),
+    ):
+        mm = must_replace(mm, anchor, anchor + f"""
+        if (!sForceSysmem && a690Sysmem && passSampleCount == 1u && {load} != NM_LOAD_ACTION_LOAD &&
+            {store} == NM_STORE_ACTION_DONT_CARE && {texture}.storageMode == MTLStorageModeMemoryless)
+            rp.render_mode = NM_RENDER_MODE_GMEM;""", "A690 memoryless " + texture)
+    return mm
+
+
+
 def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> tuple[Path, Path]:
     src = work_root / "src"
     if src.exists():
@@ -108,12 +144,6 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     air_cpp = src / "cpp/air-to-nir/src"
     for f in (cabi, frontend, gen6_dir / "ir3_pipeline.cpp", ROOT / "gpu/nativemetal_a690_fill.inc"):
         shutil.copyfile(f, air_cpp / f.name)
-    ir3_pipe = air_cpp / "ir3_pipeline.cpp"
-    ir3_txt = ir3_pipe.read_text(encoding="utf-8")
-    for k, v in air_a690.compiler_env().items():
-        if k.startswith("NM_AIR_"):
-            ir3_txt = must_replace(ir3_txt, f'std::getenv("{k}")', json.dumps(v), f"ir3_pipeline {k}")
-    ir3_pipe.write_text(ir3_txt, encoding="utf-8")
 
     # Apply Weather/VFX Tier-2 bindless eager-init, safe MTLResourceID{0}, argbuf sync,
     # and A690 supportsNonUniformThreadgroupSize=NO patch to ObjC runtime.
@@ -175,6 +205,8 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
         "schema/rust/src/resource.rs ADRENO690_CHIP_ID",
     )
     res_rs.write_text(res_txt, encoding="utf-8")
+    layout = src / "rust/metal-plan/src/layout.rs"
+    layout.write_text(stage_gmem_layout(layout.read_text(encoding="utf-8")), encoding="utf-8")
 
     # Track stores that follow an aliased in-pass read of another UBWC mip.
     patch = ROOT / "gpu/native/nm-ubwc-store.patch"
@@ -566,6 +598,9 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     # 6. Patch ObjC driver (`NativeAdrenoMetalV2.mm`): Adreno 690 naming + UBWC OFF by default on A690.
     mm_path = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     mm_txt = mm_path.read_text(encoding="utf-8")
+    shutil.copyfile(ROOT / "gpu/native/GaokunAirCache.h", mm_path.parent / "GaokunAirCache.h")
+    mm_txt = stage_air_cache(mm_txt)
+    mm_txt = stage_memoryless(mm_txt)
     mm_txt = must_replace(
         mm_txt,
         """        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
@@ -944,6 +979,41 @@ def run_tier_a_host_e2e(work_root: Path, src: Path) -> None:
     subprocess.run([str(e2e_bin), "--e2e", str(ib_dir)], check=True, env=run_env)
     pm4_a690.validate_ibs(ib_dir)
     print("[m2-tierA] PASS: Rust host-mock (0x06090000 + real 4KiB scratch BO) -> pm4-a690 -> Mesa XML/a690_protect", flush=True)
+
+
+def stage_air_cache(mm: str) -> str:
+    # Keep explicit, read-only, system, seed, PSO and MSL cache policy intact.
+    anchor = "static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {"
+    mm = must_replace(mm, anchor, '#include "GaokunAirCache.h"\n' + anchor, "AIR cache helper")
+    mm = must_replace(mm,
+        "                        // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).\n"
+        "                        (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);",
+        r'''                        // layout selected by the AIR resolver. Keep the seed read-only.
+                        const auto stored = nm_air_cache_store_ex(
+                            cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
+                        if (stored < 0 && nm_v2_log_cache_enabled())
+                            fprintf(stderr, "[NM-V2 pid=%d] AIR cache store failed status=%d dir=%s\n",
+                                    (int)getpid(), (int)stored, cacheDir);''', "AIR store diagnostics")
+    return must_replace(
+        mm,
+        '        NSString *picked = nm_v2_pick_writable_cache_dir(airSubName,\n'
+        '                                                         "functions", NO, &metalNaming);',
+        r'''        NSString *picked = gk_air_cache_dir(airSubName, &metalNaming);
+        if (nm_v2_log_cache_enabled()) {
+            fprintf(stderr, "[NM-V2 pid=%d] AIR cache -> %s (metal_naming=%d)\n",
+                    (int)getpid(), picked.fileSystemRepresentation ?: "NONE", (int)metalNaming);
+        }''',
+        "A690 sandbox AIR cache probe",
+    )
+
+
+def test_air_cache(work_root: Path, src: Path) -> None:
+    exe = work_root / "air_cache_test"
+    subprocess.run(["clang++", "-std=c++20", "-fobjc-arc", "-framework", "Foundation",
+                    "-I", str(src / "objc/NativeAdrenoMetalV2"),
+                    str(ROOT / "tests/nm_a690_air_cache.mm"), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
 
 
 def build_signed_arm64e_bundle(work_root: Path, src: Path) -> Path:
@@ -1447,6 +1517,14 @@ def stage_ws_gmem(src: Path) -> None:
         '    const BOOL gkM9Gmem = ((gGkM9Flags.load(std::memory_order_acquire) & 1u) != 0u);\n    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem && !gkM9Gmem && rp.sample_count <= 1u);\n    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n    if (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u) {\n        gGkM9Counters[rp.render_mode == NM_RENDER_MODE_GMEM ? 1u : 2u].fetch_add(1u, std::memory_order_relaxed);\n    }\n',
         'M9 NativeAdrenoMetalV2.mm request NM_RENDER_MODE_GMEM on A690',
     )
+    # Count after the final attachment has had a chance to request GMEM.
+    counters = """
+    if (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u) {
+        gGkM9Counters[rp.render_mode == NM_RENDER_MODE_GMEM ? 1u : 2u].fetch_add(1u, std::memory_order_relaxed);
+    }"""
+    mm_txt = must_replace(mm_txt, counters, "", "move M9 render mode counters")
+    sample_count = '    rp.sample_count = passSampleCount ? passSampleCount : 1u;'
+    mm_txt = must_replace(mm_txt, sample_count, sample_count + counters, "count final M9 render mode requests")
     mm_path.write_text(mm_txt, encoding="utf-8")
     print('Staged A690 M9 (gkh=8): 4 MiB on-chip GMEM binning + standalone private 2D color UBWC 4.0', flush=True)
 
@@ -1536,6 +1614,7 @@ def main() -> None:
         if args.sync_video_planes:
             test_recycled_planes(work_root, src)
         test_private_memory(work_root, src)
+        test_air_cache(work_root, src)
         run_tier_a_host_e2e(work_root, src)
         test_heap_ubwc(work_root, src)
         if args.ws_tiles or args.ws_gmem:

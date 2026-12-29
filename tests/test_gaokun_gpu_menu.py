@@ -231,6 +231,22 @@ class TestGpuMenu(unittest.TestCase):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 package.options(flags)
 
+    def test_ifpc_is_opt_in_and_requires_capable_kernel(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-ifpc", self.arguments(daily))
+        self.assertNotIn("gk-ifpc", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-ifpc={value}")["gk-ifpc"], value)
+        for bad in ("gk-ifpc=2", "gk-ifpc=yes", "gk-ifpc=0 gk-ifpc=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+        kernel = mock.Mock()
+        kernel.read_bytes.return_value = b"gk-ubwc-scan\0uflips=%u uerr=%u gpu-ttbr\0GKPT checkCpSwitch="
+        with self.assertRaises(ValueError):
+            package.validate_gpu_options(package.effective(UBWC + " gk-ifpc=1"), kernel)
+        kernel.read_bytes.return_value += b" gk-ifpc\0GMU IFPC active"
+        package.validate_gpu_options(package.effective(UBWC + " gk-ifpc=1"), kernel)
+
     def test_selected_kernel_must_support_both_options(self):
         kernel = mock.Mock()
         package.validate_gpu_options(package.effective(M9), kernel)

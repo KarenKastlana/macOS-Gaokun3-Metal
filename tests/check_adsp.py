@@ -21,6 +21,17 @@ def hosts(work):
     sp.run(["xcrun", "clang", "-std=c11", *flags, ROOT/"tests/adsp_efi_host.c",
             "-o", work/"efi"], check=True)
     sp.run([work/"efi"], check=True)
+    stubs = work / "efi_stubs"
+    stubs.mkdir(exist_ok=True)
+    for hdr in ("efi.h", "efilib.h", "UniXNULoader.h", "qebspil.h"):
+        (stubs / hdr).write_text("/* host test mock provided by adsp_trial_host.c */\n")
+    for tag, ha, hs in (("adsp", 1, 0), ("slpi", 0, 1), ("both", 1, 1)):
+        exe = work / f"trial_{tag}"
+        sp.run(["xcrun", "clang", "-std=c11", "-fshort-wchar", *flags,
+                f"-DGK_HAS_ADSP={ha}", f"-DGK_HAS_SLPI={hs}",
+                "-I", stubs, "-I", ROOT/"efi/adsp",
+                ROOT/"tests/adsp_trial_host.c", "-o", exe], check=True)
+        sp.run([exe], check=True)
     sources, includes = adsp.sources(work)
     adsp.output_service(work)
     objs = [cc(path) for path in sources]

@@ -27,6 +27,9 @@
 #if GK3_NATIVE_TOUCH
 #include "GaokunDigitizer.h"
 #endif
+#if GK3_SPI || GK3_MAIN
+#include "Himax/GaokunTouchPitchPalm.h"
+#endif
 #if GK3_SPI
 #include "Himax/GaokunSpi.h"
 #include "Himax/GaokunSpiRetry.h"
@@ -146,6 +149,11 @@ public:
         setProperty("GaokunTouchDown",get(gTouch.down),32);
         setProperty("GaokunTouchUp",get(gTouch.up),32);
         setProperty("GaokunTouchCancel",get(gTouch.cancel),32);
+        setProperty("GaokunTouchPanelPitch",
+            gaokun::touch_opt::panelPitchName(
+                static_cast<gaokun::touch_opt::PanelPitchKind>(get(gTouch.panelPitch))));
+        setProperty("GaokunTouchPalmFullRej",get(gTouch.palmFullRej),32);
+        setProperty("GaokunTouchPalmFanRej",get(gTouch.palmFanRej),32);
     }
 #endif
     OSString *newTransportString() const override {
@@ -400,6 +408,9 @@ bool runSpi() {
     }
     auto *touch=publishHid();
     if(!touch) {gaokun::closeSpi();return true;}
+#if GK3_MAIN
+    gaokun::touch_opt::StylusPalmFilter palmFilter{};
+#endif
     bool active=false;
     gaokun::himax::TrackFilter filters[10]{};
     unsigned filterOn=0;
@@ -617,6 +628,9 @@ bool runSpi() {
             if(active && GaokunTouchStats::get(gTouch.ready))
                 touch->frame(0,nullptr,nullptr,nullptr,true);
             active=false;
+#if GK3_MAIN
+            palmFilter.reset();
+#endif
             if(filterOn==1) for(auto &f:filters) f.reset();
 #if GK3_MAIN
             // A reset, transport loss or persistent corrupt frame must
@@ -677,16 +691,94 @@ bool runSpi() {
                     } else touch->frame(0,nullptr,nullptr,nullptr,true);
                 }
                 active=false;
+                palmFilter.reset();
                 if(filterOn==1) for(auto &f:filters) f.reset();
             } else
 #endif
             {
             if(count)GaokunTouchStats::bump(gTouch.contacts);
+#if GK3_MAIN
+            if(count==0 && !active) palmFilter.reset();
+#endif
             if(count || active) {
                 pianotouch::NativeContact native[10]{};
                 int ids[10],xs[10],ys[10];
                 bool seen[10]{};
                 unsigned n=0;
+#if GK3_MAIN
+                const auto pitchKind=static_cast<gaokun::touch_opt::PanelPitchKind>(
+                    GaokunTouchStats::get(gTouch.panelPitch));
+                int32_t rawIds[10]{}, rawXs[10]{}, rawYs[10]{};
+                bool rawPalms[10]{};
+                for(int i=0;i<count;++i) {
+                    const auto &t=track[i];
+                    int fx=gaokun::touch_opt::remapFingerPitchX(t.x,pitchKind);
+                    int fy=t.y;
+                    if(filterOn==1 && !t.palm && t.id>=1 && t.id<=10) {
+                        const unsigned slot=unsigned(t.id-1);
+                        seen[slot]=true;
+                        const auto pt=filters[slot].update(fx,fy,0,gaokun::himax::kGaokun3Defaults);
+                        fx=gaokun::himax::clampI32(pt.x,0,gaokun::himax::kPanelSizeX-1);
+                        fy=gaokun::himax::clampI32(pt.y,0,gaokun::himax::kPanelSizeY-1);
+                    }
+                    rawIds[i]=t.id;
+                    rawXs[i]=fx;
+                    rawYs[i]=fy;
+                    rawPalms[i]=t.palm;
+                }
+                if(filterOn==1) {
+                    for(unsigned s=0;s<10;++s) if(!seen[s]) filters[s].reset();
+                }
+                gaokun::touch_opt::StylusPalmState palmSt{};
+#ifdef EGO_PEN_HAS_PALM_SNAPSHOT
+                ego_pen::palmSnapshot(palmSt);
+#else
+                palmSt.enabled=true;
+                palmSt.sinceRangeMs=ego_pen::palmActive()?0ULL:UINT64_MAX;
+#endif
+                bool rejected[gaokun::touch_opt::kMaxTouchSlots]{};
+                const auto palmRes=palmFilter.evaluate(
+                    palmSt,rawIds,rawXs,rawYs,rawPalms,unsigned(count),rejected);
+                GaokunTouchStats::set(gTouch.palmFullRej,palmFilter.fullRejects);
+                GaokunTouchStats::set(gTouch.palmFanRej,palmFilter.fanRejects);
+                if(palmRes.fullWithdraw) {
+#ifdef EGO_PEN_HAS_PALM_SNAPSHOT
+                    if(count>0) ego_pen::notePalmBlocked();
+#endif
+                    if(active) {
+                        if(touch->isNative()) touch->direct(native,0,true);
+                        else touch->frame(0,ids,xs,ys,true);
+                    }
+                    count=0;
+                } else {
+                    unsigned outNative=0;
+                    for(int i=0;i<count;++i) {
+                        if(rejected[i]) continue;
+                        native[outNative++]={uint8_t(rawIds[i]),rawPalms[i],
+                                             rawXs[i],rawYs[i],rawXs[i],rawYs[i]};
+                        if(!rawPalms[i]) {
+                            ids[n]=rawIds[i]-1;
+                            xs[n]=gaokun::project(unsigned(rawXs[i]),2559,30480);
+                            ys[n++]=gaokun::project(unsigned(rawYs[i]),1599,20320);
+                        }
+                    }
+                    if(palmRes.anyFanRejected) {
+#ifdef EGO_PEN_HAS_PALM_SNAPSHOT
+                        ego_pen::notePalmBlocked();
+#endif
+                    }
+                    if(outNative==0 && palmRes.anyFanRejected && active) {
+                        if(touch->isNative()) touch->direct(native,0,true);
+                        else touch->frame(0,ids,xs,ys,true);
+                    } else if(outNative>0 || active) {
+                        if(touch->isNative()) {
+                            if(outNative>0) gaokun_input_activity();
+                            touch->direct(native,outNative,false);
+                        } else touch->frame(n,ids,xs,ys,false);
+                    }
+                    count=int(outNative);
+                }
+#else
                 for(int i=0;i<count;++i) {
                     const auto &t=track[i];
                     int fx=t.x, fy=t.y;
@@ -707,19 +799,11 @@ bool runSpi() {
                 if(filterOn==1) {
                     for(unsigned s=0;s<10;++s) if(!seen[s]) filters[s].reset();
                 }
-#if GK3_MAIN
-                if(ego_pen::palmActive()) {
-                    if(active) {
-                        if(touch->isNative()) touch->direct(native,0,true);
-                        else touch->frame(0,ids,xs,ys,true);
-                    }
-                    count=0;
-                } else
-#endif
                 if(touch->isNative()) {
                     gaokun_input_activity();
                     touch->direct(native,unsigned(count),false);
                 } else touch->frame(n,ids,xs,ys,false);
+#endif
             }
             active=count!=0;
             }

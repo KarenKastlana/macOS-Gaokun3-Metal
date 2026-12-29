@@ -14,6 +14,17 @@ namespace GaokunNvmeSmart {
 constexpr uint32_t kAdminOpGetLogPage    = 0x02u;
 constexpr uint32_t kLogIdSmart           = 0x02u;
 constexpr uint32_t kSmartBytes           = 512u;
+constexpr uint32_t kIdentifyBytes        = 4096u;
+constexpr uint32_t kSmartUserClientType  = 0x0Cu;
+constexpr uint32_t kSelSmartReadData     = 0u;
+constexpr uint32_t kSelGetIdentifyData   = 1u;
+constexpr uint32_t kSelGetLogPage        = 5u;
+constexpr uint32_t kSelGetCriticalWarn   = 18u;
+constexpr uint32_t kMaxLogPageNumDwords  = 65536u;
+constexpr char     kPropNvmeSmartCapable[] = "NVMe SMART Capable";
+constexpr char     kPropCfPlugInTypes[]    = "IOCFPlugInTypes";
+constexpr char     kSmartPlugInTypeUuid[]  = "AA0FA6F9-C2D6-457F-B10B-59A13253292F";
+constexpr char     kSmartPlugInName[]      = "NVMeSMARTLib.plugin";
 // Disjoint upper half of Admin CQ page 1 (r.dma[1] + 0x800, VA pages + 1536,
 // bytes [0x800..0x9FF]). Admin CQ uses only [0x000..0x0FF] (1792 B gap),
 // 0x800 + 512 <= 4096 (single-page PRP1, no PRP2), and no APFS/LogIO path ever
@@ -121,10 +132,21 @@ inline bool parseSmartLog(const uint8_t raw[kSmartBytes], uint64_t nowUs, SmartS
     return (out.tempValidMask & 1u) != 0u;
 }
 
+// Immutable boot-captured 4 KiB Identify Controller (CNS=1) and Identify
+// Namespace (CNS=0, NSID=active) pages for zero-MMIO GetIdentifyData (sel 1).
+struct IdentifyPages {
+    uint32_t ready = 0u;
+    uint32_t nsid  = 0u;
+    uint8_t  controller[kIdentifyBytes]{};
+    uint8_t  ns[kIdentifyBytes]{};
+};
+
 // Lock-free single-writer seqlock cache for O(1) zero-MMIO, zero-lock telemetry reads.
 // Writer runs exclusively on the gaokun-nvme worker thread; readers (AppleSMC /
-// hw.gaokun.telemetry) never block and never touch NVMe queues or locks.
+// hw.gaokun.telemetry / NVMeSMARTLib UserClient) never block and never touch NVMe
+// queues or locks.
 struct SmartCache {
+    static constexpr size_t kRawWords = kSmartBytes / sizeof(uint64_t);
     uint32_t seq             = 0u;
     uint64_t updatedUs       = 0ULL;
     uint32_t compositeBits   = 0u;
@@ -138,8 +160,9 @@ struct SmartCache {
     uint64_t powerOnHours    = 0ULL;
     uint64_t unsafeShutdowns = 0ULL;
     uint64_t mediaErrors     = 0ULL;
+    uint64_t rawWords[kRawWords]{};
 
-    void publish(const SmartSample &s) {
+    void publish(const SmartSample &s, const uint8_t raw[kSmartBytes] = nullptr) {
         const uint32_t packed =
             uint32_t(s.tempValidMask) |
             (uint32_t(s.criticalWarning) << 8) |
@@ -160,12 +183,17 @@ struct SmartCache {
         __atomic_store_n(&powerOnHours, s.powerOnHours, __ATOMIC_RELAXED);
         __atomic_store_n(&unsafeShutdowns, s.unsafeShutdowns, __ATOMIC_RELAXED);
         __atomic_store_n(&mediaErrors, s.mediaErrors, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < kRawWords; ++i) {
+            uint64_t w = 0ULL;
+            if (raw) memcpy(&w, raw + i * sizeof(uint64_t), sizeof(w));
+            __atomic_store_n(&rawWords[i], w, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&seq, cur + 2u, __ATOMIC_RELEASE);
     }
 
     void invalidate() {
         SmartSample empty{};
-        publish(empty);
+        publish(empty, nullptr);
     }
 
     bool snapshot(SmartSample &out) const {
@@ -213,7 +241,178 @@ struct SmartCache {
         if (out.updatedUs == 0ULL || nowUs < out.updatedUs) return false;
         return (nowUs - out.updatedUs) <= kSmartStaleUs;
     }
+
+    bool snapshotRaw(uint64_t &outUpdatedUs, uint8_t outRaw[kSmartBytes],
+                     uint8_t *outCritWarn = nullptr) const {
+        if (!outRaw) return false;
+        for (unsigned tries = 0u; tries < 8u; ++tries) {
+            const uint32_t s1 = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            const uint64_t ts = __atomic_load_n(&updatedUs, __ATOMIC_RELAXED);
+            const uint32_t fl = __atomic_load_n(&packedFlags, __ATOMIC_RELAXED);
+            for (size_t i = 0; i < kRawWords; ++i) {
+                const uint64_t w = __atomic_load_n(&rawWords[i], __ATOMIC_RELAXED);
+                memcpy(outRaw + i * sizeof(uint64_t), &w, sizeof(w));
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2 = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+            if (s1 == s2) {
+                outUpdatedUs = ts;
+                if (outCritWarn) *outCritWarn = static_cast<uint8_t>((fl >> 8) & 0xFFu);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool readFreshRaw(uint64_t nowUs, uint8_t outRaw[kSmartBytes],
+                      uint8_t *outCritWarn = nullptr) const {
+        uint64_t ts = 0ULL;
+        if (!snapshotRaw(ts, outRaw, outCritWarn)) return false;
+        if (ts == 0ULL || nowUs < ts) return false;
+        return (nowUs - ts) <= kSmartStaleUs;
+    }
 };
+
+// Pure-integer read-only NVMeSMARTLib UserClient selector & bounds planner.
+// Enforces the strict 4-selector read-only allowlist (0, 1, 5 LID=0x02, 18).
+enum class UcAction : uint8_t {
+    RejectUnsupported = 0, // kIOReturnUnsupported (0xe00002c7)
+    RejectBadArg,          // kIOReturnBadArgument (0xe00002c2)
+    CopySmartRaw,          // selector 0 (512 B) or selector 5 LID=0x02 (<=512 B)
+    CopyIdentifyCtrl,      // selector 1 nsid==0 (4096 B)
+    CopyIdentifyNs,        // selector 1 nsid==activeNsid (4096 B)
+    ReturnCriticalWarning, // selector 18 scalarOutput[0] = (cw != 0 ? 1 : 0)
+};
+
+struct UcPlan {
+    UcAction action    = UcAction::RejectUnsupported;
+    uint64_t userVA    = 0ULL;
+    uint32_t copyBytes = 0u;
+};
+
+inline bool validUserRange(uint64_t userVA, uint32_t len) {
+    return userVA != 0ULL && len != 0u && userVA <= (UINT64_MAX - uint64_t(len));
+}
+
+// Balanced user-buffer writer: enforces task identity (blocks kernel_task and
+// cross-task Mach port confused-deputy writes), VA overflow bounds, and strict
+// prepare(dirIn) / writeBytes / complete(dirIn) / release() pairing on all paths.
+template <typename TaskT, typename CreateDescFn>
+inline int writeUserDescriptor(uint64_t userVA, const void *src, uint32_t len,
+                               TaskT owningTask, TaskT currentTask, TaskT kernelTask,
+                               uint32_t dirIn, int rcSuccess, int rcNotPermitted,
+                               int rcBadArg, int rcNoMem, int rcVmErr,
+                               CreateDescFn createDesc) {
+    if (!owningTask || owningTask == kernelTask || currentTask != owningTask)
+        return rcNotPermitted;
+    if (!src || !validUserRange(userVA, len))
+        return rcBadArg;
+    auto *md = createDesc(userVA, len, dirIn, owningTask);
+    if (!md) return rcNoMem;
+    const int prep = md->prepare(dirIn);
+    if (prep != rcSuccess) {
+        md->release();
+        return prep;
+    }
+    const uint64_t wrote = md->writeBytes(0, src, len);
+    const int comp = md->complete(dirIn);
+    md->release();
+    if (wrote != len) return rcVmErr;
+    return comp;
+}
+
+inline UcPlan planSmartUserClientCall(uint32_t selector,
+                                      const uint64_t *scalarInput, uint32_t scalarInputCount,
+                                      const void *structInput, uint32_t structInputSize,
+                                      uint32_t scalarOutputCount, uint32_t structOutputSize,
+                                      bool hasOolDescriptors, uint32_t activeNsid) {
+    UcPlan plan{};
+    if (hasOolDescriptors || structOutputSize != 0u) {
+        plan.action = UcAction::RejectBadArg;
+        return plan;
+    }
+    if (selector == kSelSmartReadData) {
+        if (!scalarInput || scalarInputCount != 1u || structInputSize != 0u ||
+            scalarOutputCount != 0u || !validUserRange(scalarInput[0], kSmartBytes)) {
+            plan.action = UcAction::RejectBadArg;
+            return plan;
+        }
+        plan.action = UcAction::CopySmartRaw;
+        plan.userVA = scalarInput[0];
+        plan.copyBytes = kSmartBytes;
+        return plan;
+    }
+    if (selector == kSelGetIdentifyData) {
+        if (!structInput || structInputSize != 12u || scalarInputCount != 0u ||
+            scalarOutputCount != 0u) {
+            plan.action = UcAction::RejectBadArg;
+            return plan;
+        }
+        uint64_t userVA = 0ULL;
+        uint32_t nsid = 0u;
+        memcpy(&userVA, structInput, 8u);
+        memcpy(&nsid, static_cast<const uint8_t *>(structInput) + 8u, 4u);
+        if (!validUserRange(userVA, kIdentifyBytes)) {
+            plan.action = UcAction::RejectBadArg;
+            return plan;
+        }
+        if (nsid == 0u) {
+            plan.action = UcAction::CopyIdentifyCtrl;
+            plan.userVA = userVA;
+            plan.copyBytes = kIdentifyBytes;
+            return plan;
+        }
+        if (activeNsid != 0u && nsid == activeNsid) {
+            plan.action = UcAction::CopyIdentifyNs;
+            plan.userVA = userVA;
+            plan.copyBytes = kIdentifyBytes;
+            return plan;
+        }
+        plan.action = UcAction::RejectBadArg;
+        return plan;
+    }
+    if (selector == kSelGetLogPage) {
+        if (!structInput || structInputSize != 16u || scalarInputCount != 0u ||
+            scalarOutputCount != 0u) {
+            plan.action = UcAction::RejectBadArg;
+            return plan;
+        }
+        uint64_t userVA = 0ULL;
+        uint32_t logPageId = 0u;
+        uint32_t numDwords = 0u;
+        memcpy(&userVA, structInput, 8u);
+        memcpy(&logPageId, static_cast<const uint8_t *>(structInput) + 8u, 4u);
+        memcpy(&numDwords, static_cast<const uint8_t *>(structInput) + 12u, 4u);
+        if (numDwords >= kMaxLogPageNumDwords) {
+            plan.action = UcAction::RejectBadArg;
+            return plan;
+        }
+        const uint32_t bytes = (numDwords + 1u) * 4u;
+        if (!validUserRange(userVA, bytes)) {
+            plan.action = UcAction::RejectBadArg;
+            return plan;
+        }
+        if (logPageId != kLogIdSmart || bytes > kSmartBytes) {
+            plan.action = UcAction::RejectUnsupported;
+            return plan;
+        }
+        plan.action = UcAction::CopySmartRaw;
+        plan.userVA = userVA;
+        plan.copyBytes = bytes;
+        return plan;
+    }
+    if (selector == kSelGetCriticalWarn) {
+        if (scalarInputCount != 0u || structInputSize != 0u || scalarOutputCount < 1u) {
+            plan.action = UcAction::RejectBadArg;
+            return plan;
+        }
+        plan.action = UcAction::ReturnCriticalWarning;
+        return plan;
+    }
+    plan.action = UcAction::RejectUnsupported;
+    return plan;
+}
 
 // Bounded fault-latch polling state machine owned exclusively by the gaokun-nvme worker.
 struct PollState {

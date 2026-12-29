@@ -48,6 +48,7 @@ unsigned gaokun_gpuss_temperature_cached(int *, int *);
 unsigned gaokun_gpuss_temperature_stats(int *, int *);
 int gaokun_cpu8_online(void);
 void gaokun_dcvs_notify_input(void);
+void gaokun_dcvs_set_panel_off(bool);
 #endif
 host_t host_self(void);
 kern_return_t host_statistics(host_t,host_flavor_t,host_info_t,mach_msg_type_number_t *);
@@ -614,6 +615,9 @@ extern "C" void gaokun_perf_set_panel_off(bool off) {
     const uint32_t next=off?1u:0u;
     if (__atomic_exchange_n(&panelOffState,next,__ATOMIC_ACQ_REL)!=next)
         wakeEpss();
+#if GK3_MAIN
+    gaokun_dcvs_set_panel_off(off);
+#endif
 }
 extern "C" void gaokun_perf_set_low_power(bool enabled) {
     const uint32_t next=enabled?1u:0u;

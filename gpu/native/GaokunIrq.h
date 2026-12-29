@@ -24,6 +24,9 @@ struct Events {
     uint32_t installed, failed, masked, first, seen, completed, stopping;
     void (*onFault)(void *) = nullptr;
     void *onFaultCtx = nullptr;
+    void (*delayUs)(unsigned) = nullptr;
+    bool pollFence = false;
+    uint32_t fencePolls = 0, fenceTimeouts = 0;
 };
 bool faulted(const Events &);
 void stopEvents(Events &);
