@@ -172,17 +172,37 @@ public:
 
     const GaokunNvme::Report &reportSnapshot() const;
 
-    template <typename QueueT>
+    struct NoopSmartPoller {
+        static bool dueNow() { return false; }
+        static void sleep(IOLock *l, void *ev) { IOLockSleep(l, ev, THREAD_UNINT); }
+        template <typename Q>
+        static void poll(Q &) {}
+    };
+
+    template <typename QueueT, typename SmartPoller = NoopSmartPoller>
     const char *serve(QueueT &q, uint32_t &requests,
-                      uint64_t &readBytes, uint64_t &writeBytes) {
+                      uint64_t &readBytes, uint64_t &writeBytes,
+                      SmartPoller *smart = nullptr) {
         const char *failure = nullptr;
         for (;;) {
+            if (smart && !failure) smart->poll(q);
             IOLockLock(lock);
-            while (!head && online) IOLockSleep(lock, &head, THREAD_UNINT);
+            while (!head && online) {
+                if (smart && !failure) {
+                    if (smart->dueNow()) break;
+                    smart->sleep(lock, &head);
+                } else {
+                    IOLockSleep(lock, &head, THREAD_UNINT);
+                }
+            }
             Request *req = head;
             if (!req) {
+                if (!online) {
+                    IOLockUnlock(lock);
+                    return failure;
+                }
                 IOLockUnlock(lock);
-                return failure;
+                continue;
             }
             head = req->next;
             if (!head) tail = nullptr;

@@ -4,17 +4,23 @@
 
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/_lib"))
+import device_package as package
 
 STUBS = {
     "GaokunImages.h": """#pragma once
 #include <stdint.h>
 namespace GkImages {
 constexpr uint64_t storeSectors = (36ULL << 30) / 512;
-inline const char *read(...) { return nullptr; }
+template <typename Q>
+inline const char *read(Q &q, uint64_t lba, uint64_t count, const uint8_t **src, unsigned &n) {
+    return q.readImage(lba, count, src, n);
+}
 }
 """,
     "NativeIntegrity.h": "#pragma once\n",
@@ -129,12 +135,14 @@ enum {
 };
 enum IODirection { kIODirectionIn = 1, kIODirectionOut = 2 };
 struct IOMemoryDescriptor {
-    size_t getLength() const { return 0; }
-    IODirection getDirection() const { return kIODirectionIn; }
+    size_t len = 512;
+    IODirection dir = kIODirectionIn;
+    size_t getLength() const { return len; }
+    IODirection getDirection() const { return dir; }
     void retain() {}
     void release() {}
-    size_t writeBytes(uint64_t, const void *, size_t) { return 0; }
-    size_t readBytes(uint64_t, void *, size_t) { return 0; }
+    size_t writeBytes(uint64_t, const void *, size_t n) { return n; }
+    size_t readBytes(uint64_t, void *, size_t n) { return n; }
 };
 struct IOStorageAttributes {};
 struct IOStorageCompletion {
@@ -310,6 +318,105 @@ int main() {
         dev.free();
     }
     assert(gLiveObjects == baseLive);
+
+    // 5. Real GaokunNvmeBlock::serve() idle SMART poll + permanent fault isolation
+    //    (subsequent block I/O still succeeds!) + USB NoopSmartPoller zero-SMART guard.
+    {
+        struct FakeQueue {
+            GaokunNvme::Report &r;
+            uint8_t page[512]{};
+            unsigned smartCalls = 0u;
+            unsigned readCalls = 0u;
+            bool failFlush = false;
+            const char *flush() { return failFlush ? "stop-test" : nullptr; }
+            const char *write(uint64_t, unsigned, const void *) { return nullptr; }
+            const char *readImage(uint64_t, uint64_t, const uint8_t **src, unsigned &n) {
+                ++readCalls;
+                *src = page;
+                n = 1u;
+                return nullptr;
+            }
+        };
+        struct FaultingSmartPoller {
+            GaokunNvmeBlock *dev = nullptr;
+            FakeQueue *fq = nullptr;
+            IOMemoryDescriptor *desc = nullptr;
+            unsigned polls = 0u;
+            unsigned sleeps = 0u;
+            bool faulted = false;
+            bool readCompleted = false;
+            IOReturn readStatus = kIOReturnIOError;
+            uint64_t readBytesOut = 0ULL;
+
+            static void onReadDone(void *target, void *, IOReturn st, uint64_t bytes) {
+                auto *self = static_cast<FaultingSmartPoller *>(target);
+                self->readCompleted = true;
+                self->readStatus = st;
+                self->readBytesOut = bytes;
+            }
+
+            bool dueNow() const { return !faulted && polls < 2u; }
+            void sleep(IOLock *, void *) {
+                ++sleeps;
+                bool mediaOnline = false;
+                assert(dev->reportMediaState(&mediaOnline, nullptr) == kIOReturnSuccess);
+                assert(mediaOnline);
+                if (sleeps == 1u) {
+                    // After SMART faulted on poll 2, enqueue a real block read: MUST succeed!
+                    IOStorageCompletion done{this, &onReadDone, nullptr};
+                    assert(dev->doAsyncReadWrite(desc, 0ULL, 1ULL, nullptr, &done) == kIOReturnSuccess);
+                } else {
+                    // Read completed cleanly; exit serve() cleanly via a synthetic error on LBA 1.
+                    assert(readCompleted && readStatus == kIOReturnSuccess && readBytesOut == 512ULL);
+                    struct Stopper {
+                        static void ignore(void *, void *, IOReturn, uint64_t) {}
+                    };
+                    desc->len = 512;
+                    fq->failFlush = true;
+                    IOStorageCompletion stopDone{this, &Stopper::ignore, nullptr};
+                    assert(dev->doAsyncReadWrite(desc, 1ULL, 1ULL, nullptr, &stopDone) == kIOReturnSuccess);
+                }
+            }
+            void poll(FakeQueue &q) {
+                if (faulted) return;
+                ++polls;
+                ++q.smartCalls;
+                if (polls == 2u) faulted = true; // simulate Timeout permanent fault latch
+            }
+        };
+        struct StopQueue : FakeQueue {
+            const char *readImage(uint64_t lba, uint64_t, const uint8_t **src, unsigned &n) {
+                if (failFlush && lba == 1ULL) return "test-exit";
+                ++readCalls;
+                *src = page;
+                n = 1u;
+                return nullptr;
+            }
+        };
+        GaokunNvme::Report r{};
+        r.blocks = 2048ULL;
+        r.sector = 512U;
+        r.writeEnable = true;
+        GaokunNvmeBlock dev;
+        assert(dev.configure(r, true));
+        StopQueue sq{{r}};
+        IOMemoryDescriptor desc{};
+        FaultingSmartPoller sp{&dev, &sq, &desc};
+        uint32_t reqs = 0u;
+        uint64_t rBytes = 0ULL, wBytes = 0ULL;
+        const char *exitWhy = dev.serve(sq, reqs, rBytes, wBytes, &sp);
+        assert(exitWhy && strcmp(exitWhy, "test-exit") == 0);
+        assert(sp.polls == 2u && sq.smartCalls == 2u && sp.faulted);
+        assert(sp.readCompleted && sp.readStatus == kIOReturnSuccess && sp.readBytesOut == 512ULL);
+        assert(sq.readCalls == 1u && rBytes == 512ULL);
+        // USB NoopSmartPoller performs zero SMART polls and never wakes on idle deadline.
+        GaokunNvmeBlock::NoopSmartPoller noop{};
+        assert(!noop.dueNow());
+        noop.poll(sq);
+        assert(sq.smartCalls == 2u);
+        dev.free();
+    }
+    assert(gLiveObjects == baseLive);
     puts("PASS GaokunNvmeBlock.h ASan/UBSan SSD/PCIe/Identify + USB isolation properties");
     return 0;
 }
@@ -325,7 +432,7 @@ class TestNvmeBlockProps(unittest.TestCase):
                 p = stubs / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(body)
-            for name in ("GaokunNvme.h", "GaokunNvmeBlock.h"):
+            for name in ("GaokunNvmeSmart.h", "GaokunNvme.h", "GaokunNvmeBlock.h"):
                 (stubs / name).write_text((ROOT / "board/gaokun3/native" / name).read_text())
             src = work / "test_nvme_props.cpp"
             src.write_text(HARNESS)
@@ -340,6 +447,15 @@ class TestNvmeBlockProps(unittest.TestCase):
                 check=True,
             )
             subprocess.run([exe], check=True)
+
+    def test_nvme_smart_boot_arg_whitelist(self):
+        self.assertIn("gaokun-nvme-smart", package.EXPERIMENTS)
+        self.assertNotIn("gaokun-nvme-smart", package.effective(""))
+        self.assertEqual(package.effective("gaokun-nvme-smart=0")["gaokun-nvme-smart"], "0")
+        self.assertEqual(package.effective("gaokun-nvme-smart=1")["gaokun-nvme-smart"], "1")
+        for bad in ("gaokun-nvme-smart=2", "gaokun-nvme-smart=-1", "gaokun-nvme-smart=yes"):
+            with self.assertRaises(ValueError):
+                package.effective(bad)
 
 
 if __name__ == "__main__":

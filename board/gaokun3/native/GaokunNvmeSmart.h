@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure integer-only NVMe Admin Get Log Page (LID=0x02 SMART / Health Information)
+// parser, Kelvin validator, lock-free single-writer seqlock cache, and fault-latch
+// poll state machine for Gaokun3 internal NVMe.
+// Strictly -mgeneral-regs-only safe (zero floating-point, zero MMIO, zero locks).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+namespace GaokunNvmeSmart {
+
+constexpr uint32_t kAdminOpGetLogPage    = 0x02u;
+constexpr uint32_t kLogIdSmart           = 0x02u;
+constexpr uint32_t kSmartBytes           = 512u;
+constexpr uint32_t kSmartNsid            = 0xFFFFFFFFu;
+// NVMe 1.0..2.0 binary-identical CDW10: NUMDL = (512/4 - 1) = 127 (0x7F), LID = 0x02.
+constexpr uint32_t kSmartCdw10           = ((kSmartBytes / 4u - 1u) << 16) | kLogIdSmart;
+constexpr unsigned kSmartSpinTries       = 32u;
+constexpr unsigned kSmartTimeoutMs       = 50u;
+constexpr uint64_t kSmartPollIntervalUs  = 10000000ULL; // 10 s paced poll
+constexpr uint64_t kSmartStaleUs         = 35000000ULL; // 35 s staleness expiry
+constexpr uint16_t kMinKelvin            = 223u;        // -50 C
+constexpr uint16_t kMaxKelvin            = 423u;        // +150 C
+constexpr unsigned kMaxConsecutiveErrors = 3u;
+
+enum class ReadStatus : uint8_t {
+    Ok = 0,          // CQE succeeded, 512 B payload valid, Admin SQ/CQ advanced
+    CommandError,    // Clean CQE status error, Admin CQ head advanced cleanly
+    Timeout,         // No CQE within 50 ms -> Admin SQ/CQ uncertain -> permanent latch
+    BadCqe,          // CID/SQID mismatch -> Admin SQ/CQ uncertain -> permanent latch
+    NotReady,        // Invalid pages/DMA state before ringing hardware
+};
+
+inline uint16_t loadLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
+}
+
+inline uint64_t loadLe64(const uint8_t *p) {
+    uint64_t v = 0ULL;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// Convert integer Kelvin from NVMe SMART log to tenths of a degree Celsius.
+// Rejects 0 (unreported), 0xFFFF, and physically implausible readings outside [-50, +150] C.
+inline bool kelvinToDeciC(uint16_t rawK, int32_t &outDeciC) {
+    if (rawK < kMinKelvin || rawK > kMaxKelvin) return false;
+    outDeciC = (static_cast<int32_t>(rawK) - 273) * 10;
+    return true;
+}
+
+struct SmartSample {
+    uint64_t updatedUs        = 0ULL;
+    int32_t  compositeDeciC   = -32768;
+    int32_t  sensor1DeciC     = -32768;
+    int32_t  sensor2DeciC     = -32768;
+    uint8_t  tempValidMask    = 0u; // bit0=composite, bit1=sensor1, bit2=sensor2
+    uint8_t  criticalWarning  = 0u;
+    uint8_t  availSpare       = 0u;
+    uint8_t  spareThreshold   = 0u;
+    uint8_t  percentUsed      = 0u;
+    uint64_t dataUnitsRead    = 0ULL;
+    uint64_t dataUnitsWritten = 0ULL;
+    uint64_t powerCycles      = 0ULL;
+    uint64_t powerOnHours     = 0ULL;
+    uint64_t unsafeShutdowns  = 0ULL;
+    uint64_t mediaErrors      = 0ULL;
+};
+
+// Parse 512-byte NVMe SMART / Health Information Log (NVMe Base Spec 5.14.1.2).
+// Returns true if Composite Temperature is physically valid; all valid fields
+// are still populated in `out` regardless so callers can inspect health metrics.
+inline bool parseSmartLog(const uint8_t raw[kSmartBytes], uint64_t nowUs, SmartSample &out) {
+    out = {};
+    if (!raw) return false;
+    out.updatedUs        = nowUs ? nowUs : 1ULL;
+    out.criticalWarning  = raw[0];
+    out.availSpare       = raw[3];
+    out.spareThreshold   = raw[4];
+    out.percentUsed      = raw[5];
+    out.dataUnitsRead    = loadLe64(raw + 32);
+    out.dataUnitsWritten = loadLe64(raw + 48);
+    out.powerCycles      = loadLe64(raw + 112);
+    out.powerOnHours     = loadLe64(raw + 128);
+    out.unsafeShutdowns  = loadLe64(raw + 144);
+    out.mediaErrors      = loadLe64(raw + 160);
+
+    int32_t dC = -32768;
+    if (kelvinToDeciC(loadLe16(raw + 1), dC)) {
+        out.compositeDeciC = dC;
+        out.tempValidMask |= 1u;
+    }
+    if (kelvinToDeciC(loadLe16(raw + 200), dC)) {
+        out.sensor1DeciC = dC;
+        out.tempValidMask |= 2u;
+    }
+    if (kelvinToDeciC(loadLe16(raw + 202), dC)) {
+        out.sensor2DeciC = dC;
+        out.tempValidMask |= 4u;
+    }
+    return (out.tempValidMask & 1u) != 0u;
+}
+
+// Lock-free single-writer seqlock cache for O(1) zero-MMIO, zero-lock telemetry reads.
+// Writer runs exclusively on the gaokun-nvme worker thread; readers (AppleSMC /
+// hw.gaokun.telemetry) never block and never touch NVMe queues or locks.
+struct SmartCache {
+    uint32_t seq             = 0u;
+    uint64_t updatedUs       = 0ULL;
+    uint32_t compositeBits   = 0u;
+    uint32_t sensor1Bits     = 0u;
+    uint32_t sensor2Bits     = 0u;
+    uint32_t packedFlags     = 0u; // [7:0]=tempMask [15:8]=critWarn [23:16]=availSpare [31:24]=pctUsed
+    uint32_t spareThresh     = 0u;
+    uint64_t dataRead        = 0ULL;
+    uint64_t dataWritten     = 0ULL;
+    uint64_t powerCycles     = 0ULL;
+    uint64_t powerOnHours    = 0ULL;
+    uint64_t unsafeShutdowns = 0ULL;
+    uint64_t mediaErrors     = 0ULL;
+
+    void publish(const SmartSample &s) {
+        const uint32_t packed =
+            uint32_t(s.tempValidMask) |
+            (uint32_t(s.criticalWarning) << 8) |
+            (uint32_t(s.availSpare) << 16) |
+            (uint32_t(s.percentUsed) << 24);
+        const uint32_t cur = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&seq, cur + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&updatedUs, s.updatedUs, __ATOMIC_RELAXED);
+        __atomic_store_n(&compositeBits, static_cast<uint32_t>(s.compositeDeciC), __ATOMIC_RELAXED);
+        __atomic_store_n(&sensor1Bits, static_cast<uint32_t>(s.sensor1DeciC), __ATOMIC_RELAXED);
+        __atomic_store_n(&sensor2Bits, static_cast<uint32_t>(s.sensor2DeciC), __ATOMIC_RELAXED);
+        __atomic_store_n(&packedFlags, packed, __ATOMIC_RELAXED);
+        __atomic_store_n(&spareThresh, uint32_t(s.spareThreshold), __ATOMIC_RELAXED);
+        __atomic_store_n(&dataRead, s.dataUnitsRead, __ATOMIC_RELAXED);
+        __atomic_store_n(&dataWritten, s.dataUnitsWritten, __ATOMIC_RELAXED);
+        __atomic_store_n(&powerCycles, s.powerCycles, __ATOMIC_RELAXED);
+        __atomic_store_n(&powerOnHours, s.powerOnHours, __ATOMIC_RELAXED);
+        __atomic_store_n(&unsafeShutdowns, s.unsafeShutdowns, __ATOMIC_RELAXED);
+        __atomic_store_n(&mediaErrors, s.mediaErrors, __ATOMIC_RELAXED);
+        __atomic_store_n(&seq, cur + 2u, __ATOMIC_RELEASE);
+    }
+
+    void invalidate() {
+        SmartSample empty{};
+        publish(empty);
+    }
+
+    bool snapshot(SmartSample &out) const {
+        for (unsigned tries = 0u; tries < 8u; ++tries) {
+            const uint32_t s1 = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            const uint64_t ts  = __atomic_load_n(&updatedUs, __ATOMIC_RELAXED);
+            const uint32_t c0  = __atomic_load_n(&compositeBits, __ATOMIC_RELAXED);
+            const uint32_t c1  = __atomic_load_n(&sensor1Bits, __ATOMIC_RELAXED);
+            const uint32_t c2  = __atomic_load_n(&sensor2Bits, __ATOMIC_RELAXED);
+            const uint32_t fl  = __atomic_load_n(&packedFlags, __ATOMIC_RELAXED);
+            const uint32_t sth = __atomic_load_n(&spareThresh, __ATOMIC_RELAXED);
+            const uint64_t dr  = __atomic_load_n(&dataRead, __ATOMIC_RELAXED);
+            const uint64_t dw  = __atomic_load_n(&dataWritten, __ATOMIC_RELAXED);
+            const uint64_t pc  = __atomic_load_n(&powerCycles, __ATOMIC_RELAXED);
+            const uint64_t poh = __atomic_load_n(&powerOnHours, __ATOMIC_RELAXED);
+            const uint64_t ush = __atomic_load_n(&unsafeShutdowns, __ATOMIC_RELAXED);
+            const uint64_t me  = __atomic_load_n(&mediaErrors, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2 = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+            if (s1 == s2) {
+                out.updatedUs        = ts;
+                out.compositeDeciC   = static_cast<int32_t>(c0);
+                out.sensor1DeciC     = static_cast<int32_t>(c1);
+                out.sensor2DeciC     = static_cast<int32_t>(c2);
+                out.tempValidMask    = static_cast<uint8_t>(fl & 0xFFu);
+                out.criticalWarning  = static_cast<uint8_t>((fl >> 8) & 0xFFu);
+                out.availSpare       = static_cast<uint8_t>((fl >> 16) & 0xFFu);
+                out.percentUsed      = static_cast<uint8_t>((fl >> 24) & 0xFFu);
+                out.spareThreshold   = static_cast<uint8_t>(sth & 0xFFu);
+                out.dataUnitsRead    = dr;
+                out.dataUnitsWritten = dw;
+                out.powerCycles      = pc;
+                out.powerOnHours     = poh;
+                out.unsafeShutdowns  = ush;
+                out.mediaErrors      = me;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool readFresh(uint64_t nowUs, SmartSample &out) const {
+        if (!snapshot(out)) return false;
+        if (out.updatedUs == 0ULL || nowUs < out.updatedUs) return false;
+        return (nowUs - out.updatedUs) <= kSmartStaleUs;
+    }
+};
+
+// Bounded fault-latch polling state machine owned exclusively by the gaokun-nvme worker.
+struct PollState {
+    bool     enabled     = false;
+    bool     faulted     = false;
+    bool     unsupported = false;
+    bool     loggedBoot  = false;
+    unsigned errStreak   = 0u;
+    uint32_t polls       = 0u;
+    uint32_t errors      = 0u;
+    uint64_t nextPollUs  = 0ULL;
+
+    bool active() const { return enabled && !faulted && !unsupported; }
+
+    bool due(uint64_t nowUs) const { return active() && nowUs >= nextPollUs; }
+
+    uint32_t sleepMs(uint64_t nowUs) const {
+        if (!active()) return 0u;
+        if (nowUs >= nextPollUs) return 1u;
+        const uint64_t remUs = nextPollUs - nowUs;
+        const uint64_t ms = (remUs + 999ULL) / 1000ULL;
+        const uint64_t maxMs = kSmartPollIntervalUs / 1000ULL;
+        return ms > maxMs ? static_cast<uint32_t>(maxMs) : static_cast<uint32_t>(ms);
+    }
+
+    // Returns true iff this outcome newly latched faulted or unsupported.
+    bool noteResult(ReadStatus st, uint64_t nowUs) {
+        ++polls;
+        const uint64_t nextUs = nowUs <= UINT64_MAX - kSmartPollIntervalUs
+                                    ? nowUs + kSmartPollIntervalUs
+                                    : UINT64_MAX;
+        if (st == ReadStatus::Ok) {
+            errStreak = 0u;
+            nextPollUs = nextUs;
+            return false;
+        }
+        ++errors;
+        if (st == ReadStatus::Timeout || st == ReadStatus::BadCqe) {
+            faulted = true;
+            return true;
+        }
+        if (st == ReadStatus::NotReady) {
+            unsupported = true;
+            return true;
+        }
+        if (++errStreak >= kMaxConsecutiveErrors) {
+            unsupported = true;
+            return true;
+        }
+        nextPollUs = nextUs;
+        return false;
+    }
+};
+
+} // namespace GaokunNvmeSmart
