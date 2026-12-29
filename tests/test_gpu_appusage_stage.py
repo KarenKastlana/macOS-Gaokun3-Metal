@@ -100,6 +100,7 @@ public:
     "NativeAdrenoVm.h": r"""
 #pragma once
 #include <IOKit/IOLib.h>
+#include <cassert>
 #include "GaokunCache.h"
 class NativeAdrenoVm {
 public:
@@ -112,7 +113,7 @@ public:
     uint64_t ttbr0() const { return tableVal; }
     uint64_t table() const { return tableVal; }
     uint64_t nextHandle() const { return nextH; }
-    bool cacheScopedReady() const { return false; }
+    bool cacheScopedReady() const { return true; }
     bool writeCombinedTrusted() const { return false; }
     void distrustWriteCombined() {}
     IOReturn describe(uint64_t, uint64_t *iova, size_t *bytes, unsigned *permissions) const {
@@ -126,7 +127,18 @@ public:
     IOReturn publishMapped(const gkcache::Plan * = nullptr, bool = false, gkcache::PinLookup = {}) {
         return kIOReturnSuccess;
     }
-    IOReturn acquireImported(const uint64_t * = nullptr, size_t = 0, bool = false, gkcache::PinLookup = {}) {
+    void markGpuWrite(uint64_t h) { assert(h == 3u); ++writeMarks; }
+    void markAllWritableGpuWritten(uint64_t) { ++fullMarks; }
+    uint32_t writeMarks = 0, fullMarks = 0, scopedRetires = 0;
+    IOReturn acquireImported(const uint64_t * = nullptr, size_t = 0, bool = false,
+                             gkcache::PinLookup = {}, const gkcache::RetireScope &scope = {}) {
+        if (scope.jobScoped) {
+            // IB 1 and imported reader 2 precede the optional writer 3.
+            assert(scope.scoped && scope.scopedOnlyActive);
+            assert(!scope.wroteHandle(1u) && !scope.wroteHandle(2u));
+            assert(scope.wroteHandle(3u) == (scopedRetires == 0u));
+            ++scopedRetires;
+        }
         return kIOReturnSuccess;
     }
     IOReturn invalidateTlb() { return kIOReturnSuccess; }
@@ -165,7 +177,7 @@ extern "C" void gaokun_frame_trace_submit(uint32_t) {}
 extern "C" void gaokun_dcvs_notify_submit(void) {}
 namespace gkcache {
 Counters stats{};
-bool singleClient(const NativeAdrenoVm *) { return false; }
+bool singleClient(const NativeAdrenoVm *) { return true; }
 bool rotationReads(const void *, uint64_t) { return false; }
 }
 extern "C" bool gaokun_flush_lookup_fence(uint32_t targetFence, uint32_t *outRecFence, uint64_t *outTicks) {
@@ -324,6 +336,38 @@ int main() {
         pool.release(sA, gA); pool.release(sB, gB);
     }
 
+    // A wait for B must retire A first and preserve both the write mask
+    // and the timestamp associated with each fence.
+    {
+        static LedgerPool pool{};
+        uint64_t gA = 0, gB = 0;
+        ClientSlot *sA = pool.acquire(101, "ClientA", gA);
+        ClientSlot *sB = pool.acquire(102, "ClientB", gB);
+        CompletionLog log{}; gActiveLog = &log;
+        NativeAdrenoVm vm{}; NativeAdrenoRing ring{}; NativeAdrenoSubmit sub{};
+        assert(sub.attach(&vm, &ring) == kIOReturnSuccess);
+        gkcache::stats.mode = gkcache::scoped;
+        NativeAdrenoSubmitBuffer buf{1ULL, 0x20000000ULL, 16u};
+        gkcache::Plan plan{};
+        plan.handles[0] = 2u; plan.handles[1] = 3u; plan.count = 2u;
+        gkcache::setJobWrite(plan.writeMask, 1u);
+        uint32_t fA = 0, fB = 0;
+        gNowNs = 1u * kMs;
+        assert(sub.submit(&buf, 1u, 0u, &fA, &plan, nullptr, nullptr, sA, gA) == kIOReturnSuccess);
+        plan.writeMask[0] = 0u;
+        gNowNs = 2u * kMs;
+        assert(sub.submit(&buf, 1u, 1u, &fB, &plan, nullptr, nullptr, sB, gB) == kIOReturnSuccess);
+        assert(vm.writeMarks == 1u && vm.fullMarks == 0u);
+        log.record(fA, 3u * kMs); log.record(fB, 5u * kMs);
+        gNowNs = 6u * kMs; ring.hwCompleted = fB;
+        assert(sub.wait(fB, nullptr, 0u) == kIOReturnSuccess);
+        assert(sub.outstanding() == 0u && vm.scopedRetires == 2u);
+        assert(vm.heldCount == 6u && vm.retiredCount == 6u);
+        assert(sA->ledger.readAccumulatedGpuNs() == 2u * kMs);
+        assert(sB->ledger.readAccumulatedGpuNs() == 2u * kMs);
+        pool.release(sA, gA); pool.release(sB, gB);
+        gkcache::stats.mode = 0u;
+    }
     gActiveLog = nullptr;
     puts("PASS staged NativeAdrenoSubmit wait/retireCompleted order-invariance & coalescing (ASan/UBSan)");
     return 0;
