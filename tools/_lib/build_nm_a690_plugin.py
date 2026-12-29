@@ -704,13 +704,19 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
         "    return (e && e[0] == '0' && e[1] == '\\0') ? YES : NO;\n"
         "}\n"
     )
+    ws_proc = "static inline BOOL nm_v2_is_window_server_proc(void) {"
+    mm_txt = must_replace(mm_txt, ws_proc, "static std::atomic<uint32_t> gGkM9Flags{0u};\n" + ws_proc, "A690 M9 flags decl")
     marker = "static inline BOOL nm_v2_multimip_ubwc_enabled(void) {"
     mm_txt = must_replace(mm_txt, marker, heap_policy + marker, "A690 heap batch policy")
+    m9_heap = (
+        "((gGkM9Flags.load(std::memory_order_acquire) & 2u) != 0u && "
+        "(chipId != 0x06090000u || !nm_v2_is_window_server_proc()))"
+    )
     mm_txt = must_replace(
         mm_txt,
         "!sDisableHeapUbwc && !isSmallHeapRt &&",
-        "(nm_v2_heap_batch_ubwc(chipId) || ((gGkM9Flags.load(std::memory_order_acquire) & 2u) != 0u)) && !(chipId == 0x06090000u && (isStorage || usage == 0x10005u)) && !sDisableHeapUbwc && !isSmallHeapRt &&",
-        "A690 heap color layout (M9 UBWC unlock, no ShaderWrite)",
+        f"(nm_v2_heap_batch_ubwc(chipId) || {m9_heap}) && !(chipId == 0x06090000u && (isStorage || usage == 0x10005u)) && !sDisableHeapUbwc && !isSmallHeapRt &&",
+        "A690 heap color layout (M9 UBWC unlock for non-compositor, no ShaderWrite)",
     )
     mm_txt = must_replace(
         mm_txt,
@@ -721,8 +727,18 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     mm_txt = must_replace(
         mm_txt,
         "if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&",
-        "if ((nm_v2_multimip_ubwc_enabled() || ((gGkM9Flags.load(std::memory_order_acquire) & 2u) != 0u)) && !(chipId == 0x06090000u && (isStorage || usage == 0x10005u)) && !sDisableHeapUbwc && !isSmallHeapMipRt &&",
-        "A690 multimip heap color layout (M9 UBWC unlock, no ShaderWrite)",
+        f"if ((nm_v2_multimip_ubwc_enabled() || {m9_heap}) && !(chipId == 0x06090000u && (isStorage || usage == 0x10005u)) && !sDisableHeapUbwc && !isSmallHeapMipRt &&",
+        "A690 multimip heap color layout (M9 UBWC unlock for non-compositor, no ShaderWrite)",
+    )
+    a690_standalone_ok = (
+        "(chipId != 0x06090000u || "
+        "(desc.usage != 0x10005u && (desc.usage & MTLTextureUsageShaderWrite) == 0))"
+    )
+    mm_txt = must_replace(
+        mm_txt,
+        "isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&",
+        f"isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) && {a690_standalone_ok} &&",
+        "A690 standalone multimip UBWC exclusion (0x10005u & ShaderWrite)",
     )
     # Preserve the pinned WindowServer-only implementation when requested.
     # It checks both upstream kill switches and never enables tile shaders.
@@ -819,7 +835,17 @@ def test_heap_ubwc(work_root: Path, src: Path) -> None:
     start = mm.index("static inline BOOL nm_v2_heap_batch_ubwc(")
     fn_start = mm.index("static inline uint16_t nm_v2_heap_color_layout_for_desc(", start)
     end = mm.index("\n}", fn_start) + 2
-    (work_root / "heap_ubwc.inc").write_text(mm[start:end] + "\n")
+    # Also verify standalone 1-mip and 3-mip UBWC exclusions are present in staged NativeAdrenoMetalV2.mm
+    standalone_guard = "(chipId != 0x06090000u || (desc.usage != 0x10005u && (desc.usage & MTLTextureUsageShaderWrite) == 0))"
+    if standalone_guard not in mm:
+        raise RuntimeError("missing A690 standalone UBWC guard in staged NativeAdrenoMetalV2.mm")
+    has_m9_standalone = "const BOOL a690ColorUbwcOk =" in mm
+    (work_root / "heap_ubwc.inc").write_text(
+        "static BOOL gTestIsWindowServer = NO;\n"
+        f"#define NM_TEST_HAS_M9_STANDALONE {1 if has_m9_standalone else 0}\n"
+        "#define nm_v2_is_window_server_proc() gTestIsWindowServer\n"
+        + mm[start:end] + "\n#undef nm_v2_is_window_server_proc\n"
+    )
     exe = work_root / "heap_ubwc_test"
     subprocess.run(
         [
@@ -1347,7 +1373,7 @@ def stage_ws_gmem(src: Path) -> None:
         mm_txt,
         anchor,
         '#include "GaokunPrivateTile.h"\n'
-        'extern "C" void nm_v2_a690_set_m9_flags(uint32_t flags);\nstatic std::atomic<uint32_t> gGkM9Flags{0u};\nstatic std::atomic<uint32_t> gGkM9Counters[4]{}; // [0]=ubwc_alloc [1]=gmem_req [2]=sysmem_req [3]=ds_blocked\n'
+        'extern "C" void nm_v2_a690_set_m9_flags(uint32_t flags);\nstatic std::atomic<uint32_t> gGkM9Counters[4]{}; // [0]=ubwc_alloc [1]=gmem_req [2]=sysmem_req [3]=ds_blocked\n'
         + anchor,
         'M9 NativeAdrenoMetalV2.mm atomic flags & counters',
     )
@@ -1383,6 +1409,7 @@ def stage_ws_gmem(src: Path) -> None:
          ((desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) == 0));
     const BOOL ubwcEligible =
         !sDisableUbwc && !a690DsBlocked && a690ColorUbwcOk &&
+        (chipId != 0x06090000u || (desc.usage != 0x10005u && (desc.usage & MTLTextureUsageShaderWrite) == 0)) &&
         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
@@ -1432,17 +1459,7 @@ def report_ws_compute_blur(src: Path) -> None:
     marker = '        fprintf(fp, "  GK_M9:'
     report = ('        fprintf(fp, "  GK_BLUR: enabled=%u img=%u ok=%u other=%u\\n", '
               'gGkCvBlur[0].load(), gGkCvBlur[1].load(), gGkCvBlur[2].load(), gGkCvBlur[3].load());\n')
-    # Adreno 690 (A6XX Gen4) lacks supports_uav_ubwc (Mesa tu_image.cc:349-359).
-    # Under --ws-compute-blur, QuartzCore binds WindowServer private-usage 0x10005u
-    # FP16 backdrop textures as writable compute outputs (stib), which faults A690
-    # UBWC Flag cache (mid=5 wr=1 far=0). Exclude 0x10005u from UBWC while keeping
-    # all other M9 private 2D color UBWC targets enabled.
-    text = must_replace(
-        text,
-        "gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc())",
-        "(desc.usage != 0x10005u && ((desc.usage & MTLTextureUsageShaderWrite) == 0) && gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc()))",
-        "A690 --ws-compute-blur exclude 0x10005u from UBWC (no supports_uav_ubwc)",
-    )
+    # Standalone 0x10005u and ShaderWrite UBWC exclusions are enforced in common M6/M9 staging.
     path.write_text(must_replace(text, marker, report + marker, "WindowServer compute blur report"))
 
 
