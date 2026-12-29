@@ -558,6 +558,142 @@ static void test_compute_bindless(uint32_t blocks, bool split) {
     nm_pm4_a740_result_free(&out);
 }
 
+void test_unaligned_linear_rows_a2d() {
+    auto count_pkt7 = [](const uint32_t *words, uint32_t count, uint32_t opcode) {
+        unsigned n = 0;
+        for (uint32_t i = 0; i < count;) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28;
+            if (type == 7u) {
+                const uint32_t op = (hdr >> 16) & 0x7Fu;
+                const uint32_t body = hdr & 0x7FFFu;
+                if (op == opcode) ++n;
+                i += 1u + body;
+            } else if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else {
+                ++i;
+            }
+        }
+        return n;
+    };
+
+    auto run_copy = [&](bool b2t, uint64_t buf_va, uint32_t buf_bpr,
+                        uint64_t tex_va, uint32_t tex_bpr, uint32_t w, uint32_t h) {
+        NmBufferTextureCopyPayload cp{};
+        cp.buf_va = buf_va;
+        cp.tex_va = tex_va;
+        cp.buf_bytes_per_row = buf_bpr;
+        cp.tex_bytes_per_row = tex_bpr;
+        cp.tex_width = w;
+        cp.tex_height = h;
+        cp.copy_width = w;
+        cp.copy_height = h;
+        cp.pixel_format = NM_FMT_BGRA8_UNORM;
+        cp.tex_layout = NM_LAYOUT_LINEAR;
+
+        std::vector<uint8_t> payload(sizeof(cp));
+        std::memcpy(payload.data(), &cp, sizeof(cp));
+
+        std::vector<NmResourceDescriptor> resources{
+            make_res(1, NM_RES_BUFFER, buf_va & ~0xFFFULL, 32ULL << 20, 1),
+            make_res(2, NM_RES_TEXTURE_2D, tex_va & ~0xFFFULL, 32ULL << 20, 1,
+                     NM_FMT_BGRA8_UNORM, w, h, tex_bpr, NM_LAYOUT_LINEAR),
+        };
+        NmCommandRecord cmd{};
+        cmd.opcode = b2t ? NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE : NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
+        cmd.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        cmd.resource_start = 0;
+        cmd.resource_count = 2;
+        cmd.payload_offset = 0;
+        cmd.payload_bytes = static_cast<uint32_t>(payload.size());
+
+        auto blob = build_batch(1, {cmd}, resources, payload);
+        NmPm4EmitConfig cfg{};
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        cfg.chip_id = 0x06090000u;
+        cfg.max_dwords_per_ib = 4096;
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), 1, &cfg, &out) == NM_EMIT_OK);
+        return out;
+    };
+
+    // 1. 2808x1580 BGRA8 (11232 B/row -> 11232 & 63 == 32 -> phase=2, 2 interleaved A2D blits, 0 CP_MEMCPY).
+    {
+        auto out = run_copy(true, 0x20000000ULL, 11232u, 0x30000000ULL, 11264u, 2808u, 1580u);
+        const unsigned blits = count_pkt7(out.words, out.word_count, 0x2Cu);     // CP_BLIT
+        const unsigned cp_copies = count_pkt7(out.words, out.word_count, 0x75u); // CP_MEMCPY
+        const unsigned m2m = count_pkt7(out.words, out.word_count, 0x73u);       // CP_MEM_TO_MEM
+        assert(blits == 2u && cp_copies == 0u && m2m == 0u);
+        unsigned pitch_checks = 0;
+        for (const auto &wr : scan_reg_writes_words(out.words, out.word_count)) {
+            assert(wr.reg != 0xB2D2u); // Never emit A7XX-only TPL1_A2D_BLT_CNTL on A690.
+            if (wr.reg == 0xB4C2u || wr.reg == 0x8C18u) { // TPL1_A2D_SRC_TEXTURE_BASE_LO / RB_A2D_DEST_BUFFER_BASE_LO
+                assert((wr.val & 63u) == 0u);
+            }
+            if (wr.reg == 0xB4C4u) { // TPL1_A2D_SRC_TEXTURE_PITCH (A6XX: (pitch >> 6) << 9)
+                assert(wr.val == ((22464u >> 6) << 9));
+                ++pitch_checks;
+            }
+            if (wr.reg == 0x8C1Au) { // RB_A2D_DEST_BUFFER_PITCH (units of 64 B: 11264*2 >> 6 = 352)
+                assert(wr.val == (22528u >> 6));
+                ++pitch_checks;
+            }
+        }
+        assert(pitch_checks == 4u); // 2 blits * (src_pitch + dst_pitch)
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 2. 101x20 BGRA8 T2B (404 B/row -> 404 & 63 == 20 -> lsb=4 -> phase=16 interleaved A2D blits).
+    {
+        auto out = run_copy(false, 0x20000004ULL, 404u, 0x30000000ULL, 448u, 101u, 20u);
+        const unsigned blits = count_pkt7(out.words, out.word_count, 0x2Cu);
+        const unsigned cp_copies = count_pkt7(out.words, out.word_count, 0x75u);
+        assert(blits == 16u && cp_copies == 0u);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 3. Narrow 64B-pitch with 60B-unaligned base (sx=15, width=16 -> 124 B > 64 B -> groups bumped to 2).
+    {
+        auto out = run_copy(true, 0x2000003CULL, 64u, 0x30000000ULL, 64u, 16u, 12u);
+        const unsigned blits = count_pkt7(out.words, out.word_count, 0x2Cu);
+        const unsigned cp_copies = count_pkt7(out.words, out.word_count, 0x75u);
+        assert(blits == 2u && cp_copies == 0u);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 4. Tiny copy <= 512 B (16x4 BGRA8 = 256 B) stays on CP path (0 A2D CP_BLIT).
+    {
+        auto out = run_copy(true, 0x20000004ULL, 64u, 0x30000000ULL, 64u, 16u, 4u);
+        const unsigned blits = count_pkt7(out.words, out.word_count, 0x2Cu);
+        assert(blits == 0u);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 5. Wide strip split (> 32 KiB/row: 9000 px = 36000 B/row -> 2 strips * 4 groups = 8 blits).
+    {
+        auto out = run_copy(true, 0x20000000ULL, 36000u, 0x30000000ULL, 36032u, 9000u, 8u);
+        const unsigned blits = count_pkt7(out.words, out.word_count, 0x2Cu);
+        const unsigned cp_copies = count_pkt7(out.words, out.word_count, 0x75u);
+        // 36000 & 63 == 32 (phase=2), 36032 & 63 == 0 (phase=1) -> groups=2, 2 strips -> 4 blits
+        assert(blits == 4u && cp_copies == 0u);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    // 6. Opt-out env NATIVE_METAL_DISABLE_A690_LINEAR_A2D=1 reverts to CP_MEMCPY.
+    {
+        setenv("NATIVE_METAL_DISABLE_A690_LINEAR_A2D", "1", 1);
+        auto out = run_copy(true, 0x20000000ULL, 11232u, 0x30000000ULL, 11264u, 2808u, 16u);
+        unsetenv("NATIVE_METAL_DISABLE_A690_LINEAR_A2D");
+        const unsigned blits = count_pkt7(out.words, out.word_count, 0x2Cu);
+        const unsigned cp_copies = count_pkt7(out.words, out.word_count, 0x75u);
+        assert(blits == 0u && cp_copies > 0u);
+        nm_pm4_a740_result_free(&out);
+    }
+
+    std::printf("PASS unaligned_linear_rows_a2d (B2T, T2B, narrow-unaligned, tiny-CP, wide-strip, opt-out)\n");
+}
+
 } // namespace
 
 int main() {
@@ -567,6 +703,7 @@ int main() {
     test_compute_bindless(127, false);
     test_compute_bindless(128, false);
     test_compute_bindless(264, true);
+    test_unaligned_linear_rows_a2d();
     std::printf("ALL A690 PM4 TESTS PASSED!\n");
     return 0;
 }
