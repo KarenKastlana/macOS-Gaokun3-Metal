@@ -322,6 +322,12 @@ volatile uint32_t gk_ws_jit_seen = 0;
 
 static unsigned gMockGpuLevel = 1u;
 static unsigned gMockGpuTemp = 420u;
+static unsigned gPThrottleCalls = 0u;
+static bool gLastPThrottled = false;
+extern "C" void gaokun_sched_set_pcluster_throttled(bool throttled) {
+    ++gPThrottleCalls;
+    gLastPThrottled = throttled;
+}
 extern "C" void gaokun_dcvs_thermal_state(unsigned *level, unsigned *tempDeciC) {
     if (level) *level = gMockGpuLevel;
     if (tempDeciC) *tempDeciC = gMockGpuTemp;
@@ -484,6 +490,8 @@ static void advanceScenario(bool viaWaitBlock) {
     if (gStep == 12) {
         assert(prop.find("tier=3") != std::string::npos);
         assert(prop.find("yld=1") != std::string::npos);
+        assert(prop.find("pth=0") != std::string::npos);
+        assert(!gLastPThrottled && gPThrottleCalls == 0u);
         gSawGpuThermalYield = true;
         // Release GPU yield and verify a heavy 120 Hz frame (>5.8ms) fires immediate wakeEpss()!
         gMockGpuLevel = 1u;
@@ -494,6 +502,26 @@ static void advanceScenario(bool viaWaitBlock) {
         gaokun_frame_timing(2833000ULL, 6000000ULL, 10333000ULL);
         assert(gWakeupCount == wakesBefore + 1u);
         gSawFrameEarlyWake = true;
+        // Spike TSENS0 to 74.0 C -> severe thermal cap (kLightGear) must notify scheduler!
+        for (unsigned id = 0; id < 16; ++id) {
+            gTsensRegs[(0xA0u + 4u * id) / 4u] = (1u << 21) | 740u;
+        }
+        gNowNs += 100ULL * 1000000ULL;
+        gCpuUser += 4; gCpuIdle += 96;
+        return;
+    }
+    if (gStep == 13) {
+        assert(gLastPThrottled && gPThrottleCalls == 1u);
+        // Cool TSENS0 back down to 60.0 C -> must clear scheduler throttle signal!
+        for (unsigned id = 0; id < 16; ++id) {
+            gTsensRegs[(0xA0u + 4u * id) / 4u] = (1u << 21) | 600u;
+        }
+        gNowNs += 100ULL * 1000000ULL;
+        gCpuUser += 4; gCpuIdle += 96;
+        return;
+    }
+    if (gStep == 14) {
+        assert(!gLastPThrottled && gPThrottleCalls == 2u);
         throw StopWorker{};
     }
     assert(false);

@@ -556,5 +556,88 @@ int main(void) {
             subprocess.run([exe], check=True)
 
 
+    def test_thermal_stp_backoff_under_asan(self):
+        patch_path = ROOT / "board/gaokun3/patches/xnu/thermal-stp-backoff.patch"
+        patch_text = patch_path.read_text()
+        self.assertIn("sched-thermal-stp", patch_text)
+        self.assertIn("gaokun_sched_set_pcluster_throttled", patch_text)
+        self.assertIn("sched_edge_pcluster_throttled", patch_text)
+
+        dev = DEVICE.read_text()
+        self.assertIn('"thermal-stp-backoff.patch"', dev)
+        self.assertLess(dev.index('"fg-pcore-guard.patch"'), dev.index('"thermal-stp-backoff.patch"'))
+
+        added = "\n".join(
+            line[1:]
+            for line in patch_text.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        block_start = added.index("static uint32_t gaokun_pcluster_throttled;")
+        block_end = added.index("\n/*\n", block_start)
+        stp_block = added[block_start:block_end]
+
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define relaxed __ATOMIC_RELAXED
+#define os_atomic_load(p, ord) __atomic_load_n((p), (ord))
+#define os_atomic_store(p, v, ord) __atomic_store_n((p), (v), (ord))
+
+static bool g_has_arg = false;
+static uint32_t g_arg_val = 1;
+static unsigned g_parse_calls = 0;
+
+static bool PE_parse_boot_argn(const char *arg, void *out, size_t len) {
+    assert(strcmp(arg, "sched-thermal-stp") == 0 && len == sizeof(uint32_t));
+    ++g_parse_calls;
+    if (g_has_arg) {
+        *(uint32_t *)out = g_arg_val;
+        return true;
+    }
+    return false;
+}
+
+@STP_BLOCK@
+
+int main(void) {
+    // 1. Unthrottled fast-path returns false without even parsing boot-args.
+    assert(!sched_edge_pcluster_throttled());
+    assert(g_parse_calls == 0);
+
+    // 2. Default (boot-arg omitted): enabled when GaokunPerf asserts throttle, clears on release.
+    gaokun_sched_set_pcluster_throttled(true);
+    assert(sched_edge_pcluster_throttled());
+    assert(g_parse_calls == 1);
+    // Subsequent checks use cached boot-arg state (no re-parsing).
+    assert(sched_edge_pcluster_throttled());
+    assert(g_parse_calls == 1);
+    gaokun_sched_set_pcluster_throttled(false);
+    assert(!sched_edge_pcluster_throttled());
+
+    // 3. Explicit rollback sched-thermal-stp=0 disables backoff even when throttled.
+    g_has_arg = true;
+    g_arg_val = 0;
+    os_atomic_store(&sched_thermal_stp_cached, 0u, relaxed);
+    gaokun_sched_set_pcluster_throttled(true);
+    assert(!sched_edge_pcluster_throttled());
+
+    puts("PASS thermal-stp-backoff under ASan/UBSan");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_thermal_stp"
+            subprocess.run([
+                "clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-x", "c", "-", "-o", exe,
+            ], input=harness.replace("@STP_BLOCK@", stp_block), text=True, check=True)
+            subprocess.run([exe], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

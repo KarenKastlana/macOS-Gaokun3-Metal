@@ -32,6 +32,7 @@ __attribute__((weak)) void gaokun_dcvs_thermal_state(unsigned *level,unsigned *t
 __attribute__((weak)) bool gaokun_cpu_usage_mach(int,uint64_t *,uint64_t *) {
     return false;
 }
+__attribute__((weak)) void gaokun_sched_set_pcluster_throttled(bool) {}
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
 unsigned gaokun_gpuss_temperature_stats(int *, int *);
@@ -222,6 +223,7 @@ void run(void *,wait_result_t) {
     uint64_t prevFrames=prevRawFrames+__atomic_load_n(&native_legacy_swap_accepted_count,__ATOMIC_ACQUIRE);
     uint64_t nextPropMs=0;
     bool publishPending=false;
+    bool pThrottledState=false;
     for (;;) {
 #if GK3_MAIN
         if (!cpu8Online && gaokun_cpu8_online()) {
@@ -303,9 +305,14 @@ void run(void *,wait_result_t) {
             flushUs+copyUs,flushUs,gapUs,gpuTemp,gpuLevel,
             load(observed[1]),load(requested[1]),mediaBoost,
             splitActive,splitFresh,cSample.eAvgPermille,cSample.eMaxCorePermille,
-            cSample.pAvgPermille,cSample.pMaxCorePermille
+            cSample.pAvgPermille,cSample.pMaxCorePermille,
+            load(observed[0])
         };
         const gkepss::Decision dec=gov.step(sample);
+        if (dec.pClusterThrottled!=pThrottledState) {
+            pThrottledState=dec.pClusterThrottled;
+            gaokun_sched_set_pcluster_throttled(pThrottledState);
+        }
         store(activeGear,dec.pTier);
         bool switched=false;
         if ((dec.eTier!=selectedE || dec.pTier!=selectedP || dec.lTier!=selectedL) && (temp || changed)) {
@@ -315,6 +322,10 @@ void run(void *,wait_result_t) {
             };
             if (!apply(target)) {
                 little.restore(); big.restore(); l3.restore();
+                if (pThrottledState) {
+                    pThrottledState=false;
+                    gaokun_sched_set_pcluster_throttled(false);
+                }
                 store(mode,10u);
                 IOLog("GK3EPSS: vote readback failed, restored previous requests\n");
                 break;
@@ -335,8 +346,9 @@ void run(void *,wait_result_t) {
             if (auto *plat=IOService::getPlatform()) {
                 char info[224];
                 snprintf(info,sizeof info,
-                         "mode=%u tier=%u ep=%u/%u cap=%u yld=%u lmh=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u epb=%u/%u off=%u sw=%u wakes=%u",
+                         "mode=%u tier=%u ep=%u/%u cap=%u yld=%u lmh=%u pth=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u epb=%u/%u off=%u sw=%u wakes=%u",
                          dec.mode,dec.tier,dec.eTier,dec.pTier,dec.thermalCap,dec.gpuYield?1u:0u,dec.lmhLimited?1u:0u,
+                         dec.pClusterThrottled?1u:0u,
                          load(requested[0]),load(requested[1]),
                          load(observed[0]),load(observed[1]),load(cacheKHz),
                          temp,gpuTemp,curBusy,cSample.eAvgPermille,cSample.pMaxCorePermille,
