@@ -11,6 +11,11 @@ bool geniPending();
 void geniAckPending();
 bool geniIrqLatched();
 bool geniStartingContact();
+bool geniFrameIdle();
+bool geniFrameQuiet();
+// Returns >0 on Sent, 0 on transient busy/ineligible, <0 when ScanMailbox
+// latched failed/Uncertain (no further commands until openSpi/restartRaw).
+int requestEnterIdle();
 bool requestScan120();
 bool reprobeScan120();
 bool armRawScan120();

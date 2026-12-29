@@ -132,6 +132,9 @@ static uint64_t gLastSysctlRead = 0;
 static uint64_t gLastProximityTime = 0;
 static uint64_t gLastHintTime = 0;
 static uint64_t gPalmWindowTicks = 0;
+static uint64_t gIdleHoldTicks = 0;
+static uint32_t gCascadeIdle = 0;
+static uint32_t gMasterResetSeq = 0;
 
 // Lock-free atomic pressure mailbox updated from USB IF0 IRQ callback.
 static uint64_t gMcuPacked = 0; // (stamp>>8)<<16 | slots[3]
@@ -428,12 +431,13 @@ void setState(State value) {
 
 void worker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gaokun-pen");
-    uint64_t pressMaxAge = 0, releaseDelay = 0, staleLimit = 0, activeWindow = 0, reinitGap = 0;
+    uint64_t pressMaxAge = 0, releaseDelay = 0, staleLimit = 0, activeWindow = 0, reinitGap = 0, idleFrameGap = 0;
     nanoseconds_to_absolutetime(200000000ULL, &pressMaxAge);
     nanoseconds_to_absolutetime(30000000ULL, &releaseDelay);
     nanoseconds_to_absolutetime(150000000ULL, &staleLimit);
     nanoseconds_to_absolutetime(5000000000ULL, &activeWindow);
     nanoseconds_to_absolutetime(1000000000ULL, &reinitGap);
+    nanoseconds_to_absolutetime(10000000000ULL, &idleFrameGap);
 
     while (!GaokunTouchStats::get(gTouch.ready)) IOSleep(50);
 
@@ -507,6 +511,8 @@ void worker(void *, wait_result_t) {
         }
 
         unsigned consecutiveBad = 0;
+        uint64_t lastHdrSeen = mach_absolute_time();
+        uint32_t lastResetSeq = __atomic_load_n(&gMasterResetSeq, __ATOMIC_ACQUIRE);
         while (GaokunTouchStats::get(gTouch.ready)) {
             if (gaokun_ec_is_lid_closed() != 0U) {
                 emitLeave();
@@ -514,6 +520,11 @@ void worker(void *, wait_result_t) {
                 continue;
             }
             uint64_t now = mach_absolute_time();
+            const uint32_t resetSeq = __atomic_load_n(&gMasterResetSeq, __ATOMIC_ACQUIRE);
+            if (resetSeq != lastResetSeq) {
+                lastResetSeq = resetSeq;
+                lastHdrSeen = 0;
+            }
             IOLockLock(gLock);
             const PenCtrl ctrl = gCtrl;
             IOLockUnlock(gLock);
@@ -571,12 +582,21 @@ void worker(void *, wait_result_t) {
             const bool hdrOk = frameValid(frame, sizeof(frame));
 
             if (!hdrOk) {
-                ++consecutiveBad;
-                IOLockLock(gLock);
-                ++gLatest.errors;
-                ++gDiag.hdrBad;
-                memcpy(gDiag.rawHdr, frame, 4);
-                IOLockUnlock(gLock);
+                // Mirror Linux himax_hx83121a_pen.c pen_ic_idle(): while master
+                // HX83121A is in hardware IDLE the cascade slave emits a frame
+                // only every ~3 s (up to ~6 s at entry), so empty reads are
+                // expected as long as a valid frame arrived within 10 s.
+                const bool penIcIdle =
+                    (__atomic_load_n(&gCascadeIdle, __ATOMIC_ACQUIRE) != 0U) &&
+                    lastHdrSeen && now >= lastHdrSeen && (now - lastHdrSeen < idleFrameGap);
+                if (!penIcIdle) {
+                    ++consecutiveBad;
+                    IOLockLock(gLock);
+                    ++gLatest.errors;
+                    ++gDiag.hdrBad;
+                    memcpy(gDiag.rawHdr, frame, 4);
+                    IOLockUnlock(gLock);
+                }
                 if (consecutiveBad >= 30 && (!lastReinit || now - lastReinit >= reinitGap)) {
                     lastReinit = now;
                     const State r = slave.initSlaveRegs();
@@ -586,12 +606,16 @@ void worker(void *, wait_result_t) {
                     gDiag.rawOutSel = slave.rawOutSel();
                     IOLockUnlock(gLock);
                     IOLog("GK3Pen: re-init after %u bad frames -> state=%u\n", consecutiveBad, unsigned(r));
-                    if (r == ready) consecutiveBad = 0;
+                    if (r == ready) {
+                        consecutiveBad = 0;
+                        lastHdrSeen = now;
+                    }
                 }
                 waitScan(!mode && fast && consecutiveBad==1 ? 2U : pauseMs);
                 continue;
             }
             consecutiveBad = 0;
+            lastHdrSeen = now;
             // An IF0 update during a bit-banged transfer should not cost a scan.
             const uint64_t latest = __atomic_load_n(&gMcuPacked, __ATOMIC_ACQUIRE);
             now = mach_absolute_time();
@@ -846,10 +870,30 @@ inline bool palmActive() {
     return active;
 }
 
+inline bool recentForIdleHold() {
+    if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) return false;
+    const uint64_t prox = __atomic_load_n(&gLastProximityTime, __ATOMIC_ACQUIRE);
+    const uint64_t hint = __atomic_load_n(&gLastHintTime, __ATOMIC_ACQUIRE);
+    const uint64_t pressure = __atomic_load_n(&gMcuPacked, __ATOMIC_ACQUIRE);
+    const uint64_t now = mach_absolute_time();
+    return isRecent(now, prox, gIdleHoldTicks) ||
+        isRecent(now, hint, gIdleHoldTicks) ||
+        (uint16_t(pressure) && isRecent(now, (pressure >> 16) << 8, gIdleHoldTicks));
+}
+
+inline void setCascadeIdle(bool idle) {
+    __atomic_store_n(&gCascadeIdle, idle ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+inline void forgetSlaveFrames() {
+    __atomic_add_fetch(&gMasterResetSeq, 1U, __ATOMIC_RELEASE);
+}
+
 void start() {
     unsigned enable = 0;
     if (!PE_parse_boot_argn("gk-pen", &enable, sizeof(enable)) || enable != 1) return;
     nanoseconds_to_absolutetime(160000000ULL, &gPalmWindowTicks);
+    nanoseconds_to_absolutetime(3000000000ULL, &gIdleHoldTicks);
     auto *created = IOLockAlloc();
     if (!created) return;
     __atomic_store_n(&gLock, created, __ATOMIC_RELEASE);

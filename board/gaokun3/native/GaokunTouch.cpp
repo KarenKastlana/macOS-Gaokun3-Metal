@@ -135,6 +135,11 @@ public:
         setProperty("GaokunTouchRecoveries",get(gTouch.recoveries),32);
         setProperty("GaokunTouchOfflineRecoveries",get(gTouch.offlineRecoveries),32);
         setProperty("GaokunTouchPrio",get(gTouch.prio),32);
+        setProperty("GaokunTouchIdleEnabled",get(gTouch.idleEnabled),32);
+        setProperty("GaokunTouchIdleState",get(gTouch.idleState),32);
+        setProperty("GaokunTouchIdleCmds",get(gTouch.idleCmds),32);
+        setProperty("GaokunTouchIdleFrames",get(gTouch.idleFrames),32);
+        setProperty("GaokunTouchIdleCmdErrors",get(gTouch.idleCmdErrors),32);
         setProperty("GaokunTouchIOErrors",get(gTouch.ioErrors),32);
         setProperty("GaokunTouchHIDErrors",get(gTouch.hidErrors),32);
         setProperty("GaokunTouchPeak",get(gTouch.peak),32);
@@ -404,8 +409,41 @@ bool runSpi() {
     if(geni==1)resyncPolicy.useLinuxFrameLimit();
     gaokun::SpiReportPace cadence{};
     gaokun::ScanRecovery recovery{};
+    gaokun::HxIdleController hxIdle{};
     gaokun_standby::TouchLidGate lidGate{};
     uint32_t lastReportPolls=0;
+    uint32_t lastIdleState=0U;
+    unsigned idleArg=1U;
+    PE_parse_boot_argn("gk-touch-idle",&idleArg,sizeof(idleArg));
+    const bool idleEnabled=(geni==1 && idleArg!=0U);
+    GaokunTouchStats::set(gTouch.idleEnabled,unsigned(idleEnabled));
+    auto syncIdleStats=[&] {
+        GaokunTouchStats::set(gTouch.idleState,unsigned(hxIdle.state));
+        GaokunTouchStats::set(gTouch.idleCmds,hxIdle.idleCmds);
+        GaokunTouchStats::set(gTouch.idleFrames,hxIdle.idleFrames);
+        GaokunTouchStats::set(gTouch.idleCmdErrors,hxIdle.idleCmdErrors);
+        ego_pen::setCascadeIdle(hxIdle.cascadeIdle());
+    };
+    syncIdleStats();
+    auto rateSwitchPending=[&] {
+        return (liveRate && gRuntimeRate.pending()) ||
+            (panelTrial && __atomic_load_n(&gPanelHandoff.phase,__ATOMIC_RELAXED)!=GaokunPanelHandoff::Idle);
+    };
+    auto waitIcIdle=[&](bool &rateWake) -> bool {
+        bool edge=false;
+        rateWake=false;
+        (void)gaokun::waitForIdleReport(
+            gaokun::HxIdleController::kIcIdleGuardMs,
+            gaokun::HxIdleController::kIcIdleStepMs,
+            [&]() {
+                if(gaokun::geniPending()) { edge=true; return true; }
+                if(!GaokunTouchStats::get(gTouch.ready)) return true;
+                if(rateSwitchPending()) { rateWake=true; return true; }
+                return false;
+            },
+            [](unsigned ms){IOSleep(ms);});
+        return edge;
+    };
     auto sample=[&] {
         const bool dedupe=active || gaokun::geniStartingContact();
         if(!liveRate || gRuntimeRate.hz()!=120)return gaokun::sampleSpi(track, dedupe);
@@ -415,7 +453,8 @@ bool runSpi() {
             recovery.observe(rc==-1 && GaokunTouchStats::get(gTouch.rateZero)!=zeros);
         return rc;
     };
-    auto pace=[&] {
+    auto pace=[&]() -> bool {
+        bool rateWake=false;
         if(GaokunTouchStats::get(gTouch.bus)==3) {
             const bool busy=active || gaokun::geniStartingContact();
             const unsigned fails=resyncPolicy.consecutiveFailures;
@@ -427,6 +466,11 @@ bool runSpi() {
                 // IRQ line cannot exhaust resync limits in a tight loop.
                 IOSleep(wait);
                 low=gaokun::geniPending();
+            } else if(hxIdle.useExtendedWait(idleEnabled,busy,fails)) {
+                // HX83121A entering (Asked) or in hardware IDLE (On, ~0.33 Hz):
+                // wait in 4 ms steps up to 7500 ms (above 6 s entry gap), waking
+                // immediately on GPIO175, shutdown, or a pending refresh-rate switch.
+                low=waitIcIdle(rateWake);
             } else if(idle) {
                 const unsigned panelHz=gRuntimeRate.hz();
                 const unsigned skip=cadence.idleSkipMs(panelHz);
@@ -448,6 +492,7 @@ bool runSpi() {
             }
             GaokunTouchStats::bump(low?gTouch.low:gTouch.guardReads);
         } else IOSleep(active?1:24);
+        return rateWake;
     };
     PE_parse_boot_argn("gaokun-touch-filter",&filterOn,sizeof(filterOn));
     unsigned recoverOn=1U;
@@ -455,6 +500,65 @@ bool runSpi() {
     const bool recoverEnabled=(recoverOn!=0U);
     bool i2cFallbackTried=false;
     gaokun::SpiOfflineRecovery offlineRecovery{};
+    auto tryRateHandoff=[&]() -> bool {
+        if(!(count==0 && GaokunTouchStats::get(gTouch.bus)==3 &&
+             ((panelTrial && gPanelHandoff.claim(count,gaokun::geniStartingContact())) ||
+              (liveRate && gRuntimeRate.pending() && !gaokun::geniStartingContact()))))
+            return false;
+        // Clear IDLE & cascadeIdle BEFORE touching the master IC so gaokun-pen
+        // never assumes IC IDLE while resumeScan120()/reprobe/restore runs.
+        hxIdle.reset();
+        syncIdleStats();
+        if(uint32_t(hxIdle.state)!=lastIdleState && GaokunTouchStats::get(gTouch.ready)) {
+            lastIdleState=uint32_t(hxIdle.state);
+            touch->reportSpi();
+        }
+        // No SPI command is active here. Deliver the first post-switch
+        // sample through the normal HID loop, including a fresh DOWN.
+        struct Scan { GkContact *track; int rc; bool read, runtime, restarted; } next{track,0,false,liveRate,false};
+        gaokun_refresh_idle([](void *arg) {
+            auto &n=*static_cast<Scan *>(arg);
+            if(n.runtime) {
+                // Independent of display ownership. Sample only checked
+                // event stacks, preserving a contact that starts mid-test.
+                GaokunTouchStats::set(gTouch.ratePending,0);
+                GaokunTouchStats::set(gTouch.rateAttempts,0);
+                GaokunTouchStats::set(gTouch.rateProbe,0);
+                GaokunTouchStats::set(gTouch.rateArm,0);
+                n.read=true;
+                n.rc=gaokun::resumeScan120([&]{
+                    if(gaokun::geniPending())GaokunTouchStats::set(gTouch.ratePending,1);
+                    return gaokun::sampleScan120(n.track);
+                },gaokun::geniStartingContact,[](unsigned ms){IOSleep(ms);},
+                [&]{n.restarted=true;return gaokun::reprobeScan120();},gaokun::armRawScan120,
+                []{return GaokunTouchStats::get(gTouch.rateBlank);},
+                [](unsigned stage){GaokunTouchStats::set(gTouch.rateRecovery,stage);});
+                return n.rc>=0;
+            }
+            gaokun::SpiRetryOutcome outcome{};
+            n.read=true;
+            n.rc=gaokun::sampleSpiWithRetry(8,10,
+                [&]{return gaokun::sampleSpi(n.track);},
+                [](unsigned ms){IOSleep(ms);},outcome);
+            return outcome==gaokun::kSpiOk;
+        },&next);
+        if(next.runtime && gRuntimeRate.load()==60) {
+            next.restarted=true;
+            if(!gaokun::restoreRawScan60()) {
+                next.read=true;
+                next.rc=-3; // route through normal resync, no stale event delivery
+            }
+        }
+        if(next.restarted) {
+            hxIdle.reset(true);
+            syncIdleStats();
+            ego_pen::forgetSlaveFrames();
+        }
+        recovery.arm(next.runtime && next.read && next.rc==0 &&
+                     gRuntimeRate.load()==120 && !gaokun::geniStartingContact());
+        if(next.read) {count=next.rc;return true;}
+        return false;
+    };
 #endif
     // Invariant: SPI is open on every entry to this outer loop and closed
     // unconditionally before breaking out, even if gTouch.ready clears right
@@ -478,6 +582,8 @@ bool runSpi() {
 #endif
         if(count<0) {
 #if GK3_MAIN
+            hxIdle.reset();
+            syncIdleStats();
             const auto action=resyncPolicy.onSample(count);
             if(geni==1 && action==gaokun::kSpiContinue) {
                 // Do not send CANCEL + DOWN for a finger that never lifted.
@@ -498,7 +604,12 @@ bool runSpi() {
                     const int ret=gaokun::sampleScan120(track);
                     zeroOnly=GaokunTouchStats::get(gTouch.rateZero)!=zeros;
                     return ret;
-                },gaokun::reprobeScan120,[](unsigned ms){IOSleep(ms);},stage);
+                },[&]{
+                    hxIdle.reset(true);
+                    syncIdleStats();
+                    ego_pen::forgetSlaveFrames();
+                    return gaokun::reprobeScan120();
+                },[](unsigned ms){IOSleep(ms);},stage);
                 GaokunTouchStats::set(gTouch.rateRecovery,stage);
                 if(rc>=0) {count=rc;continue;}
             }
@@ -519,6 +630,11 @@ bool runSpi() {
                 if((panelTrial || (liveRate && gRuntimeRate.hz()==120)) && gaokun_refresh_lost_touch()) {
                     gaokun::SpiRetryOutcome outcome{};
                     if(!liveRate || gaokun::restoreRawScan60()) {
+                        if(liveRate) {
+                            hxIdle.reset(true);
+                            syncIdleStats();
+                            ego_pen::forgetSlaveFrames();
+                        }
                         count=gaokun::sampleSpiWithRetry(8,10,
                             [&]{return gaokun::sampleSpi(track);},
                             [](unsigned ms){IOSleep(ms);},outcome);
@@ -529,9 +645,13 @@ bool runSpi() {
                     }
                 }
                 gaokun::closeSpi();
+                ego_pen::setCascadeIdle(false);
+                ego_pen::forgetSlaveFrames();
                 IOSleep(100);
                 if(!GaokunTouchStats::get(gTouch.ready))break;
                 if(resyncPolicy.onResyncOpenResult(gaokun::openSpi())==gaokun::kSpiContinue) {
+                    hxIdle.reset(true);
+                    syncIdleStats();
                     count=geni==1?gaokun::sampleSpiFirst(track,hdr):gaokun::sampleSpi(track);
                     if(geni==1 && GaokunTouchStats::get(gTouch.ready))touch->reportSpi();
                     continue;
@@ -605,6 +725,25 @@ bool runSpi() {
             }
         }
 #if GK3_MAIN
+        if(geni==1 && count>=0 && GaokunTouchStats::get(gTouch.bus)==3) {
+            uint64_t nowNs=0;
+            absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
+            const bool ratePending=rateSwitchPending();
+            const bool frameIdle=gaokun::geniFrameIdle();
+            const bool frameQuiet=(count==0) && !active && !ratePending && gaokun::geniFrameQuiet();
+            const bool penRecent=ego_pen::recentForIdleHold();
+            if(hxIdle.observeFrame(nowNs/1000000ULL,idleEnabled,frameIdle,frameQuiet,penRecent)) {
+                const int sent=gaokun::requestEnterIdle();
+                hxIdle.onSendResult(sent>0 ? gaokun::HxIdleController::SendOk
+                                  : sent<0 ? gaokun::HxIdleController::SendLocked
+                                           : gaokun::HxIdleController::SendRetry);
+            }
+            syncIdleStats();
+            if(uint32_t(hxIdle.state)!=lastIdleState && GaokunTouchStats::get(gTouch.ready)) {
+                lastIdleState=uint32_t(hxIdle.state);
+                touch->reportSpi();
+            }
+        }
         if(geni==1 && !active && count==0) {
             const uint32_t polls=GaokunTouchStats::get(gTouch.polls);
             if(polls-lastReportPolls>=128U) {
@@ -612,47 +751,12 @@ bool runSpi() {
                 touch->reportSpi();
             }
         }
-        if(count==0 && GaokunTouchStats::get(gTouch.bus)==3 &&
-           ((panelTrial && gPanelHandoff.claim(count,gaokun::geniStartingContact())) ||
-            (liveRate && gRuntimeRate.pending() && !gaokun::geniStartingContact()))) {
-            // No SPI command is active here. Deliver the first post-switch
-            // sample through the normal HID loop, including a fresh DOWN.
-            struct Scan { GkContact *track; int rc; bool read, runtime; } next{track,0,false,liveRate};
-            gaokun_refresh_idle([](void *arg) {
-                auto &n=*static_cast<Scan *>(arg);
-                if(n.runtime) {
-                    // Independent of display ownership. Sample only checked
-                    // event stacks, preserving a contact that starts mid-test.
-                    GaokunTouchStats::set(gTouch.ratePending,0);
-                    GaokunTouchStats::set(gTouch.rateAttempts,0);
-                    GaokunTouchStats::set(gTouch.rateProbe,0);
-                    GaokunTouchStats::set(gTouch.rateArm,0);
-                    n.read=true;
-                    n.rc=gaokun::resumeScan120([&]{
-                        if(gaokun::geniPending())GaokunTouchStats::set(gTouch.ratePending,1);
-                        return gaokun::sampleScan120(n.track);
-                    },gaokun::geniStartingContact,[](unsigned ms){IOSleep(ms);},
-                    gaokun::reprobeScan120,gaokun::armRawScan120,
-                    []{return GaokunTouchStats::get(gTouch.rateBlank);},
-                    [](unsigned stage){GaokunTouchStats::set(gTouch.rateRecovery,stage);});
-                    return n.rc>=0;
-                }
-                gaokun::SpiRetryOutcome outcome{};
-                n.read=true;
-                n.rc=gaokun::sampleSpiWithRetry(8,10,
-                    [&]{return gaokun::sampleSpi(n.track);},
-                    [](unsigned ms){IOSleep(ms);},outcome);
-                return outcome==gaokun::kSpiOk;
-            },&next);
-            if(next.runtime && gRuntimeRate.load()==60 && !gaokun::restoreRawScan60()) {
-                next.read=true;
-                next.rc=-3; // route through normal resync, no stale event delivery
-            }
-            recovery.arm(next.runtime && next.read && next.rc==0 &&
-                         gRuntimeRate.load()==120 && !gaokun::geniStartingContact());
-            if(next.read) {count=next.rc;continue;}
-        }
-        if(geni==1)pace(); else
+        if(tryRateHandoff())continue;
+        if(geni==1) {
+            const bool rateWake=pace();
+            if(!GaokunTouchStats::get(gTouch.ready))break;
+            if(rateWake && tryRateHandoff())continue;
+        } else
 #endif
         IOSleep(active?1:24);
         if(!GaokunTouchStats::get(gTouch.ready))break;
@@ -666,6 +770,9 @@ bool runSpi() {
     if(filterOn==1) for(auto &f:filters) f.reset();
     gaokun::closeSpi();
 #if GK3_MAIN
+    hxIdle.reset();
+    syncIdleStats();
+    ego_pen::forgetSlaveFrames();
     if(!GaokunTouchStats::get(gTouch.ready))break;
     if(geni==1) {
         GaokunTouchStats::set(gTouch.bus,0);
@@ -687,6 +794,8 @@ bool runSpi() {
     IOLog("GK3Touch: entering bounded SPI recovery backoff (offline)\n");
     resyncPolicy.reset();
     cadence={};
+    hxIdle.reset(true);
+    syncIdleStats();
     recovery.arm(false);
     const int recoveredCount=gaokun::recoverSpiOffline(
         offlineRecovery,
