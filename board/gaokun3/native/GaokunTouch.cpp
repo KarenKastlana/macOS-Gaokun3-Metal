@@ -44,6 +44,9 @@ uint32_t gaokun_ec_is_lid_closed(void);
 #endif
 }
 GaokunTouchStats gTouch{};
+#if GK3_MAIN
+#include "GaokunPen.inc"
+#endif
 class GaokunTouch : public IOHIDDevice {
     OSDeclareDefaultStructors(GaokunTouch)
 #if GK3_NATIVE_TOUCH
@@ -584,6 +587,15 @@ bool runSpi() {
                 if(filterOn==1) {
                     for(unsigned s=0;s<10;++s) if(!seen[s]) filters[s].reset();
                 }
+#if GK3_MAIN
+                if(ego_pen::palmActive()) {
+                    if(active) {
+                        if(touch->isNative()) touch->direct(native,0,true);
+                        else touch->frame(0,ids,xs,ys,true);
+                    }
+                    count=0;
+                } else
+#endif
                 if(touch->isNative()) {
                     gaokun_input_activity();
                     touch->direct(native,unsigned(count),false);
@@ -769,6 +781,9 @@ void start(void *,wait_result_t) {
 extern "C" void gaokun_touch_start(void) {
     unsigned enabled=0;
     if (!PE_parse_boot_argn("gaokun-touch",&enabled,sizeof(enabled)) || enabled!=1) return;
+#if GK3_MAIN
+    ego_pen::start();
+#endif
     // GENI SPI PIO transfers a 5,135-byte HX83121A frame in one CS window (~4.3 ms).
     // Running at BASEPRI_UTILITY (20 -> TH_BUCKET_SHARE_UT) sits 11 levels below
     // sched-daemon-ecore=1 launchd daemons (DF=31) on the E-cluster with E->P mig=0,
