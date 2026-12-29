@@ -566,6 +566,8 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     # 6. Patch ObjC driver (`NativeAdrenoMetalV2.mm`): Adreno 690 naming + UBWC OFF by default on A690.
     mm_path = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     mm_txt = mm_path.read_text(encoding="utf-8")
+    shutil.copyfile(ROOT / "gpu/native/GaokunAirCache.h", mm_path.parent / "GaokunAirCache.h")
+    mm_txt = stage_air_cache(mm_txt)
     mm_txt = must_replace(
         mm_txt,
         """        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
@@ -944,6 +946,41 @@ def run_tier_a_host_e2e(work_root: Path, src: Path) -> None:
     subprocess.run([str(e2e_bin), "--e2e", str(ib_dir)], check=True, env=run_env)
     pm4_a690.validate_ibs(ib_dir)
     print("[m2-tierA] PASS: Rust host-mock (0x06090000 + real 4KiB scratch BO) -> pm4-a690 -> Mesa XML/a690_protect", flush=True)
+
+
+def stage_air_cache(mm: str) -> str:
+    # Keep explicit, read-only, system, seed, PSO and MSL cache policy intact.
+    anchor = "static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {"
+    mm = must_replace(mm, anchor, '#include "GaokunAirCache.h"\n' + anchor, "AIR cache helper")
+    mm = must_replace(mm,
+        "                        // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).\n"
+        "                        (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);",
+        r'''                        // layout selected by the AIR resolver. Keep the seed read-only.
+                        const auto stored = nm_air_cache_store_ex(
+                            cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
+                        if (stored < 0 && nm_v2_log_cache_enabled())
+                            fprintf(stderr, "[NM-V2 pid=%d] AIR cache store failed status=%d dir=%s\n",
+                                    (int)getpid(), (int)stored, cacheDir);''', "AIR store diagnostics")
+    return must_replace(
+        mm,
+        '        NSString *picked = nm_v2_pick_writable_cache_dir(airSubName,\n'
+        '                                                         "functions", NO, &metalNaming);',
+        r'''        NSString *picked = gk_air_cache_dir(airSubName, &metalNaming);
+        if (nm_v2_log_cache_enabled()) {
+            fprintf(stderr, "[NM-V2 pid=%d] AIR cache -> %s (metal_naming=%d)\n",
+                    (int)getpid(), picked.fileSystemRepresentation ?: "NONE", (int)metalNaming);
+        }''',
+        "A690 sandbox AIR cache probe",
+    )
+
+
+def test_air_cache(work_root: Path, src: Path) -> None:
+    exe = work_root / "air_cache_test"
+    subprocess.run(["clang++", "-std=c++20", "-fobjc-arc", "-framework", "Foundation",
+                    "-I", str(src / "objc/NativeAdrenoMetalV2"),
+                    str(ROOT / "tests/nm_a690_air_cache.mm"), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
 
 
 def build_signed_arm64e_bundle(work_root: Path, src: Path) -> Path:
@@ -1536,6 +1573,7 @@ def main() -> None:
         if args.sync_video_planes:
             test_recycled_planes(work_root, src)
         test_private_memory(work_root, src)
+        test_air_cache(work_root, src)
         run_tier_a_host_e2e(work_root, src)
         test_heap_ubwc(work_root, src)
         if args.ws_tiles or args.ws_gmem:
