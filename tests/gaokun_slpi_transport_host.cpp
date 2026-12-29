@@ -473,16 +473,160 @@ void testInitReleaseOnEveryPreNext2Failure() {
             assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
         }
 
-        // Every single failure path MUST have sent FASTRPC_RMID_INIT_RELEASE!
+        // Every single failure path MUST have sent FASTRPC_RMID_INIT_RELEASE
+        // on the disjoint reserved top 4 KiB DMA page (dmaAddr + 0xF000)!
         assert(frpc.stage == FrpcStage::Releasing && frpc.releaseSent == 1U);
         assert(sent.back().client_id == 0 && sent.back().handle == kFrpcHandleInit &&
                scMethod(sent.back().sc) == kFrpcRmidRelease && scInBufs(sent.back().sc) == 1U);
+        assert(sent.back().addr == kDmaAddr + kFrpcInvokeDmaBytes &&
+               sent.back().size == kFrpcReleaseDmaBytes);
 
         // Complete release response -> stage == Released, attached == false.
         reply(sent.back().ctx, 0);
         assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
         assert(frpc.stage == FrpcStage::Released && !frpc.attached && frpc.releaseRv == 0);
         assert(frpc.canReleaseDma());
+    }
+
+    // Negative RELEASE reply (rv == -5) across all 4 pre-Next2 failure paths MUST
+    // keep attached == true, stage == Failed, releaseRv == -5, canReleaseDma() == false!
+    for (int failAt = 0; failAt < 4; ++failAt) {
+        FrpcSession frpc{};
+        std::vector<FrpcMsg> sent;
+        auto sendFn = [&](const void *p, uint32_t len) -> int {
+            assert(len == sizeof(FrpcMsg));
+            FrpcMsg m{};
+            memcpy(&m, p, sizeof(m));
+            sent.push_back(m);
+            return 0;
+        };
+        auto reply = [&](uint64_t ctx, int32_t rv) {
+            FrpcRsp rsp{ctx, rv, 0U};
+            frpc.onRx(reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
+        };
+        auto noopAppsStd = [](uint32_t, ListenerArg (&)[kFrpcMaxArgs]) -> uint32_t {
+            return kAeeEUnsupported;
+        };
+
+        assert(frpc.startAttach(dma, kDmaAddr, sizeof(dma), sendFn));
+        reply(sent.back().ctx, 0);
+        assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+
+        if (failAt == 0) {
+            writeLe32(dma + frpc.curOutOff[0] + 0, 0U);
+            writeLe32(dma + frpc.curOutOff[0] + 4, 5U);
+            reply(sent.back().ctx, 0);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+        } else if (failAt == 1) {
+            frpc.abortWithRelease(-60, dma, kDmaAddr, sizeof(dma), sendFn, false);
+        } else if (failAt == 2) {
+            writeLe32(dma + frpc.curOutOff[0] + 0, 7U);
+            writeLe32(dma + frpc.curOutOff[0] + 4, 0U);
+            reply(sent.back().ctx, 0);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+            reply(sent.back().ctx, -1);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+        } else {
+            writeLe32(dma + frpc.curOutOff[0] + 0, 7U);
+            writeLe32(dma + frpc.curOutOff[0] + 4, 0U);
+            reply(sent.back().ctx, 0);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+            reply(sent.back().ctx, 0);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+            reply(sent.back().ctx, -2);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+        }
+
+        assert(frpc.stage == FrpcStage::Releasing && frpc.releaseSent == 1U);
+        reply(sent.back().ctx, -5);
+        assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+        assert(frpc.releaseRv == -5 && frpc.stage == FrpcStage::Failed &&
+               frpc.attached && !frpc.canReleaseDma());
+    }
+}
+
+void testTimeoutDisjointReleasePageLateReplyAndDmaRetention() {
+    alignas(4096) static uint8_t dma[kFrpcDmaBytes]{};
+    static uint8_t savedInvokeWindow[kFrpcInvokeDmaBytes]{};
+    static uint8_t inScratch[kFrpcInBufCap]{};
+    static uint8_t outEnc[kFrpcOutBufCap]{};
+    constexpr uint64_t kDmaAddr = 0x110000000ULL;
+
+    // Test OpenDefSent (0), RegDefSent (1), Init2Sent (2) timeouts with both rv==0 and rv==-5 RELEASE replies.
+    for (int stageIdx = 0; stageIdx < 3; ++stageIdx) {
+        for (int relRv : {0, -5}) {
+            memset(dma, 0x5A, sizeof(dma));
+            FrpcSession frpc{};
+            std::vector<FrpcMsg> sent;
+            auto sendFn = [&](const void *p, uint32_t len) -> int {
+                assert(len == sizeof(FrpcMsg));
+                FrpcMsg m{};
+                memcpy(&m, p, sizeof(m));
+                sent.push_back(m);
+                return 0;
+            };
+            auto reply = [&](uint64_t ctx, int32_t rv) {
+                FrpcRsp rsp{ctx, rv, 0U};
+                frpc.onRx(reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
+            };
+            auto noopAppsStd = [](uint32_t, ListenerArg (&)[kFrpcMaxArgs]) -> uint32_t {
+                return kAeeEUnsupported;
+            };
+
+            assert(frpc.startAttach(dma, kDmaAddr, sizeof(dma), sendFn));
+            reply(sent.back().ctx, 0);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+            assert(frpc.stage == FrpcStage::OpenDefSent);
+
+            if (stageIdx >= 1) {
+                writeLe32(dma + frpc.curOutOff[0] + 0, 7U);
+                writeLe32(dma + frpc.curOutOff[0] + 4, 0U);
+                reply(sent.back().ctx, 0);
+                assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+                assert(frpc.stage == FrpcStage::RegDefSent);
+            }
+            if (stageIdx >= 2) {
+                reply(sent.back().ctx, 0);
+                assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+                assert(frpc.stage == FrpcStage::Init2Sent);
+            }
+
+            const FrpcMsg timedOutMsg = sent.back();
+            assert(timedOutMsg.addr == kDmaAddr);
+            assert(timedOutMsg.size <= kFrpcInvokeDmaBytes);
+            memcpy(savedInvokeWindow, dma, kFrpcInvokeDmaBytes);
+
+            // Timeout triggers abortWithRelease(..., fromTimeout=true).
+            frpc.abortWithRelease(-60, dma, kDmaAddr, sizeof(dma), sendFn, true);
+            assert(frpc.stage == FrpcStage::Releasing && frpc.timedOut && frpc.releaseSent == 1U);
+            assert(!frpc.canReleaseDma());
+
+            const FrpcMsg relMsg = sent.back();
+            assert(relMsg.handle == kFrpcHandleInit && scMethod(relMsg.sc) == kFrpcRmidRelease);
+            assert(relMsg.addr == kDmaAddr + kFrpcInvokeDmaBytes && relMsg.addr != timedOutMsg.addr);
+            assert(relMsg.size == kFrpcReleaseDmaBytes);
+            assert(relMsg.ctx != timedOutMsg.ctx);
+            // Strictly 0 bytes of the timed-out invoke's DMA pages may be modified!
+            assert(memcmp(savedInvokeWindow, dma, kFrpcInvokeDmaBytes) == 0);
+
+            // Late reply carrying timed-out oldCtx must be counted as stray and ignored!
+            reply(timedOutMsg.ctx, 0);
+            assert(frpc.strayCnt == 1U && !frpc.rspReady &&
+                   frpc.stage == FrpcStage::Releasing && !frpc.canReleaseDma());
+            assert(!frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+
+            // Matching releaseCtx reply: even when rv==0, timeout path MUST retain DMA!
+            reply(relMsg.ctx, relRv);
+            assert(frpc.rspReady);
+            assert(frpc.stepResponse(dma, kDmaAddr, sizeof(dma), inScratch, outEnc, sendFn, noopAppsStd));
+            assert(frpc.releaseRv == relRv);
+            if (relRv == 0) {
+                assert(frpc.stage == FrpcStage::Released && !frpc.attached);
+            } else {
+                assert(frpc.stage == FrpcStage::Failed && frpc.attached);
+            }
+            assert(!frpc.canReleaseDma());
+        }
     }
 }
 
@@ -906,6 +1050,8 @@ void testSnapshotFormatter() {
     s.smmuDiagSmr = 0x80000521U;
     s.smmuDiagS2cr = 0x20000U;
     s.frpcStage = 5;
+    s.frpcRel = 1U;
+    s.frpcRelRv = -5;
     s.frpcRev = 999U;
     s.vfsOpenOk = 99U;
     s.vfsOpenFail = 99U;
@@ -936,6 +1082,7 @@ void testSnapshotFormatter() {
     n = formatSlpiInfo(s, buf, sizeof(buf));
     assert(n > 0 && n < 640);
     assert(strstr(buf, "ph=7") && strstr(buf, "sb1") && strstr(buf, "mlux=100000000") &&
+           strstr(buf, "frpc=5/0/rel1/-5/rev999") &&
            strstr(buf, "sv=7/1/0/0/20000/0/80000521/20000") &&
            strstr(buf, "name=[tcs3701_ambient_light_012345678]") &&
            strstr(buf, "suid=1122334455667788:99aabbccddeeff00"));
@@ -949,6 +1096,7 @@ int main() {
     testQrtrResumeTxAndLinkFlap();
     testFrpcHappyPathAndZeroKaslrLeak();
     testInitReleaseOnEveryPreNext2Failure();
+    testTimeoutDisjointReleasePageLateReplyAndDmaRetention();
     testQrtrTxQueueOrderingAndBackpressure();
     testFrpcRawDispatchWithRealSlpiVfsPack();
     testCanReleaseDmaSafety();

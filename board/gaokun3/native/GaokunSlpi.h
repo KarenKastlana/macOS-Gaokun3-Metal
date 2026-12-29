@@ -96,12 +96,21 @@ constexpr uint32_t kFrpcMidInit2      = 3U;
 constexpr uint32_t kFrpcMidNext2      = 4U;
 constexpr uint64_t kFrpcPdNotifyCtx   = 0xABCDABCDULL;
 
-constexpr uint32_t kFrpcAlign         = 128U;
-constexpr uint32_t kFrpcPageSize      = 4096U;
-constexpr uint32_t kFrpcDmaBytes      = 65536U;
-constexpr uint32_t kFrpcOutBufCap     = 49152U;
-constexpr uint32_t kFrpcInBufCap      = 4096U;
-constexpr uint32_t kFrpcMaxArgs       = 16U;
+constexpr uint32_t kFrpcAlign           = 128U;
+constexpr uint32_t kFrpcPageSize        = 4096U;
+constexpr uint32_t kFrpcDmaBytes        = 65536U;
+constexpr uint32_t kFrpcReleaseDmaBytes = kFrpcPageSize;
+constexpr uint32_t kFrpcInvokeDmaBytes  = kFrpcDmaBytes - kFrpcReleaseDmaBytes; // 61,440 B (pages 0..14)
+constexpr uint32_t kFrpcOutBufCap       = 49152U;
+constexpr uint32_t kFrpcInBufCap        = 4096U;
+constexpr uint32_t kFrpcMaxArgs         = 16U;
+
+// Worst-case Next2 invoke (4 scalars: meta<=640, in0=16, in1=49152, out0=16, out1=4096 -> 57,344 B)
+// strictly fits inside the lower 60 KiB invoke window, leaving the top 4 KiB page exclusively
+// for FASTRPC_RMID_INIT_RELEASE so timeout aborts never overwrite in-flight invoke pages.
+static_assert(kFrpcInvokeDmaBytes >= 57344U, "Next2 worst-case invoke must fit below reserved release page");
+static_assert(kFrpcReleaseDmaBytes == kFrpcPageSize && (kFrpcInvokeDmaBytes % kFrpcPageSize) == 0U,
+              "reserved release DMA page must be 4 KiB aligned");
 
 // Localctl / reverse-RPC handles and standard AEE error codes
 constexpr uint32_t kRevHandleLocalCtl = 0U;
@@ -760,12 +769,17 @@ struct FrpcSession {
     uint32_t curOutOff[4]{};
     uint32_t curOutLen[4]{};
 
-    // Safe to tear down CB119 and free backing pages ONLY when SLPI confirmed
-    // FASTRPC_RMID_INIT_RELEASE (Released) or INIT_ATTACH failed synchronously
-    // without timing out while SLPI might still hold a DMA reference.
+    // Safe to tear down CB104 and free backing pages ONLY when no prior request
+    // timed out AND either SLPI confirmed FASTRPC_RMID_INIT_RELEASE (rv == 0 ->
+    // Released) or INIT_ATTACH failed synchronously before attach (!attached).
     bool canReleaseDma() const {
-        return stage == FrpcStage::Released ||
-               (stage == FrpcStage::Failed && !attached && !timedOut);
+        return !timedOut &&
+               (stage == FrpcStage::Released ||
+                (stage == FrpcStage::Failed && !attached));
+    }
+
+    static constexpr size_t invokeWindowBytes(size_t dmaBytes) {
+        return (dmaBytes >= 2U * kFrpcPageSize) ? (dmaBytes - kFrpcReleaseDmaBytes) : 0U;
     }
 
     void markTimeout(int32_t err) {
@@ -905,9 +919,12 @@ struct FrpcSession {
 
     // Begin clean FASTRPC_RMID_INIT_RELEASE whenever attached == true and an error
     // or timeout happens before/during next2 (prevents 60 s sns_watchdog crash).
+    // Uses the disjoint reserved top 4 KiB DMA page (dmaAddr + dmaBytes - 4096) so
+    // an in-flight timed-out invoke's DMA pages [0..dmaBytes-4096) are never touched.
     template <class SendFn>
     void abortWithRelease(int32_t err, uint8_t *dmaVa, uint64_t dmaAddr, size_t dmaBytes,
-                          SendFn &&sendFn) {
+                          SendFn &&sendFn, bool fromTimeout = false) {
+        if (fromTimeout) timedOut = true;
         if (stage == FrpcStage::Releasing || stage == FrpcStage::Released) return;
         if (!lastErr) lastErr = err;
         pendingTx = false;
@@ -916,10 +933,17 @@ struct FrpcSession {
             stage = FrpcStage::Failed;
             return;
         }
+        if (!dmaVa || !dmaAddr || dmaBytes < 2U * kFrpcPageSize) {
+            timedOut = true;
+            stage = FrpcStage::Failed;
+            return;
+        }
+        const size_t relOff = dmaBytes - kFrpcReleaseDmaBytes;
         uint8_t cidBuf[4];
         writeLe32(cidBuf, static_cast<uint32_t>(kFrpcClientId));
         const FrpcInBuf inArgs[1] = {{cidBuf, 4U}};
-        if (submitInvoke(dmaVa, dmaAddr, dmaBytes, true, kFrpcHandleInit, kFrpcRmidRelease,
+        if (submitInvoke(dmaVa + relOff, dmaAddr + relOff, kFrpcReleaseDmaBytes,
+                         true, kFrpcHandleInit, kFrpcRmidRelease,
                          inArgs, 1U, nullptr, 0U, sendFn)) {
             ++releaseSent;
             stage = FrpcStage::Releasing;
@@ -932,10 +956,11 @@ struct FrpcSession {
     template <class SendFn>
     bool startAttach(uint8_t *dmaVa, uint64_t dmaAddr, size_t dmaBytes, SendFn &&sendFn) {
         if (stage != FrpcStage::WaitCh) return false;
+        const size_t invBytes = invokeWindowBytes(dmaBytes);
         uint8_t cidBuf[4];
         writeLe32(cidBuf, static_cast<uint32_t>(kFrpcClientId));
         const FrpcInBuf inArgs[1] = {{cidBuf, 4U}};
-        if (!submitInvoke(dmaVa, dmaAddr, dmaBytes, true, kFrpcHandleInit, kFrpcRmidAttach,
+        if (!submitInvoke(dmaVa, dmaAddr, invBytes, true, kFrpcHandleInit, kFrpcRmidAttach,
                           inArgs, 1U, nullptr, 0U, sendFn)) {
             lastErr = -5;
             stage = FrpcStage::Failed;
@@ -949,6 +974,7 @@ struct FrpcSession {
     bool sendNext2(uint8_t *dmaVa, uint64_t dmaAddr, size_t dmaBytes,
                    uint32_t rctx, uint32_t res, const uint8_t *outEnc, uint32_t outEncLen,
                    SendFn &&sendFn) {
+        const size_t invBytes = invokeWindowBytes(dmaBytes);
         uint8_t primIn[16];
         writeLe32(primIn + 0, rctx);
         writeLe32(primIn + 4, res);
@@ -956,7 +982,7 @@ struct FrpcSession {
         writeLe32(primIn + 12, kFrpcInBufCap);
         const FrpcInBuf inArgs[2] = {{primIn, 16U}, {outEnc, outEncLen}};
         const uint32_t outLens[2] = {16U, kFrpcInBufCap};
-        if (submitInvoke(dmaVa, dmaAddr, dmaBytes, false, kFrpcHandleListen, kFrpcMidNext2,
+        if (submitInvoke(dmaVa, dmaAddr, invBytes, false, kFrpcHandleListen, kFrpcMidNext2,
                          inArgs, 2U, outLens, 2U, sendFn)) {
             stage = FrpcStage::Next2Sent;
             return true;
@@ -977,6 +1003,8 @@ struct FrpcSession {
         rspReady = false;
         const int32_t rv = rspRetval;
 
+        const size_t invBytes = invokeWindowBytes(dmaBytes);
+
         if (stage == FrpcStage::AttachSent) {
             if (rv != 0) {
                 lastErr = rv;
@@ -993,7 +1021,7 @@ struct FrpcSession {
                 {reinterpret_cast<const uint8_t *>(kDefName), static_cast<uint32_t>(sizeof(kDefName))},
             };
             const uint32_t outLens[2] = {8U, 256U};
-            if (submitInvoke(dmaVa, dmaAddr, dmaBytes, false, kFrpcHandleRemCtl, 0U,
+            if (submitInvoke(dmaVa, dmaAddr, invBytes, false, kFrpcHandleRemCtl, 0U,
                              inArgs, 2U, outLens, 2U, sendFn)) {
                 stage = FrpcStage::OpenDefSent;
             } else {
@@ -1012,7 +1040,7 @@ struct FrpcSession {
                 return true;
             }
             defHdl = hdl;
-            if (submitInvoke(dmaVa, dmaAddr, dmaBytes, false, defHdl, 0U,
+            if (submitInvoke(dmaVa, dmaAddr, invBytes, false, defHdl, 0U,
                              nullptr, 0U, nullptr, 0U, sendFn)) {
                 stage = FrpcStage::RegDefSent;
             } else {
@@ -1026,7 +1054,7 @@ struct FrpcSession {
                 abortWithRelease(rv, dmaVa, dmaAddr, dmaBytes, sendFn);
                 return true;
             }
-            if (submitInvoke(dmaVa, dmaAddr, dmaBytes, false, kFrpcHandleListen, kFrpcMidInit2,
+            if (submitInvoke(dmaVa, dmaAddr, invBytes, false, kFrpcHandleListen, kFrpcMidInit2,
                              nullptr, 0U, nullptr, 0U, sendFn)) {
                 stage = FrpcStage::Init2Sent;
             } else {
@@ -1079,8 +1107,13 @@ struct FrpcSession {
 
         if (stage == FrpcStage::Releasing) {
             releaseRv = rv;
-            attached = false;
-            stage = FrpcStage::Released;
+            if (rv == 0) {
+                attached = false;
+                stage = FrpcStage::Released;
+            } else {
+                if (!lastErr) lastErr = rv;
+                stage = FrpcStage::Failed;
+            }
             return true;
         }
 
@@ -1248,6 +1281,7 @@ struct SlpiSnapshot {
     int32_t  frpcStage = 0;
     int32_t  frpcErr = 0;
     uint32_t frpcRel = 0U;
+    int32_t  frpcRelRv = 0;
     uint32_t frpcRev = 0U;
     uint32_t vfsOpenOk = 0U;
     uint32_t vfsOpenFail = 0U;
@@ -1287,7 +1321,7 @@ inline int formatSlpiInfo(const SlpiSnapshot &s, char *out, size_t cap) {
         out, cap,
         "GK3SLPI ph=%u pre=%d err=%d items=%x smp=%d irq=%u gl=v%u/b%u/r%u/t%u "
         "ch=%u/%u qr=h%u/n%u/s%u/sl%u/q%u/%u pack=%u/%u smmu=%d/%u/%x "
-        "frpc=%d/%d/rel%u/rev%u vfs=o%u/%u/r%u/d%u/s%u/rf%u "
+        "frpc=%d/%d/rel%u/%d/rev%u vfs=o%u/%u/r%u/d%u/s%u/rf%u "
         "ssc=%u/p%u/tx%u/rp%u/in%u/rgb%u als=f%u/sb%u/t%d/e%u/err%u/n%u "
         "suid=%016llx:%016llx mlux=%d raw=%u:%d/%d/%d/%d acc=%d name=[%s] cr=[%s]",
         s.phase, s.pre, s.error, s.itemMask, s.slaveBits, s.ipccIrqs,
@@ -1295,7 +1329,7 @@ inline int formatSlpiInfo(const SlpiSnapshot &s, char *out, size_t cap) {
         s.ipcrtrUp, s.frpcUp,
         s.qrtrHello, s.qrtrNode, s.qrtrRemCnt, s.servlocReq, s.qrtrQueued, s.qrtrDropped,
         s.packLoaded, s.packFiles, s.smmuRc, s.smmuSlot, s.smmuFault,
-        s.frpcStage, s.frpcErr, s.frpcRel, s.frpcRev,
+        s.frpcStage, s.frpcErr, s.frpcRel, s.frpcRelRv, s.frpcRev,
         s.vfsOpenOk, s.vfsOpenFail, s.vfsReads, s.vfsDirs, s.vfsStats, s.vfsRefused,
         s.sscStage, s.sscPort, s.sscTx, s.sscRsp, s.sscInd, s.rgbFound,
         s.alsFound, s.alsSkippedBuggy, s.alsStreamType, s.alsEnabled, s.alsErrs, s.alsSamples,

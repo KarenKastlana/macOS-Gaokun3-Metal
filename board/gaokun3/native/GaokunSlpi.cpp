@@ -336,6 +336,7 @@ void publishSnapshot(SlpiRuntime *rt) {
     s.frpcStage = static_cast<int32_t>(rt->frpc.stage);
     s.frpcErr = rt->frpc.lastErr;
     s.frpcRel = rt->frpc.releaseSent;
+    s.frpcRelRv = rt->frpc.releaseRv;
     s.frpcRev = rt->frpc.revCalls;
     s.vfsOpenOk = rt->vfs.diag.openOk;
     s.vfsOpenFail = rt->vfs.diag.openFail;
@@ -579,7 +580,7 @@ void stepFastRpc(SlpiRuntime *rt, uint64_t nowMs) {
 
     auto sendFrpc = [&](const void *msg, uint32_t len) -> int {
         if (!rt->frpcCh || !rt->frpcUp || rt->glink.broken) return QcomGlinkNotOpen;
-        // Drain WC stores to CB119 DMA buffer before notifying SLPI via GLINK.
+        // Drain WC stores to CB104 DMA buffer before notifying SLPI via GLINK.
         __asm__ volatile("dsb sy" ::: "memory");
         return qcom_glink_send(&rt->glink, rt->frpcCh, msg, len);
     };
@@ -643,12 +644,12 @@ void stepFastRpc(SlpiRuntime *rt, uint64_t nowMs) {
         rt->frpcDeadlineMs = 0ULL;
         if (rt->frpc.stage == FrpcStage::AttachSent ||
             rt->frpc.stage == FrpcStage::Releasing) {
-            // Never free CB119 backing pages on an unacknowledged timeout.
+            // Never free CB104 backing pages on an unacknowledged timeout.
             rt->frpc.markTimeout(-ETIMEDOUT);
         } else if (rt->frpc.stage == FrpcStage::OpenDefSent ||
                    rt->frpc.stage == FrpcStage::RegDefSent ||
                    rt->frpc.stage == FrpcStage::Init2Sent) {
-            rt->frpc.abortWithRelease(-ETIMEDOUT, rt->dmaVa, rt->dmaAddr, SlpiDma::bytes, sendFrpc);
+            rt->frpc.abortWithRelease(-ETIMEDOUT, rt->dmaVa, rt->dmaAddr, SlpiDma::bytes, sendFrpc, true);
             if (rt->frpc.stage == FrpcStage::Releasing) {
                 rt->frpcDeadlineMs = nowMs + kFrpcReleaseMs;
             }

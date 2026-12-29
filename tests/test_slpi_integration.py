@@ -61,7 +61,13 @@ class SlpiIntegrationTests(unittest.TestCase):
         self.assertIn("ArmSmmu4KBuild", dma_hdr)
         self.assertIn("ArmSmmu4KProgramDisabledContext", dma_hdr)
 
-        slpi_src = strip_comments((NATIVE / "GaokunSlpi.cpp").read_text())
+        slpi_src_raw = (NATIVE / "GaokunSlpi.cpp").read_text()
+        slpi_hdr_raw = (NATIVE / "GaokunSlpi.h").read_text()
+        self.assertNotIn("CB119", slpi_src_raw)
+        self.assertNotIn("CB119", slpi_hdr_raw)
+
+        slpi_src = strip_comments(slpi_src_raw)
+        slpi_hdr = strip_comments(slpi_hdr_raw)
         self.assertIn("acquireSlpiDma", slpi_src)
         self.assertIn("releaseSlpiDma", slpi_src)
         self.assertIn("canReleaseDma()", slpi_src)
@@ -69,6 +75,9 @@ class SlpiIntegrationTests(unittest.TestCase):
         self.assertIn("smemW.close()", slpi_src)
         self.assertIn("gaokun::FirmwareFile", slpi_src)
         self.assertIn("native_owner_data_stage", slpi_src)
+        self.assertIn("kFrpcReleaseDmaBytes", slpi_hdr)
+        self.assertIn("kFrpcInvokeDmaBytes", slpi_hdr)
+        self.assertIn("frpcRelRv", slpi_hdr)
 
     def test_build_and_sysctl_wiring(self):
         dev = (ROOT / "tools/_lib/device.py").read_text()
