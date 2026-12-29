@@ -20,6 +20,7 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/usb/IOUSBHostDevice.h>
 #include "OriginalUsbXhciABI.h"
 #include "GaokunUsb.h"
 #include "GaokunBootArgs.h"
@@ -593,11 +594,11 @@ public:
             const auto &c=view.core;
             const uint32_t command=c.read(gkusb::cmd), status=c.read(gkusb::sts);
             const uint64_t ring=c.readPair(gkusb::crcr);
-            const uint32_t im=c.read(gkusb::iman), port=c.read(gkusb::portsc(3));
+            const uint32_t im=c.read(gkusb::iman), ps=c.read(gkusb::portsc(3));
             // Keep CRCR control/CRR bits, never persist command DMA addresses.
             // Pointer bits can be read-as-zero on xHCI implementations.
             snprintf(rows[0],96,"MPREG mode=%u cmd=%x sts=%x crcr=%x ptr=%u iman=%x port=%x",
-                coverMode,command,status,unsigned(ring&15),unsigned((ring>>6)!=0),im,port);
+                coverMode,command,status,unsigned(ring&15),unsigned((ring>>6)!=0),im,ps);
         } else snprintf(rows[0],96,"MPREG mode=%u clocks=%x skipped=1",coverMode,clocks);
         if(ok && faultMapped) {
             const uint32_t fsr=faults.read(0x48),syn=faults.read(0x54);
@@ -701,7 +702,182 @@ struct CoverTransfer : IODMACommand {
         return true;
     }
 };
+
+uint32_t hubPropU32(IOService *svc,const char *key) {
+    if(!svc)return 0;
+    OSObject *obj=svc->copyProperty(key);
+    uint32_t v=0;
+    if(auto *num=OSDynamicCast(OSNumber,obj))v=num->unsigned32BitValue();
+    OSSafeReleaseNULL(obj);
+    return v;
 }
+
+constexpr bool hubPortSuspended(bool ss,uint16_t s,uint16_t change) {
+    return !change && (ss ? (s&0x3ffu)==0x263u : (s&0x11fu)==0x107u);
+}
+constexpr bool hubPortActive(bool ss,uint16_t s) {
+    return ss ? (s&0x3ffu)==0x203u : (s&0x11fu)==0x103u;
+}
+constexpr bool hubPortGone(bool ss,uint16_t s) {
+    if(!(s&1u) || !(s&2u) || (s&0x18u))return true;
+    if(ss) {
+        if(!(s&0x200u))return true;
+        const unsigned pls=(s>>5)&0xfu;
+        return pls>=4u && pls<=6u;
+    }
+    return !(s&0x100u);
+}
+constexpr bool hubPortIsChild(uint32_t root,uint32_t loc,uint32_t p,bool ss) {
+    return (root>>24)>=1u && (root>>24)<=2u && p>=1u && p<=15u &&
+           (root&0xffffffu)==(ss ? 0x200000u : 0x100000u) && loc==(root|(p<<16));
+}
+enum class HubWakeResult : uint8_t { Passthrough, Resumed, Gone, NotReady };
+
+uint32_t hubWakeReports=0;
+
+// A root port in U0 does not imply a downstream hub port is awake.
+// Synchronously resume a suspended downstream hub port right before the
+// initial 8/18-byte GET_DESCRIPTOR so USB 2.0 (~25 ms) and USB 3.0 (~2 ms)
+// resume signaling finishes before the transfer is issued.
+HubWakeResult gaokunHubResumeWake(IOService *port) {
+    if(!port || port->isInactive())return HubWakeResult::Passthrough;
+    auto *driver=port->getProvider();
+    if(!driver || driver->isInactive())return HubWakeResult::Passthrough;
+    auto *hub=OSDynamicCast(IOUSBHostDevice,driver->getProvider());
+    if(!hub || hub->isInactive() || hubPropU32(hub,"bDeviceClass")!=9u ||
+       hubPropU32(hub,"kUSBCurrentConfiguration")!=1u)return HubWakeResult::Passthrough;
+    struct Hold {
+        IOService *node;
+        explicit Hold(IOService *s):node(s){node->retain();}
+        ~Hold(){node->release();}
+    } keepPort(port), keepDriver(driver), keepHub(hub);
+    const uint32_t proto=hubPropU32(hub,"bDeviceProtocol");
+    const uint32_t usb=hubPropU32(hub,"bcdUSB");
+    if(!((usb>=0x200u && usb<0x300u && proto<=2u) ||
+         (usb>=0x300u && usb<0x400u && proto==3u)))return HubWakeResult::Passthrough;
+    const bool ss=(proto==3u);
+    OSObject *obj=port->copyProperty("usb-port-number");
+    uint32_t p=0;
+    if(auto *data=OSDynamicCast(OSData,obj)) {
+        if(data->getLength()==sizeof(p) && data->getBytesNoCopy())
+            memcpy(&p,data->getBytesNoCopy(),sizeof(p));
+    }
+    OSSafeReleaseNULL(obj);
+    if(!hubPortIsChild(hubPropU32(hub,"locationID"),hubPropU32(port,"locationID"),p,ss))
+        return HubWakeResult::Passthrough;
+    const uint16_t index=static_cast<uint16_t>(p);
+    StandardUSB::DeviceRequest get{0xa3,0,0,index,4};
+    uint8_t bytes[4]={};
+    uint32_t n=0;
+    auto rc=hub->deviceRequest(hub,get,bytes,n,100);
+    const uint16_t before=uint16_t(bytes[0]|(uint16_t(bytes[1])<<8));
+    const uint16_t change=uint16_t(bytes[2]|(uint16_t(bytes[3])<<8));
+    if(rc!=kIOReturnSuccess || n!=4u)return HubWakeResult::Passthrough;
+    auto attached=[&]() {
+        return !port->isInactive() && !driver->isInactive() && !hub->isInactive() &&
+               port->getProvider()==driver && driver->getProvider()==hub;
+    };
+    HubWakeResult result=HubWakeResult::Passthrough;
+    const bool suspended=hubPortSuspended(ss,before,change);
+    uint16_t after=before;
+    if(hubPortGone(ss,before)) {
+        result=HubWakeResult::Gone;
+    } else if(suspended) {
+        if(!attached()) {
+            result=HubWakeResult::Gone;
+        } else {
+            // USB 3 SET_FEATURE(PORT_LINK_STATE, U0), USB 2 CLEAR_FEATURE(PORT_SUSPEND).
+            StandardUSB::DeviceRequest resume{0x23,uint8_t(ss?3:1),uint16_t(ss?5:2),index,0};
+            n=0;
+            rc=hub->deviceRequest(hub,resume,static_cast<void *>(nullptr),n,100);
+            result=HubWakeResult::NotReady;
+            if(rc==kIOReturnSuccess) {
+                IOSleep(ss ? 2 : 25);
+                // Keep the fast path. Only a port still in U3 needs the full
+                // Linux USB_RESUME_TIMEOUT (40 ms) before the last sample.
+                const unsigned polls=ss?5u:4u;
+                for(unsigned i=0;i<polls;++i) {
+                    if(!attached()) {
+                        result=HubWakeResult::Gone;
+                        break;
+                    }
+                    n=0;
+                    rc=hub->deviceRequest(hub,get,bytes,n,100);
+                    if(rc!=kIOReturnSuccess || n!=4u) {
+                        result=HubWakeResult::NotReady;
+                        break;
+                    }
+                    after=uint16_t(bytes[0]|(uint16_t(bytes[1])<<8));
+                    const uint16_t changed=uint16_t(bytes[2]|(uint16_t(bytes[3])<<8));
+                    if(!attached() || (changed&1u)) {
+                        result=HubWakeResult::Gone;
+                        break;
+                    }
+                    if(hubPortActive(ss,after)) {
+                        result=HubWakeResult::Resumed;
+                        break;
+                    }
+                    if(hubPortGone(ss,after)) {
+                        result=HubWakeResult::Gone;
+                        break;
+                    }
+                    if(i+1u<polls) {
+                        IOSleep((ss && i==3u)?26:4);
+                    } else if(ss && hubPortSuspended(true,after,uint16_t(changed&~0x20u))) {
+                        // Some hubs report U3 again between SET_FEATURE and
+                        // GET_STATUS. One final U0 request, then let the original
+                        // control transfer run without another hub round-trip.
+                        n=0;
+                        rc=hub->deviceRequest(hub,resume,static_cast<void *>(nullptr),n,100);
+                        if(!attached())result=HubWakeResult::Gone;
+                        else if(rc==kIOReturnSuccess)result=HubWakeResult::Passthrough;
+                    }
+                }
+            }
+        }
+    }
+    if(__atomic_fetch_add(&hubWakeReports,1u,__ATOMIC_RELAXED)<48u)
+        IOLog("GK3USBC-HUB ss=%u p=%u before=%x chg=%x wake=%u after=%x res=%u rc=%x\n",
+              unsigned(ss),p,unsigned(before),unsigned(change),unsigned(suspended),
+              unsigned(after),unsigned(result),unsigned(rc));
+    return result;
+}
+}
+
+class GaokunHubDevice final : public IOUSBHostDevice {
+    OSDeclareDefaultStructors(GaokunHubDevice)
+public:
+    static IOUSBHostDevice *create(AppleUSBXHCI *controller,uint8_t speed,uint16_t address) {
+        auto *device=OSTypeAlloc(GaokunHubDevice);
+        if(device && !device->initWithController(reinterpret_cast<AppleUSBHostController *>(controller),speed,address))
+            OSSafeReleaseNULL(device);
+        return device;
+    }
+    // Forward via -fapple-kext vtable dispatch so the unexported base
+    // IOUSBDevice::messageClients slot needs no hardcoded address.
+    IOReturn messageClients(UInt32 type,void *argument,vm_size_t argSize) override {
+        return IOUSBHostDevice::messageClients(type,argument,argSize);
+    }
+    IOReturn deviceRequest(IOService *client,StandardUSB::DeviceRequest &request,void *buffer,
+                           uint32_t &transferred,uint32_t timeout) override {
+        if(client==this && buffer && request.bmRequestType==0x80 &&
+           request.bRequest==6 && request.wValue==0x100 && !request.wIndex &&
+           (request.wLength==8 || request.wLength==18) && !isInactive() &&
+           !getProperty("idVendor")) {
+            const auto wake=gaokunHubResumeWake(getProvider());
+            if(wake==HubWakeResult::Gone) {
+                transferred=0;
+                return kIOReturnNoDevice;
+            }
+            if(wake==HubWakeResult::NotReady) {
+                transferred=0;
+                return kIOReturnNotReady;
+            }
+        }
+        return IOUSBHostDevice::deviceRequest(client,request,buffer,transferred,timeout);
+    }
+};
+OSDefineMetaClassAndStructors(GaokunHubDevice,IOUSBHostDevice)
 
 class GaokunCoverHost final : public AppleUSBXHCI {
     OSDeclareDefaultStructors(GaokunCoverHost)
@@ -758,6 +934,31 @@ public:
         if(wcRequested)inc(wcVerified);
         if(lowRequested)inc(lowVerified);
         return buf;
+    }
+    bool hasRootHub() {
+        OSIterator *children=getChildIterator(gIOServicePlane);
+        if(!children)return false;
+        bool found=false;
+        while(auto *port=OSDynamicCast(IOService,children->getNextObject())) {
+            OSIterator *devices=port->getChildIterator(gIOServicePlane);
+            if(!devices)continue;
+            while(auto *device=OSDynamicCast(IOService,devices->getNextObject())) {
+                if(hubPropU32(device,"bDeviceClass")==9u) { found=true; break; }
+            }
+            devices->release();
+            if(found)break;
+        }
+        children->release();
+        return found;
+    }
+    // Slot 299. Wrap downstream hub devices (Low=0 through SuperPlus=4) so
+    // suspended hub ports are resumed synchronously before initial GET_DESCRIPTOR.
+    IOUSBHostDevice *XHCI_CREATE_USB_DEVICE(uint32_t speed,uint16_t address,uint32_t flags) override {
+        if(!isMp && !flags && speed<=4u && hasRootHub()) {
+            if(auto *device=GaokunHubDevice::create(this,uint8_t(speed),address))
+                return device;
+        }
+        return AppleUSBXHCI::XHCI_CREATE_USB_DEVICE(speed,address,flags);
     }
     // Slot 336. Internal command/event rings never use this allocator.
     IODMACommand *XHCI_GET_DMA_COMMAND(UInt32 options,UInt32 alignment) override {
@@ -1014,18 +1215,38 @@ static void publishExternalUsbC() {
             releaseClaim();
             continue;
         }
-        // DWC3.1 GRXTHRCFG (0xC10C): UEFI leaves PKTCNTSEL (bit 26, e.g. 0x04f30000) set,
-        // throttling SuperSpeed bulk IN to ~50 MB/s. Clear bit 26 before starting xHCI.
+        // DWC3.1 host quirks before starting xHCI:
+        // 1. GRXTHRCFG (0xC10C): clear PKTCNTSEL (bit 26) to unlock full SuperSpeed bulk IN.
+        // 2. GUCTL (0xC12C): enable SPRSCTRLTRANSEN (bit 17) + HSTINAUTORETRY (bit 14).
+        // 3. GUCTL1 (0xC11C): disable HS/FSLS park mode (bits 16/15).
+        // 4. GUSB2PHYCFG (0xC200): clear SUSPHY (bit 6) and ENBLSLPM (bit 8).
         const uint32_t preGrx=rw.read(0xc10c);
+        const uint32_t preGuctl=rw.read(0xc12c);
+        const uint32_t preU2=rw.read(0xc200);
         uint32_t postGrx=preGrx;
         if(ssReady && preGrx!=UINT32_MAX && (preGrx&(1u<<26))) {
             rw.ptr[0xc10c/4]=preGrx&~(1u<<26);
             __asm__ volatile("dsb sy":::"memory");
             postGrx=rw.read(0xc10c);
         }
-        IOLog("GK3USBC-RX %s grx=%x->%x gsb=%x/%x gtx=%x guctl=%x gfl=%x\n",
-              names[idx],preGrx,postGrx,rw.read(0xc100),rw.read(0xc104),
-              rw.read(0xc108),rw.read(0xc12c),rw.read(0xc630));
+        if(preGuctl!=UINT32_MAX) {
+            rw.ptr[0xc12c/4]=preGuctl|(1u<<17)|(1u<<14);
+            __asm__ volatile("dsb sy":::"memory");
+        }
+        const uint32_t preGuctl1=rw.read(0xc11c);
+        if(preGuctl1!=UINT32_MAX) {
+            rw.ptr[0xc11c/4]=preGuctl1|(1u<<16)|(1u<<15);
+            __asm__ volatile("dsb sy":::"memory");
+        }
+        if(preU2!=UINT32_MAX) {
+            rw.ptr[0xc200/4]=preU2&~((1u<<8)|(1u<<6));
+            __asm__ volatile("dsb sy":::"memory");
+        }
+        const uint32_t postGuctl=rw.read(0xc12c);
+        const uint32_t postU2=rw.read(0xc200);
+        IOLog("GK3USBC-RX %s grx=%x->%x guctl=%x->%x u2=%x->%x g1=%x gfl=%x\n",
+              names[idx],preGrx,postGrx,preGuctl,postGuctl,preU2,postU2,
+              rw.read(0xc11c),rw.read(0xc630));
         const int rrc=gkusb::externalRoute(idx,extActive,true,extPortIdle,&rw);
         if(rrc!=0) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=smmu(%d) ",pt.name,rrc));
