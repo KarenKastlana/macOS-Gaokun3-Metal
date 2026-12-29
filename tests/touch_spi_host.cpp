@@ -10,6 +10,21 @@
 #include "GaokunGeniSpi.h"
 #include "Himax/GaokunSpiRetry.h"
 #include "Himax/HimaxFrame.h"
+#include "hx-algo.h"
+
+extern "C" {
+void hx_algo_init_defaults(struct hx_algo *a) { memset(a, 0, sizeof(*a)); }
+void hx_preprocess_frame(struct hx_algo *, const u16 *) {}
+void hx_detect_macro_zones(struct hx_algo *) {}
+void hx_reject_palms(struct hx_algo *) {}
+void hx_hand_update(struct hx_algo *) {}
+void hx_detect_peaks(struct hx_algo *) {}
+void hx_hand_filter(struct hx_algo *) {}
+void hx_expand_and_resolve(struct hx_algo *, struct input_mt_pos *, int *n) { *n = 0; }
+void hx_track_contacts(struct hx_algo *, struct input_mt_pos *, int) {}
+int hx_count_stable_tracks(struct hx_algo *) { return 0; }
+void hx_track_report_pos(const struct hx_algo *, const struct hx_track *, s32 *x, s32 *y) { *x = 0; *y = 0; }
+}
 
 namespace {
 
@@ -189,12 +204,462 @@ void testFrameHash() {
     assert(gk_hx_frame_hash(frame, sizeof(frame), &h2) == -2);
 }
 
+// --- SC8280XP QUP0 SE6 12.0 MHz Dual-Mode Clock (DFS + RCG2 + Fail-Closed) ---
+
+struct MockGccBus {
+    bool mapped = false;
+    bool gpll0Locked = false;
+    bool gpll0NeverLocks = false;
+    bool ignoreCfgWrites = false;
+    bool stickCmdUpdateUntilRestore = false;
+    uint32_t *gpll0VoteRef = nullptr;
+    uint32_t *appsVoteRef = nullptr;
+    uint32_t *seSerMClkRef = nullptr;
+    bool sawSerMClkZeroBeforeRcgWrite = false;
+
+    uint32_t rcgCmd = 0U;
+    uint32_t rcgCfg = 0U;
+    uint32_t rcgCfgOrigSnapshot = 0U;
+    uint32_t rcgDfsr = 0U;
+    uint32_t dfsCfg[GaokunGeniSpi::kGccDfsLevels] = {};
+    uint32_t dfsM[GaokunGeniSpi::kGccDfsLevels] = {};
+    uint32_t dfsN[GaokunGeniSpi::kGccDfsLevels] = {};
+    uint32_t writes = 0U;
+    uint32_t rcgCmdUpdates = 0U;
+
+    bool map(uint32_t base, uint32_t len) {
+        assert(base == GaokunGeniSpi::kGccBase);
+        assert(len == GaokunGeniSpi::kGccBranchLen);
+        mapped = true;
+        return true;
+    }
+
+    uint32_t read(uint32_t off) const {
+        assert(mapped);
+        assert((off & 3U) == 0U && off + 4U <= GaokunGeniSpi::kGccBranchLen);
+        if (off == GaokunGeniSpi::kGccGpll0ModeOff) {
+            const bool voted = gpll0VoteRef && ((*gpll0VoteRef & GaokunGeniSpi::kGccGpll0VoteBit) != 0U);
+            if (!gpll0NeverLocks && (gpll0Locked || voted))
+                return GaokunGeniSpi::kGccGpll0ActiveBit;
+            return 0U;
+        }
+        for (unsigned i = 0U; i < 5U; ++i) {
+            if (off == GaokunGeniSpi::kGccBranchOffs[i]) {
+                const bool voted = appsVoteRef && ((*appsVoteRef & GaokunGeniSpi::kGccVoteBits[i]) != 0U);
+                // Match real SC8280XP: M_AHB/S_AHB keep HW_CTL set and stay CLK_OFF while idle.
+                if (i == 1U || i == 2U) return GaokunGeniSpi::kCbcrClkOff | GaokunGeniSpi::kCbcrHwCtl;
+                return voted ? 0U : GaokunGeniSpi::kCbcrClkOff;
+            }
+        }
+        if (off == GaokunGeniSpi::kGccSe6RcgCmdOff) return rcgCmd;
+        if (off == GaokunGeniSpi::kGccSe6RcgCfgOff) return rcgCfg;
+        if (off == GaokunGeniSpi::kGccSe6RcgDfsrOff) return rcgDfsr;
+        if (off >= GaokunGeniSpi::kGccSe6DfsPerfCfgBase &&
+            off < GaokunGeniSpi::kGccSe6DfsPerfCfgBase + GaokunGeniSpi::kGccDfsLevels * 4U) {
+            return dfsCfg[(off - GaokunGeniSpi::kGccSe6DfsPerfCfgBase) / 4U];
+        }
+        if (off >= GaokunGeniSpi::kGccSe6DfsPerfMBase &&
+            off < GaokunGeniSpi::kGccSe6DfsPerfMBase + GaokunGeniSpi::kGccDfsLevels * 4U) {
+            return dfsM[(off - GaokunGeniSpi::kGccSe6DfsPerfMBase) / 4U];
+        }
+        if (off >= GaokunGeniSpi::kGccSe6DfsPerfNBase &&
+            off < GaokunGeniSpi::kGccSe6DfsPerfNBase + GaokunGeniSpi::kGccDfsLevels * 4U) {
+            return dfsN[(off - GaokunGeniSpi::kGccSe6DfsPerfNBase) / 4U];
+        }
+        return 0U;
+    }
+
+    void write(uint32_t off, uint32_t val) {
+        assert(mapped);
+        // Hardware safety invariant: ONLY SE6 CMD/CFG RCG offsets may ever be written.
+        assert(off == GaokunGeniSpi::kGccSe6RcgCmdOff || off == GaokunGeniSpi::kGccSe6RcgCfgOff);
+        if (writes == 0U && seSerMClkRef && *seSerMClkRef == 0U) {
+            sawSerMClkZeroBeforeRcgWrite = true;
+        }
+        ++writes;
+        if (off == GaokunGeniSpi::kGccSe6RcgCfgOff) {
+            if (!ignoreCfgWrites) {
+                rcgCfg = val;
+                if (stickCmdUpdateUntilRestore && val == rcgCfgOrigSnapshot) {
+                    rcgCmd &= ~GaokunGeniSpi::kGccRcgCmdUpdate;
+                }
+            }
+        } else if (off == GaokunGeniSpi::kGccSe6RcgCmdOff) {
+            if (val & GaokunGeniSpi::kGccRcgCmdUpdate) {
+                ++rcgCmdUpdates;
+                if (stickCmdUpdateUntilRestore && rcgCfg != rcgCfgOrigSnapshot) {
+                    rcgCmd |= GaokunGeniSpi::kGccRcgCmdUpdate;
+                } else {
+                    rcgCmd = val & ~GaokunGeniSpi::kGccRcgCmdUpdate;
+                }
+            } else {
+                rcgCmd = val;
+            }
+        }
+    }
+
+    void delayUs(unsigned) {}
+};
+
+struct MockVoteBus {
+    bool mapped = false;
+    uint32_t appsVote = 0U;
+    uint32_t gpll0Vote = 0U;
+    uint32_t appsWrites = 0U;
+    uint32_t gpll0Writes = 0U;
+
+    bool map(uint32_t base, uint32_t len) {
+        assert(base == GaokunGeniSpi::kGccVotePage);
+        assert(len == GaokunGeniSpi::kGccVoteLen);
+        mapped = true;
+        return true;
+    }
+
+    uint32_t read(uint32_t off) const {
+        assert(mapped);
+        if (off == GaokunGeniSpi::kGccAppsVoteOff) return appsVote;
+        if (off == GaokunGeniSpi::kGccGpll0VoteOff) return gpll0Vote;
+        return UINT32_MAX;
+    }
+
+    void write(uint32_t off, uint32_t val) {
+        assert(mapped);
+        assert(off == GaokunGeniSpi::kGccAppsVoteOff || off == GaokunGeniSpi::kGccGpll0VoteOff);
+        if (off == GaokunGeniSpi::kGccAppsVoteOff) {
+            appsVote = val;
+            ++appsWrites;
+        } else if (off == GaokunGeniSpi::kGccGpll0VoteOff) {
+            gpll0Vote = val;
+            ++gpll0Writes;
+        }
+    }
+
+    void delayUs(unsigned) {}
+};
+
+struct MockSessionBus {
+    uint32_t expectedBase = 0U;
+    bool mapped = false;
+    bool isWrapper = false;
+    bool ignoreClkSelWrite = false;
+    uint32_t clkSel = 0U;
+    uint32_t serMClkCfg = 0x21U; // pretend non-zero prior value to verify gating before RCG switch
+    uint32_t dmaModeEn = 0U;
+    uint32_t gsiEventEn = 0U;
+
+    bool map(uint32_t base, uint32_t len) {
+        assert(base == expectedBase);
+        assert(len == GaokunGeniSpi::kMapSize);
+        mapped = true;
+        return true;
+    }
+
+    uint32_t read(uint32_t off) const {
+        assert(mapped);
+        if (isWrapper) {
+            if (off == GaokunGeniSpi::kQupHwVerReg) return 0x300a0000U;
+            return 0U;
+        }
+        if (off == GaokunGeniSpi::kGeniFwRevisionRo) return (GaokunGeniSpi::kProtoSpi << 8) | 0x20001U;
+        if (off == GaokunGeniSpi::kGeniIfDisableRo) return 0U;
+        if (off == GaokunGeniSpi::kSeHwParam0) return (32U << 24) | (16U << 16);
+        if (off == GaokunGeniSpi::kSeHwParam1) return (32U << 24) | (16U << 16);
+        if (off == GaokunGeniSpi::kGeniStatus) return 0U;
+        if (off == GaokunGeniSpi::kGeniDmaModeEn) return dmaModeEn;
+        if (off == GaokunGeniSpi::kSeGsiEventEn) return gsiEventEn;
+        if (off == GaokunGeniSpi::kSeDmaDebug0) return 0U;
+        if (off == GaokunGeniSpi::kGeniClkSel) return clkSel;
+        if (off == GaokunGeniSpi::kGeniSerMClkCfg) return serMClkCfg;
+        return 0U;
+    }
+
+    void write(uint32_t off, uint32_t val) {
+        assert(mapped && !isWrapper);
+        // Never write SE_DMA_* (0xc00..0xdfc) or enable DMA/GSI.
+        assert(!(off >= 0xc00U && off < 0xe00U));
+        assert(!(off == GaokunGeniSpi::kSeGsiEventEn && val != 0U));
+        assert(!(off == GaokunGeniSpi::kGeniDmaModeEn && (val & 1U) != 0U));
+        if (off == GaokunGeniSpi::kGeniClkSel) {
+            if (!ignoreClkSelWrite) clkSel = val;
+        } else if (off == GaokunGeniSpi::kGeniSerMClkCfg) {
+            serMClkCfg = val;
+        } else if (off == GaokunGeniSpi::kGeniDmaModeEn) {
+            dmaModeEn = val;
+        } else if (off == GaokunGeniSpi::kSeGsiEventEn) {
+            gsiEventEn = val;
+        }
+    }
+
+    void delayUs(unsigned) {}
+};
+
+void populateSc8280xpDfsTable(MockGccBus &gcc) {
+    // Real ftbl_gcc_qupv3_wrap0_s6_clk_src entries:
+    //   l=0: 19.2 MHz (BI_TCXO, src=0, hid=1, mode=0)
+    //   l=1: 48 MHz   (GPLL0_EVEN 300 MHz, src=6, hid=1, mode=2, m=4, n=25)
+    //   l=2: 75 MHz   (GPLL0_EVEN 300 MHz, src=6, hid=7, mode=0)
+    //   l=3: 96 MHz   (GPLL0_EVEN 300 MHz, src=6, hid=1, mode=2, m=8, n=25)
+    //   l=4: 120 MHz  (GPLL0_MAIN 600 MHz, src=1, hid=9, mode=0)
+    gcc.dfsCfg[0] = (0U << 8) | 1U;
+    gcc.dfsCfg[1] = (2U << 12) | (6U << 8) | 1U;
+    gcc.dfsM[1]   = 4U;
+    gcc.dfsN[1]   = (~(25U - 4U)) & 0xffffU;
+    gcc.dfsCfg[2] = (6U << 8) | 7U;
+    gcc.dfsCfg[3] = (2U << 12) | (6U << 8) | 1U;
+    gcc.dfsM[3]   = 8U;
+    gcc.dfsN[3]   = (~(25U - 8U)) & 0xffffU;
+    gcc.dfsCfg[4] = (1U << 8) | 9U;
+}
+
+void testDfsDecodeAndSelection() {
+    using namespace GaokunGeniSpi;
+    static_assert(kGccSe6RcgCmdOff == 0x17868U);
+    static_assert(kGccSe6RcgCfgOff == 0x1786cU);
+    static_assert(kGccSe6RcgDfsrOff == 0x1787cU);
+    static_assert(kGccSe6DfsPerfCfgBase == 0x17884U);
+    static_assert(kGccSe6DfsPerfMBase == 0x178c4U);
+    static_assert(kGccSe6DfsPerfNBase == 0x17904U);
+    static_assert(kGccSe6DfsPerfNBase + (kGccDfsLevels - 1U) * 4U + 4U <= kGccBranchLen);
+    static_assert(kGccSe6CfgMask == 0x0010371FU);
+    static_assert(kGccSe6Cfg120MHz == 0x00000109U);
+
+    // Exact Linux ftbl_gcc_qupv3_wrap0_s6_clk_src rate decoding.
+    assert(decodeDfsLevelHz(0U, 0U, 0U) == 19200000ULL);
+    assert(decodeDfsLevelHz((0U << 8) | 1U, 0U, 0U) == 19200000ULL);
+    assert(decodeDfsLevelHz((2U << 12) | (6U << 8) | 1U, 4U, (~21U) & 0xffffU) == 48000000ULL);
+    assert(decodeDfsLevelHz((6U << 8) | 7U, 0U, 0U) == 75000000ULL);
+    assert(decodeDfsLevelHz((2U << 12) | (6U << 8) | 1U, 8U, (~17U) & 0xffffU) == 96000000ULL);
+    assert(decodeDfsLevelHz((1U << 8) | 9U, 0U, 0U) == 120000000ULL);
+
+    // Invalid/unreadable DFS slots return 0.
+    assert(decodeDfsLevelHz(UINT32_MAX, 0U, 0U) == 0ULL);
+    assert(decodeDfsLevelHz((2U << 12) | (6U << 8) | 1U, UINT32_MAX, 0U) == 0ULL);
+    assert(decodeDfsLevelHz((2U << 12) | (6U << 8) | 1U, 4U, UINT32_MAX) == 0ULL);
+    assert(decodeDfsLevelHz((2U << 12) | (6U << 8) | 1U, 0U, (~10U) & 0xffffU) == 0ULL);
+    assert(decodeDfsLevelHz((3U << 8) | 1U, 0U, 0U) == 0ULL);
+
+    // Tie-breaking: 48M/4 beats 96M/8 and 120M/10 for exact 12 MHz (smallest divider / lowest power).
+    const uint64_t fullTable[5] = {19200000ULL, 48000000ULL, 75000000ULL, 96000000ULL, 120000000ULL};
+    ClockPlan plan{};
+    assert(chooseDfsClock(fullTable, 5U, 1U, kSpiTargetHz12M, plan));
+    assert(plan.clkSel == 1U && plan.div == 4U && plan.sclkHz == 48000000U && plan.actualHz == 12000000U);
+
+    // Oversampling = 2 halves divider to 2 for exact 12 MHz.
+    assert(chooseDfsClock(fullTable, 5U, 2U, kSpiTargetHz12M, plan));
+    assert(plan.clkSel == 1U && plan.div == 2U && plan.actualHz == 12000000U);
+
+    // Never overclock: 75 MHz / 7 = 10.714 MHz <= 12 MHz (not /6 = 12.5 MHz).
+    const uint64_t nonExact[2] = {19200000ULL, 75000000ULL};
+    assert(chooseDfsClock(nonExact, 2U, 1U, kSpiTargetHz12M, plan));
+    assert(plan.clkSel == 1U && plan.div == 7U && plan.actualHz == 10714285U && plan.actualHz <= kSpiTargetHz12M);
+
+    // Empty / invalid table returns false.
+    const uint64_t zeros[2] = {0ULL, 0ULL};
+    assert(!chooseDfsClock(zeros, 2U, 1U, kSpiTargetHz12M, plan));
+    assert(!chooseDfsClock(nullptr, 2U, 1U, kSpiTargetHz12M, plan));
+}
+
+void testAcquireSessionDualModeAndFailClosed() {
+    using namespace GaokunGeniSpi;
+    const uint32_t sharedQup0Votes = kGccVoteBits[1] | kGccVoteBits[2] | kGccVoteBits[3] | kGccVoteBits[4];
+
+    // 1. Path A (DFS=1) happy path: 0 GCC RCG writes, GPLL0 voted, SE_GENI_CLK_SEL=1 (48 MHz / 4 = 12 MHz).
+    {
+        MockVoteBus vote{};
+        vote.appsVote = sharedQup0Votes; // simulate QUP0 AHB/core already active (e.g. I2C4)
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.rcgDfsr      = kGccDfsEnableBit;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        const char *err = acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz);
+        assert(err == nullptr);
+        assert(sess.active);
+        assert(gcc.writes == 0U);
+        assert(vote.gpll0Writes == 1U && (vote.gpll0Vote & kGccGpll0VoteBit) != 0U);
+        assert(sess.clockMode == kClkModeDfs);
+        assert(sess.clkSel == 1U && sess.clkDiv == 4U);
+        assert(sess.sclkHz == 48000000U && sess.actualSpeedHz == 12000000U);
+        assert(se.clkSel == 1U && se.serMClkCfg == ((4U << 4) | 1U));
+
+        releaseFifoSession(gcc, vote, se, sess);
+        assert(!sess.active && sess.clockMode == kClkModeTcxo);
+        assert(se.serMClkCfg == 0U && se.clkSel == 0U);
+        assert(gcc.writes == 0U);
+        assert(vote.appsVote == sharedQup0Votes); // SE6 BIT(16) cleared, shared QUP0 preserved
+        assert((vote.gpll0Vote & kGccGpll0VoteBit) != 0U); // shared GPLL0 NEVER cleared
+    }
+
+    // 2. Path A (DFS=1) SE_GENI_CLK_SEL readback mismatch -> fail-closed 9.6 MHz.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        se.ignoreClkSelWrite = true;
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.rcgDfsr      = kGccDfsEnableBit;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(gcc.writes == 0U);
+        assert(sess.clockMode == kClkModeTcxo);
+        assert(sess.clkSel == 0U && sess.clkDiv == 2U && sess.actualSpeedHz == kSpiFallbackHz9M6);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 3. Path B (DFS=0) happy path: gates SER_M_CLK_CFG, writes CFG_RCGR=0x109 + CMD_UPDATE -> 120 MHz / 10 = 12 MHz,
+    //    and releaseFifoSession restores original CFG_RCGR cleanly.
+    {
+        MockVoteBus vote{};
+        vote.appsVote = sharedQup0Votes;
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.rcgDfsr      = 0U;
+        gcc.rcgCfg       = 0x00100000U; // BI_TCXO + HW_CLK_CTRL bit 20
+        gcc.rcgCfgOrigSnapshot = gcc.rcgCfg;
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(gcc.sawSerMClkZeroBeforeRcgWrite);
+        assert(gcc.rcgCfg == kGccSe6Cfg120MHz);
+        assert(gcc.rcgCmdUpdates == 1U);
+        assert(sess.clockMode == kClkModeRcg120 && sess.rcgModified);
+        assert(sess.clkSel == 0U && sess.clkDiv == 10U);
+        assert(sess.sclkHz == 120000000U && sess.actualSpeedHz == 12000000U);
+        assert(se.serMClkCfg == ((10U << 4) | 1U));
+
+        releaseFifoSession(gcc, vote, se, sess);
+        assert(se.serMClkCfg == 0U);
+        assert(gcc.rcgCfg == 0x00100000U);
+        assert(gcc.rcgCmdUpdates == 2U);
+        assert(!sess.rcgModified);
+        assert(vote.appsVote == sharedQup0Votes);
+        assert((vote.gpll0Vote & kGccGpll0VoteBit) != 0U);
+    }
+
+    // 4. Path B (DFS=0) already at 120 MHz -> 0 GCC RCG writes on acquire & release.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.rcgDfsr      = 0U;
+        gcc.rcgCfg       = kGccSe6Cfg120MHz;
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(gcc.writes == 0U && !sess.rcgModified);
+        assert(sess.clockMode == kClkModeRcg120 && sess.actualSpeedHz == 12000000U);
+        releaseFifoSession(gcc, vote, se, sess);
+        assert(gcc.writes == 0U);
+    }
+
+    // 5. Path B (DFS=0) CMD_UPDATE timeout -> restores original CFG_RCGR (unsticking CMD_UPDATE) & fails closed 9.6 MHz.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.rcgDfsr      = 0U;
+        gcc.rcgCfg       = 0x00000001U;
+        gcc.rcgCfgOrigSnapshot = gcc.rcgCfg;
+        gcc.stickCmdUpdateUntilRestore = true;
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(sess.clockMode == kClkModeTcxo && !sess.rcgModified);
+        assert(sess.clkDiv == 2U && sess.actualSpeedHz == kSpiFallbackHz9M6);
+        assert(gcc.rcgCfg == 0x00000001U);
+        assert((gcc.rcgCmd & kGccRcgCmdUpdate) == 0U);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 6. Path B (DFS=0) XPU read-only/ignored RCG write -> readback mismatch -> fail-closed 9.6 MHz.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.rcgDfsr      = 0U;
+        gcc.rcgCfg       = 0U;
+        gcc.ignoreCfgWrites = true;
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(sess.clockMode == kClkModeTcxo && !sess.rcgModified);
+        assert(sess.clkDiv == 2U && sess.actualSpeedHz == kSpiFallbackHz9M6);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 7. GPLL0 lock timeout on both DFS=1 and DFS=0 -> fail-closed 9.6 MHz with 0 GCC RCG writes.
+    for (uint32_t dfsr : {0U, kGccDfsEnableBit}) {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef    = &vote.gpll0Vote;
+        gcc.appsVoteRef     = &vote.appsVote;
+        gcc.gpll0NeverLocks = true;
+        gcc.rcgDfsr         = dfsr;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(gcc.writes == 0U && !sess.rcgModified);
+        assert(sess.clockMode == kClkModeTcxo && sess.clkSel == 0U && sess.clkDiv == 2U);
+        assert(sess.actualSpeedHz == kSpiFallbackHz9M6);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 8. gk-touch-12m=0 rollback (target 9.6 MHz): 0 GPLL0 writes, 0 GCC RCG writes, exact legacy path.
+    for (uint32_t dfsr : {0U, kGccDfsEnableBit}) {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.rcgDfsr      = dfsr;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiFallbackHz9M6, kSpiTcxoHz) == nullptr);
+        assert(vote.gpll0Writes == 0U && vote.gpll0Vote == 0U);
+        assert(gcc.writes == 0U && !sess.rcgModified);
+        assert(sess.clockMode == kClkModeTcxo && sess.clkSel == 0U && sess.clkDiv == 2U);
+        assert(sess.actualSpeedHz == kSpiFallbackHz9M6);
+        releaseFifoSession(gcc, vote, se, sess);
+        assert(vote.gpll0Writes == 0U && gcc.writes == 0U);
+    }
+}
+
 } // namespace
 
 int main() {
     testGeniFifoFastPath();
     testPaceAndWait();
     testFrameHash();
-    puts("PASS touch_spi_host (GENI FIFO fast path, edge-latch pace, frame hash dedupe)");
+    testDfsDecodeAndSelection();
+    testAcquireSessionDualModeAndFailClosed();
+    puts("PASS touch_spi_host (GENI FIFO fast path, edge-latch pace, frame hash dedupe, SE6 12MHz DFS/RCG)");
     return 0;
 }

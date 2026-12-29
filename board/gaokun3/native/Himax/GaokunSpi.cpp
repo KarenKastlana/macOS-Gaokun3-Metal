@@ -37,6 +37,7 @@ struct GeniMmioBus {
     IOMemoryMap *window=nullptr;
     uint32_t mappedBase=0, mappedLen=0;
     bool readOnly=true;
+    bool allowGpll0Vote=false;
     void unmap() {
         OSSafeReleaseNULL(window);
         mappedBase=0;
@@ -74,7 +75,12 @@ struct GeniMmioBus {
     }
     void write(uint32_t offset,uint32_t value) {
         if(readOnly || !window || (offset&3U) || offset+4U>mappedLen)return;
-        if(mappedBase==GaokunGeniSpi::kGccVotePage && offset!=GaokunGeniSpi::kGccAppsVoteOff)return;
+        if(mappedBase==GaokunGeniSpi::kGccVotePage &&
+           offset!=GaokunGeniSpi::kGccAppsVoteOff &&
+           (!allowGpll0Vote || offset!=GaokunGeniSpi::kGccGpll0VoteOff))return;
+        if(mappedBase==GaokunGeniSpi::kGccBase &&
+           offset!=GaokunGeniSpi::kGccSe6RcgCmdOff &&
+           offset!=GaokunGeniSpi::kGccSe6RcgCfgOff)return;
         if(mappedBase==GaokunGeniSpi::kQup0Se6Base &&
            ((offset>=0xc00U && offset<0xe00U) ||
             (offset==GaokunGeniSpi::kSeGsiEventEn && value) ||
@@ -181,28 +187,34 @@ struct Spi {
     }
 #if GK3_MAIN
     void releaseGeni() {
-        GaokunGeniSpi::releaseFifoSession(voteBus, geni);
+        GaokunGeniSpi::releaseFifoSession(gcc, voteBus, se, geni);
         se.unmap();
         wrapper.unmap();
         voteBus.unmap();
         gcc.unmap();
         useGeni=false;
     }
-    const char *tryEnableGeni() {
-        gcc.readOnly=true;
+    const char *tryEnableGeni(bool allow12M) {
+        // When gk-touch-12m=0, gcc stays strictly read-only and GPLL0 vote is blocked
+        // (zero RCG/GPLL0 writes). When enabled, GeniMmioBus::write() still whitelists
+        // ONLY SE6 CMD/CFG RCG and GPLL0 vote bit.
+        gcc.readOnly=!allow12M;
         voteBus.readOnly=false;
+        voteBus.allowGpll0Vote=allow12M;
         wrapper.readOnly=true;
         se.readOnly=false;
         geniErrLogs=0U;
         chunked=false;
-        // 19.2 MHz BI_TCXO / 2 = 9.6 MHz SPI Mode 0 (CPOL=0, CPHA=0; zero GPLL0/RCG writes).
+        const uint32_t targetHz = allow12M ? GaokunGeniSpi::kSpiTargetHz12M
+                                           : GaokunGeniSpi::kSpiFallbackHz9M6;
         const char *err=GaokunGeniSpi::acquireFifoSession(
             gcc, voteBus, wrapper, se, geni,
-            0U, 0U, 9600000U, 19200000U);
+            0U, 0U, targetHz, GaokunGeniSpi::kSpiTcxoHz);
         unsigned verboseSpi=0;
         if(err || (PE_parse_boot_argn("gaokun-verbose",&verboseSpi,sizeof(verboseSpi)) && verboseSpi==1))
-            IOLog("GK3Touch: SE6 %s dmaMode=%x gsi=%x activity=%x rx=%u\n",
-                  err?err:"fifo",geni.info.dmaModeEn,geni.info.gsiBefore,
+            IOLog("GK3Touch: SE6 %s hz=%u mode=%u sel=%u div=%u dmaMode=%x gsi=%x activity=%x rx=%u\n",
+                  err?err:"fifo",geni.actualSpeedHz,unsigned(geni.clockMode),
+                  geni.clkSel,geni.clkDiv,geni.info.dmaModeEn,geni.info.gsiBefore,
                   geni.info.dmaDebug,geni.info.rxFifoDepth);
         if(err) {
             releaseGeni();
@@ -560,8 +572,15 @@ bool openSpi() {
     bus.timedFilter=bus.singleScan && GK_BOOT_ARG("gaokun-touch-sync",&timed,sizeof(timed))
         && timed==1 && !(PE_parse_boot_argn("gaokun-touch-filter",&extra,sizeof(extra)) && extra==1);
     if(bus.singleScan) {
-        const char *gerr=bus.tryEnableGeni();
-        if(!gerr) {
+        unsigned fast12M=1U;
+        PE_parse_boot_argn("gk-touch-12m",&fast12M,sizeof(fast12M));
+        bool try12M=(fast12M!=0U);
+        for(unsigned attempt=0U; attempt<2U; ++attempt) {
+            const char *gerr=bus.tryEnableGeni(try12M);
+            if(gerr) {
+                IOLog("GK3Touch: GENI SPI skipped (%s), falling back to GPIO SPI\n",gerr);
+                break;
+            }
             bus.dev={};
             bus.dev.bus={Spi::transferGeni,&bus};
             bus.dev.reset=Spi::reset;bus.dev.delay_us=Spi::delay;bus.dev.hw_ctx=&bus;
@@ -569,23 +588,33 @@ bool openSpi() {
             unsigned verboseSpi=0;
             if(grc || bus.dev.ic_id!=HIMAX_IC_ID ||
                (PE_parse_boot_argn("gaokun-verbose",&verboseSpi,sizeof(verboseSpi)) && verboseSpi==1))
-                IOLog("GK3Touch: GENI SPI probe=%d chip=%x stage=%s hw=%x fw=%x depth=%u div=%u hwcg=%x rcg=%x/%x/%x\n",
+                IOLog("GK3Touch: GENI SPI probe=%d chip=%x stage=%s hw=%x fw=%x depth=%u hz=%u mode=%u sel=%u div=%u hwcg=%x rcg=%x/%x/%x\n",
                       grc,bus.dev.ic_id,bus.dev.stage?bus.dev.stage:"unknown",
                       bus.geni.info.qupHwVer,bus.geni.info.fwRev,bus.geni.info.txFifoDepth,
-                      bus.geni.clkDiv,bus.geni.hwcgMask,
+                      bus.geni.actualSpeedHz,unsigned(bus.geni.clockMode),
+                      bus.geni.clkSel,bus.geni.clkDiv,bus.geni.hwcgMask,
                       bus.geni.rcgCmd,bus.geni.rcgCfg,bus.geni.rcgDfsr);
             if(!grc && bus.dev.ic_id==HIMAX_IC_ID) {
                 bus.rawChanged=false;
                 bus.mailbox={};
+                GaokunTouchStats::set(gTouch.spiHz,bus.geni.actualSpeedHz);
+                GaokunTouchStats::set(gTouch.spiClkMode,unsigned(bus.geni.clockMode));
                 IOSleep(25);
                 GaokunTouchStats::set(gTouch.bus,3);
                 return true;
             }
-            IOLog("GK3Touch: GENI SPI probe failed, falling back to GPIO SPI\n");
+            const bool wasFast=(bus.geni.actualSpeedHz>GaokunGeniSpi::kSpiFallbackHz9M6);
             bus.releaseGeni();
-        } else {
-            IOLog("GK3Touch: GENI SPI skipped (%s), falling back to GPIO SPI\n",gerr);
+            if(wasFast && try12M) {
+                IOLog("GK3Touch: GENI SPI 12 MHz probe failed, retrying at 9.6 MHz\n");
+                try12M=false;
+                continue;
+            }
+            IOLog("GK3Touch: GENI SPI probe failed, falling back to GPIO SPI\n");
+            break;
         }
+        GaokunTouchStats::set(gTouch.spiHz,0U);
+        GaokunTouchStats::set(gTouch.spiClkMode,0U);
         if(!bus.configureGpioSpiPins()) {
             closeSpi();return false;
         }

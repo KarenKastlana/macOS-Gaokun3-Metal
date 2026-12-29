@@ -83,6 +83,7 @@ struct GaokunTouchStats {
     uint32_t rateRecovery,ratePending,rateProbe,rateArm,rateAttempts,rateBlank;
     uint32_t rateWindowUs,rateLeft,rateRight,rateFetch;
     uint32_t panelPitch,palmFullRej,palmFanRej;
+    uint32_t spiHz,spiClkMode;
 #endif
     static void bump(uint32_t &n) { __atomic_fetch_add(&n, 1U, __ATOMIC_RELAXED); }
     static uint32_t get(const uint32_t &n) { return __atomic_load_n(&n, __ATOMIC_RELAXED); }
