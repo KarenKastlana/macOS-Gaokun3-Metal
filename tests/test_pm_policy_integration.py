@@ -306,6 +306,7 @@ class TestPmPolicyIntegration(unittest.TestCase):
 extern "C" {
 kmod_info_t g_kernel_kmod_info = { "gaokun-test" };
 void proc_selfname(char *buf, int len) { snprintf(buf, size_t(len), "thermalmonitord"); }
+int  gaokun_telemetry_sysctl_anchor(void) { return 0; }
 void gaokun_smc_start(void);
 void gaokun_pm_policy_start(void);
 bool gaokun_low_power_mode(void);
@@ -313,8 +314,12 @@ uint32_t gaokun_pm_settings_mask(void);
 }
 
 static std::vector<bool> gHookCalls;
+static std::vector<bool> gGpuHookCalls;
 extern "C" void gaokun_perf_set_low_power(bool enabled) {
     gHookCalls.push_back(enabled);
+}
+extern "C" void gaokun_dcvs_set_low_power(bool enabled) {
+    gGpuHookCalls.push_back(enabled);
 }
 
 static unsigned gBootLpm = 1u;
@@ -404,6 +409,7 @@ int main() {
     gaokun_pm_policy_start();
     assert(!gaokun_low_power_mode());
     assert(!gHookCalls.empty() && gHookCalls.back() == false);
+    assert(gGpuHookCalls == gHookCalls);
     assert(plat.props["GaokunPmPolicy"] == "st=2 src=smc lpm=0 ps=0 pro=0 wr=0 tr=0 seq=0");
 
     // 3. Unprivileged client CANNOT write 'zETM' (both non-root open AND root-handle forwarded to user).
@@ -443,27 +449,27 @@ int main() {
     assert(out.result == gaokun_smc::kSmcSuccess && out.key == kSmcKeyZetm && out.dataSize == 120u);
     assert(gaokun_low_power_mode());
     assert(gaokun_pm_settings_mask() == kBitLowPower);
-    assert(gHookCalls.back() == true);
+    assert(gHookCalls.back() == true && gGpuHookCalls == gHookCalls);
     assert(plat.props["GaokunPmPolicy"] == "st=2 src=smc lpm=1 ps=1 pro=0 wr=1 tr=1 seq=1");
 
     // 8. ProMode=1.0f overrides powerSaveActive=1.0f -> lpm=0.
     auto reqPro = makeZetmReq(kSmcKeyZetm, 120u, 29u, 1u, 2u, kFloat32PosOne, kFloat32PosOne);
     assert(callSmc168(rootUc, reqPro, out) == kIOReturnSuccess);
     assert(!gaokun_low_power_mode());
-    assert(gHookCalls.back() == false);
+    assert(gHookCalls.back() == false && gGpuHookCalls == gHookCalls);
     assert(plat.props["GaokunPmPolicy"] == "st=2 src=smc lpm=0 ps=1 pro=1 wr=2 tr=2 seq=2");
 
     // 9. ProMode=0.0f while powerSaveActive=1.0f -> restores lpm=1.
     auto reqRestore = makeZetmReq(kSmcKeyZetm, 120u, 29u, 1u, 3u, kFloat32PosOne, kFloat32PosZero);
     assert(callSmc168(rootUc, reqRestore, out) == kIOReturnSuccess);
     assert(gaokun_low_power_mode());
-    assert(gHookCalls.back() == true);
+    assert(gHookCalls.back() == true && gGpuHookCalls == gHookCalls);
 
     // 10. powerSaveActive=0.0f -> lpm=0 cleanly.
     auto reqOff = makeZetmReq(kSmcKeyZetm, 120u, 29u, 1u, 4u, kFloat32PosZero, kFloat32PosZero);
     assert(callSmc168(rootUc, reqOff, out) == kIOReturnSuccess);
     assert(!gaokun_low_power_mode());
-    assert(gHookCalls.back() == false);
+    assert(gHookCalls.back() == false && gGpuHookCalls == gHookCalls);
     assert(plat.props["GaokunPmPolicy"] == "st=2 src=smc lpm=0 ps=0 pro=0 wr=4 tr=4 seq=4");
 
     rootUc->clientClose();
@@ -662,6 +668,287 @@ int main() {
                 work / "GaokunPerfTest.cpp", harness, "-o", exe,
             ], check=True)
             subprocess.run([exe], check=True)
+
+    def test_gaokun_dcvs_inc_low_power_clamp_wake_and_rollback_under_asan(self):
+        """Compile real gpu/native/GaokunDcvs.inc under ASan/UBSan and verify L6->L3 clamp,
+        WakeLpm early wakeup with 0 ReadingWindow bad samples, 65 C Cooling priority,
+        L3->L6 restore, and gk-lpm-gpu=0 rollback."""
+        dcvs_stubs = {
+            "kern/clock.h": "#pragma once\n#include <stdint.h>\nenum { kMillisecondScale = 1000000 };\n",
+            "kern/cpu_data.h": "#pragma once\ninline bool preemption_enabled() { return true; }\ninline bool ml_get_interrupts_enabled() { return true; }\n",
+            "kern/thread.h": r"""
+#pragma once
+#include <stdint.h>
+typedef int kern_return_t;
+typedef int wait_result_t;
+typedef void *thread_t;
+typedef void *event_t;
+typedef void (*thread_continue_t)(void *, wait_result_t);
+enum { KERN_SUCCESS = 0, THREAD_UNINT = 0, THREAD_WAITING = -1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
+#define THREAD_CONTINUE_NULL ((thread_continue_t)0)
+thread_t current_thread(void);
+void thread_set_thread_name(thread_t, const char *);
+kern_return_t kernel_thread_start(thread_continue_t fn, void *param, thread_t *out);
+void thread_deallocate(thread_t);
+void thread_terminate(thread_t);
+wait_result_t assert_wait_timeout(event_t ev, int interruptible, uint32_t interval, uint32_t scale);
+void clear_wait(thread_t t, wait_result_t res);
+wait_result_t thread_block(thread_continue_t);
+void thread_wakeup(event_t ev);
+""",
+            "pexpert/pexpert.h": "#pragma once\n#include <stdint.h>\nbool PE_parse_boot_argn(const char *arg, void *out, int len);\n",
+        }
+        harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <vector>
+
+struct StopDcvs {};
+static uint64_t gNowUs = 100000ULL;
+static int gTempDeciC = 450;
+static unsigned gBusyPctMock = 90u;
+static unsigned gBootLpmGpu = 1u;
+static unsigned gWakeupCalls = 0u;
+static unsigned gStep = 0u;
+static std::vector<unsigned> gHfiLevels;
+static bool gTestingRollback = false;
+static bool gTestingEarlyLpm = false;
+
+static uint64_t mach_absolute_time(void) { return gNowUs * 1000ULL; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static void IOSleep(unsigned) {}
+static bool gaokun_rotation_active(void) { return true; }
+static unsigned gaokun_gpuss_temperature(int *peak) { if (peak) *peak = gTempDeciC; return 255u; }
+
+struct LivePanel { bool orderedScan = true; bool timed = false; };
+static LivePanel gPanel{};
+static LivePanel *livePanel = &gPanel;
+
+struct A690GmuHfi { bool poisoned = false; uint32_t pending_header = 0; void *cookie = nullptr; };
+struct A690GmuStartup { bool completed = true; };
+struct A690GmuDevice { bool poisoned = false; A690GmuHfi hfi{}; A690GmuStartup startup{}; };
+struct GxState { bool gx_on = true; uint32_t vote_status = 0, vote_error = 0; };
+struct HfiGpuEntry { uint64_t hz = 0; };
+struct HfiTable { unsigned gpu_count = 9; HfiGpuEntry gpu[9]{}; };
+struct Device { A690GmuDevice gmu{}; GxState gx{}; HfiTable hfi{}; };
+struct Rsc {};
+struct Platform { Device *device = nullptr; Rsc rsc{}; unsigned io[8]{}; };
+
+enum { AdrenoHfiSuccess = 0 };
+static int AdrenoHfiExchange(A690GmuHfi *, unsigned cmd, const uint32_t *req, size_t n,
+                             unsigned, int (*)(void *), uint32_t *, size_t, size_t *outCnt, uint32_t *err) {
+    assert(cmd == 30u && n == 3u && req[0] == 1u && req[2] == 0u);
+    assert(req[1] >= 1u && req[1] <= 6u);
+    gHfiLevels.push_back(req[1]);
+    if (outCnt) *outCnt = 0;
+    if (err) *err = 0;
+    return AdrenoHfiSuccess;
+}
+
+extern "C" {
+uint32_t gk_display_submit = 1u;
+}
+namespace gaokun {
+static bool dcvsBudget(const Rsc &, const Device &, unsigned lv) { return lv >= 1u && lv <= 6u; }
+static void publishPerfStats(unsigned, bool, unsigned, uint64_t, bool) {}
+static unsigned gaokun_runtime_hz(void) { return 120u; }
+namespace telemetry {
+static bool accessible(const Platform &) { return true; }
+static bool word(unsigned, unsigned off, uint32_t &out) {
+    if (off == 0x5000) { out = 0u; return true; }
+    if (off == 0x5180) { out = 1u; return true; }
+    if (off == 0x5192) { out = 0u; return true; }
+    if (off == 0x50e8) { out = 0xf11u; return true; }
+    out = 0u;
+    return true;
+}
+static uint64_t gXo = 1920000ULL, gCp = 10000000ULL, gBusy = 1000000ULL;
+static uint64_t gLastReadUs = 0ULL;
+} // namespace telemetry
+} // namespace gaokun
+
+#include "GaokunDcvs.h"
+namespace gaokun::telemetry {
+static unsigned readCounters(const Platform &, Counters &c, bool) {
+    const uint64_t dt = gLastReadUs ? (gNowUs - gLastReadUs) : 36000ULL;
+    gLastReadUs = gNowUs;
+    const uint64_t ticks = dt * 192ULL / 10ULL;
+    gXo += ticks;
+    gBusy += ticks * gBusyPctMock / 100ULL;
+    gCp += ticks * 20ULL;
+    c.xo = gXo; c.cp = gCp; c.busy = gBusy; c.table = 0; c.done = 10; c.skew = 10;
+    return 0u;
+}
+} // namespace gaokun::telemetry
+
+using namespace gaokun;
+#include "GaokunDcvs.inc"
+
+bool PE_parse_boot_argn(const char *arg, void *out, int len) {
+    if (!strcmp(arg, "gk-lpm-gpu") && len >= 4) { *(uint32_t *)out = gBootLpmGpu; return true; }
+    return false;
+}
+thread_t current_thread(void) { return nullptr; }
+void thread_set_thread_name(thread_t, const char *) {}
+kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *) { return KERN_SUCCESS; }
+void thread_deallocate(thread_t) {}
+void thread_terminate(thread_t) { throw StopDcvs{}; }
+void clear_wait(thread_t, wait_result_t) {}
+void thread_wakeup(event_t) { ++gWakeupCalls; }
+
+static std::string readDcvs() {
+    char buf[384]{};
+    const int n = gaokun_dcvs_read(buf, sizeof(buf));
+    assert(n > 0 && n <= int(sizeof(buf)));
+    return std::string(buf);
+}
+
+wait_result_t assert_wait_timeout(event_t, int, uint32_t, uint32_t) { return THREAD_WAITING; }
+wait_result_t thread_block(thread_continue_t) {
+    ++gStep;
+    ++gk_display_submit;
+    if (gTestingRollback) {
+        if (gStep <= 4u) { gNowUs += 36000ULL; return THREAD_TIMED_OUT; }
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 6u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        const auto s = readDcvs();
+        assert(s.find("ack=6 ") != std::string::npos);
+        assert(s.find("lpm=0") != std::string::npos);
+        gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
+        return THREAD_AWAKENED;
+    }
+    if (gTestingEarlyLpm) {
+        if (gStep <= 4u) { gNowUs += 36000ULL; return THREAD_TIMED_OUT; }
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 3u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.high) == 3u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        const auto s = readDcvs();
+        assert(s.find("ack=3 ") != std::string::npos);
+        assert(s.find("lpm=1") != std::string::npos);
+        gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
+        return THREAD_AWAKENED;
+    }
+    if (gStep <= 3u) {
+        // Build ReadingWindow anchors and climb L1 -> L5 -> L6.
+        gNowUs += 36000ULL;
+        return THREAD_TIMED_OUT;
+    }
+    if (gStep == 4u) {
+        // Now at L6 with valid ReadingWindow (prev + cur): toggle LPM ON mid-sleep (+5 ms)!
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 6u);
+        const unsigned wakesBefore = gWakeupCalls;
+        gNowUs += 5000ULL; // early wake 5 ms after cur!
+        gaokun_dcvs_set_low_power(true);
+        assert(gWakeupCalls == wakesBefore + 1u); // WakeLpm fired immediately!
+        return THREAD_AWAKENED;
+    }
+    if (gStep == 5u) {
+        // Must have clamped L6 -> L3 with ZERO bad ReadingWindow samples!
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 3u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        const auto s = readDcvs();
+        assert(s.find("ack=3 ") != std::string::npos);
+        assert(s.find("lpm=1") != std::string::npos);
+        // Sustained 95% load while LPM ON must stay at L3; then inject 65.0 C hot!
+        gBusyPctMock = 95u;
+        gNowUs += 36000ULL;
+        return THREAD_TIMED_OUT;
+    }
+    if (gStep == 6u) {
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 3u);
+        gTempDeciC = 650; // 65.0 C -> Cooling MUST override LPM to L1!
+        gNowUs += 36000ULL;
+        return THREAD_TIMED_OUT;
+    }
+    if (gStep == 7u) {
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.cooling) == 1u);
+        gTempDeciC = 550; // cool down across 3 polls while LPM still ON
+        gNowUs += 36000ULL;
+        return THREAD_TIMED_OUT;
+    }
+    if (gStep <= 9u) {
+        gNowUs += 36000ULL;
+        return THREAD_TIMED_OUT;
+    }
+    if (gStep == 10u) {
+        // Recovered from Cooling, STILL capped at L3 because LPM is ON!
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 3u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.cooling) == 0u);
+        // Now toggle LPM OFF mid-sleep (+5 ms) -> WakeLpm fires immediately!
+        const unsigned wakesBefore = gWakeupCalls;
+        gNowUs += 5000ULL;
+        gaokun_dcvs_set_low_power(false);
+        assert(gWakeupCalls == wakesBefore + 1u);
+        return THREAD_AWAKENED;
+    }
+    if (gStep <= 12u) {
+        gNowUs += 36000ULL;
+        return THREAD_TIMED_OUT;
+    }
+    assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 6u);
+    assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+    const auto s = readDcvs();
+    assert(s.find("ack=6 ") != std::string::npos);
+    assert(s.find("lpm=0") != std::string::npos);
+    gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
+    return THREAD_AWAKENED;
+}
+
+int main(int argc, char **argv) {
+    (void)&gaokun::dcvs::sample;
+    Device dev{};
+    dev.gmu.hfi.cookie = &dev.gmu;
+    dev.hfi.gpu[1].hz = 270000000ULL;
+    Platform plat{};
+    plat.device = &dev;
+
+    gaokun::dcvs::put(gaokun::dcvs::st.current, gaokun::dcvs::floorLevel);
+    gaokun::dcvs::put(gaokun::dcvs::st.high, gaokun::dcvs::floorLevel);
+    gaokun::dcvs::put(gaokun::dcvs::st.stage, gaokun::dcvs::Running);
+
+    if (argc > 1 && !strcmp(argv[1], "--rollback")) {
+        gTestingRollback = true;
+        gBootLpmGpu = 0u;
+        gaokun_dcvs_set_low_power(true); // set BEFORE run() starts!
+    } else if (argc > 1 && !strcmp(argv[1], "--early-lpm")) {
+        gTestingEarlyLpm = true;
+        gaokun_dcvs_set_low_power(true); // LPM toggled before DCVS thread starts
+    }
+    try { gaokun::dcvs::run(&plat, 0); } catch (const StopDcvs &) {}
+    assert(gaokun::dcvs::get(gaokun::dcvs::st.error) == 0u);
+    if (gTestingRollback)
+        puts("PASS GaokunDcvs.inc gk-lpm-gpu=0 rollback ignores LPM (ASan/UBSan)");
+    else if (gTestingEarlyLpm)
+        puts("PASS GaokunDcvs.inc pre-start LPM caps at L3 from poll 1 (ASan/UBSan)");
+    else
+        puts("PASS GaokunDcvs.inc WakeLpm L6->L3 clamp + 0-bad ReadingWindow + 65C Cooling + L3->L6 restore (ASan/UBSan)");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            stubs = work / "stubs"
+            for rel, text in dcvs_stubs.items():
+                p = stubs / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+            src = work / "dcvs_lpm_host.cpp"
+            exe = work / "dcvs_lpm_host"
+            src.write_text(harness)
+            subprocess.run([
+                "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-I", stubs, "-I", ROOT / "gpu/native",
+                src, "-o", exe,
+            ], check=True)
+            subprocess.run([exe], check=True)
+            subprocess.run([exe, "--rollback"], check=True)
+            subprocess.run([exe, "--early-lpm"], check=True)
 
 
 if __name__ == "__main__":

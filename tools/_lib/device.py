@@ -173,6 +173,7 @@ def modules(tree, out, cc):
                 compile_obj(SOURCE / "GaokunBacklightSysctl.c"),
                 compile_obj(out / "GaokunEcBattery.cpp", True),
                 compile_obj(SOURCE / "GaokunAppleSmc.cpp", True),
+                compile_obj(SOURCE / "GaokunTelemetrySysctl.c"),
                 compile_obj(SOURCE / "GaokunPmPolicy.cpp"),
                 compile_obj(SOURCE / "GaokunThermal.cpp", True),
                 compile_obj(out / "GaokunButtons.cpp"),

@@ -617,5 +617,74 @@ int main() {
         assert(s2.level == 6u);
     }
 
-    std::puts("PASS A690 DCVS counters, switch retirement, thermal limits and frame-budget solver");
+    // 5. Low Power Mode soft ceiling (kLowPowerMaxLevel = L3 = 500 MHz):
+    //    - Heavy load clamped to L3 when LPM ON; immediate L6 -> L3 drop even on Hold;
+    //    - LPM OFF immediately restores full L5/L6 climb;
+    //    - Stricter thermal walls (WarmMid 62.5 C -> L3, Cooling 65.0 C -> L1), Quiet, and Invalid
+    //      are strictly preserved (LPM never raises floorLevel);
+    //    - Defensive cap bounds prevent Level 0 or >6;
+    //    - Frame-budget + interactive boosts are strictly capped to L3 under LPM ON
+    //      and restore L6 immediately when LPM turns OFF.
+    {
+        static_assert(kLowPowerMaxLevel == 3u, "LPM GPU ceiling must be L3 (500 MHz SVS_L1)");
+        Policy lpm{};
+        uint64_t t = 50000ULL;
+        // Heavy load with LPM ON clamps promotion to L3 (500 MHz).
+        auto d1 = clampDecisionForLowPower(lpm.step(floorLevel, t, true, 90, 255, 450, true), true);
+        assert(d1.level == kLowPowerMaxLevel);
+        t += 36000ULL;
+        auto d2 = clampDecisionForLowPower(lpm.step(d1.level, t, true, 95, 255, 450, true), true);
+        assert(d2.level == kLowPowerMaxLevel);
+        // LPM OFF immediately releases L3 -> L5 -> L6 under sustained load.
+        t += 36000ULL;
+        auto d3 = clampDecisionForLowPower(lpm.step(d2.level, t, true, 95, 255, 450, true), false);
+        assert(d3.level == 5u);
+        t += 36000ULL;
+        auto d4 = clampDecisionForLowPower(lpm.step(d3.level, t, true, 95, 255, 450, true), false);
+        assert(d4.level == 6u);
+        // Toggling LPM ON while busy at L6 (even on Hold without a new submit) clamps 6 -> 3 immediately.
+        t += 36000ULL;
+        auto dHold = clampDecisionForLowPower(lpm.step(6u, t, false, 95, 255, 450, true), true);
+        assert(dHold.level == kLowPowerMaxLevel && dHold.reason == Hold);
+        // Thermal caps remain strictly authoritative under LPM:
+        // Warm (60.0 C) -> L3 (tighter than L4); WarmMid (62.5 C) -> L3 Warm; Hot (65.0 C) -> L1 Cooling.
+        t += 36000ULL;
+        auto dWarm = clampDecisionForLowPower(lpm.step(4u, t, true, 95, 255, warm, true), true);
+        assert(dWarm.level == kLowPowerMaxLevel);
+        t += 36000ULL;
+        auto dMid = clampDecisionForLowPower(lpm.step(3u, t, true, 95, 255, warmMid, true), true);
+        assert(dMid.level == 3u && dMid.reason == Warm);
+        t += 36000ULL;
+        auto dHot = clampDecisionForLowPower(lpm.step(3u, t, true, 95, 255, hot, true), true);
+        assert(dHot.level == floorLevel && dHot.reason == Cooling);
+        // Invalid & Quiet remain at floorLevel (1), never raised.
+        assert(clampDecisionForLowPower({floorLevel, Invalid}, true).level == floorLevel);
+        assert(clampDecisionForLowPower({floorLevel, Quiet}, true).level == floorLevel);
+        assert(clampDecisionForLowPower({2u, Load}, true).level == 2u);
+        // Defensive bounds: cap=0 never emits Level 0 (off); cap>6 stays <=6.
+        assert(clampDecisionForLowPower({6u, Load}, true, 0u).level == floorLevel);
+        assert(clampDecisionForLowPower({6u, Load}, true, 99u).level == 6u);
+
+        // Frame-budget (9 ms 120 Hz over-budget + interactive drag) vs LPM:
+        // LPM ON caps boost strictly to L3; LPM OFF immediately restores L6; Cooling/Quiet still L1.
+        Policy fbLpm{};
+        uint64_t ft = 100000ULL;
+        const FrameSample over9{1u, 9000u, 1u, 120u, true};
+        auto capped = clampDecisionForLowPower(
+            fbLpm.step(2u, ft, true, 20u, 255u, 460, true, true, over9), true);
+        assert(capped.level == kLowPowerMaxLevel);
+        ft += 36000ULL;
+        auto restored = clampDecisionForLowPower(
+            fbLpm.step(capped.level, ft, true, 20u, 255u, 460, true, false, over9), false);
+        assert(restored.level == 6u && restored.reason == Demand);
+        ft += 36000ULL;
+        auto cooled = clampDecisionForLowPower(
+            fbLpm.step(restored.level, ft, true, 20u, 255u, hot, true, true, over9), true);
+        assert(cooled.level == floorLevel && cooled.reason == Cooling);
+        auto quieted = clampDecisionForLowPower(
+            fbLpm.step(3u, ft + idleUs, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true}), true);
+        assert(quieted.level == floorLevel && quieted.reason == Quiet);
+    }
+
+    std::puts("PASS A690 DCVS counters, switch retirement, thermal limits, frame-budget solver and LPM cap");
 }

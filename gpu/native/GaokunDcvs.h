@@ -546,4 +546,18 @@ struct Policy {
         return {want, why};
     }
 };
+
+// SC8280XP A690 Low Power Mode soft ceiling: Level 3 = 500 MHz (SVS_L1 = 192),
+// 3 ARC voltage corners below L6 NomL1 (320) while retaining 78% peak clock and
+// smooth 120 Hz glass compositing (~2.58 ms avg). Strictly subordinated to lower
+// thermal (Warm/Cooling), Quiet, and Invalid decisions.
+constexpr unsigned kLowPowerMaxLevel = 3u;
+
+inline Decision clampDecisionForLowPower(Decision d, bool lowPower,
+                                         unsigned cap = kLowPowerMaxLevel) {
+    if (!lowPower) return d;
+    const unsigned bound = cap < floorLevel ? floorLevel : (cap > 6u ? 6u : cap);
+    if (d.level > bound) d.level = bound;
+    return d;
+}
 } // namespace gaokun::dcvs

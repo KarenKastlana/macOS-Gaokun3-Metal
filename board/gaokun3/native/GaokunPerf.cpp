@@ -455,6 +455,7 @@ void run(void *,wait_result_t) {
 // TSENS2/3 share a native 16 KiB page (0x0c250000, +0x1000 tsens2 11ch, +0x2000 tsens3 5ch).
 // Map the TM page once read-only (thread-safe one-time init). No SROT or IRQ writes.
 extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
+    if (peak) *peak=0;
     static Region tm{};
     static uint32_t initState; // 0=uninit, 1=initializing, 2=done
     uint32_t expected=0u;
@@ -466,6 +467,7 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
     }
     if (!tm.base) return 0u;
     unsigned mask=0;
+    int localPeak=0;
     int64_t sum=0;
     unsigned count=0;
     uint32_t m2=0u,m3=0u;
@@ -482,7 +484,7 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
         store(rawT2[id],deciC);
         m2|=1u<<id;
         if (id>=1u && id<=4u) {
-            if (!mask || (peak && deciC>*peak)) { if (peak) *peak=deciC; }
+            if (!mask || deciC>localPeak) localPeak=deciC;
             sum+=deciC;
             ++count;
             mask|=1u<<(id-1u);
@@ -499,7 +501,7 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
         store(rawT3[id],deciC);
         m3|=1u<<id;
         if (id>=1u && id<=4u) {
-            if (!mask || (peak && deciC>*peak)) { if (peak) *peak=deciC; }
+            if (!mask || deciC>localPeak) localPeak=deciC;
             sum+=deciC;
             ++count;
             mask|=1u<<(4u+id-1u);
@@ -510,26 +512,20 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
     store(rawM2,m2);
     store(rawM3,m3);
     if (mask && count) {
-        int pk=peak?*peak:0;
-        if (!peak) {
-            bool have=false;
-            for (unsigned id=1u;id<=4u;++id) {
-                if (m2&(1u<<id)) { int v=load(rawT2[id]); if (!have || v>pk) { pk=v; have=true; } }
-                if (m3&(1u<<id)) { int v=load(rawT3[id]); if (!have || v>pk) { pk=v; have=true; } }
-            }
-        }
-        store(gpussPeakDeciC,int32_t(pk));
+        if (peak) *peak=localPeak;
+        store(gpussPeakDeciC,int32_t(localPeak));
         store(gpussAvgDeciC,int32_t(sum/int64_t(count)));
         store(gpussUpdatedMs,pollMs);
         store(gpussMask,mask);
     } else {
         store(gpussMask,0u);
-        if (peak) *peak=0;
     }
     return mask;
 }
 // Strictly cache-only, zero-MMIO reader for AppleSMC / sysctl / post-poll callers.
 extern "C" unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC) {
+    if (peakDeciC) *peakDeciC=0;
+    if (avgDeciC) *avgDeciC=0;
     const unsigned mask=load(gpussMask);
     if (!mask) return 0u;
     const uint64_t tMs=nowMs();
