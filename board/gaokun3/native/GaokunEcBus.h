@@ -30,6 +30,9 @@ constexpr size_t   kNtcBatchSize    = 4U;
 constexpr int16_t  kInvalidTempDeciC = -32768;
 constexpr int16_t  kNtcMinDeciC      = 1;     // +0.1 C (unsigned EC register; rejects 0x0000 & 0xFFFF)
 constexpr int16_t  kNtcMaxDeciC      = 1200;  // +120.0 C
+// Healthy 4-of-20 polling at 5 s/batch completes a full sweep in 25 s; 45 s gives
+// headroom for occasional lid-edge/recovery skips while expiring stalled EC snapshots.
+constexpr uint64_t kNtcMaxAgeMs      = 45000ULL;
 
 // Exact 20 valid sensor indices from huawei-gaokun-ec.c temp_reg[].
 constexpr uint8_t kNtcSensorIds[kNtcChannelCount] = {
@@ -191,12 +194,21 @@ struct NtcSnapshot {
         kInvalidTempDeciC, kInvalidTempDeciC, kInvalidTempDeciC, kInvalidTempDeciC,
         kInvalidTempDeciC, kInvalidTempDeciC, kInvalidTempDeciC, kInvalidTempDeciC,
     };
+    uint64_t sampleMs[kNtcChannelCount]{};
     int16_t  maxDeciC    = kInvalidTempDeciC;
     int16_t  medianDeciC = kInvalidTempDeciC;
 
+    static constexpr bool isChannelFresh(uint64_t sampleTs, uint64_t nowMs,
+                                         uint64_t maxAgeMs = kNtcMaxAgeMs) {
+        return !(nowMs > sampleTs && (nowMs - sampleTs) > maxAgeMs);
+    }
+
     void clear() {
         validMask = 0U;
-        for (size_t i = 0U; i < kNtcChannelCount; ++i) deciC[i] = kInvalidTempDeciC;
+        for (size_t i = 0U; i < kNtcChannelCount; ++i) {
+            deciC[i] = kInvalidTempDeciC;
+            sampleMs[i] = 0ULL;
+        }
         maxDeciC = kInvalidTempDeciC;
         medianDeciC = kInvalidTempDeciC;
     }
@@ -229,6 +241,32 @@ struct NtcSnapshot {
                  static_cast<int32_t>(sorted[count / 2U])) / 2);
         }
     }
+
+    void pruneExpired(uint64_t nowMs, uint64_t maxAgeMs = kNtcMaxAgeMs) {
+        for (size_t i = 0U; i < kNtcChannelCount; ++i) {
+            if ((validMask & (1U << i)) == 0U) continue;
+            if (!isChannelFresh(sampleMs[i], nowMs, maxAgeMs)) {
+                validMask &= ~(1U << i);
+                deciC[i] = kInvalidTempDeciC;
+                sampleMs[i] = 0ULL;
+            }
+        }
+        recomputeSummary();
+    }
+
+    // Export only fresh channels (age <= maxAgeMs) and recompute max/median over them.
+    uint32_t readFresh(uint64_t nowMs, int16_t outDeciC[kNtcChannelCount],
+                       int16_t *outMax, int16_t *outMedian,
+                       uint64_t maxAgeMs = kNtcMaxAgeMs) const {
+        NtcSnapshot fresh = *this;
+        fresh.pruneExpired(nowMs, maxAgeMs);
+        if (outDeciC) {
+            for (size_t i = 0U; i < kNtcChannelCount; ++i) outDeciC[i] = fresh.deciC[i];
+        }
+        if (outMax) *outMax = fresh.maxDeciC;
+        if (outMedian) *outMedian = fresh.medianDeciC;
+        return fresh.validMask;
+    }
 };
 
 struct NtcRoundRobin {
@@ -241,7 +279,8 @@ struct NtcRoundRobin {
     }
 
     template <class ReadChannelFn>
-    bool pollBatch(ReadChannelFn &&readChannel, size_t batchSize = kNtcBatchSize) {
+    bool pollBatch(ReadChannelFn &&readChannel, uint64_t nowMs = 0ULL,
+                   size_t batchSize = kNtcBatchSize, uint64_t maxAgeMs = kNtcMaxAgeMs) {
         const size_t steps = batchSize > kNtcChannelCount ? kNtcChannelCount : batchSize;
         for (size_t s = 0U; s < steps; ++s) {
             const uint32_t idx = cursor;
@@ -249,13 +288,15 @@ struct NtcRoundRobin {
             int16_t val = kInvalidTempDeciC;
             if (readChannel(kNtcSensorIds[idx], val) && validNtcDeciC(val)) {
                 snap.deciC[idx] = val;
+                snap.sampleMs[idx] = nowMs;
                 snap.validMask |= (1U << idx);
             } else {
                 snap.deciC[idx] = kInvalidTempDeciC;
+                snap.sampleMs[idx] = 0ULL;
                 snap.validMask &= ~(1U << idx);
             }
         }
-        snap.recomputeSummary();
+        snap.pruneExpired(nowMs, maxAgeMs);
         return snap.validMask != 0U;
     }
 };

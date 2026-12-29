@@ -799,6 +799,7 @@ int main() {
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/thread.h>
 #include <mach/kmod.h>
+#include "GaokunThermalMap.h"
 
 kmod_info_t g_kernel_kmod_info = {"test"};
 extern "C" void gaokun_ec_battery_probe(void);
@@ -842,7 +843,12 @@ static bool gSawAbsentClearedAll = false;
 static bool gSawInvalidClearedAll = false;
 static bool gConcurrentMode = false;
 static bool gIdentityNtcMode = false;
+static bool gNtcInvalidStatusMode = false;
 static bool gSawNtcFaultCleared = false;
+static bool gSawHotNtcSweep = false;
+static bool gSawNtcClearedOnInvalidStatus = false;
+static gaokun::thermal::PressureGovernor gNtcGov{};
+static gaokun::thermal::IopmThermalNotifier gNtcIopm{};
 
 static thread_continue_t gThreadFn = nullptr;
 static void *gThreadArg = nullptr;
@@ -898,6 +904,28 @@ void IODelay(unsigned us) { gNowNs.fetch_add(uint64_t(us) * 1000ULL, std::memory
 void IOSleep(unsigned ms) {
     gNowNs.fetch_add(uint64_t(ms) * 1000000ULL, std::memory_order_relaxed);
     if (ms <= 3U) return; // ignore 3ms EC pacing sleep
+    if (gNtcInvalidStatusMode) {
+        int16_t ch[20]{}, mx = 0, med = 0;
+        const uint32_t mask = gaokun_ec_ntc_telemetry(ch, &mx, &med);
+        const uint32_t expectedMask = ((1U << 20U) - 1U) & ~(1U << 2U);
+        if (gLidConsumed == 101U) {
+            assert(mask == expectedMask && mx == 700 && med == 700);
+            gSawHotNtcSweep = true;
+        } else if (gLidConsumed >= 121U) {
+            // Lid reads keep succeeding (failures==0) while battery status is InvalidVoltage:
+            // NTC telemetry MUST clear immediately on the first invalid status poll and remain
+            // invalid across the entire >77 s window so PressureGovernor stays Nominal!
+            assert(mask == 0U && mx == -32768 && med == -32768);
+            gSawNtcClearedOnInvalidStatus = true;
+            const uint64_t tMs = gNowNs.load(std::memory_order_relaxed) / 1000000ULL;
+            gaokun::thermal::PressureInput pin{500, true, med, mask != 0U, 300, true, tMs};
+            const uint32_t lvl = gNtcGov.step(pin);
+            const auto dec = gNtcIopm.step(lvl, tMs);
+            assert(lvl == gaokun::thermal::kLevelNominal && !dec.sendOverTemp);
+        }
+        if (gLidConsumed >= gLidFeed.size()) throw StopLoop{};
+        return;
+    }
     if (gIdentityNtcMode) {
         if (gLidConsumed == 104U) { // right after 3 consecutive EC faults in NTC mode
             int16_t ch[20]{}, mx = 0, med = 0;
@@ -1023,6 +1051,10 @@ static uint8_t ecRegValue(uint8_t reg) {
 }
 
 static uint16_t ecNtcValue(uint8_t sensorId) {
+    if (gNtcInvalidStatusMode) {
+        if (sensorId == 0x08U) return 2500U; // out-of-range open NTC filtered
+        return 700U; // 70.0 C (> 68.0 C Sleeping skin threshold)
+    }
     if (!gIdentityNtcMode) return 0U;
     if (sensorId == 0x08U) return 2500U; // out-of-range open NTC must be filtered
     return static_cast<uint16_t>(260U + uint16_t(sensorId) * 4U);
@@ -1076,6 +1108,25 @@ int main(int argc, char **argv) {
     const bool optOut = (argc > 1 && !strcmp(argv[1], "--lid-off"));
     gConcurrentMode = (argc > 1 && !strcmp(argv[1], "--concurrent"));
     gIdentityNtcMode = (argc > 1 && !strcmp(argv[1], "--ntc-and-identity"));
+    gNtcInvalidStatusMode = (argc > 1 && !strcmp(argv[1], "--ntc-invalid-status"));
+
+    if (gNtcInvalidStatusMode) {
+        // PR #92 follow-up regression: 0..100 sweep all 20 NTC channels @ 70.0 C, then
+        // 101..410 (>77 s) keep EC_LID_STATE succeeding while status returns InvalidVoltage.
+        for (int i = 0; i <= 100; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+        for (int i = 101; i <= 410; ++i) gLidFeed.push_back({false, 0x02, BatMode::InvalidVoltage});
+
+        gaokun_ec_battery_probe();
+        assert(gThreadFn != nullptr);
+        try {
+            gThreadFn(gThreadArg, 0);
+        } catch (const StopLoop &) {}
+
+        assert(gSawHotNtcSweep && gSawNtcClearedOnInvalidStatus);
+        assert(gNtcGov.highest == gaokun::thermal::kLevelNominal && !gNtcIopm.overTempSent);
+        puts("PASS generated GaokunEcBattery lid-OK/InvalidVoltage NTC invalidation + PressureGovernor safety");
+        return 0;
+    }
 
     if (gIdentityNtcMode) {
         // 0..100: 101 normal ticks (ticks 20, 40, 60, 80, 100 sweep all 20 NTC channels)
@@ -1289,6 +1340,7 @@ int main(int argc, char **argv) {
             subprocess.run([exe, "--lid-off"], check=True)
             subprocess.run([exe, "--concurrent"], check=True)
             subprocess.run([exe, "--ntc-and-identity"], check=True)
+            subprocess.run([exe, "--ntc-invalid-status"], check=True)
 
 
 if __name__ == "__main__":

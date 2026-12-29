@@ -17,6 +17,7 @@
 #include "GaokunEpss.h"
 #include "GaokunEpssPolicy.h"
 #include "GaokunPmPolicy.h"
+#include "GaokunThermalMap.h"
 
 extern "C" {
 void gaokun_perf_start(void);
@@ -27,6 +28,11 @@ void gaokun_perf_notify_media_burst(unsigned);
 void gaokun_frame_timing(uint64_t,uint64_t,uint64_t);
 void gaokun_perf_sample(char (*)[96]);
 unsigned gaokun_cpu_temperatures(int outDeciC[10]);
+unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]);
+void gaokun_tsens_set_skin(int deciC,bool valid);
+void gaokun_tsens_poll_all(void);
+bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,
+                                 uint32_t *eBusyPermille,uint32_t *pBusyPermille);
 __attribute__((weak)) void gaokun_dcvs_thermal_state(unsigned *level,unsigned *tempDeciC) {
     if (level) *level=0u;
     if (tempDeciC) *tempDeciC=0u;
@@ -37,6 +43,7 @@ __attribute__((weak)) bool gaokun_cpu_usage_mach(int,uint64_t *,uint64_t *) {
 __attribute__((weak)) void gaokun_sched_set_pcluster_throttled(bool) {}
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
+unsigned gaokun_gpuss_temperature_cached(int *, int *);
 unsigned gaokun_gpuss_temperature_stats(int *, int *);
 int gaokun_cpu8_online(void);
 void gaokun_dcvs_notify_input(void);
@@ -58,11 +65,21 @@ uint64_t toUs(uint64_t ticks) {
 uint64_t lastInput,pendingInput,frameCount,flushSum,copySum,lastFrame;
 uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows,mediaBoostUntilMs;
 uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
-int32_t tsens0DeciC[10];
-uint32_t tsens0Mask;
+uint32_t perfPowerReady,clusterBusyPermille[2];
+constexpr uint64_t kMaxThermalSampleAgeMs=10000ULL;
+int32_t tsensSkinDeciC;
+uint32_t tsensSkinValid;
+uint64_t tsensSkinUpdatedMs;
+int16_t rawT0[gaokun::thermal::kTsens0Channels];
+int16_t rawT1[gaokun::thermal::kTsens1Channels];
+int16_t rawT2[gaokun::thermal::kTsens2Channels];
+int16_t rawT3[gaokun::thermal::kTsens3Channels];
+uint32_t rawM0,rawM1,rawM2,rawM3;
+uint64_t raw01UpdatedMs,raw23UpdatedMs;
 #if GK3_MAIN
 int32_t gpussPeakDeciC,gpussAvgDeciC;
 uint32_t gpussMask;
+uint64_t gpussUpdatedMs;
 #endif
 uint32_t inputSeq,mediaBurstSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,lowPowerState,activeGear;
 uint64_t nowMs() {
@@ -145,7 +162,37 @@ struct Region {
     }
 };
 // One mapping of the containing native page, never alias the 4 KiB domains.
-Region epss{},sensors{};
+Region epss{},sensors{},sensors1{};
+// Compute aggregated thermal zones locally on read from per-bank atomic snapshots.
+// Each bank stores valid decoded int16_t values BEFORE publishing its mask bit (RELEASE),
+// and never overwrites valid slots with invalid sentinels — eliminating cross-thread
+// clobbering and torn -32768 reads between gaokun-epss, gaokun-dcvs, and gaokun-session.
+gaokun::thermal::ThermalZones readAggregatedZones() {
+    const uint64_t curMs=nowMs();
+    auto isFresh=[curMs](uint64_t updMs) -> bool {
+        return curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
+    };
+    gaokun::thermal::TsensRaw46 raw{};
+    // Acquire masks before reading timestamps and slot values to match RELEASE publish order.
+    const uint32_t m0=load(rawM0);
+    const uint32_t m1=load(rawM1);
+    const bool f01=(m0 || m1) && isFresh(load(raw01UpdatedMs));
+    const uint32_t m2=load(rawM2);
+    const uint32_t m3=load(rawM3);
+    const bool f23=(m2 || m3) && isFresh(load(raw23UpdatedMs));
+    raw.m0=f01?m0:0u;
+    raw.m1=f01?m1:0u;
+    raw.m2=f23?m2:0u;
+    raw.m3=f23?m3:0u;
+    for (unsigned i=0;i<gaokun::thermal::kTsens0Channels;++i) raw.t0[i]=load(rawT0[i]);
+    for (unsigned i=0;i<gaokun::thermal::kTsens1Channels;++i) raw.t1[i]=load(rawT1[i]);
+    for (unsigned i=0;i<gaokun::thermal::kTsens2Channels;++i) raw.t2[i]=load(rawT2[i]);
+    for (unsigned i=0;i<gaokun::thermal::kTsens3Channels;++i) raw.t3[i]=load(rawT3[i]);
+    const bool skinValid=load(tsensSkinValid)!=0u;
+    const bool skinOk=skinValid && isFresh(load(tsensSkinUpdatedMs));
+    const int32_t skinVal=load(tsensSkinDeciC);
+    return gaokun::thermal::aggregateZones(raw,skinVal,skinOk);
+}
 struct Domain : gkepss::Table {
     bool set(unsigned n) const {
         if (n>=count || !level[n]) return false;
@@ -183,7 +230,10 @@ void run(void *,wait_result_t) {
     GK_BOOT_ARG("gke",&retry,sizeof(retry));
 #endif
     gkepss::Discovery discovery{};
-    const bool mapped=epss.init(0x18590000,0x4000) && sensors.init(0x0c263000,0x200);
+    const bool mapped=epss.init(0x18590000,0x4000) && sensors.init(0x0c263000,0x200,true);
+    // Optional read-only tsens1 TM mapping (0x0c265000, never SROT at 0x0c264000).
+    // Fail-open when unavailable so host tests and single-bank boots stay unaffected.
+    const bool mapped1=mapped && sensors1.init(gaokun::thermal::kTsens1TmBase,gaokun::thermal::kTsensTmMapBytes,true);
     bool ready=mapped && discovery.probe(epss,little,big,l3,retry==1,[](unsigned ms){IOSleep(ms);});
     unsigned totalTries=discovery.tries;
     // On SC8280XP, EPSS domain 2 (P-cluster) enables only once PSCI brings up
@@ -245,20 +295,36 @@ void run(void *,wait_result_t) {
         const unsigned temp=gkepss::peak(sensors,retry==1);
         store(temperature,temp);
         {
-            uint32_t mask=0u;
-            for (unsigned i=0;i<10u;++i) {
+            const unsigned tries=(retry==1)?3u:1u;
+            uint32_t m0=0u;
+            for (unsigned i=0;i<gaokun::thermal::kTsens0Channels;++i) {
                 uint32_t v=0;
-                for (unsigned n=0;n<(retry==1?3u:1u);++n) {
-                    v=sensors.read(0xa0+4u*i);
-                    if (v==UINT32_MAX || (v&(1u<<21))) break;
+                for (unsigned n=0;n<tries;++n) {
+                    v=sensors.read(gaokun::thermal::kTsensStatusBase+4u*i);
+                    if (v==UINT32_MAX || (v&gaokun::thermal::kTsensValidBit)) break;
                 }
-                if (v==UINT32_MAX || !(v&(1u<<21))) continue;
-                const int32_t dC=int32_t((v&0xfffu)^0x800u)-0x800;
-                if (dC < -2040 || dC > 1250) continue;
-                store(tsens0DeciC[i],dC);
-                mask|=1u<<i;
+                int16_t dC=0;
+                if (!gaokun::thermal::decodeTsensStatus(v,dC)) continue;
+                store(rawT0[i],dC);
+                m0|=1u<<i;
             }
-            store(tsens0Mask,mask);
+            store(raw01UpdatedMs,tMs);
+            store(rawM0,m0);
+            if (mapped1) {
+                uint32_t m1=0u;
+                for (unsigned i=0;i<gaokun::thermal::kTsens1Channels;++i) {
+                    uint32_t v=0;
+                    for (unsigned n=0;n<tries;++n) {
+                        v=sensors1.read(gaokun::thermal::kTsensStatusBase+4u*i);
+                        if (v==UINT32_MAX || (v&gaokun::thermal::kTsensValidBit)) break;
+                    }
+                    int16_t dC=0;
+                    if (!gaokun::thermal::decodeTsensStatus(v,dC)) continue;
+                    store(rawT1[i],dC);
+                    m1|=1u<<i;
+                }
+                store(rawM1,m1);
+            }
         }
         for (unsigned i=0;i<2;++i) {
             const unsigned v=epss.read(4096*(i+1)+0x20);
@@ -308,6 +374,9 @@ void run(void *,wait_result_t) {
                 });
             }
         }
+        store(clusterBusyPermille[0],splitActive?cSample.eAvgPermille:curBusy);
+        store(clusterBusyPermille[1],splitActive?cSample.pAvgPermille:curBusy);
+        store(perfPowerReady,1u);
         const bool panelOff=load(panelOffState)!=0u;
         const bool mediaBoost=(tMs<load(mediaBoostUntilMs));
         const gkepss::Sample sample{
@@ -383,65 +452,145 @@ void run(void *,wait_result_t) {
 }
 }
 #if GK3_MAIN
-// Sole caller is the opt-in journal worker. TSENS2/3 share a native
-// 16 KiB page. Map the TM page once read-only. No SROT or IRQ writes.
+// TSENS2/3 share a native 16 KiB page (0x0c250000, +0x1000 tsens2 11ch, +0x2000 tsens3 5ch).
+// Map the TM page once read-only (thread-safe one-time init). No SROT or IRQ writes.
 extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
     static Region tm{};
-    static bool attempted;
-    if (!attempted) {
-        attempted=true;
-        if (!tm.init(0x0c250000,0x4000,true)) return 0;
+    static uint32_t initState; // 0=uninit, 1=initializing, 2=done
+    uint32_t expected=0u;
+    if (__atomic_compare_exchange_n(&initState,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        (void)tm.init(gaokun::thermal::kTsens23TmBase,gaokun::thermal::kTsens23MapBytes,true);
+        store(initState,2u);
+    } else if (load(initState)!=2u) {
+        return 0u;
     }
-    if (!tm.base) return 0;
+    if (!tm.base) return 0u;
     unsigned mask=0;
     int64_t sum=0;
     unsigned count=0;
-    // Linux sc8280xp.dtsi gpuss-0..7 (<&tsens2 1..4>, <&tsens3 1..4>) and
-    // tsens-v2.c/tsens.c: TSENS v2 does not gate on v0 TRDY (0xe4); each
-    // TM_Sn_STATUS carries its own VALID bit (21), retried up to 5 times.
-    // Fail-closed: never accept a sample without VALID (bit 21) set.
-    for (unsigned bank=0;bank<2;bank++) {
-        const unsigned off=0x1000*(bank+1);
-        for (unsigned id=1;id<=4;id++) {
-            uint32_t status=UINT32_MAX;
-            for (unsigned attempt=0;attempt<5;attempt++) {
-                status=tm.read(off+0xa0+id*4);
-                if (status==UINT32_MAX || (status&(1u<<21))) break;
-            }
-            if (status==UINT32_MAX || !(status&(1u<<21))) continue;
-            const int deciC=int((status&0xfff)^0x800)-0x800;
-            if (deciC < -2040 || deciC > 2040) continue;
-            if (!mask || deciC>*peak) *peak=deciC;
+    uint32_t m2=0u,m3=0u;
+    // Linux sc8280xp.dtsi: tsens2 (0..10: aoss2, gpuss0..3, pcie1, ddrss1, audio, video, nsp0/1-1)
+    // and tsens3 (0..4: aoss3, gpuss4..7). Fail-closed on VALID (bit 21).
+    for (unsigned id=0;id<gaokun::thermal::kTsens2Channels;++id) {
+        uint32_t status=UINT32_MAX;
+        for (unsigned attempt=0;attempt<5;++attempt) {
+            status=tm.read(0x1000u+gaokun::thermal::kTsensStatusBase+id*4u);
+            if (status==UINT32_MAX || (status&gaokun::thermal::kTsensValidBit)) break;
+        }
+        int16_t deciC=0;
+        if (!gaokun::thermal::decodeTsensStatus(status,deciC)) continue;
+        store(rawT2[id],deciC);
+        m2|=1u<<id;
+        if (id>=1u && id<=4u) {
+            if (!mask || (peak && deciC>*peak)) { if (peak) *peak=deciC; }
             sum+=deciC;
             ++count;
-            mask|=1u<<(4*bank+id-1);
+            mask|=1u<<(id-1u);
         }
     }
+    for (unsigned id=0;id<gaokun::thermal::kTsens3Channels;++id) {
+        uint32_t status=UINT32_MAX;
+        for (unsigned attempt=0;attempt<5;++attempt) {
+            status=tm.read(0x2000u+gaokun::thermal::kTsensStatusBase+id*4u);
+            if (status==UINT32_MAX || (status&gaokun::thermal::kTsensValidBit)) break;
+        }
+        int16_t deciC=0;
+        if (!gaokun::thermal::decodeTsensStatus(status,deciC)) continue;
+        store(rawT3[id],deciC);
+        m3|=1u<<id;
+        if (id>=1u && id<=4u) {
+            if (!mask || (peak && deciC>*peak)) { if (peak) *peak=deciC; }
+            sum+=deciC;
+            ++count;
+            mask|=1u<<(4u+id-1u);
+        }
+    }
+    const uint64_t pollMs=nowMs();
+    store(raw23UpdatedMs,pollMs);
+    store(rawM2,m2);
+    store(rawM3,m3);
     if (mask && count) {
-        store(gpussPeakDeciC,int32_t(*peak));
+        int pk=peak?*peak:0;
+        if (!peak) {
+            bool have=false;
+            for (unsigned id=1u;id<=4u;++id) {
+                if (m2&(1u<<id)) { int v=load(rawT2[id]); if (!have || v>pk) { pk=v; have=true; } }
+                if (m3&(1u<<id)) { int v=load(rawT3[id]); if (!have || v>pk) { pk=v; have=true; } }
+            }
+        }
+        store(gpussPeakDeciC,int32_t(pk));
         store(gpussAvgDeciC,int32_t(sum/int64_t(count)));
+        store(gpussUpdatedMs,pollMs);
         store(gpussMask,mask);
+    } else {
+        store(gpussMask,0u);
+        if (peak) *peak=0;
     }
     return mask;
 }
-extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
-    unsigned mask=load(gpussMask);
-    if (!mask) {
-        int pk=0;
-        mask=gaokun_gpuss_temperature(&pk);
-    }
+// Strictly cache-only, zero-MMIO reader for AppleSMC / sysctl / post-poll callers.
+extern "C" unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC) {
+    const unsigned mask=load(gpussMask);
     if (!mask) return 0u;
+    const uint64_t tMs=nowMs();
+    const uint64_t upd=load(gpussUpdatedMs);
+    if (tMs>=upd && (tMs-upd)>kMaxThermalSampleAgeMs) return 0u;
     if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
     if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
     return mask;
 }
-#endif
-extern "C" unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
-    const uint32_t mask=load(tsens0Mask);
-    if (outDeciC) {
-        for (unsigned i=0;i<10u;++i) outDeciC[i]=load(tsens0DeciC[i]);
+extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
+    unsigned mask=gaokun_gpuss_temperature_cached(peakDeciC,avgDeciC);
+    if (!mask) {
+        int pk=0;
+        mask=gaokun_gpuss_temperature(&pk);
+        if (!mask) return 0u;
+        if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
+        if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
     }
     return mask;
+}
+extern "C" void gaokun_tsens_poll_all(void) {
+    int pk=0;
+    (void)gaokun_gpuss_temperature(&pk);
+}
+#else
+extern "C" void gaokun_tsens_poll_all(void) {}
+#endif
+extern "C" unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
+    const auto z=readAggregatedZones();
+    if (outDeciC) {
+        for (unsigned i=0;i<10u;++i) outDeciC[i]=z.cpu10[i];
+    }
+    return z.cpu10Mask;
+}
+extern "C" unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]) {
+    const auto z=readAggregatedZones();
+    if (outDeciC) {
+        for (unsigned i=0;i<gaokun::thermal::kExtCount;++i) outDeciC[i]=z.ext[i];
+    }
+    return z.extMask;
+}
+extern "C" void gaokun_tsens_set_skin(int deciC,bool valid) {
+    if (valid) {
+        store(tsensSkinDeciC,int32_t(deciC));
+        store(tsensSkinUpdatedMs,nowMs());
+        store(tsensSkinValid,1u);
+    } else {
+        store(tsensSkinValid,0u);
+    }
+}
+extern "C" bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,
+                                            uint32_t *eBusyPermille,uint32_t *pBusyPermille) {
+    if (!load(perfPowerReady)) return false;
+    const uint32_t ek=load(observed[0])?load(observed[0]):load(requested[0]);
+    const uint32_t pk=load(observed[1])?load(observed[1]):load(requested[1]);
+    if (eKHz) *eKHz=ek;
+    if (pKHz) *pKHz=pk;
+    if (l3KHz) *l3KHz=load(cacheKHz);
+    if (eBusyPermille) *eBusyPermille=load(clusterBusyPermille[0]);
+    if (pBusyPermille) *pBusyPermille=load(clusterBusyPermille[1]);
+    return true;
 }
 extern "C" void gaokun_perf_start(void) {
     unsigned enable=0;
