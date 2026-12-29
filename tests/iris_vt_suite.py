@@ -33,11 +33,44 @@ def firmware_client():
     begin = s.index("/* Inspect firmware session invariants")
     s = s[:s.index('        if (codec == cc("av01")) {',begin)]+s[s.index("        IOLockUnlock(&gDeviceLock);",begin):]
     s = s.replace("    testDirectIrisEncoder();", "")
+    s = edit(s, '        int v = 0;\n        memcpy(ptr, &v, 4);',
+                '        int v = testFault==2 || testFault==3;\n        memcpy(ptr, &v, 4);')
+    s = edit(s, '            if (h.type == cc("Dbuf") && (h.flags & FlagHostRequest)) {', '''
+            if (h.type == cc("Dfub")) {
+                Param ids;
+                CHECK(param(bytes,size,cc(",uu+"),ids) && ids.size && !(ids.size%16));
+                returnedSurfaces+=ids.size/16;
+            }
+            if (h.type == cc("Dbuf") && (h.flags & FlagHostRequest)) {''')
+    s = edit(s, '    g.waitCondition([&] { return g.demtCount >= 1; });', '''
+    if (testFault) {
+        g.waitCondition([&] {return g.demtCount + g.demtDropCount > 0;});
+        waitForFailedSession();
+        CHECK(g.demtCount==(testFault==3) && g.demtDropCount==(testFault!=3));
+        CHECK(returnedSurfaces+g.demtCount==g.dbufCount);
+        g.sendSimple(cc("-dec"),uuid);
+        return;
+    }
+    g.waitCondition([&] { return g.demtCount >= 1; });''')
+    # Match Gen1's 128-byte NV12 stride for direct-mode fault injection.
+    s = edit(s, 'const uint32_t stride = ((w * bpp) + 255u) & ~255u;',
+                'const uint32_t stride = bpp==1 ? (w+127u)&~127u : (w*2+255u)&~255u;')
+    # Use the upstream VP9 descriptors and raw frame fixtures. Resize
+    # from 1080p like AVC/HEVC. Gen1 has no Gen2 NOSHOW injection.
+    vp9 = s[s.index("    /* 2b. VP9 Decode"):s.index("    /* 2c. H.264 Decode")]
+    vp9 = vp9.replace("1280, 720", "1920, 1080").replace("vp9Inter, true", "vp9Inter, false")
+    vp9 = vp9.replace(" + NOSHOW recycle", "").replace(", NOSHOW recycle", "")
     i = s.index("    g.host = vt_host_client_open")
     s = (s[:s.index("    CHECK(g.host != nullptr);",i)]+"    CHECK(g.host!=nullptr);\n" +
-         s[s.index("    /* 2c. H.264 Decode"):s.index("    /* 3a. H.264 Encode")] + """
+         s[s.index("    /* 2c. H.264 Decode"):s.index("    /* 3a. H.264 Encode")] + "    if (!offerVp9) continue;\n" + vp9 + """
     vt_host_client_close(g.host);
-    const unsigned formats=offerHevc ? 3 : 1;
+    if (testFault) {
+        CHECK(gIovaMap.empty() && gFwSessions.empty());
+        destroyAllSurfaces();
+        puts("PASS injected DMA sync failure, stream retirement and guest surface return");
+        return 0;
+    }
+    const unsigned formats=offerVp9 ? 5 : offerHevc ? 3 : 1;
     CHECK(reconfigured==formats && resizedPools==formats);
     waitForRelease(formats);
     CHECK(gIovaMap.empty() && gFwSessions.empty());
@@ -58,14 +91,17 @@ def firmware_client():
          s[begin:end] + "    }\n" + s[end:])
     s = edit(s, '    sendDfrm(2, frame2);',
              '    resizeNext=changeSize;\n    sendDfrm(2, frame2);')
-    s = edit(s, '    /* 2d. HEVC Decode', '    if (!offerHevc) continue;\n    /* 2d. HEVC Decode')
-    s = edit(s, 'int main(void) {', '''int main(int argc,char **) {
+    s = edit(s, '    /* 2d. HEVC Decode', '    if (testFault) break;\n    if (!offerHevc) continue;\n    /* 2d. HEVC Decode')
+    s = edit(s, 'int main(void) {', '''int main(int argc,char **argv) {
     using namespace gaokun::video::runtime;
     gk_test_vt_lifecycle();
-    offerHevc=argc==1;
+    offerHevc=argc==1 || !strcmp(argv[1],"default");
+    offerVp9=argc==1;
+    if (argc>1 && argv[1][0]>='1' && argv[1][0]<='4') testFault=argv[1][0]-'0';
     record(13,0,12);
     if (offerHevc) {record(14,0,12);record(15,0,12);}
-    CHECK(!publish());''')
+    if (offerHevc) CHECK(!publishAtBoot(offerVp9));
+    else CHECK(!publish());''')
     s = edit(s, "#include <atomic>", "#include <atomic>\n#include <thread>\n#include <chrono>")
     return edit(s, "    CHECK(vt_host_available());", "    testCloseAndCapabilities();\n    CHECK(vt_host_available());")
 
@@ -73,6 +109,13 @@ def firmware_client():
 def run(work, *, tsan=False):
     native = ROOT/"board/gaokun3/native"
     vt = iris_vt.stage(work)
+    # Test the production vpcC parser in its own translation unit.
+    with (vt/"VtHost.cpp").open("a") as out:
+        out.write("""
+bool testVp9Description(const uint8_t *data,uint32_t bytes) {
+    return decodableFormat({vtwire::cc("vp09"),1920,1080,data,bytes});
+}
+""")
     for name in ("kern/thread.h", "pexpert/pexpert.h", "libkern/c++/OSString.h", *(
             "IOKit/"+h+".h" for h in ("IOBufferMemoryDescriptor","IOKitKeys","IOLib","IOLocks",
                                         "IOMemoryDescriptor","IOService","IOUserClient"))):
@@ -83,6 +126,28 @@ def run(work, *, tsan=False):
             stub = edit(stub, 'static inline int IOLockSleep(IOLock *l, void *, int) {',
                         'extern "C" void observeIrisSleep();\nstatic inline int IOLockSleep(IOLock *l, void *, int) {\n    observeIrisSleep();')
         if name == "IOKit/IOMemoryDescriptor.h":
+            stub = edit(stub, "class IOMemoryDescriptor {", """
+inline int testFault;
+inline bool testSyncedPicture, testFailure;
+inline unsigned returnedSurfaces;
+class IOMemoryDescriptor {""")
+            stub = edit(stub, "int performOperation(int, uint64_t, uint64_t bytes) { ++flushes; flushed += bytes; return 0; }",
+                        """int performOperation(int, uint64_t offset, uint64_t bytes) {
+        if (testFault && !testFailure) {
+            const bool output = length >= 3*1024*1000 && offset==(1u<<20);
+            const bool read = output && flushed>=length;
+            if ((testFault==1 && !offset && bytes<1024) ||
+                (testFault==2 && read && !ownsBacking) ||
+                (testFault==3 && output && !ownsBacking && !read && testSyncedPicture) ||
+                (testFault==4 && read && ownsBacking)) {
+                testFailure=true;
+                return -1;
+            }
+            if (read) testSyncedPicture=true;
+        }
+        ++flushes; flushed+=bytes;
+        return 0;
+    }""")
             stub = edit(stub, "IOReturn prepare() { return kIOReturnSuccess; }",
                         "unsigned prepared=0; IOReturn prepare(unsigned=0) { ++prepared; return kIOReturnSuccess; }")
             stub = edit(stub, "IOReturn complete() { return kIOReturnSuccess; }",
@@ -142,7 +207,8 @@ struct PinnedDma {
             sp.run([vt/name,"rate-fault"],check=True,timeout=45)
             sp.run([vt/name,"pll-lock"],check=True,timeout=45)
         if name=="host":
-            sp.run([vt/name,"avc-only"],check=True,timeout=45)
+            for mode in ("avc-only","default","1","2","3","4"):
+                sp.run([vt/name,mode],check=True,timeout=45)
         sp.run([vt/name],check=True,timeout=45)
 
 

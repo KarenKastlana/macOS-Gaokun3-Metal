@@ -168,8 +168,12 @@ int main(int argc, char **argv) {
         static_assert(!canStartVideo(0xff,551,false,510,0));
         static_assert(canStartVideo(0xff,628,true,611,2));
         static_assert(canStartVideo(0xff,649,true,649,2));
-        static_assert(!canStartVideo(0xff,650,true,610,0));
-        static_assert(!canStartVideo(0xff,540,true,650,0));
+        static_assert(canStartVideo(0xff,650,true,610,0));
+        static_assert(canStartVideo(0xff,749,true,749,2));
+        static_assert(!canStartVideo(0xff,750,true,610,0));
+        static_assert(!canStartVideo(0xff,540,true,750,0));
+        static_assert(!canStartVideo(0xff,540,true,0,UINT32_MAX));
+        static_assert(!canStartVideo(0xff,540,true,650,UINT32_MAX));
         static_assert(!canStartVideo(0xff,628,true,611,3));
         static_assert(!canStartVideo(0xff,628,true,missing,2));
         static_assert(!canStartVideo(0xff,628,true,611,UINT32_MAX));

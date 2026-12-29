@@ -657,6 +657,7 @@ void gaokun_thermal_static_init(void) {}
 void gaokun_thermal_start(void);
 void gaokun_thermal_tick(void);
 uint32_t gaokun_thermal_pressure_level(void);
+uint32_t gaokun_video_pressure_level(void);
 }
 
 static uint64_t gNowMs = 1000ULL;
@@ -732,8 +733,23 @@ int main() {
     assert(IOService::gRegisteredSvc == nullptr);
     assert(gaokun_thermal_pressure_level() == UINT32_MAX);
 
+    gMockGpuTemp = 695;
+    assert(gaokun_video_pressure_level() == 0u);
+    gMockSkinTemp = 590;
+    assert(gaokun_video_pressure_level() == 3u);
+    gMockNtcValid = false;
+    assert(gaokun_video_pressure_level() == UINT32_MAX);
+    gMockBatTemp = 520;
+    assert(gaokun_video_pressure_level() == 4u);
+    assert(!gCachedSkinValid && gaokun_thermal_pressure_level() == UINT32_MAX);
+    gMockNtcValid = true;
+    gMockBatTemp = 300;
+    gMockSkinTemp = 340;
+    gMockGpuTemp = 450;
+
     // 2. Default gk-therm=1 registers AppleSMCSensorDispatcher with zero SPMI probes.
     gBootTherm = 1u;
+    assert(gaokun_video_pressure_level() == UINT32_MAX);
     gaokun_thermal_start();
     assert(gaokun_thermal_pressure_level() == 0u);
     assert(OSMetaClass::gPreCalled && OSMetaClass::gPostCalled);
@@ -822,6 +838,7 @@ int main() {
     gNowMs += 2000ULL; gaokun_thermal_tick();
     gNowMs += 3100ULL; gaokun_thermal_tick();
     assert(gaokun_thermal_pressure_level() == 3u);
+    assert(gaokun_video_pressure_level() == 3u);
     assert(IOService::gRoot.warnings.back() == 100u);
     assert(IOService::gRoot.overTempCount == 0u);
 

@@ -24,7 +24,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 extern "C" unsigned gaokun_tsens_ext_temperatures(int *);
-extern "C" uint32_t gaokun_thermal_pressure_level(void);
+extern "C" uint32_t gaokun_video_pressure_level(void);
 #include <kern/task.h>
 #endif
 namespace {
@@ -121,7 +121,7 @@ int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr) {
             int ext[gaokun::thermal::kExtCount]{};
             constexpr unsigned channel=gaokun::thermal::kExtVideo;
             if (gaokun_tsens_ext_temperatures(ext)&(1u<<channel)) videoTemp=ext[channel];
-            pressure=gaokun_thermal_pressure_level();
+            pressure=gaokun_video_pressure_level();
         }
 #endif
         if (!canStartVideo(valid,temp,service,videoTemp,pressure)) {
@@ -260,7 +260,8 @@ void bootWorker(void *, wait_result_t) {
         }
         if (!gManualPower && !runtime::published()) {
             rc=testClocks(6,true,&thermalHold);
-            if (!rc) rc=runtime::publishAtBoot();
+            unsigned vp9=0;
+            if (!rc) rc=runtime::publishAtBoot(PE_parse_boot_argn("gk-vp9",&vp9,sizeof(vp9)) && vp9==1);
         }
         __atomic_store_n(&gVideoBusy,false,__ATOMIC_RELEASE);
         break;

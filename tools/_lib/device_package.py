@@ -164,6 +164,7 @@ DPU_ROTATE = "gk-dpu-rot"
 DPU_PCC = "gk-pcc"
 VIDEO_FW = "gk-vfw"
 VIDEO_VT = "gk-vt"
+VIDEO_VP9 = "gk-vp9"
 USB_STORE = "gaokun-usb-store"
 NVME_SMART = "gaokun-nvme-smart"
 USB_SS_MASK = "gk-ssmask"
@@ -171,7 +172,7 @@ GPU_TTBR = "gpu-ttbr"
 LIVE_COVER = "gk-live-cover"
 SMART_CHG = "gk-smart-chg"
 HID_SENSORS = "gaokun-hid-sensors"
-EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -257,6 +258,8 @@ def options(raw):
         del values[CPU8]  # regenerate the exact baseline, even at 1023 B
     if CPU8 in values:
         require(release_os.ACTIVE, "CPU8 requires 26C62")
+    if values.get(VIDEO_VP9) == "1":
+        require(values.get(VIDEO_VT) == "1", "gk-vp9=1 requires gk-vt=1")
     if values.get(VIDEO_VT) == "1":
         require(values.get(VIDEO_FW) == "1", "gk-vt=1 requires gk-vfw=1")
     if values.get(USB_STORE, "0") != "0":
@@ -638,9 +641,13 @@ def validate_usb_options(selected, kernel):
 def validate_video_options(selected, kernel):
     """The firmware domain is shared by the diagnostic and VT builds."""
     auto = selected.get(VIDEO_VT) == "1"
+    vp9 = selected.get(VIDEO_VP9) == "1"
+    require(not vp9 or auto, "gk-vp9=1 requires gk-vt=1")
     require(not auto or selected.get(VIDEO_FW) == "1", "gk-vt=1 requires gk-vfw=1")
     if selected.get(VIDEO_FW) == "1":
         image = kernel.read_bytes()
+        if vp9:
+            require(b"gk-vp9\0" in image, "selected image lacks VP9 support")
         if auto:
             require(all(key in image for key in (b"gk-vt\0", b"gaokun_vt_boot\0", b"gaokun_vt_info\0")),
                     "automatic video needs an --iris-vt image with startup support")
