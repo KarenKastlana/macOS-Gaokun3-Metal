@@ -260,6 +260,7 @@ def xnu_base_patches(*, assertions=False):
             "desktop-metal.patch",
             "05-macos-lockdown-mode-state-public.patch",
             "native-isa.patch",
+            "sleh-irq-null-guard.patch",
             "native-journal.patch",
             "platform-transition.patch",
             "platform-serial-string.patch",
