@@ -11,6 +11,7 @@ extern "C" uint32_t gk_display_submit;
 extern "C" void gaokun_dcvs_retire(char *,size_t);
 extern "C" void gaokun_dcvs_notify_input(void);
 extern "C" void gaokun_dcvs_notify_submit(void);
+extern "C" void gaokun_dcvs_observe_fence_complete(uint32_t us);
 extern "C" void gaokun_dcvs_set_low_power(bool);
 
 extern "C" int gaokun_dcvs_read(char *,size_t);
@@ -22,8 +23,10 @@ struct State {
     unsigned enabled, stop, stage, current, reason, changes, high, bad, error, fwError;
     unsigned cooling, hottest, polls, busy, demand, recoveries, temperature, invalidReason;
     unsigned inputSeq, wakeArmed, wakePending, wakes, lowPower, lpmEnabled;
+    unsigned frameBudgetOn, frameBoosts, lastFrameUs, deafCount;
 };
 static State st{};
+static FenceCompleteCounter gFenceComplete{};
 static unsigned get(const unsigned &n) {return __atomic_load_n(&n,__ATOMIC_ACQUIRE);}
 static void put(unsigned &n,unsigned value) {__atomic_store_n(&n,value,__ATOMIC_RELEASE);}
 static uint64_t nowUs() {
@@ -133,6 +136,12 @@ static void run(void *cookie,wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-gpu-dcvs");
     Policy policy{};
     ReadingWindow window{};
+    unsigned fbArg=1u;
+    PE_parse_boot_argn("gk-dcvs-frame",&fbArg,sizeof(fbArg));
+    const bool frameBudgetOn=(fbArg!=0u);
+    put(st.frameBudgetOn,unsigned(frameBudgetOn));
+    FenceTracker fenceTracker{};
+    fenceTracker.seed(gFenceComplete);
     unsigned lpmArg=1u;
     PE_parse_boot_argn("gk-lpm-gpu",&lpmArg,sizeof(lpmArg));
     const bool lpmEnabled=(lpmArg!=0u);
@@ -190,10 +199,18 @@ static void run(void *cookie,wait_result_t) {
         if(ok)window.record(sample,checkCp);
         else window.reset();
         const unsigned cur=get(st.current);
+        const FrameSample frame=fenceTracker.sample(
+            gFenceComplete,gaokun::gaokun_runtime_hz(),frameBudgetOn && !recheck);
+        const bool prevDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);
         const bool lpmActive=lpmEnabled && (curLowPower!=0u);
-        auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid,inputWake && !recheck);
+        auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid,
+                                  inputWake && !recheck,frame);
         decision=clampDecisionForLowPower(decision,lpmActive);
         if(get(st.stop))break;
+        const bool nowDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);
+        if(policy.frameBoosted)put(st.frameBoosts,get(st.frameBoosts)+1u);
+        put(st.lastFrameUs,policy.lastFrameUs);
+        if(!prevDeaf && nowDeaf)put(st.deafCount,get(st.deafCount)+1u);
         put(st.reason,decision.reason);
         put(st.polls,get(st.polls)+1);
         put(st.demand,get(st.demand)+unsigned(demand));
@@ -281,6 +298,10 @@ extern "C" void gaokun_dcvs_notify_submit(void) {
     wakeWorker(WakeSubmit);
 }
 
+extern "C" void gaokun_dcvs_observe_fence_complete(uint32_t us) {
+    gaokun::dcvs::gFenceComplete.record(us);
+}
+
 extern "C" void gaokun_dcvs_set_low_power(bool enabled) {
     using namespace gaokun::dcvs;
     const unsigned next=enabled?1u:0u;
@@ -301,10 +322,11 @@ extern "C" int gaokun_dcvs_read(char *text,size_t bytes) {
     const unsigned lpmActive=(get(st.lpmEnabled) && get(st.lowPower))?1u:0u;
     const int n=snprintf(text,bytes,
         "state=%u ack=%u high=%u votes=%u reason=%u err=%u fw=%u polls=%u active=%u "
-        "busy=%u bad=%u lastBad=%u cooling=%u max_dC=%u wakes=%u lpm=%u",
+        "busy=%u bad=%u lastBad=%u cooling=%u max_dC=%u wakes=%u fb=%u fhit=%u fus=%u deaf=%u lpm=%u",
         get(st.stage),get(st.current),get(st.high),get(st.changes),get(st.reason),
         get(st.error),get(st.fwError),get(st.polls),get(st.demand),get(st.busy),
-        get(st.bad),get(st.invalidReason),get(st.cooling),get(st.hottest),get(st.wakes),lpmActive);
+        get(st.bad),get(st.invalidReason),get(st.cooling),get(st.hottest),get(st.wakes),
+        get(st.frameBudgetOn),get(st.frameBoosts),get(st.lastFrameUs),get(st.deafCount),lpmActive);
     return n>0 && size_t(n)<bytes?n+1:0;
 }
 

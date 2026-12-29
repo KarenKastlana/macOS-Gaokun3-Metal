@@ -754,6 +754,7 @@ uint32_t gk_display_submit = 1u;
 namespace gaokun {
 static bool dcvsBudget(const Rsc &, const Device &, unsigned lv) { return lv >= 1u && lv <= 6u; }
 static void publishPerfStats(unsigned, bool, unsigned, uint64_t, bool) {}
+static unsigned gaokun_runtime_hz(void) { return 120u; }
 namespace telemetry {
 static bool accessible(const Platform &) { return true; }
 static bool word(unsigned, unsigned off, uint32_t &out) {
