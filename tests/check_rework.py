@@ -47,6 +47,14 @@ def hosts(work):
             "-lm", "-o", work / "npu_v68_vm_host"], check=True)
     sp.run([work / "npu_v68_vm_host"], check=True)
     print("PASS npu_v68_vm_host", flush=True)
+    sp.run(["clang", "-std=c11", *flags,
+            "-I", ROOT / "tools/cdsp-npu/dsp", "-I", ROOT / "tools/cdsp-npu/host",
+            ROOT / "tests/npu_l2_e2e_host.c",
+            ROOT / "tools/cdsp-npu/host/gaokun_npu_builder.c",
+            ROOT / "tools/cdsp-npu/dsp/npu_v68_skel.c",
+            "-lm", "-o", work / "npu_l2_e2e_host"], check=True)
+    sp.run([work / "npu_l2_e2e_host"], check=True)
+    print("PASS npu_l2_e2e_host", flush=True)
     sp.run(["clang", "-std=c11", "-c", *flags, "-I", work,
             ROOT / "board/gaokun3/native/Himax/HimaxFrame.c", "-o", work / "HimaxFrame.o"], check=True)
     sp.run(["clang++", "-std=c++17", *flags, "-I", work,
