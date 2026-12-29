@@ -218,7 +218,36 @@ static void testNtcRoundRobin() {
     assert(rr.snap.maxDeciC == kInvalidTempDeciC && rr.snap.medianDeciC == kInvalidTempDeciC);
     for (size_t i = 0; i < kNtcChannelCount; ++i) {
         assert(rr.snap.deciC[i] == kInvalidTempDeciC);
+        assert(rr.snap.sampleMs[i] == 0ULL);
     }
+
+    // Per-channel acquisition timestamp expiry (PR #92 follow-up):
+    // (a) Healthy 4-of-20 cadence (5 s/batch -> 25 s full sweep, starting at t=0 ms!) stays 100% valid.
+    NtcRoundRobin timed{};
+    for (uint64_t batch = 0; batch < 5ULL; ++batch) {
+        const uint64_t ts = batch * 5000ULL; // 0, 5s, 10s, 15s, 20s
+        assert(timed.pollBatch([&](uint8_t id, int16_t &out) -> bool {
+            out = static_cast<int16_t>(300 + int(batch) * 100); // batch0=300..batch4=700
+            (void)id;
+            return true;
+        }, ts));
+    }
+    int16_t outCh[kNtcChannelCount]{}, outMax = 0, outMed = 0;
+    // At t=45000 ms, batch0 (ts=0) has age 45000 <= 45000 -> all 20 channels still fresh!
+    assert(timed.snap.readFresh(45000ULL, outCh, &outMax, &outMed) == ((1U << kNtcChannelCount) - 1U));
+    assert(outMax == 700 && outMed == 500);
+
+    // (b) At t=45001 ms, batch0 (ts=0, ch 0..3 @ 300) expires; batches 1..4 (ch 4..19 @ 400..700) stay fresh!
+    const uint32_t mPart = timed.snap.readFresh(45001ULL, outCh, &outMax, &outMed);
+    assert(mPart == (((1U << kNtcChannelCount) - 1U) & ~0x0FU));
+    assert(outCh[0] == kInvalidTempDeciC && outCh[3] == kInvalidTempDeciC && outCh[4] == 400);
+    // Remaining 16 values: four each of {400, 500, 600, 700} -> middle pair (idx 7, 8) = (500, 600) -> 550.
+    assert(outMax == 700 && outMed == 550);
+
+    // (c) At t=65001 ms (>45 s after batch4 @ 20s), ALL channels expired -> mask=0 & kInvalidTempDeciC!
+    assert(timed.snap.readFresh(65001ULL, outCh, &outMax, &outMed) == 0U);
+    assert(outMax == kInvalidTempDeciC && outMed == kInvalidTempDeciC);
+    for (size_t i = 0; i < kNtcChannelCount; ++i) assert(outCh[i] == kInvalidTempDeciC);
 }
 
 int main() {
