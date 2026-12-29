@@ -31,10 +31,12 @@ void IODelay(unsigned us);
 """,
     "IOKit/IOLocks.h": r"""
 #pragma once
-struct IOLock { int locked; };
-inline IOLock *IOLockAlloc() { return new IOLock{0}; }
-inline void IOLockLock(IOLock *l) { if (l) ++l->locked; }
-inline void IOLockUnlock(IOLock *l) { if (l) --l->locked; }
+#include <mutex>
+struct IOLock { std::mutex mu; };
+inline IOLock *IOLockAlloc() { return new IOLock(); }
+inline void IOLockFree(IOLock *l) { delete l; }
+inline void IOLockLock(IOLock *l) { if (l) l->mu.lock(); }
+inline void IOLockUnlock(IOLock *l) { if (l) l->mu.unlock(); }
 """,
     "mach/kmod.h": r"""
 #pragma once
@@ -781,10 +783,12 @@ int main() {
             harness = work / "harness_ec.cpp"
             harness.write_text(r"""
 #include <assert.h>
+#include <atomic>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <thread>
 #include <vector>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
@@ -795,6 +799,7 @@ kmod_info_t g_kernel_kmod_info = {"test"};
 extern "C" void gaokun_ec_battery_probe(void);
 extern "C" uint32_t gaokun_ec_is_lid_closed(void);
 extern "C" void gaokun_ec_stats(char *s, size_t n);
+extern "C" bool gaokun_ec_battery_telemetry(int *, bool *, unsigned *, int *, unsigned *, bool *, bool *);
 extern "C" void gaokun_ec_static_init(void) __asm__("__GLOBAL__sub_I_GaokunEcBattery.cpp");
 void gaokun_ec_static_init(void) {}
 
@@ -811,13 +816,21 @@ extern "C" void gaokun_backlight_set_lid(bool closed) {
     gBacklightLidEvents.push_back(closed);
 }
 
+enum class BatMode { ProfileA, ProfileB, Absent, InvalidVoltage };
 struct StopLoop {};
-struct LidSample { bool err; uint8_t val; };
+struct LidSample {
+    bool err;
+    uint8_t val;
+    BatMode mode = BatMode::ProfileA;
+};
 static std::vector<LidSample> gLidFeed;
 static size_t gLidConsumed = 0;
+static BatMode gBatMode = BatMode::ProfileA;
 static std::vector<unsigned> gPollSleeps;
-static bool gSawFaultStageAndClosedTouch = false;
-static bool gSawFaultClearedEstimate = false;
+static bool gSawFaultClearedAll = false;
+static bool gSawAbsentClearedAll = false;
+static bool gSawInvalidClearedAll = false;
+static bool gConcurrentMode = false;
 
 static thread_continue_t gThreadFn = nullptr;
 static void *gThreadArg = nullptr;
@@ -830,22 +843,68 @@ kern_return_t kernel_thread_start(thread_continue_t fn, void *param, thread_t *o
 void thread_deallocate(thread_t) {}
 void thread_terminate(thread_t) { assert(false && "EC worker must not terminate on transient errors"); }
 
+static void assertNoSyntheticKeys(IOPMPowerSource *bat) {
+    assert(bat->properties->getObject("DesignCycleCount") == nullptr);
+    assert(bat->properties->getObject("DesignCycleCount9C") == nullptr);
+    assert(bat->properties->getObject("Serial") == nullptr);
+    assert(bat->properties->getObject("DeviceName") == nullptr);
+    assert(bat->properties->getObject("BatteryHealth") == nullptr);
+    assert(bat->properties->getObject("PermanentFailureStatus") == nullptr);
+    assert(bat->properties->getObject("BatteryPackCount") == nullptr);
+    if (auto *bd = dynamic_cast<OSDictionary *>(bat->properties->getObject("BatteryData"))) {
+        assert(bd->getObject("PermanentFailureStatus") == nullptr);
+        assert(bd->getObject("BatteryHealthMetric") == nullptr);
+    }
+}
+
+static void assertMeasurementsCleared(IOPMPowerSource *bat) {
+    assert(bat->properties->getObject("AppleRawBatteryVoltage") == nullptr);
+    assert(bat->properties->getObject("AppleRawCurrentCapacity") == nullptr);
+    assert(bat->properties->getObject("AppleRawMaxCapacity") == nullptr);
+    assert(bat->properties->getObject("NominalChargeCapacity") == nullptr);
+    assert(bat->properties->getObject("DesignCapacity") == nullptr);
+    assert(bat->properties->getObject("InstantAmperage") == nullptr);
+    assert(bat->properties->getObject("BatteryData") == nullptr);
+    assert(bat->properties->getObject("GaokunBatteryDeciC") == nullptr);
+    assert(bat->properties->getObject("CycleCount") == nullptr);
+    auto *tv = dynamic_cast<OSBoolean *>(bat->properties->getObject("GaokunBatteryTempValid"));
+    assert(tv != nullptr && !tv->getValue());
+    assert(bat->timeRem == 0xffffU);
+    int t = 0, ma = 0;
+    bool tvOut = true, ac = true, chg = true;
+    unsigned mv = 0, pct = 0;
+    assert(!gaokun_ec_battery_telemetry(&t, &tvOut, &mv, &ma, &pct, &ac, &chg));
+}
+
 void IODelay(unsigned) {}
 void IOSleep(unsigned ms) {
     if (ms <= 3U) return; // ignore 3ms EC pacing sleep
-    gPollSleeps.push_back(ms);
-    if (gLidConsumed == 6U) { // right after 3rd consecutive error
-        char stats[160] = {};
-        gaokun_ec_stats(stats, sizeof(stats));
-        assert(strstr(stats, "stage=-6") != nullptr);
-        assert(gaokun_ec_is_lid_closed() == 1U);
-        gSawFaultStageAndClosedTouch = true;
+    if (!gConcurrentMode) {
+        gPollSleeps.push_back(ms);
         auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
-        assert(bat != nullptr);
-        assert(bat->timeRem == 0xffffU);
-        auto *tv = dynamic_cast<OSBoolean *>(bat->properties->getObject("GaokunBatteryTempValid"));
-        assert(tv != nullptr && !tv->getValue());
-        gSawFaultClearedEstimate = true;
+        if (gLidConsumed == 6U) { // right after 3rd consecutive error
+            char stats[160] = {};
+            gaokun_ec_stats(stats, sizeof(stats));
+            assert(strstr(stats, "stage=-6") != nullptr);
+            assert(gaokun_ec_is_lid_closed() == 1U);
+            assert(bat != nullptr);
+            assertNoSyntheticKeys(bat);
+            assertMeasurementsCleared(bat);
+            gSawFaultClearedAll = true;
+        } else if (gLidConsumed == 21U) { // tick=20 with BatMode::Absent
+            assert(bat != nullptr);
+            assert(!bat->installed);
+            assert(bat->extConn);
+            assert(bat->curCap == 0U && bat->voltage == 0U && bat->amperage == 0 && bat->cycles == 0U);
+            assertNoSyntheticKeys(bat);
+            assertMeasurementsCleared(bat);
+            gSawAbsentClearedAll = true;
+        } else if (gLidConsumed == 61U) { // tick=60 with BatMode::InvalidVoltage
+            assert(bat != nullptr);
+            assertNoSyntheticKeys(bat);
+            assertMeasurementsCleared(bat);
+            gSawInvalidClearedAll = true;
+        }
     }
     if (gLidConsumed >= gLidFeed.size()) throw StopLoop{};
 }
@@ -875,9 +934,31 @@ static uint8_t ecRegValue(uint8_t reg) {
         if (gPrevReqReg == 0x82U) return gCurrentLidVal;
         assert(gLidConsumed < gLidFeed.size());
         const auto s = gLidFeed[gLidConsumed++];
+        gBatMode = s.mode;
         if (s.err) { gFailCurrentXfer = true; return 0; }
         gCurrentLidVal = s.val;
         return s.val;
+    }
+    if (gBatMode == BatMode::Absent) {
+        if (reg == 0x81U) return 0x01; // AC online, battery absent (bit 1 clear)
+        return 0;
+    }
+    if (gBatMode == BatMode::ProfileB) {
+        // Consistent charging profile B: 45%, 10800 mV, +2100 mA, 3056 dK (32.5 C), AC on, charging.
+        switch (reg) {
+            case 0x81U: return 0x03; // battery present + AC online
+            case 0x82U: return 0x02; // charging
+            case 0x90U: return 45;   case 0x91U: return 0;
+            case 0x92U: return 0x30; case 0x93U: return 0x2A; // 10800 mV
+            case 0x94U: return 0xCA; case 0x95U: return 0x08; // 2250 mAh
+            case 0x96U: return 0x88; case 0x97U: return 0x13; // 5000 mAh full
+            case 0x9AU: return 0x34; case 0x9BU: return 0x08; // +2100 mA
+            case 0x9CU: return 0xF0; case 0x9DU: return 0x0B; // 3056 dK (32.5 C)
+            case 0xA2U: return 0x88; case 0xA3U: return 0x13; // 5000 mAh design
+            case 0xA4U: return 0x38; case 0xA5U: return 0x2D;
+            case 0xAAU: return 12;   case 0xABU: return 0;
+            default: return 0;
+        }
     }
     // Huawei EC register map (0x81..0x82, 0x90..0x9D status, 0xA0..0xAB info):
     switch (reg) {
@@ -885,11 +966,12 @@ static uint8_t ecRegValue(uint8_t reg) {
         case 0x82U: return 0x01; // EC_BAT_STATUS: discharging
         // EC_BAT_STATUS_START = 0x90 (14 bytes: pct, mV, cap, full, ?, mA, temp_dK)
         case 0x90U: return 80;   case 0x91U: return 0;    // 80%
-        case 0x92U: return 0x88; case 0x93U: return 0x2C; // 11400 mV
+        case 0x92U: return gBatMode == BatMode::InvalidVoltage ? 0 : 0x88;
+        case 0x93U: return gBatMode == BatMode::InvalidVoltage ? 0 : 0x2C; // 11400 mV or 0 (invalid)
         case 0x94U: return 0xA0; case 0x95U: return 0x0F; // 4000 mAh
         case 0x96U: return 0x88; case 0x97U: return 0x13; // 5000 mAh full
         case 0x9AU: return 0x50; case 0x9BU: return 0xFB; // -1200 mA
-        case 0x9CU: return 0xB8; case 0x9DU: return 0x0B; // 3000 dK (26.85 C)
+        case 0x9CU: return 0xB8; case 0x9DU: return 0x0B; // 3000 dK (26.9 C)
         // EC_BAT_INFO_START = 0xA0 (12 bytes: +2 designMah, +4 designMv, +10 cycles)
         case 0xA2U: return 0x88; case 0xA3U: return 0x13; // 5000 mAh design
         case 0xA4U: return 0x38; case 0xA5U: return 0x2D; // 11576 mV design
@@ -939,16 +1021,76 @@ extern "C" void mock_ec_wr32(volatile uint32_t *b, uint32_t o, uint32_t v) {
 
 int main(int argc, char **argv) {
     const bool optOut = (argc > 1 && !strcmp(argv[1], "--lid-off"));
+    gConcurrentMode = (argc > 1 && !strcmp(argv[1], "--concurrent"));
+
+    if (gConcurrentMode) {
+        // 4000 ticks -> 200 status publishes cycling ProfileA -> ProfileB -> Absent -> InvalidVoltage
+        // while two concurrent reader threads continuously read gaokun_ec_battery_telemetry().
+        const BatMode modes[4] = {
+            BatMode::ProfileA, BatMode::ProfileB, BatMode::Absent, BatMode::InvalidVoltage
+        };
+        gLidFeed.reserve(4000);
+        for (size_t i = 0; i < 4000; ++i) {
+            gLidFeed.push_back({false, 0x02, modes[(i / 20) % 4]});
+        }
+        gaokun_ec_battery_probe();
+        assert(gThreadFn != nullptr);
+        std::atomic<bool> done{false};
+        std::atomic<uint64_t> sawA{0}, sawB{0}, sawEmpty{0};
+        auto reader = [&]() {
+            while (!done.load(std::memory_order_acquire)) {
+                int t = 0, ma = 0;
+                bool tv = false, ac = false, chg = false;
+                unsigned mv = 0, pct = 0;
+                if (gaokun_ec_battery_telemetry(&t, &tv, &mv, &ma, &pct, &ac, &chg)) {
+                    const bool isA = (pct == 80U && mv == 11400U && ma == -1200 &&
+                                      tv && t == 269 && !ac && !chg);
+                    const bool isB = (pct == 45U && mv == 10800U && ma == 2100 &&
+                                      tv && t == 325 && ac && chg);
+                    assert((isA || isB) && "Torn EC telemetry snapshot observed!");
+                    if (isA) sawA.fetch_add(1, std::memory_order_relaxed);
+                    else sawB.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    sawEmpty.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+        std::thread r1(reader), r2(reader);
+        try {
+            gThreadFn(gThreadArg, 0);
+        } catch (const StopLoop &) {}
+        done.store(true, std::memory_order_release);
+        r1.join();
+        r2.join();
+        assert(sawA.load() > 0 && sawB.load() > 0 && sawEmpty.load() > 0);
+        printf("PASS generated GaokunEcBattery concurrent telemetry consistency (A=%llu B=%llu empty=%llu)\n",
+               (unsigned long long)sawA.load(), (unsigned long long)sawB.load(),
+               (unsigned long long)sawEmpty.load());
+        return 0;
+    }
+
     if (optOut) {
         gBootLidArg = 0U;
         gLidFeed = { {false, 0x02}, {false, 0x00}, {false, 0x00} };
     } else {
-        // KawaiiHachimi P1 repro: open, closed, closed, err, err, err, open, open
+        // 0..7: open, closed, closed, err, err, err, open, open (EC fault recovery + lid)
+        // 8..20: open; tick=20 (gLidConsumed=21) tests present -> absent transition
+        // 21..40: tick=40 (gLidConsumed=41) tests absent -> present recovery
+        // 41..60: tick=60 (gLidConsumed=61) tests present -> invalid voltage clearing
+        // 61..80: tick=80 (gLidConsumed=81) tests invalid -> present final recovery
         gLidFeed = {
-            {false, 0x02}, {false, 0x00}, {false, 0x00},
-            {true,  0x00}, {true,  0x00}, {true,  0x00},
-            {false, 0x02}, {false, 0x02},
+            {false, 0x02, BatMode::ProfileA}, {false, 0x00, BatMode::ProfileA}, {false, 0x00, BatMode::ProfileA},
+            {true,  0x00, BatMode::ProfileA}, {true,  0x00, BatMode::ProfileA}, {true,  0x00, BatMode::ProfileA},
+            {false, 0x02, BatMode::ProfileA}, {false, 0x02, BatMode::ProfileA},
         };
+        for (int i = 8; i < 20; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+        gLidFeed.push_back({false, 0x02, BatMode::Absent});         // tick=20 (gLidConsumed=21)
+        for (int i = 21; i < 40; ++i) gLidFeed.push_back({false, 0x02, BatMode::Absent});
+        gLidFeed.push_back({false, 0x02, BatMode::ProfileA});       // tick=40 (gLidConsumed=41)
+        for (int i = 41; i < 60; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+        gLidFeed.push_back({false, 0x02, BatMode::InvalidVoltage}); // tick=60 (gLidConsumed=61)
+        for (int i = 61; i < 80; ++i) gLidFeed.push_back({false, 0x02, BatMode::InvalidVoltage});
+        gLidFeed.push_back({false, 0x02, BatMode::ProfileA});       // tick=80 (gLidConsumed=81)
     }
 
     gaokun_ec_battery_probe();
@@ -964,10 +1106,10 @@ int main(int argc, char **argv) {
         assert(gaokun_ec_is_lid_closed() == 0U);
         puts("PASS generated GaokunEcBattery gaokun-lid=0 alignment");
     } else {
-        assert(gSawFaultStageAndClosedTouch);
-        assert(gSawFaultClearedEstimate);
-        // Sleep schedule: 250, 250, 250 (open/closed/closed), 250, 250, 500 (3 errs), 250, 250 (open/open)
-        assert(gPollSleeps.size() == 8U);
+        assert(gSawFaultClearedAll);
+        assert(gSawAbsentClearedAll);
+        assert(gSawInvalidClearedAll);
+        assert(gPollSleeps.size() == gLidFeed.size());
         assert(gPollSleeps[3] == 250U && gPollSleeps[4] == 250U && gPollSleeps[5] == 500U);
         // Clamshell closed then opened notifications delivered to IOPMrootDomain & GaokunBacklight.
         assert(IOService::gRootDomain.notifications.size() == 2U);
@@ -976,18 +1118,34 @@ int main(int argc, char **argv) {
         assert(gBacklightLidEvents.size() == 2U);
         assert(gBacklightLidEvents[0] == true && gBacklightLidEvents[1] == false);
         assert(gaokun_ec_is_lid_closed() == 0U);
-        // Stage and battery estimate recovered cleanly after the fault.
+        // Stage and measured battery properties recovered cleanly after fault, absence, and invalid read.
         char stats[160] = {};
         gaokun_ec_stats(stats, sizeof(stats));
         assert(strstr(stats, "stage=4") != nullptr);
         assert(strstr(stats, "lid=1") != nullptr);
         auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
         assert(bat != nullptr);
+        assert(bat->name == "AppleSmartBattery");
+        assert(bat->installed);
+        assertNoSyntheticKeys(bat);
         auto *tv = dynamic_cast<OSBoolean *>(bat->properties->getObject("GaokunBatteryTempValid"));
         assert(tv != nullptr && tv->getValue());
         auto *cs = dynamic_cast<OSBoolean *>(bat->properties->getObject("AppleClamshellState"));
         assert(cs != nullptr && !cs->getValue());
-        puts("PASS generated GaokunEcBattery ASan/UBSan EC fault recovery suite");
+        auto *rv = dynamic_cast<OSNumber *>(bat->properties->getObject("AppleRawBatteryVoltage"));
+        assert(rv != nullptr && rv->unsigned32BitValue() == 11400U);
+        auto *bd = dynamic_cast<OSDictionary *>(bat->properties->getObject("BatteryData"));
+        assert(bd != nullptr);
+        auto *bdNom = dynamic_cast<OSNumber *>(bd->getObject("NominalChargeCapacity"));
+        assert(bdNom != nullptr && bdNom->unsigned32BitValue() == 5000U);
+        auto *bdDes = dynamic_cast<OSNumber *>(bd->getObject("DesignCapacity"));
+        assert(bdDes != nullptr && bdDes->unsigned32BitValue() == 5000U);
+        int tDeciC = 0, curMa = 0;
+        bool tValid = false, ac = true, chg = true;
+        unsigned vMv = 0, pct = 0;
+        assert(gaokun_ec_battery_telemetry(&tDeciC, &tValid, &vMv, &curMa, &pct, &ac, &chg));
+        assert(tValid && tDeciC == 269 && vMv == 11400U && curMa == -1200 && pct == 80U && !ac && !chg);
+        puts("PASS generated GaokunEcBattery ASan/UBSan EC fault, absent/invalid clear & recovery suite");
     }
     return 0;
 }
@@ -995,12 +1153,13 @@ int main(int argc, char **argv) {
             exe = work / "test_ec"
             subprocess.run([
                 "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter",
-                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                 "-I", stubs, "-I", ROOT / "board/gaokun3/native",
                 gen / "GaokunEcTest.cpp", harness, "-o", exe,
             ], check=True)
             subprocess.run([exe], check=True)
             subprocess.run([exe, "--lid-off"], check=True)
+            subprocess.run([exe, "--concurrent"], check=True)
 
 
 if __name__ == "__main__":
