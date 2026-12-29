@@ -62,6 +62,12 @@ class TestPreciseUserKernelTime(unittest.TestCase):
             dst = work / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text((xnu_work / rel).read_text())
+            # A pre-existing XNU work tree may predate the required range-TLBI
+            # patch. Replay just its board-header hunk on the temporary copy.
+            if "#define __ARM_RANGE_TLBI__" not in dst.read_text():
+                predecessor = PATCH.with_name("batched-refmod-tlbi.patch")
+                subprocess.run(["git", "apply", f"--include={rel.as_posix()}", str(predecessor)],
+                               cwd=work, check=True, capture_output=True, text=True)
 
             # Verify patch is either already applied or applies cleanly with zero fuzz.
             rev = subprocess.run(

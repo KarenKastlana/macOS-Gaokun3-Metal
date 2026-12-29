@@ -839,6 +839,7 @@ void gaokun_tsens_poll_all(void);
 bool gaokun_tsens_snapshot_raw(gaokun::thermal::TsensRaw46 *out);
 bool gaokun_cpu8_online(void) { return true; }
 void gaokun_dcvs_notify_input(void) {}
+void gaokun_dcvs_set_panel_off(bool) {}
 volatile uint32_t native_legacy_swap_accepted_count = 0;
 volatile uint32_t gk_ws_jit_seen = 0;
 }

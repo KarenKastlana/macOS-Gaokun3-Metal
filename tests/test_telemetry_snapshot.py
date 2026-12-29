@@ -330,6 +330,7 @@ unsigned gaokun_gpuss_temperature(int *peak);
 unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC);
 int  gaokun_cpu8_online(void) { return 1; }
 void gaokun_dcvs_notify_input(void) {}
+void gaokun_dcvs_set_panel_off(bool) {}
 void gaokun_touch_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *) {}
 host_t mock_host_self(void) { return nullptr; }
 int mock_host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *) { return -1; }

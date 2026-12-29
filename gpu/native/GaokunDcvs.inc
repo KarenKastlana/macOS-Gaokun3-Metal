@@ -13,6 +13,9 @@ extern "C" void gaokun_dcvs_notify_input(void);
 extern "C" void gaokun_dcvs_notify_submit(void);
 extern "C" void gaokun_dcvs_observe_fence_complete(uint32_t us);
 extern "C" void gaokun_dcvs_set_low_power(bool);
+extern "C" void gaokun_dcvs_set_panel_off(bool);
+extern "C" bool gaokun_ifpc_active(void);
+extern "C" void gaokun_ifpc_idle_tick(bool panelOff);
 
 extern "C" int gaokun_dcvs_read(char *,size_t);
 extern "C" void gaokun_dcvs_thermal_state(unsigned *,unsigned *);
@@ -22,7 +25,7 @@ enum Stage : unsigned { Sampling, Running, Retired, Failed };
 struct State {
     unsigned enabled, stop, stage, current, reason, changes, high, bad, error, fwError;
     unsigned cooling, hottest, polls, busy, demand, recoveries, temperature, invalidReason;
-    unsigned inputSeq, wakeArmed, wakePending, wakes, lowPower, lpmEnabled;
+    unsigned inputSeq, wakeArmed, wakePending, wakes, lowPower, lpmEnabled, panelOff;
     unsigned frameBudgetOn, frameBoosts, lastFrameUs, deafCount;
 };
 static State st{};
@@ -34,7 +37,7 @@ static uint64_t nowUs() {
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
     return ns/1000;
 }
-enum WakeBit : unsigned { WakeInput = 1u, WakeSubmit = 2u, WakeLpm = 4u };
+enum WakeBit : unsigned { WakeInput = 1u, WakeSubmit = 2u, WakeLpm = 4u, WakePanel = 8u };
 static void wakeWorker(unsigned bit) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&st.wakeArmed, __ATOMIC_ACQUIRE) & bit) {
@@ -42,7 +45,7 @@ static void wakeWorker(unsigned bit) {
             thread_wakeup(event_t(&st.wakePending));
     }
 }
-static void sleepOrWake(unsigned ms, unsigned wakeMask, uint32_t expectedSubmit, uint32_t expectedInput, unsigned expectedLpm) {
+static void sleepOrWake(unsigned ms, unsigned wakeMask, uint32_t expectedSubmit, uint32_t expectedInput, unsigned expectedLpm, unsigned expectedPanelOff) {
     if (!wakeMask) {
         if (get(st.stop)) return;
         if (assert_wait_timeout(event_t(&st.wakePending), THREAD_UNINT, ms, kMillisecondScale) != THREAD_WAITING)
@@ -57,7 +60,8 @@ static void sleepOrWake(unsigned ms, unsigned wakeMask, uint32_t expectedSubmit,
     auto changed = [&]() {
         return ((wakeMask & WakeSubmit) && get(gk_display_submit) != expectedSubmit) ||
                ((wakeMask & WakeInput) && get(st.inputSeq) != expectedInput) ||
-               ((wakeMask & WakeLpm) && get(st.lowPower) != expectedLpm);
+               ((wakeMask & WakeLpm) && get(st.lowPower) != expectedLpm) ||
+               ((wakeMask & WakePanel) && get(st.panelOff) != expectedPanelOff);
     };
     __atomic_store_n(&st.wakePending, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&st.wakeArmed, wakeMask, __ATOMIC_SEQ_CST);
@@ -100,7 +104,7 @@ static bool send(Platform &p,unsigned level) {
     uint32_t rpmh=0,ready=0,reset=0,fault=0;
     if(gmu.poisoned || h.poisoned || h.pending_header || h.cookie!=&gmu ||
        !gmu.startup.completed || !d.gx.gx_on || d.gx.vote_status || d.gx.vote_error ||
-       !telemetry::accessible(p) || !telemetry::word(p.io[2],0x5000,reset) || reset ||
+       !telemetry::accessible(p, !gaokun_ifpc_active()) || !telemetry::word(p.io[2],0x5000,reset) || reset ||
        !telemetry::word(p.io[2],0x5180,ready) || !(ready&1) ||
        !telemetry::word(p.io[2],0x5192,fault) || (fault&0x800000) ||
        !telemetry::word(p.io[2],0x50e8,rpmh) || (rpmh&0xf11)!=0xf11 ||
@@ -152,14 +156,18 @@ static void run(void *cookie,wait_result_t) {
     Qualification recovery{};
     bool recheck=false;
     // Keep the qualified GMU-only cadence on the SYSMEM profile.
-    // CP table-switch validation applies to the ordered M9 path.
-    const bool checkCp=livePanel && livePanel->orderedScan;
+    // CP table-switch validation applies to the ordered M9 path when IFPC is off.
+    const bool ifpcOn=gaokun_ifpc_active();
+    const bool checkCp=livePanel && livePanel->orderedScan && !ifpcOn;
     const bool rotationGuard=livePanel && livePanel->timed;
     while(!get(st.stop)) {
         if(rotationGuard && !gaokun_rotation_active()) {
             put(st.reason,Shutdown);
             break; // normal floor request below, never replay a failed vote
         }
+        const unsigned curPanelOff=get(st.panelOff);
+        if(ifpcOn && !get(st.stop))
+            gaokun_ifpc_idle_tick(curPanelOff!=0u);
         Reading sample{};
         int peak=0;
         const unsigned mask=gaokun_gpuss_temperature(&peak);
@@ -178,7 +186,7 @@ static void run(void *cookie,wait_result_t) {
         const bool ok=!rc && end>=start && end-start<=1000;
         if(!window.cur.us && ok) {
             window.record(sample,checkCp);
-            sleepOrWake(checkCp?50:20,0u,submitted,inputSeen,curLowPower);
+            sleepOrWake(checkCp?50:20,0u,submitted,inputSeen,curLowPower,curPanelOff);
             continue;
         }
         const Reading *ref=ok ? window.reference(sample.us,checkCp) : nullptr;
@@ -235,8 +243,9 @@ static void run(void *cookie,wait_result_t) {
             if(decision.level==floorLevel)
                 wakeMask=policy.settledLow?WakeInput:(WakeInput|WakeSubmit);
             if(lpmEnabled) wakeMask|=WakeLpm;
+            if(ifpcOn) wakeMask|=WakePanel;
         }
-        sleepOrWake(sleepMs,wakeMask,submitted,inputSeen,curLowPower);
+        sleepOrWake(sleepMs,wakeMask,submitted,inputSeen,curLowPower,curPanelOff);
     }
     // No new request after a failed HFI transaction. Report the last ACK
     // and uncertainty explicitly. A failed budget check sent no command.
@@ -258,7 +267,7 @@ static unsigned sample(Platform &p,char (*rows)[96],unsigned rc,unsigned mask,
         unsigned busy=0;
         const Reading cur{v,us};
         const bool usable=!rc && mask==255 && peak>0 && peak<=cool;
-        const bool checkCp=livePanel && livePanel->orderedScan;
+        const bool checkCp=livePanel && livePanel->orderedScan && !gaokun_ifpc_active();
         const bool ready=start.observe(usable && loadPct(last,cur,busy,checkCp),cur.c.busy>last.c.busy);
         last=usable?cur:Reading{};
         if(ready && !get(st.stop)) {
@@ -307,6 +316,13 @@ extern "C" void gaokun_dcvs_set_low_power(bool enabled) {
     const unsigned next=enabled?1u:0u;
     if(__atomic_exchange_n(&st.lowPower,next,__ATOMIC_SEQ_CST)!=next)
         wakeWorker(WakeLpm);
+}
+
+extern "C" void gaokun_dcvs_set_panel_off(bool off) {
+    using namespace gaokun::dcvs;
+    const unsigned next=off?1u:0u;
+    if(__atomic_exchange_n(&st.panelOff,next,__ATOMIC_SEQ_CST)!=next)
+        wakeWorker(WakePanel);
 }
 
 extern "C" void gaokun_dcvs_thermal_state(unsigned *level,unsigned *tempDeciC) {
