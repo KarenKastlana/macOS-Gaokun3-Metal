@@ -23,6 +23,7 @@
 #include "OriginalUsbXhciABI.h"
 #include "GaokunUsb.h"
 #include "GaokunBootArgs.h"
+#include "GaokunThreadPrio.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -1248,8 +1249,9 @@ extern "C" void gaokun_cover_start(void) {
     static unsigned once;
     if (!gaokun_cover_mode() ||
         __atomic_exchange_n(&once,1u,__ATOMIC_ACQ_REL)) return;
+    // Slow cover attach/poll worker: BASEPRI_UTILITY (20 -> TH_BUCKET_SHARE_UT -> E-core).
     thread_t thread=nullptr;
-    if (kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start_priority(worker,nullptr,kGaokunPriUtility,&thread)==KERN_SUCCESS) thread_deallocate(thread);
     else stage(-1,-203);
 }
 
