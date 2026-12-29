@@ -47,6 +47,14 @@ class TestGpuMenu(unittest.TestCase):
                 self.assertNotIn("gk-ubwc-scan", values)
                 self.assertNotIn("gpu-ttbr", values)
 
+    def test_pen_switch_is_explicit(self):
+        self.assertNotIn("gk-pen", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-pen={value}")["gk-pen"], value)
+        for bad in ("gk-pen=2", "gk-pen=yes", "gk-pen=0 gk-pen=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
     def test_iris_firmware_requires_explicit_flag_and_capable_kernel(self):
         key = package.VIDEO_FW
         for flags in ("", UBWC + " gk-dpu-rot=1"):

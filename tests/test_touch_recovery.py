@@ -336,12 +336,22 @@ int main() {
              (cancel + lift delivered while ready==1), 0 duplicate post-loop reports,
              I2C fallback + offline recovery + clean shutdown.
           C) Mid-resync stop() race: stop() right before L503 emits 0 post-stop reports.
+          D) Pen proximity cancels a finger once and input resumes after the pen leaves.
         """
         touchref = _find_touchref()
         if touchref is None:
             self.skipTest("touchref/package/PianoTouch headers not cached locally")
 
         stubs = {
+            # The SPI20 driver needs kernel locks and MMIO. Model only its
+            # touch-facing interface and run the real SPI touch loop below.
+            "GaokunPen.inc": r"""#pragma once
+namespace ego_pen {
+inline bool nearby = false;
+inline bool palmActive() { return nearby; }
+inline void start() {}
+}
+""",
             "OriginalHidDeviceABI.h": r"""#pragma once
 #include <stdint.h>
 #include <string.h>
@@ -626,6 +636,7 @@ enum class Scenario {
     StopWithActiveContact,
     OnlineFaultControl,
     MidResyncStopRace,
+    PenProximity,
 };
 
 struct HarnessState {
@@ -714,7 +725,9 @@ void absolutetime_to_nanoseconds(uint64_t t, uint64_t *r) { *r = t; }
 
 void IOSleep(unsigned) {
     ++gH.sleepCalls;
-    if (gH.scenario == Scenario::StopWithActiveContact && gH.reportsBeforeStop >= 1 && !gH.stopped) {
+    if (gH.scenario == Scenario::PenProximity && gH.sampleCalls >= 3u) {
+        triggerStop();
+    } else if (gH.scenario == Scenario::StopWithActiveContact && gH.reportsBeforeStop >= 1 && !gH.stopped) {
         // Real GaokunTouch::stop() hits during pace() while finger is held down!
         triggerStop();
     } else if (gH.scenario == Scenario::OnlineFaultControl && gH.didRecoverOffline && !gH.stopped) {
@@ -759,9 +772,17 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
     return 1;
 }
 
-int sampleSpi(GkContact[10], bool) {
+int sampleSpi(GkContact contacts[10], bool) {
     assert(gH.spiOpen);
     ++gH.sampleCalls;
+    if (gH.scenario == Scenario::PenProximity) {
+        // DOWN, pen enters (cancel + lift), pen stays (silent), pen leaves (new DOWN).
+        if (gH.sampleCalls == 1u) assert(gH.reportsBeforeStop == 1u);
+        if (gH.sampleCalls == 2u || gH.sampleCalls == 3u) assert(gH.reportsBeforeStop == 3u);
+        ego_pen::nearby = gH.sampleCalls <= 2u;
+        contacts[0] = {1200, 800, 1, false};
+        return 1;
+    }
     if (gH.scenario == Scenario::OnlineFaultControl) {
         // Sustained -1 triggers kSpiResync on failure #5 while ready==1!
         gH.failResyncOpen = true; // resync openSpi fails -> exits inner while -> I2C fallback -> offline recovery
@@ -787,6 +808,7 @@ void closeSpi() {
 static void resetAll(Scenario sc) {
     gH = HarnessState{};
     gH.scenario = sc;
+    ego_pen::nearby = false;
     gTouch = GaokunTouchStats{};
     g_i2c = MockI2cBus{};
     gRuntimeRate = GaokunRuntimeRate{};
@@ -829,7 +851,12 @@ int main() {
     assert(g_i2c.initCalls == 0u);
     assert(gH.openCalls == 1u && gH.closeCalls == 1u && !gH.spiOpen);
 
-    puts("PASS real GaokunTouch.cpp runSpi() stop-with-active-contact, online-fault & mid-resync stop race (ASan/UBSan)");
+    resetAll(Scenario::PenProximity);
+    assert(runSpi());
+    assert(gH.stopped && gH.reportsBeforeStop == 4u && gH.reportsAfterStop == 0u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    puts("PASS real GaokunTouch.cpp runSpi() stop-with-active-contact, online-fault, mid-resync stop race and pen proximity (ASan/UBSan)");
     return 0;
 }
 """
