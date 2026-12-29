@@ -723,6 +723,7 @@ static bool appTask() {
         pc = pc.replace(pace_old, pace_new, 1)
 
         pub.write_text(pc)
+        run("git", "apply", "--no-index", GPU / "ro-cache-skip.patch", cwd=ring)
     if os.environ.get("A740_PORT_VM") == "1":
         # Base port experiment: Adreno740 VM/Memory/ABI group replaces the A650-derived copies; callers adapt below.
         # Keep the A650 fixed HandleIndex for the A650-derived UserClient; the A740 VM gets its dynamic index under a new name.
@@ -771,7 +772,9 @@ static bool appTask() {
         adapter = ("    /* gk base-port adapters: A690 scoped-cache path stays off until its semantics are ported. */\n"
                    "    bool cacheIsolated() const; /* gk conservative cache-scope port: prepared index, no alias overlap, no io-coherent mode */\n"
                    "    IOReturn publishMapped(const gkcache::Plan *,bool,gkcache::PinLookup={}) {return publishMapped();}\n"
-                   "    IOReturn acquireImported(const uint64_t *h,size_t n,bool,gkcache::PinLookup={}) {return acquireImported(h,n);}\n"
+                   "    IOReturn acquireImported(const uint64_t *h,size_t n,bool,gkcache::PinLookup={},const gkcache::RetireScope &={}) {return acquireImported(h,n);}\n"
+                   "    void markGpuWrite(uint64_t) {}\n"
+                   "    void markAllWritableGpuWritten(uint64_t) {}\n"
                    "    /* gk compile-only stubs for A690 extensions not yet ported onto the A740 VM. */\n"
                    "    using PanelCheck=bool (*)(const NativeAdrenoMemory *);\n"
                    "    bool coherentOutput(uint64_t) const; /* migrated: defined in NativeAdrenoVm.cpp on the A740 model */\n"
