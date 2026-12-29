@@ -203,9 +203,7 @@ def stage_and_patch(stage_dir: Path) -> None:
         "    [[nodiscard]] uint64_t a690_event_scratch_va() const {\n"
         "        const uint64_t g = nm::pm4::a690::g_event_scratch_va.load(std::memory_order_relaxed);\n"
         "        if (g != 0ULL) return g;\n"
-        "        if (limits_.lrz_scratch_va != 0ULL) return limits_.lrz_scratch_va;\n"
-        "        if (limits_.oq_scratch_va != 0ULL) return limits_.oq_scratch_va;\n"
-        "        if (limits_.vsc_bo_va != 0ULL) return limits_.vsc_bo_va;\n"
+        "        // Never alias live LRZ, OQ or VSC scratch for cache-flush timestamps.\n"
         "        return nm::pm4::a690::kDefaultOfflineEventScratchVa;\n"
         "    }\n"
         "    NmEmitStatus emit_a690_cs_bindless_update();\n"
@@ -432,6 +430,7 @@ def stage_and_patch(stage_dir: Path) -> None:
         nm::pm4::a690::TranslatedEvent tev{};
         if (opcode == CP_EVENT_WRITE7) {
             tev = nm::pm4::a690::translate_event_write7(payload, count, a690_event_scratch_va());
+            if (tev.unsupported) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
             if (!tev.emit) {
                 return NM_EMIT_OK;
             }
@@ -1149,6 +1148,11 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "    if (!writer.sysmem_fast_chain()) { writer.set_a690_rb_render_flag_mrts(0u); }\n",
         "sysmem_3d.cpp clear FLAG_MRTS on end",
     )
+    start = sys3d.index("NmEmitStatus emit_oq_begin(")
+    end = sys3d.index("NmEmitStatus emit_oq_epilogue(", start)
+    if sys3d[start:end].count(".write_sample_count = true") != 2:
+        raise ValueError("unexpected NativeMetal sample counter implementation")
+    sys3d = sys3d[:start] + (COMPAT_DIR / "occlusion.inc").read_text(encoding="utf-8") + "\n" + sys3d[end:]
     sys3d_path.write_text(sys3d, encoding="utf-8")
 
     # 4b. Patch `src/gmem_a740.cpp`: exact A690 4 MiB GMEM geometry (64x32 align, 1024x1024 max,
@@ -1288,6 +1292,16 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     # 5. Patch `src/emitter.cpp`: SYSMEM-first for A690, retain cs_instrlen_wa, default chip_id A690.
     em_path = stage_dir / "src/emitter.cpp"
     em = em_path.read_text(encoding="utf-8")
+    # A6XX end costs 5+1+7+7+10+1=31 dwords, begin fits the existing 8.
+    # Reserve room for the late-Z update on a visibility mode change too.
+    em = must_replace(em, "case NM_CMD_SET_VISIBILITY_RESULT: return 16u;",
+                      "case NM_CMD_SET_VISIBILITY_RESULT: return 44u;", "estimate OQ switch")
+    oq_start = em.index("case NM_CMD_SET_VISIBILITY_RESULT: {")
+    oq_end = em.index("const bool was_active = (pstate.oq_slot_idx >= 0);", oq_start)
+    em = em[:oq_start] + must_replace(em[oq_start:oq_end], "ensure_budget(12u,",
+                                    "ensure_budget(40u,", "reserve OQ switch") + em[oq_end:]
+    em = must_replace(em, "cur_pass_oq.extra_host_dwords() + 8u",
+                      "cur_pass_oq.extra_host_dwords() + 32u", "reserve OQ close")
 
     # A barrier between draws cannot order overlapping primitives within
     # one draw. Use GRAS primitive ordering for linear attachments too.
@@ -2003,6 +2017,7 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         '    }();\n',
         "emitter.cpp disable A7XX unaligned B2T A2D on A690",
     )
+    em = stage_indirect_compute(em)
     em_path.write_text(em, encoding="utf-8")
 
     print(
@@ -2061,6 +2076,32 @@ def build_library(stage_dir: Path, out_dir: Path, arm64e: bool = False) -> Path:
     subprocess.run(["ar", "rcs", str(lib_path)] + [str(o) for o in objs], check=True)
     print(f"[build] Built {lib_path} ({lib_path.stat().st_size} bytes)")
     return lib_path
+
+
+def stage_indirect_compute(em: str) -> str:
+    # The indirect packet always consumes three words, even when the shader
+    # has no num_workgroups constant. Rust puts the argument BO in this span.
+    start = em.index("                bool need_scratch_copy = false;", em.index("case NM_CMD_DISPATCH_COMPUTE_INDIRECT: {"))
+    end = em.index("                    if ((indirect_va & 0xFULL)", start)
+    if em[start:end].count("if (rem < 12ULL)") != 1:
+        raise ValueError("unexpected indirect dispatch bounds check")
+    return em[:start] + """                bool need_scratch_copy = false;
+                uint64_t remaining = 0;
+                for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                    const auto &addr = resources[cmd.resource_start + r].gpu_addr;
+                    if (!addr.va || indirect_va < addr.va) continue;
+                    const uint64_t off = indirect_va - addr.va;
+                    if (off < addr.size_bytes) {
+                        remaining = addr.size_bytes - off;
+                        break;
+                    }
+                }
+                if (remaining < 12u || indirect_va > UINT64_MAX - 11u)
+                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                if (need_wg_load) {
+                    const bool has_16b_room = remaining >= 16u;
+""" + em[end:]
+
 
 
 def run_host_tests(stage_dir: Path, out_dir: Path) -> Path:
