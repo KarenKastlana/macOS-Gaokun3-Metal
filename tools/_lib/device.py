@@ -200,6 +200,9 @@ def modules(tree, out, cc):
         adsp_driver_obj = out / "GaokunAdsp.o"
         cc(tree, SOURCE / "GaokunAdsp.cpp", adsp_driver_obj, [*includes, *adsp_incs])
         extra.append(adsp_driver_obj)
+        slpi_driver_obj = out / "GaokunSlpi.o"
+        cc(tree, SOURCE / "GaokunSlpi.cpp", slpi_driver_obj, [*includes, *adsp_incs])
+        extra.append(slpi_driver_obj)
         extra.append(compile_obj(audio_service,True))
         board_hid = compile_obj(SOURCE / "GaokunBoardHid.cpp", True)
         hid_sensors = compile_obj(SOURCE / "GaokunHidSensors.cpp", True)

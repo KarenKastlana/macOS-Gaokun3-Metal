@@ -120,6 +120,7 @@ bool gaokun_rotation_active(void);
 void gaokun_wifi_w1_probe(void);
 void gaokun_video_probe(void);
 void gaokun_speaker_start(void);
+void gaokun_slpi_start(void);
 #if GK3_IRIS_VT
 bool gaokun_desktop_live(void);
 void gaokun_vt_boot_start(void);
@@ -1154,6 +1155,7 @@ extern "C" void gaokun_wallpaper_denied(const char *name) {
 extern "C" void gaokun_session_start(void) {
 #if GK3_MAIN
     gaokun_speaker_start();
+    gaokun_slpi_start();
 #endif
     unsigned enabled=0;
     if (!GK_BOOT_ARG("gaokun-log",&enabled,sizeof(enabled)) || enabled!=1) return;
