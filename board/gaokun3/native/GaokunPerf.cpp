@@ -62,7 +62,7 @@ uint32_t tsens0Mask;
 int32_t gpussPeakDeciC,gpussAvgDeciC;
 uint32_t gpussMask;
 #endif
-uint32_t inputSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,activeGear;
+uint32_t inputSeq,mediaBurstSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,activeGear;
 uint64_t nowMs() {
     uint64_t ns=0;
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
@@ -75,15 +75,16 @@ void wakeEpss() {
             thread_wakeup(event_t(&epssWakePending));
     }
 }
-void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,uint64_t expectedFrame,bool expectedPanelOff) {
+void sleepOrWake(unsigned ms,bool allowEarly,uint32_t expectedInput,uint32_t expectedMediaBurst,uint64_t expectedFrame,bool expectedPanelOff) {
     if (!allowEarly) {
         IOSleep(ms);
         return;
     }
-    auto wakeNeeded=[expectedInput,expectedFrame,expectedPanelOff]() -> bool {
+    auto wakeNeeded=[expectedInput,expectedMediaBurst,expectedFrame,expectedPanelOff]() -> bool {
         const bool curOff=load(panelOffState)!=0u;
         if (curOff!=expectedPanelOff) return true;
         if (!curOff && load(inputSeq)!=expectedInput) return true;
+        if (!curOff && load(mediaBurstSeq)!=expectedMediaBurst) return true;
         if (!curOff && load(frameCount)!=expectedFrame &&
             gkepss::Governor::isHeavyFrame(uint32_t(toUs(load(lastFlush)+load(lastCopy))),uint32_t(toUs(load(lastGap)))))
             return true;
@@ -261,6 +262,7 @@ void run(void *,wait_result_t) {
             store(observed[i],v==UINT32_MAX?0u:(v&255)*19200u);
         }
         const uint32_t curInput=load(inputSeq);
+        const uint32_t curMediaBurst=load(mediaBurstSeq);
         const uint64_t rawFrameSeq=load(frameCount);
         const bool freshTiming=(rawFrameSeq!=prevRawFrames);
         prevRawFrames=rawFrameSeq;
@@ -366,7 +368,7 @@ void run(void *,wait_result_t) {
             }
         }
         sleepOrWake(gov.pollIntervalMs(staticPin,panelOff),gov.allowEarlyWake(staticPin,panelOff),
-                    curInput,rawFrameSeq,panelOff);
+                    curInput,curMediaBurst,rawFrameSeq,panelOff);
     }
     thread_terminate(current_thread());
 }
@@ -447,9 +449,11 @@ extern "C" void gaokun_perf_set_panel_off(bool off) {
         wakeEpss();
 }
 extern "C" void gaokun_perf_notify_media_burst(unsigned durationMs) {
+    if (!durationMs) return;
     const uint64_t until=nowMs()+(durationMs>2000u?2000u:durationMs);
     uint64_t cur=load(mediaBoostUntilMs);
     while (until>cur && !__atomic_compare_exchange_n(&mediaBoostUntilMs,&cur,until,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
+    __atomic_fetch_add(&mediaBurstSeq,1u,__ATOMIC_RELEASE);
     if (!load(panelOffState) && load(activeGear)<gkepss::kForegroundGear) wakeEpss();
 }
 extern "C" void gaokun_input_activity(void) {

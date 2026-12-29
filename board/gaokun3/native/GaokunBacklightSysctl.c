@@ -201,6 +201,18 @@ static int gaokun_vt_info_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_vt_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_vt_info_sysctl, "A", "Aggregate counters of the optional decoder host.");
+
+extern int gaokun_video_dvfs_read(char *,size_t);
+static int gaokun_video_dvfs_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char text[256];
+    const int n=gaokun_video_dvfs_read(text,sizeof(text));
+    return gaokun_snapshot_out(req,text,sizeof(text),n);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_video_dvfs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_video_dvfs_sysctl, "A",
+            "SC8280XP Iris VPU2 VideoCC OPP scaling and media-burst warm-up counters.");
 #endif
 
 extern int gaokun_adsp_info_read(char *, size_t);

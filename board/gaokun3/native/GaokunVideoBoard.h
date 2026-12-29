@@ -182,6 +182,11 @@ inline bool smrMatchesSid(uint32_t smr, uint32_t sid) {
     return ((sid & ~mask) == (id & ~mask));
 }
 
+inline bool validVideoPll0L(uint32_t l) {
+    const uint32_t low = l & 0xffffu;
+    return low == 0x25u || low == 0x34u || low == 0x39u || low == 0x45u;
+}
+
 template <class Bus>
 inline void captureSnapshot(Bus &gccBus, Bus &vccBus, Bus &irisBus, Snapshot &out,
                             bool ownedPower = false) {
@@ -215,7 +220,7 @@ inline void captureSnapshot(Bus &gccBus, Bus &vccBus, Bus &irisBus, Snapshot &ou
     // with positive evidence from the PLL, RCG, both domains and branches.
     const bool indirect = ownedPower && !out.vccAhbCbcr && !out.vccXoCbcr &&
         out.vccPll0Mode != UINT32_MAX && (out.vccPll0Mode & 0x80000005) == 0x80000005 &&
-        out.vccPll0L == 0x25 && !(out.vccMvs0Cmd & 0x80000003u) &&
+        out.vccPll0L != UINT32_MAX && validVideoPll0L(out.vccPll0L) && !(out.vccMvs0Cmd & 0x80000003u) &&
         gdscPowered(out.vccMvs0Gdscr) && !(out.vccMvs0Gdscr & kGdscSwCollapse) &&
         cbcrRunning(out.vccMvs0Cbcr) && !(out.vccMvs0Cbcr & kCbcrAres);
     if (!gdscPowered(out.vccMvs0cGdscr) || (out.vccMvs0cGdscr & kGdscSwCollapse) ||

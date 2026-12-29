@@ -4,11 +4,13 @@
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#define GK_IRIS_CUSTOM_PERF_HOOKS 1
 #include "GaokunIrisRuntime.cpp"
 #include "gaokun_vt_evidence.h"
 
 task_t kernel_task=nullptr;
 static unsigned attaches=0;
+static std::atomic<unsigned> mediaBurstCalls{0}, mediaBurstLastMs{0}, gpuSubmitWakeCalls{0};
 extern "C" {
 volatile uint32_t iris_media_stats[14]={};
 volatile uint32_t vt_host_frames_out=0, vt_host_errors=0;
@@ -17,6 +19,13 @@ volatile int32_t vt_host_error_value=0;
 volatile uint32_t vt_paravirt_stage=0, vt_paravirt_opens=0, vt_paravirt_messages=0;
 int vt_paravirt_attach() { ++attaches; vt_paravirt_stage=2; return 0; }
 void observeIrisSleep() {}
+void gaokun_perf_notify_media_burst(unsigned ms) {
+    mediaBurstLastMs.store(ms);
+    mediaBurstCalls.fetch_add(1u);
+}
+void gaokun_dcvs_notify_submit(void) {
+    gpuSubmitWakeCalls.fetch_add(1u);
+}
 }
 
 namespace {
@@ -27,6 +36,44 @@ gen1::iris_core chip{};
 std::atomic<bool> irq{false};
 unsigned mapped=0, unmaps=0, reclaimed=0;
 bool failMap=false, failUnmap=false;
+std::atomic<bool> useClockModel{false}, jamAckLatch{false}, jamPllLock{false};
+struct VccModel {
+    uint32_t gcc[kGccVideoPageSize/4]{}, cc[kVideoccSize/4]{};
+    bool latchSeen=false;
+    VccModel() {
+        gcc[kGccVideoAxi0Cbcr/4]=0x80000220;
+        gcc[kGccVideoAhbCbcr/4]=0x80000008;
+        gcc[kGccVideoXoCbcr/4]=kCbcrClkOff;
+        cc[kVccMvs0cGdscr/4]=cc[kVccMvs0Gdscr/4]=kGdscSwCollapse;
+        cc[kVccMvs0cDiv/4]=1;
+        cc[kVccMvs0Div/4]=2;
+    }
+    static uint32_t rd(void *p, sm8550_video_cc_window w, uint32_t off) {
+        auto &m=*static_cast<VccModel *>(p);
+        uint32_t &r=(w==Sm8550VideoGcc) ? m.gcc[off/4] : m.cc[off/4];
+        auto high=[&](bool set){ r=(r&0x7fffffffu)|(uint32_t(set)<<31); };
+        if (w==Sm8550VideoCc) {
+            if (off==kVccPll0Base) {
+                high(!(jamPllLock.load() && m.latchSeen) && (m.cc[(off+kVccPllOpmodeOff)/4]&1u));
+                if ((r&(1u<<14)) && !jamAckLatch.load()) r|=(1u<<13);
+                else r&=~(1u<<13);
+            }
+            if (off==kVccMvs0CmdRcgr) { r&=~1u; high(!(r&2u)); }
+            if (off==kVccMvs0cGdscr || off==kVccMvs0Gdscr) high(!(r&kGdscSwCollapse));
+        }
+        if ((w==Sm8550VideoGcc && off!=0) || off==kVccMvs0cCbcr ||
+            off==kVccMvs0Cbcr || off==kVccAhbCbcr || off==kVccXoCbcr)
+            high(!(r&kCbcrEnable));
+        return r;
+    }
+    static void wr(void *p, sm8550_video_cc_window w, uint32_t off, uint32_t val) {
+        auto &m=*static_cast<VccModel *>(p);
+        uint32_t &r=(w==Sm8550VideoGcc) ? m.gcc[off/4] : m.cc[off/4];
+        if (w==Sm8550VideoCc && off==kVccPll0Base && (val&(1u<<14))) m.latchSeen=true;
+        r=val;
+    }
+    static void vccDelay(void *, unsigned) {}
+};
 uint32_t fakeRead(void *,uint32_t) {return 0;}
 void fakeWrite(void *,uint32_t reg,uint32_t value) {assert(value==1 && reg==0xa001c);}
 void delay(void *,unsigned) {}
@@ -64,7 +111,19 @@ int cycle() {
     chip.io=&io;chip.report=&report;chip.q={bytes,0x25800000};
     chip.waitIrq=wait;
     qcom_iris_queues_init(&chip.q,nullptr);
-    const int result=pump(chip);
+    int result=0;
+    if (useClockModel.load()) {
+        VccModel vcc;
+        sm8550_video_cc_io vio{&vcc,VccModel::rd,VccModel::wr,VccModel::vccDelay};
+        ClockRun run{};
+        assert(run.prepare(vio) && run.inspect(vio) && run.start(vio));
+        const VideoShutdown sh{run,vio};
+        assert(sh.hardwareMode(true));
+        result=pump(chip,&sh);
+        assert(sh.hardwareMode(false) && sh.stopHardware() && run.finish(vio) && run.restored);
+    } else {
+        result=pump(chip);
+    }
     assert(reclaim());
     ++reclaimed;
     return result;
@@ -133,8 +192,45 @@ int main(int argc, char **) {
     auto *core=QcomIrisDeviceCore();
     auto *lock=QcomIrisDeviceLock();
     IOLockLock(lock);
+    useClockModel.store(true);
+    const unsigned burstsBefore=mediaBurstCalls.load();
+    const unsigned gpuBefore=gpuSubmitWakeCalls.load();
     assert(!qcom_iris_core_get(core) && !qcom_iris_core_get(core));
     assert(owner.running && core->usage==2 && owner.cycles==1);
+    assert(mediaBurstCalls.load()==burstsBefore+1u && mediaBurstLastMs.load()==180u);
+    assert(gpuSubmitWakeCalls.load()==gpuBefore+1u);
+    {
+        // Attach a 1080p60 session -> must stay at 240 MHz (0 switches).
+        qcom_iris_session s1080{};
+        s1080.state=QcomIrisStreaming;
+        s1080.src_width=1920u; s1080.src_height=1088u;
+        s1080.g1.rate_measured=true; s1080.g1.measured_fps=60u;
+        core->sessions[0]=&s1080;
+        IOLockUnlock(lock);
+        IOSleep(15);
+        IOLockLock(lock);
+        assert(__atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==240u);
+        assert(__atomic_load_n(&dvfs.switches,__ATOMIC_RELAXED)==0u);
+        // Upgrade to 4K60 HEVC Main10 -> must dynamically scale up to 444 MHz (1332 MHz PLL0)!
+        s1080.src_width=3840u; s1080.src_height=2160u;
+        s1080.caps[QcomIrisCapBitDepth].value=0xa000au;
+        until([]{return __atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==444u;});
+        assert(__atomic_load_n(&dvfs.sourceMHz,__ATOMIC_ACQUIRE)==1332u);
+        assert(__atomic_load_n(&dvfs.switches,__ATOMIC_RELAXED)>=1u);
+        char dvfsRow[256]{};
+        assert(gaokun_video_dvfs_read(dvfsRow,sizeof(dvfsRow))>0 &&
+               strstr(dvfsRow,"GK3VDVFS en=1 burst=1 mhz=444 src=1332")!=nullptr);
+        // Idle paused session advances its rate_window_ms without reporting demand so resume gets a fresh 500ms window.
+        s1080.g1.measured_fps=0u; s1080.g1.queued_frames=0u; s1080.g1.rate_window_ms=1ULL;
+        assert(computeVideoDemandLocked(5000ULL)==0u && s1080.g1.rate_window_ms==5000ULL);
+        core->sessions[0]=nullptr;
+    }
+    // Verify gk-media-burst=0 suppresses bursts cleanly.
+    __atomic_store_n(&gMediaBurstCached,0,__ATOMIC_RELEASE);
+    const unsigned suppressedBefore=mediaBurstCalls.load();
+    gk_iris_notify_media_burst();
+    assert(mediaBurstCalls.load()==suppressedBefore);
+    __atomic_store_n(&gMediaBurstCached,1,__ATOMIC_RELEASE);
     // A single IRQ for more than a full batch, followed by a lost edge.
     inject(515,true);
     until([]{return owner.late==515 || owner.fault;});
@@ -158,6 +254,19 @@ int main(int argc, char **) {
     until([]{return !owner.running && !owner.winding;});
     assert(!owner.fault && reclaimed==1 && mapped==unmaps);
     assert(!qcom_iris_core_get(core) && owner.cycles==2);
+    // ACK_LATCH timeout during 4K scale-up freezes DVFS cleanly (err=1) without faulting core!
+    {
+        jamAckLatch.store(true);
+        qcom_iris_session s4k{};
+        s4k.state=QcomIrisStreaming;
+        s4k.src_width=3840u; s4k.src_height=2160u;
+        s4k.g1.rate_measured=true; s4k.g1.measured_fps=60u;
+        core->sessions[0]=&s4k;
+        until([]{return __atomic_load_n(&dvfs.errors,__ATOMIC_RELAXED)>=1u;});
+        assert(!owner.fault && owner.running && __atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==240u);
+        core->sessions[0]=nullptr;
+        jamAckLatch.store(false);
+    }
     assert(!QcomIrisDeviceMap(m,0,8192,&a));
     assert(!QcomIrisDeviceAllocate(4096,&b));
     // Quarantine after an unmap failure. A racing close may drop the
