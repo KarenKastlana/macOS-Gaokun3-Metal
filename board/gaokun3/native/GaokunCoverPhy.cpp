@@ -433,8 +433,16 @@ int prepareExternalUsbC(unsigned index,Window &core,char *diag,size_t diagLen) {
     // Match Linux dwc3_ss_phy_setup + QcomDwc3 host quirks: clear
     // PHYSOFTRST/UX_EXIT_PX/DEPOCHANGE/SUSPHY, assert DISRXDETINP3, disable
     // SS/HS/FSLS park mode, and keep USB2 PHY awake across CORESOFTRESET.
+    constexpr unsigned kU2phyMask=(1u<<31)|(1u<<8)|(1u<<6);
     const auto u2phy0=core.read(0xc200);
-    const unsigned wantedU2phy=(u2phy0!=UINT32_MAX) ? (u2phy0&~((1u<<31)|(1u<<8)|(1u<<6))) : 0u;
+    const unsigned wantedU2phy=(u2phy0!=UINT32_MAX) ? (u2phy0&~kU2phyMask) : 0u;
+    auto u2phySettled=[&](unsigned want) {
+        for(unsigned t=0;t<20u;++t) {
+            if(((core.read(0xc200)^want)&kU2phyMask)==0u)return true;
+            IODelay(50);
+        }
+        return ((core.read(0xc200)^want)&kU2phyMask)==0u;
+    };
     const unsigned wantedPipe=(pipe&~((1u<<31)|(1u<<27)|(1u<<18)|(1u<<17)))|(1u<<28);
     const unsigned wantedGctl=(gctl0&~((3u<<12)|(1u<<11)|(3u<<4)|(1u<<3)))|
                               (1u<<12)|(1u<<2)|1u;
@@ -454,7 +462,7 @@ int prepareExternalUsbC(unsigned index,Window &core,char *diag,size_t diagLen) {
         if(qclear(gcc,b+0x64,3u) && !(gcc.read(b+0x64)&3u) &&
            qclear(gcc,b+0x60,3u) && !(gcc.read(b+0x60)&3u) &&
            selectPipe(scratch,0) &&
-           (u2phy0==UINT32_MAX || qwrite(core,0xc200,wantedU2phy)) &&
+           (u2phy0==UINT32_MAX || (qwrite(core,0xc200,wantedU2phy) && u2phySettled(wantedU2phy))) &&
            qwrite(core,0xc2c0,wantedPipe) &&
            !((core.read(0xc2c0)^wantedPipe)&((1u<<31)|(1u<<17)))) {
             IOSleep(10);
@@ -495,7 +503,8 @@ int prepareExternalUsbC(unsigned index,Window &core,char *diag,size_t diagLen) {
        core.read(0xc110)!=gctl0 || core.read(0xc11c)!=guctl10 ||
        (scratch.read(8)&0x109u)!=(oldSel&0x109u) || (gcc.read(b+0x60)&3u)!=(mux&3u) ||
        (gcc.read(b+0x64)&3u)!=(mux64&3u) ||
-       core.read(0xc2c0)!=pipe)return -12;
+       core.read(0xc2c0)!=pipe ||
+       (u2phy0!=UINT32_MAX && !u2phySettled(u2phy0)))return -12;
     return rc;
 }
 

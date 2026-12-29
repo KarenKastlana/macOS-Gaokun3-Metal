@@ -718,10 +718,20 @@ constexpr bool hubPortSuspended(bool ss,uint16_t s,uint16_t change) {
 constexpr bool hubPortActive(bool ss,uint16_t s) {
     return ss ? (s&0x3ffu)==0x203u : (s&0x11fu)==0x103u;
 }
+constexpr bool hubPortGone(bool ss,uint16_t s) {
+    if(!(s&1u) || !(s&2u) || (s&0x18u))return true;
+    if(ss) {
+        if(!(s&0x200u))return true;
+        const unsigned pls=(s>>5)&0xfu;
+        return pls>=4u && pls<=6u;
+    }
+    return !(s&0x100u);
+}
 constexpr bool hubPortIsChild(uint32_t root,uint32_t loc,uint32_t p,bool ss) {
     return (root>>24)>=1u && (root>>24)<=2u && p>=1u && p<=15u &&
            (root&0xffffffu)==(ss ? 0x200000u : 0x100000u) && loc==(root|(p<<16));
 }
+enum class HubWakeResult : uint8_t { Passthrough, Resumed, Gone, NotReady };
 
 uint32_t hubWakeReports=0;
 
@@ -729,13 +739,13 @@ uint32_t hubWakeReports=0;
 // Synchronously resume a suspended downstream hub port right before the
 // initial 8/18-byte GET_DESCRIPTOR so USB 2.0 (~25 ms) and USB 3.0 (~2 ms)
 // resume signaling finishes before the transfer is issued.
-void gaokunHubResumeWake(IOService *port) {
-    if(!port || port->isInactive())return;
+HubWakeResult gaokunHubResumeWake(IOService *port) {
+    if(!port || port->isInactive())return HubWakeResult::Passthrough;
     auto *driver=port->getProvider();
-    if(!driver || driver->isInactive())return;
+    if(!driver || driver->isInactive())return HubWakeResult::Passthrough;
     auto *hub=OSDynamicCast(IOUSBHostDevice,driver->getProvider());
     if(!hub || hub->isInactive() || hubPropU32(hub,"bDeviceClass")!=9u ||
-       hubPropU32(hub,"kUSBCurrentConfiguration")!=1u)return;
+       hubPropU32(hub,"kUSBCurrentConfiguration")!=1u)return HubWakeResult::Passthrough;
     struct Hold {
         IOService *node;
         explicit Hold(IOService *s):node(s){node->retain();}
@@ -744,7 +754,7 @@ void gaokunHubResumeWake(IOService *port) {
     const uint32_t proto=hubPropU32(hub,"bDeviceProtocol");
     const uint32_t usb=hubPropU32(hub,"bcdUSB");
     if(!((usb>=0x200u && usb<0x300u && proto<=2u) ||
-         (usb>=0x300u && usb<0x400u && proto==3u)))return;
+         (usb>=0x300u && usb<0x400u && proto==3u)))return HubWakeResult::Passthrough;
     const bool ss=(proto==3u);
     OSObject *obj=port->copyProperty("usb-port-number");
     uint32_t p=0;
@@ -753,7 +763,8 @@ void gaokunHubResumeWake(IOService *port) {
             memcpy(&p,data->getBytesNoCopy(),sizeof(p));
     }
     OSSafeReleaseNULL(obj);
-    if(!hubPortIsChild(hubPropU32(hub,"locationID"),hubPropU32(port,"locationID"),p,ss))return;
+    if(!hubPortIsChild(hubPropU32(hub,"locationID"),hubPropU32(port,"locationID"),p,ss))
+        return HubWakeResult::Passthrough;
     const uint16_t index=static_cast<uint16_t>(p);
     StandardUSB::DeviceRequest get{0xa3,0,0,index,4};
     uint8_t bytes[4]={};
@@ -761,31 +772,55 @@ void gaokunHubResumeWake(IOService *port) {
     auto rc=hub->deviceRequest(hub,get,bytes,n,100);
     const uint16_t before=uint16_t(bytes[0]|(uint16_t(bytes[1])<<8));
     const uint16_t change=uint16_t(bytes[2]|(uint16_t(bytes[3])<<8));
-    const bool attempt=(rc==kIOReturnSuccess) && n==4u && hubPortSuspended(ss,before,change) &&
-        !port->isInactive() && !hub->isInactive() &&
-        port->getProvider()==driver && driver->getProvider()==hub;
+    if(rc!=kIOReturnSuccess || n!=4u)return HubWakeResult::Passthrough;
+    HubWakeResult result=HubWakeResult::Passthrough;
+    const bool suspended=hubPortSuspended(ss,before,change);
     uint16_t after=before;
-    if(attempt) {
-        // USB 3 SET_FEATURE(PORT_LINK_STATE, U0), USB 2 CLEAR_FEATURE(PORT_SUSPEND).
-        StandardUSB::DeviceRequest resume{0x23,uint8_t(ss?3:1),uint16_t(ss?5:2),index,0};
-        n=0;
-        rc=hub->deviceRequest(hub,resume,static_cast<void *>(nullptr),n,100);
-        if(rc==kIOReturnSuccess) {
-            IOSleep(ss ? 2 : 25);
-            for(unsigned i=0;i<4u;++i) {
-                if(port->isInactive() || hub->isInactive())break;
-                n=0;
-                rc=hub->deviceRequest(hub,get,bytes,n,100);
-                if(rc!=kIOReturnSuccess || n!=4u)break;
-                after=uint16_t(bytes[0]|(uint16_t(bytes[1])<<8));
-                if(hubPortActive(ss,after) || !(after&1u) || (after&0x18u))break;
-                if(i<3u)IOSleep(4);
+    if(hubPortGone(ss,before)) {
+        result=HubWakeResult::Gone;
+    } else if(suspended) {
+        if(port->isInactive() || hub->isInactive() ||
+           port->getProvider()!=driver || driver->getProvider()!=hub) {
+            result=HubWakeResult::Gone;
+        } else {
+            // USB 3 SET_FEATURE(PORT_LINK_STATE, U0), USB 2 CLEAR_FEATURE(PORT_SUSPEND).
+            StandardUSB::DeviceRequest resume{0x23,uint8_t(ss?3:1),uint16_t(ss?5:2),index,0};
+            n=0;
+            rc=hub->deviceRequest(hub,resume,static_cast<void *>(nullptr),n,100);
+            result=HubWakeResult::NotReady;
+            if(rc==kIOReturnSuccess) {
+                IOSleep(ss ? 2 : 25);
+                for(unsigned i=0;i<4u;++i) {
+                    if(port->isInactive() || hub->isInactive() ||
+                       port->getProvider()!=driver || driver->getProvider()!=hub) {
+                        result=HubWakeResult::Gone;
+                        break;
+                    }
+                    n=0;
+                    rc=hub->deviceRequest(hub,get,bytes,n,100);
+                    if(rc!=kIOReturnSuccess || n!=4u) {
+                        result=HubWakeResult::NotReady;
+                        break;
+                    }
+                    after=uint16_t(bytes[0]|(uint16_t(bytes[1])<<8));
+                    if(hubPortActive(ss,after)) {
+                        result=HubWakeResult::Resumed;
+                        break;
+                    }
+                    if(hubPortGone(ss,after)) {
+                        result=HubWakeResult::Gone;
+                        break;
+                    }
+                    if(i<3u)IOSleep(4);
+                }
             }
         }
     }
     if(__atomic_fetch_add(&hubWakeReports,1u,__ATOMIC_RELAXED)<48u)
-        IOLog("GK3USBC-HUB ss=%u p=%u before=%x chg=%x wake=%u after=%x rc=%x\n",
-              unsigned(ss),p,unsigned(before),unsigned(change),unsigned(attempt),unsigned(after),unsigned(rc));
+        IOLog("GK3USBC-HUB ss=%u p=%u before=%x chg=%x wake=%u after=%x res=%u rc=%x\n",
+              unsigned(ss),p,unsigned(before),unsigned(change),unsigned(suspended),
+              unsigned(after),unsigned(result),unsigned(rc));
+    return result;
 }
 }
 
@@ -809,7 +844,15 @@ public:
            request.bRequest==6 && request.wValue==0x100 && !request.wIndex &&
            (request.wLength==8 || request.wLength==18) && !isInactive() &&
            !getProperty("idVendor")) {
-            gaokunHubResumeWake(getProvider());
+            const auto wake=gaokunHubResumeWake(getProvider());
+            if(wake==HubWakeResult::Gone) {
+                transferred=0;
+                return kIOReturnNoDevice;
+            }
+            if(wake==HubWakeResult::NotReady) {
+                transferred=0;
+                return kIOReturnNotReady;
+            }
         }
         return IOUSBHostDevice::deviceRequest(client,request,buffer,transferred,timeout);
     }
@@ -888,10 +931,10 @@ public:
         children->release();
         return found;
     }
-    // Slot 299. Wrap downstream hub devices so suspended hub ports are resumed
-    // synchronously before their initial GET_DESCRIPTOR.
+    // Slot 299. Wrap downstream hub devices (Low=0 through SuperPlus=4) so
+    // suspended hub ports are resumed synchronously before initial GET_DESCRIPTOR.
     IOUSBHostDevice *XHCI_CREATE_USB_DEVICE(uint32_t speed,uint16_t address,uint32_t flags) override {
-        if(!isMp && !flags && speed>=1u && speed<=4u && hasRootHub()) {
+        if(!isMp && !flags && speed<=4u && hasRootHub()) {
             if(auto *device=GaokunHubDevice::create(this,uint8_t(speed),address))
                 return device;
         }

@@ -931,7 +931,7 @@ def abi(folder):
     unified = "_gaokun_cover_supply" in nm
     count = 118 if touch else 46
     if unified:
-        from cover_abi import BUFFER_OVERRIDE, DMA_OVERRIDE, MMIO32
+        from cover_abi import BUFFER_OVERRIDE, DEVICE_OVERRIDE, DMA_OVERRIDE, MMIO32
 
         # A typed override replaces one opaque Apple import. Keep both
         # previous layouts verifiable for installed and rollback images.
@@ -940,11 +940,25 @@ def abi(folder):
             "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj.original"
             in dict(defs)
         )
+        has_hub_device = DEVICE_OVERRIDE in nm
+        hub_device_defs = sorted(n for n, _ in defs if "15IOUSBHostDevice" in n)
+        if has_hub_device:
+            require(
+                len(hub_device_defs) == len(set(hub_device_defs)) == 187
+                and hashlib.sha256("\n".join(hub_device_defs).encode()).hexdigest()
+                == "9c1e2cc4719144ceabd2beb14cc56ac8d835658f911240b2b850852bf825e518"
+                and "__ZTV15GaokunHubDevice" in nm,
+                "hub device ABI list",
+            )
+        else:
+            require(not hub_device_defs, "unexpected hub device ABI")
         count = (
             307
             + 3 * async_pipe
             - int(BUFFER_OVERRIDE in nm)
             - int(DMA_OVERRIDE in nm)
+            - int(has_hub_device)
+            + (len(hub_device_defs) if has_hub_device else 0)
             - sum(
                 "__ZN15GaokunCoverHost" + method[0] in nm for method in MMIO32.values()
             )
