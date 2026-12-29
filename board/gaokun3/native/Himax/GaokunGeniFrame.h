@@ -7,11 +7,19 @@
 namespace gaokun {
 namespace geni_frame {
 constexpr size_t wireBytes = 5132, checkedBytes = 4 + 4800 + 256;
+// Offset (in 16-bit words) of HIMAX_STATUS_IDLE (status word 0) inside the
+// 5132-byte raw frame: 2 header words + 2400 capacitance pixels.
+constexpr size_t kStatusIdleWordIdx = 2U + 2400U;
+static_assert(kStatusIdleWordIdx * 2U + 2U <= checkedBytes);
 
 // gaokun3-linux fc0dc32e1 himax_cmd_clear / himax_send_command.
 // HakiOS cd0835c himax_sense_on: ForceToScanRate(0x0e, 0) selects 120 Hz.
+// gaokun3-linux himax-spi-core.c: HIMAX_CMD_ENTER_IDLE(0x0a, 0) enters ~0.33 Hz
+// hardware IDLE scan (auto-wakes on finger or pen contact).
 // Single SPI owner, after the VFP latch. Never calibrate or reset a live panel.
 struct ScanMailbox {
+    static constexpr uint8_t kCmdEnterIdle = 0x0aU;
+    static constexpr uint8_t kCmdScan120   = 0x0eU;
     enum Result : unsigned { NotSent, Sent, Ineligible, Slots, Pointer, Packet, Trigger, Reply, Uncertain };
     unsigned slot = 0;
     bool initialized = false, failed = false;
@@ -29,7 +37,7 @@ struct ScanMailbox {
     }
 
     template<class Write, class Read>
-    Result scan120(Write write, Read read) {
+    Result send(uint8_t cmd, uint8_t param, Write write, Read read) {
         if (failed) return Uncertain; // a lost response could have consumed the slot
         failed = true;
         constexpr uint32_t base = 0x10007550U;
@@ -40,7 +48,7 @@ struct ScanMailbox {
             initialized = true;
         }
         const uint32_t address = base + 16 * slot;
-        uint8_t packet[16] = {0xa8, 0x8a, 0x0e, 0, 0}, response[16] = {};
+        uint8_t packet[16] = {0xa8, 0x8a, cmd, 0, param}, response[16] = {};
         uint32_t sum = 0;
         for (unsigned i = 0; i < 14; i += 2)
             sum += uint32_t(packet[i]) | (uint32_t(packet[i+1]) << 8);
@@ -55,6 +63,16 @@ struct ScanMailbox {
         slot = (slot + 1) % 5;
         failed = false;
         return Sent; // transport only. Require checksummed scans separately.
+    }
+
+    template<class Write, class Read>
+    Result scan120(Write write, Read read) {
+        return send(kCmdScan120, 0U, write, read);
+    }
+
+    template<class Write, class Read>
+    Result enterIdle(Write write, Read read) {
+        return send(kCmdEnterIdle, 0U, write, read);
     }
 };
 

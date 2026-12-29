@@ -99,6 +99,9 @@ inline unsigned blockedNotes = 0u;
 inline void notePalmBlocked() { ++blockedNotes; }
 inline void palmSnapshot(gaokun::touch_opt::StylusPalmState &out) { out = mockPalm; }
 inline bool palmActive() { return mockPalm.enabled && mockPalm.sinceRangeMs < 200ULL; }
+inline bool recentForIdleHold() { return mockPalm.enabled && mockPalm.sinceRangeMs < 3000ULL; }
+inline void setCascadeIdle(bool) {}
+inline void forgetSlaveFrames() {}
 inline void start() {}
 }
 """,
@@ -479,6 +482,9 @@ bool geniPending() { return gH.frameIdx < gH.frames.size(); }
 void geniAckPending() {}
 bool geniIrqLatched() { return false; }
 bool geniStartingContact() { return false; }
+bool geniFrameIdle() { return false; }
+bool geniFrameQuiet() { return false; }
+int requestEnterIdle() { return 0; }
 bool requestScan120() { return false; }
 bool reprobeScan120() { return false; }
 bool armRawScan120() { return false; }
