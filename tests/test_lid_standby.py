@@ -807,6 +807,8 @@ extern "C" uint32_t gaokun_ec_is_lid_closed(void);
 extern "C" void gaokun_ec_stats(char *s, size_t n);
 extern "C" bool gaokun_ec_battery_telemetry(int *, bool *, unsigned *, int *, unsigned *, bool *, bool *);
 extern "C" uint32_t gaokun_ec_ntc_telemetry(int16_t outDeciC[20], int16_t *outMaxDeciC, int16_t *outMedianDeciC);
+extern "C" int gaokun_ec_set_charge_limit(uint8_t endPct);
+extern "C" bool gaokun_ec_smart_charge_state(bool *enabled, uint8_t *startPct, uint8_t *endPct, bool *verified);
 extern "C" void gaokun_ec_bus_stats(uint32_t *txCount, uint32_t *txErrs, uint32_t *paceWaits, uint32_t *paceTopups);
 extern "C" void gaokun_ec_static_init(void) __asm__("__GLOBAL__sub_I_GaokunEcBattery.cpp");
 void gaokun_ec_static_init(void) {}
@@ -815,10 +817,14 @@ static std::atomic<uint64_t> gNowNs{10000000ULL};
 uint64_t mach_absolute_time(void) { return gNowNs.load(std::memory_order_relaxed); }
 
 static uint32_t gBootLidArg = 1U;
+static uint32_t gBootSmartChgArg = 0U;
 bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     if (!strcmp(arg, "gaokun-ec") && len >= 4) { *(uint32_t *)out = 1U; return true; }
     if (!strcmp(arg, "gaokun-ec-info") && len >= 4) { *(uint32_t *)out = 1U; return true; }
     if (!strcmp(arg, "gaokun-lid") && len >= 4) { *(uint32_t *)out = gBootLidArg; return true; }
+    if (!strcmp(arg, "gk-smart-chg") && len >= 4 && gBootSmartChgArg != 0U) {
+        *(uint32_t *)out = gBootSmartChgArg; return true;
+    }
     return false;
 }
 
@@ -844,6 +850,17 @@ static bool gSawInvalidClearedAll = false;
 static bool gConcurrentMode = false;
 static bool gIdentityNtcMode = false;
 static bool gNtcInvalidStatusMode = false;
+static bool gSmartChargeMode = false;
+static uint8_t gSmartChgE4[4] = {0x01U, 0x48U, 0x5FU, 0x64U};
+static bool gSawForbiddenE5E6 = false;
+static uint32_t gSmartChgE3Writes = 0U;
+static uint32_t gSmartChgE4Reads = 0U;
+static uint32_t gTxWordIdx = 0U;
+static uint32_t gRxWordIdx = 0U;
+static uint32_t gRespWords[2] = {};
+static uint32_t gRespWordCount = 1U;
+static bool gSmartChgSaw80 = false;
+static bool gSmartChgSaw100 = false;
 static bool gSawNtcFaultCleared = false;
 static bool gSawHotNtcSweep = false;
 static bool gSawNtcClearedOnInvalidStatus = false;
@@ -904,6 +921,27 @@ void IODelay(unsigned us) { gNowNs.fetch_add(uint64_t(us) * 1000ULL, std::memory
 void IOSleep(unsigned ms) {
     gNowNs.fetch_add(uint64_t(ms) * 1000000ULL, std::memory_order_relaxed);
     if (ms <= 3U) return; // ignore 3ms EC pacing sleep
+    if (gSmartChargeMode) {
+        bool en = false, ver = false;
+        uint8_t sp = 0U, ep = 0U;
+        if (gLidConsumed == 1U) {
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && en && sp == 75U && ep == 80U);
+            assert(gSmartChgE4[0] == 0x01U && gSmartChgE4[1] == 0x48U &&
+                   gSmartChgE4[2] == 75U && gSmartChgE4[3] == 80U);
+            gSmartChgSaw80 = true;
+            assert(gaokun_ec_set_charge_limit(49U) == -22);
+            assert(gaokun_ec_set_charge_limit(100U) == 0);
+        } else if (gLidConsumed == 2U) {
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && !en && sp == 95U && ep == 100U);
+            assert(gSmartChgE4[0] == 0x01U && gSmartChgE4[1] == 0x48U &&
+                   gSmartChgE4[2] == 95U && gSmartChgE4[3] == 100U);
+            gSmartChgSaw100 = true;
+        }
+        if (gLidConsumed >= gLidFeed.size()) throw StopLoop{};
+        return;
+    }
     if (gNtcInvalidStatusMode) {
         int16_t ch[20]{}, mx = 0, med = 0;
         const uint32_t mask = gaokun_ec_ntc_telemetry(ch, &mx, &med);
@@ -1074,8 +1112,8 @@ extern "C" uint32_t mock_ec_rd32(volatile uint32_t *b, uint32_t o) {
             if (gFailCurrentXfer) return (1U << 6);        // M_GP_IRQ_1 (NACK)
             return gWriteDone ? 1U : 0U;                   // M_CMD_DONE
         }
-        if (o == 0x0804U) return gFailCurrentXfer ? 0U : 1U; // RX FIFO 1 word ready
-        if (o == 0x0780U) return uint32_t(gRespWord) << 16;  // {0x00, 0x00, lo, hi}
+        if (o == 0x0804U) return gFailCurrentXfer ? 0U : (gRxWordIdx < gRespWordCount ? (gRespWordCount - gRxWordIdx) : 0U);
+        if (o == 0x0780U) return gRxWordIdx < gRespWordCount ? gRespWords[gRxWordIdx++] : 0U;
         return 0;
     }
     return 0;
@@ -1086,21 +1124,50 @@ extern "C" void mock_ec_wr32(volatile uint32_t *b, uint32_t o, uint32_t v) {
     if (o == 0x0600U) { // SE_GENI_M_CMD0
         gCancelDone = false;
         const uint32_t op = v >> 27;
-        if (op == 1U) gFailCurrentXfer = false; // new WRITE clears prior transfer error
+        if (op == 1U) {
+            gFailCurrentXfer = false; // new WRITE clears prior transfer error
+            gTxWordIdx = 0U;
+        } else if (op == 2U) {
+            gRxWordIdx = 0U;
+        }
         gWriteDone = (op == 2U); // I2C_OP_READ completes immediately; WRITE waits for TX FIFO
     } else if (o == 0x0604U) { // SE_GENI_M_CMD_CTRL_REG (cancel/abort)
         gCancelDone = true;
-    } else if (o == 0x0700U) { // SE_GENI_TX_FIFOn: {0x02, cmd, 0x01, reg}
-        gLastReqCmd = static_cast<uint8_t>((v >> 8) & 0xFFU);
-        gPrevReqReg = gLastReqReg;
-        gLastReqReg = static_cast<uint8_t>((v >> 24) & 0xFFU);
-        gFailCurrentXfer = false;
-        if (gLastReqCmd == 0x61U) {
-            gRespWord = ecNtcValue(gLastReqReg);
-        } else {
-            gRespWord = ecRegValue(gLastReqReg);
+    } else if (o == 0x0700U) { // SE_GENI_TX_FIFOn
+        if (gTxWordIdx == 0U) {
+            gLastReqCmd = static_cast<uint8_t>((v >> 8) & 0xFFU);
+            gPrevReqReg = gLastReqReg;
+            gLastReqReg = static_cast<uint8_t>((v >> 24) & 0xFFU);
+            gFailCurrentXfer = false;
+            gRespWordCount = 1U;
+            if (gLastReqCmd == 0xE5U || gLastReqCmd == 0xE6U) {
+                gSawForbiddenE5E6 = true;
+            }
+            if (gLastReqCmd == 0x61U) {
+                gRespWord = ecNtcValue(gLastReqReg);
+                gRespWords[0] = uint32_t(gRespWord) << 16;
+            } else if (gLastReqCmd == 0xE4U) {
+                ++gSmartChgE4Reads;
+                gRespWords[0] = (uint32_t(gSmartChgE4[0]) << 16) | (uint32_t(gSmartChgE4[1]) << 24);
+                gRespWords[1] = uint32_t(gSmartChgE4[2]) | (uint32_t(gSmartChgE4[3]) << 8);
+                gRespWordCount = 2U;
+            } else if (gLastReqCmd == 0xE3U) {
+                gSmartChgE4[0] = gLastReqReg; // byte 3 of word 0 is mode
+                gRespWords[0] = 0U;
+            } else {
+                gRespWord = ecRegValue(gLastReqReg);
+                gRespWords[0] = uint32_t(gRespWord) << 16;
+            }
+            gWriteDone = (gLastReqCmd != 0xE3U);
+        } else if (gTxWordIdx == 1U && gLastReqCmd == 0xE3U) {
+            gSmartChgE4[1] = static_cast<uint8_t>(v & 0xFFU);
+            gSmartChgE4[2] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+            gSmartChgE4[3] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+            ++gSmartChgE3Writes;
+            gRespWords[0] = 0U;
+            gWriteDone = true;
         }
-        gWriteDone = true;
+        ++gTxWordIdx;
     }
 }
 
@@ -1109,6 +1176,24 @@ int main(int argc, char **argv) {
     gConcurrentMode = (argc > 1 && !strcmp(argv[1], "--concurrent"));
     gIdentityNtcMode = (argc > 1 && !strcmp(argv[1], "--ntc-and-identity"));
     gNtcInvalidStatusMode = (argc > 1 && !strcmp(argv[1], "--ntc-invalid-status"));
+    gSmartChargeMode = (argc > 1 && !strcmp(argv[1], "--smart-charge"));
+
+    if (gSmartChargeMode) {
+        gBootSmartChgArg = 80U;
+        for (int i = 0; i < 4; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+        gaokun_ec_battery_probe();
+        assert(gThreadFn != nullptr);
+        try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+        assert(gSmartChgSaw80 && gSmartChgSaw100);
+        assert(!gSawForbiddenE5E6);
+        assert(gSmartChgE3Writes == 2U && gSmartChgE4Reads == 4U);
+        auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+        assert(bat != nullptr);
+        auto *scProp = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+        assert(scProp != nullptr && strstr(scProp->getCStringNoCopy(), "lim=0 range=95..100 rc=0") != nullptr);
+        puts("PASS generated GaokunEcBattery 0xE3/0xE4-only smart-charge 80%->100% (zero 0xE5/0xE6)");
+        return 0;
+    }
 
     if (gNtcInvalidStatusMode) {
         // PR #92 follow-up regression: 0..100 sweep all 20 NTC channels @ 70.0 C, then
@@ -1341,6 +1426,7 @@ int main(int argc, char **argv) {
             subprocess.run([exe, "--concurrent"], check=True)
             subprocess.run([exe, "--ntc-and-identity"], check=True)
             subprocess.run([exe, "--ntc-invalid-status"], check=True)
+            subprocess.run([exe, "--smart-charge"], check=True)
 
 
 if __name__ == "__main__":
