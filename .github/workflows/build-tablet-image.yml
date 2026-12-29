@@ -15,9 +15,6 @@ name: Build ready-to-flash tablet image (EFI + APFS)
 #   Use output_mode=private-artifact in a private fork, or output_mode=rclone-remote with your own storage.
 
 on:
-  push:
-    branches: [dev]
-    paths: [build.env]
   workflow_dispatch:
     inputs:
       size_gib:

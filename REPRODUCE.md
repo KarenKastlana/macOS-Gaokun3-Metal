@@ -28,9 +28,8 @@
 2. 在仓库 **Settings → Secrets and variables → Actions** 中按需配置：
    - `MACOS_ADMIN_PASSWORD`（**可选**）：设置后将覆盖默认初始密码 `0000`（未设置时自动使用 `build.env` 里的默认密码 `0000`，首次进入桌面后请尽快修改；如需开机首启再建账号可把 `IMAGE_NO_USER=true`）。
    - 若选用 `rclone-remote`：额外配置 `RCLONE_CONFIG_B64`（`base64` 编码的 `rclone.conf`）与 `RCLONE_DEST`。
-3. **触发构建**（默认分支仍为 `rework` 时，`build-tablet-image.yml` 仅在 `dev` 分支存在）：
-   - **当前推荐方式：直接编辑 [`build.env`](build.env) 并提交到 `dev`**：修改 `IMAGE_SIZE_GIB`、`IMAGE_USERNAME`、`IMAGE_OUTPUT_MODE` 等变量后推送（或直接在 GitHub 网页端提交），Actions 会自动按新配置触发完整出图。
-   - **手动 `workflow_dispatch`（合入默认分支后可用）**：GitHub 要求默认分支存在该 workflow 才会显示 Run workflow 按钮；可用后，留空（或保持 `inherit`）的字段自动继承 `build.env`，填写的字段优先级更高、直接覆盖 `build.env`。
+3. **手动触发构建**（仅 `workflow_dispatch`，不会随 `push` 自动触发）：
+   - 打开 **Actions → Build ready-to-flash tablet image (EFI + APFS) → Run workflow**（留空或保持 `inherit` 的字段自动继承 `build.env`，填写的字段优先级更高、直接覆盖 `build.env`；注：若默认分支尚未切到 `dev`，需确保默认分支也有同名 `workflow_dispatch` 入口后才能在网页/CLI 选择 `dev` 分支手动触发）。
    - **全程无需填写任何 `PARTUUID`、`esp_serial` 或 LBA 偏移**。
 
 ### 2. 下载产物并在 Linux 下刷入平板

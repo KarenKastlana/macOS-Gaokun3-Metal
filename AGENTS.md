@@ -26,7 +26,7 @@ This file governs all AI agents (Gemini, Codex/GPT, Claude, etc.) and contributo
 - **Copyright / CI safety**:
   - NEVER upload `Shared.raw` (which contains Apple macOS system volumes) as a public artifact or public GitHub Release. Only allow `private-artifact` on private repos or `rclone-remote` to the user's own storage; `efi-only` (open-source boot pack + drivers) is safe for public repos.
   - NEVER accept passwords as `workflow_dispatch` inputs (plaintext in logs). Default admin password falls back to `IMAGE_DEFAULT_PASSWORD` (`0000` in `build.env`), overridden by repository secret `MACOS_ADMIN_PASSWORD` when set (always masked with `::add-mask::`), or skipped with `IMAGE_NO_USER=true`.
-  - Configuration precedence (shared by local `make` and `build-tablet-image.yml` via `tools/_lib/build_config.py`): `workflow_dispatch` non-empty inputs / shell env > gitignored `build.local.env` > tracked `build.env`. Keep `rework` as default branch; editing `build.env` on `dev` triggers `build-tablet-image.yml` automatically.
+  - Configuration precedence (shared by local `make` and `build-tablet-image.yml` via `tools/_lib/build_config.py`): `workflow_dispatch` non-empty inputs / shell env > gitignored `build.local.env` > tracked `build.env`. Keep `rework` as default branch; `build-tablet-image.yml` is strictly manual (`workflow_dispatch` only, never auto-triggered on `push`).
 - **Workspace boundaries**:
   - Do NOT touch `../rework/`, `backup/*` branches, or flash a live tablet unless explicitly requested by the user.
   - Never hardcode `/opt/homebrew/...` paths in `tools/`; always resolve tools via `tools/_lib/toolchain.py` (`llvm_tool`, `bison_tool`, `zstd_libdir`, or `xcrun -f ...`).
