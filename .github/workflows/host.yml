@@ -10,7 +10,7 @@ on:
         description: Host for this run
         type: choice
         default: ubuntu-24.04-arm
-        options: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        options: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-15]
 
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/dev' && '["ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04"]') }}
+        runner: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/dev' && '["ubuntu-24.04-arm","macos-26"]' || '["ubuntu-24.04"]') }}
     name: ${{ inputs.platform || matrix.runner }}
     runs-on: ${{ inputs.platform || matrix.runner }}
     concurrency:

@@ -30,7 +30,7 @@
 
 1. **按需修改 [`build.env`](build.env)**：先 Fork 本仓库（如果想直接通过 Actions Artifact 下载完整 `Shared.raw.zst`，请将 Fork 设为 **Private** 私有仓库；公开仓库只会产出开源的 EFI 与驱动包，或可通过 `rclone` 把系统镜像传到你自己的网盘）。打开根目录的 `build.env`，填好想要的 APFS 容器容量（默认 `64` GiB）、初始用户名和输出方式即可。管理员初始密码默认为 `0000`，只要在仓库 Secrets 里配置了 `MACOS_ADMIN_PASSWORD` 就会自动覆盖默认值；如果希望首次开机自己走设置助理建账号，把 `IMAGE_NO_USER` 改成 `true` 即可。
 2. **手动触发云端出包**：镜像构建**不会在 `push` 时自动触发**，需要出新包时手动通过 `workflow_dispatch`（Run workflow）触发即可；手动填写的非空参数优先级更高，留空或保持 `inherit` 的项自动继承 `build.env`。
-3. **云端流水线如何工作**：所有重编译任务——包括 AArch64 EFI 三件套、`AdspTrial.efi`、扬声器/麦克风 HAL、`ath11k` Wi-Fi 核心、Mesa 与 M9 GPU 插件、5 份内核旋转着色器、完整的 `26C91` XNU 内核以及最终的 1 GiB `MAC27EFI.img.zst`——全部跑在 **ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3** 上；`macos-15` 节点仅做零编译的 `Shared.raw` APFS 组装，并**自动把 `GaokunAudio.driver`、`GaokunMic.driver` 和视频硬解固件 `qcvss8280.mbn` 预装进 `Data` 卷**。
+3. **云端流水线如何工作**：所有重编译任务——包括 AArch64 EFI 三件套、`AdspTrial.efi`、扬声器/麦克风 HAL、`ath11k` Wi-Fi 核心、Mesa 与 M9 GPU 插件、5 份内核旋转着色器、完整的 `26C91` XNU 内核以及最终的 1 GiB `MAC27EFI.img.zst`——全部跑在 **ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3** 上；`macos-26` 节点仅做零编译的 `Shared.raw` APFS 组装，并**自动把 `GaokunAudio.driver`、`GaokunMic.driver` 和视频硬解固件 `qcvss8280.mbn` 预装进 `Data` 卷**。
 4. **在平板的 Linux 环境下刷入**：平板进入 Ubuntu ARM64 救援系统，提前划好一个恰好 1 GiB 的 FAT32 `MAC27EFI` 分区和一个与目标 GiB 等大的 `Apple_APFS` `macOS` 分区，核对完产物里的 `SHA256SUMS` 后，直接用随包附带的 `flash-gaokun3.sh` 先预演检查分区、确认无误后再带 `--yes` 一键写入。
 5. **首次进入 macOS 即开箱即用**：开机进桌面后，扬声器、麦克风、Iris 视频硬解、M9 GPU、120 Hz 旋转、Wi-Fi、触屏与键盘盖全部自动生效，无需再手工拷贝任何驱动或固件；若沿用了默认密码 `0000`，进系统后记得及时修改。
 

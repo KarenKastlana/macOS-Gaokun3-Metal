@@ -1,7 +1,7 @@
 name: Build ready-to-flash tablet image (EFI + APFS)
 
 # 2-Stage ARM64 Linux + iDroid Xcode 27.3 image builder.
-# Zero Xcode 27.3 compilation runs on macos-15 (macOS runner is used ONLY for
+# Zero Xcode 27.3 compilation runs on macos-26 (macOS runner is used ONLY for
 # lightweight APFS Shared.raw assembly via hdiutil/fsck_apfs).
 #
 # Configuration precedence (highest wins):
@@ -324,12 +324,12 @@ jobs:
           retention-days: 1
 
   # ============================================================================
-  # Stage A.3 — Portable 4-volume APFS Shared.raw assembly (macos-15, ZERO compile)
+  # Stage A.3 — Portable 4-volume APFS Shared.raw assembly (macos-26, ZERO compile)
   # ============================================================================
   apfs-macos:
-    name: Assemble 26C91 APFS Shared.raw & policy (macos-15, no compilation)
+    name: Assemble 26C91 APFS Shared.raw & policy (macos-26, no compilation)
     needs: [config, darwin-userspace-idroid]
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -355,7 +355,7 @@ jobs:
             exit 1
           fi
 
-      - name: Free disk space on macos-15 runner
+      - name: Free disk space on macos-26 runner
         run: |
           df -h /
           xcrun simctl delete all 2>/dev/null || true
