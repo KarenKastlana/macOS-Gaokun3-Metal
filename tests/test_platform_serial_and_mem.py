@@ -191,6 +191,14 @@ int main() {
         self._export_panel([], None)
 
     def _export_panel(self, options, expected, *, build="26C62"):
+        def _efi_stub(subsystem: int, payload: bytes = b"") -> bytes:
+            hdr = bytearray(160)
+            hdr[0:2] = b"MZ"
+            struct.pack_into("<I", hdr, 60, 64)
+            hdr[64:70] = b"PE\0\0\x64\xaa"
+            hdr[64 + 24 : 64 + 26] = b"\x0b\x02"
+            struct.pack_into("<H", hdr, 64 + 92, subsystem)
+            return bytes(hdr) + payload
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             folder = base / "cand"
@@ -199,11 +207,11 @@ int main() {
             root = base / "package"
             root.mkdir()
             loader = base / "BOOTAA64.EFI"
-            loader.write_bytes(b"internal-loader")
+            loader.write_bytes(_efi_stub(10, b"internal-loader"))
             darwinboot = base / "DarwinBoot.efi"
-            darwinboot.write_bytes(b"hdr\0darwinboot-memory-excluded\0darwinboot-memory-outside\0")
+            darwinboot.write_bytes(_efi_stub(11, b"hdr\0darwinboot-memory-excluded\0darwinboot-memory-outside\0"))
             slbounce = base / "Gaokun3SlBounce.efi"
-            slbounce.write_bytes(b"slbounce")
+            slbounce.write_bytes(_efi_stub(11, b"slbounce"))
             tcb = base / "tcblaunch.exe"
             tcb.write_bytes(b"tcb")
 
@@ -247,6 +255,8 @@ int main() {
                 "--darwinboot", str(darwinboot),
                 "--slbounce", str(slbounce),
                 "--tcblaunch", str(tcb),
+                "--boot-args", "",
+                "--no-audio",
                 "--serial", "GK3UNIT12345",
                 "--mlb-serial", "GK3UNITMLB0001234",
             ]

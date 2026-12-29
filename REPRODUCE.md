@@ -4,6 +4,8 @@
 
 > 建议保留平板原有 Windows 分区（`p1`–`p4`）以及一份可启动的 Ubuntu ARM64 救援系统，以便出故障时回退并读取 `GK3LOG.BIN` 持久日志。
 
+**直接下载开箱即用成品镜像（无需 Fork、无需 Mac）**：前往 **[gaokun3-macos (OneDrive)](https://1drv.ms/f/c/ff4d884b3727a25f/IgAhRIXHimFdSImZo9s0NRxPAXo-RRgZsYwvMbfz1JMewUs?e=gWlAYa)**，下载最新 `gaokun3-26C91-*` 目录下的全部文件，然后直接跳到下方 [第 2 节「在 Linux 下刷入平板」](#2-下载产物并在-linux-下刷入平板) 即可。
+
 默认配置**开箱即用**，所有已验证功能直接内置启用，无需任何开关参数：默认即包含 **M9 GPU（GMEM + 私有 UBWC4 + 120 Hz 双 VIG 旋转）**、**Iris VideoToolbox 视频硬解**、**内置双扬声器 + 内置麦克风**、**8 核 Edge + EPSS 动态调频**、**合盖息屏**、**WCN6855 Wi-Fi**、**SPI6 触屏**、**磁吸键盘盖/触控板**、**USB-C C0 10 Gbps** 与 **内置便携式 GPT 识别**（无需手抄任何平板 `PARTUUID`）。
 
 ---
