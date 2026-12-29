@@ -535,6 +535,9 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
     unsigned fast=0;
     if(PE_parse_boot_argn("gaokun-gpu-fence",&fast,sizeof(fast)) && fast==1)
         __atomic_store_n(&gk_fast_enabled,1u,__ATOMIC_RELEASE);
+    unsigned roSkipArg=1u;
+    GK_BOOT_ARG("gk-ro-unmap-skip",&roSkipArg,sizeof(roSkipArg));
+    __atomic_store_n(&gkcache::stats.roSkip,roSkipArg?1u:0u,__ATOMIC_RELEASE);
     if(liveCache && (bo>=1 && bo<=5) && !legacyCache) {
         if(indexed && livePanel && livePanel->job.armed && s.vm.cacheIsolated()) {
             gkcache::stats.liveInputBytes=nm::live::inputBytes;
@@ -1255,7 +1258,9 @@ extern "C" unsigned gaokun_gpu_cost_sample(char (*rows)[96]) {
             n(Partial),n(NoAccess),n(Bad),n(Aliased),n(TooMany),n(Foreign));
         snprintf(rows[count++],96,"A2B pubKiB=%llu couldKiB=%llu skipKiB=%llu",
             kib(PublishBytes),kib(PotentialBytes),kib(OmittedBytes));
-        snprintf(rows[count++],96,"A2B acqKiB=%llu savedKiB=%llu",kib(AcquireBytes),kib(RetireOmitted));
+        snprintf(rows[count++],96,"A2B acqKiB=%llu savedKiB=%llu ro=%u/%u/%llu",
+            kib(AcquireBytes),kib(RetireOmitted),
+            n(RetireReadOnlySkipped),n(UnmapReadOnlySkipped),kib(UnmapReadOnlyBytes));
         if(stats.flexEnabled()) {
             snprintf(rows[count++],96,"A2F m21=%u err=%u wide=%u used=%u",
                 n(FlexCalls),n(FlexFailed),n(Wide),n(WideApplied));

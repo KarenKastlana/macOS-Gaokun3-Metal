@@ -543,7 +543,7 @@ const char *publishVerifiedBlockDevice(QueueT &queue, GaokunNvme::Report &r,
     if (OSMetaClass::postModLoad(handle)) return "meta-init";
     auto *device = OSTypeAlloc(GaokunNvmeBlock);
     IOService *provider = IOService::getPlatform();
-    if (!device || !provider || !device->init(nullptr) || !device->configure(r) || !device->attach(provider)) {
+    if (!device || !provider || !device->init(nullptr) || !device->configure(r, isInternalNvme) || !device->attach(provider)) {
         if (device) device->release();
         return "attach";
     }
