@@ -11,6 +11,13 @@ assert 'if(ssReady) {\n                hc->makeUsable();' in driver
 assert 'value=gkusb::ssTimeoutsOff(value)' not in driver
 assert all('gaokun::bootarg::externalSsMask()' in s for s in (driver, patch))
 assert 'idleCompanion(core.read(portsc(1)))' in phy
+svc = phy.split('void serviceExternalUsbC(', 1)[1]
+assert 'idleCompanion(' not in svc
+assert 'class GaokunHubDevice final : public IOUSBHostDevice' in driver
+assert 'XHCI_CREATE_USB_DEVICE' in driver
+abi = (Path(__file__).resolve().parents[1] / 'tools/_lib/cover_abi.py').read_text()
+assert 'DEVICE_SLOT = 299' in abi and '0x327' in abi
+hub_helpers = driver[driver.index('constexpr bool hubPortSuspended'):driver.index('uint32_t hubWakeReports')]
 table=phy.split('constexpr QmpWrite kPcs[]={')[1].split('};')[0]
 offsets=re.findall(r'\{(0x[0-9a-f]+),',table)
 assert len(offsets)==14 and all(int(x,16) for x in offsets)
@@ -48,7 +55,7 @@ struct Mock {
         ack=q[3];pending&=~ack;return 0;
     }
 } g_ec;
-""" + refresh + '\nvoid tick(unsigned mask,unsigned ss=1,unsigned external=1){'+call+'}\n'+r"""
+""" + hub_helpers + refresh + '\nvoid tick(unsigned mask,unsigned ss=1,unsigned external=1){'+call+'}\n'+r"""
 int main() {
     using gaokun::bootarg::externalSsMask;
     assert(externalSsMask()==0);
@@ -90,7 +97,21 @@ int main() {
         assert(!gkusb::ssControlActive(ps|0x80000000u));
         assert(gkusb::idleCompanion(ps)==!(ps&(1|2|8|16)));
     }
-    puts("PASS PCS, EC masks, ACK, MUX, USB2, SS control");
+    // Hub downstream port state & hierarchy predicates (USB 2.1 + USB 3.1).
+    assert(hubPortSuspended(false, 0x0107, 0));
+    assert(!hubPortSuspended(false, 0x0107, 4));
+    assert(!hubPortSuspended(false, 0x0103, 0));
+    assert(hubPortActive(false, 0x0103) && !hubPortActive(false, 0x0107));
+    assert(hubPortSuspended(true, 0x0263, 0));
+    assert(!hubPortSuspended(true, 0x0263, 1));
+    assert(!hubPortSuspended(true, 0x0203, 0));
+    assert(hubPortActive(true, 0x0203) && !hubPortActive(true, 0x0263));
+    assert(hubPortIsChild(0x01100000u, 0x01110000u, 1, false));
+    assert(hubPortIsChild(0x02200000u, 0x02240000u, 4, true));
+    assert(!hubPortIsChild(0x03300000u, 0x03310000u, 1, false));
+    assert(!hubPortIsChild(0x01100000u, 0x01210000u, 1, true));
+    assert(!hubPortIsChild(0x01100000u, 0x01100000u, 0, false));
+    puts("PASS PCS, EC masks, ACK, MUX, USB2, SS control, Hub resume");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

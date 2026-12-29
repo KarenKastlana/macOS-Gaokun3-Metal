@@ -65,8 +65,18 @@ def bindings(
         imports.update(x for x in native if "11IOHIDDevice" in x)
         cover.update(cover_abi.pipe_symbols(native, symbols))
         imports.update(cover)
+        if (out / "GaokunCover.o").is_file():
+            imports.update(
+                x
+                for x in read(nm, "-u", "-j", out / "GaokunCover.o").split()
+                if "15IOUSBHostDevice" in x
+            )
     for name in sorted(imports):
-        data = name.endswith("10gMetaClassE") or name.startswith("__ZTV")
+        data = (
+            name.endswith("10gMetaClassE")
+            or name.endswith("9metaClassE")
+            or name.startswith("__ZTV")
+        )
         target = name if data else name + ".original"
         m = re.search(r"^([a-f0-9]+) A " + re.escape(target) + "$", prior, re.MULTILINE)
         if cover and name in cover:
