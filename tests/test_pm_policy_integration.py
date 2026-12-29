@@ -306,6 +306,7 @@ class TestPmPolicyIntegration(unittest.TestCase):
 extern "C" {
 kmod_info_t g_kernel_kmod_info = { "gaokun-test" };
 void proc_selfname(char *buf, int len) { snprintf(buf, size_t(len), "thermalmonitord"); }
+int  gaokun_telemetry_sysctl_anchor(void) { return 0; }
 void gaokun_smc_start(void);
 void gaokun_pm_policy_start(void);
 bool gaokun_low_power_mode(void);

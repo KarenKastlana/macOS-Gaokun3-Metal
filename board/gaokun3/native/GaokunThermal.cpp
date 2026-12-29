@@ -386,6 +386,8 @@ OSDefineMetaClassAndStructors(AppleSMCSensorDispatcher, IOService)
 OSDefineMetaClassAndStructors(AppleSMCSensorDispatcherUserClient, IOUserClient)
 
 extern "C" uint32_t gaokun_thermal_pressure_level(void) {
+    // The AppleSMC snapshot distinguishes unavailable from a valid nominal zero.
+    if (__atomic_load_n(&gThermalStarted, __ATOMIC_ACQUIRE) != 2u) return UINT32_MAX;
     return __atomic_load_n(&gPressureLevel, __ATOMIC_ACQUIRE);
 }
 

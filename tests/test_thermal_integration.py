@@ -730,11 +730,12 @@ int main() {
     gBootTherm = 0u;
     gaokun_thermal_start();
     assert(IOService::gRegisteredSvc == nullptr);
-    assert(gaokun_thermal_pressure_level() == 0u);
+    assert(gaokun_thermal_pressure_level() == UINT32_MAX);
 
     // 2. Default gk-therm=1 registers AppleSMCSensorDispatcher with zero SPMI probes.
     gBootTherm = 1u;
     gaokun_thermal_start();
+    assert(gaokun_thermal_pressure_level() == 0u);
     assert(OSMetaClass::gPreCalled && OSMetaClass::gPostCalled);
     assert(IOService::gRegisteredSvc != nullptr);
     assert(gaokun_spmi::gSpmiFindCalls == 0u);
