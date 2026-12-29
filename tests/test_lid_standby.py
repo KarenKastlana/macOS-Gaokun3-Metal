@@ -50,6 +50,7 @@ struct kmod_info_t { const char *name; };
 #endif
 uint64_t mach_absolute_time(void);
 inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns; }
+inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns) { *ns = abs; }
 """,
     "pexpert/pexpert.h": r"""
 #pragma once
@@ -113,6 +114,10 @@ public: \
     T::T(const OSMetaClass *m) : S(m) {} \
     T::~T() = default; \
     const OSMetaClass *T::getMetaClass() const { return &gMetaClass; }
+""",
+    "libkern/c++/OSString.h": r"""
+#pragma once
+#include <libkern/c++/OSSymbol.h>
 """,
     "libkern/c++/OSSymbol.h": r"""
 #pragma once
@@ -800,8 +805,13 @@ extern "C" void gaokun_ec_battery_probe(void);
 extern "C" uint32_t gaokun_ec_is_lid_closed(void);
 extern "C" void gaokun_ec_stats(char *s, size_t n);
 extern "C" bool gaokun_ec_battery_telemetry(int *, bool *, unsigned *, int *, unsigned *, bool *, bool *);
+extern "C" uint32_t gaokun_ec_ntc_telemetry(int16_t outDeciC[20], int16_t *outMaxDeciC, int16_t *outMedianDeciC);
+extern "C" void gaokun_ec_bus_stats(uint32_t *txCount, uint32_t *txErrs, uint32_t *paceWaits, uint32_t *paceTopups);
 extern "C" void gaokun_ec_static_init(void) __asm__("__GLOBAL__sub_I_GaokunEcBattery.cpp");
 void gaokun_ec_static_init(void) {}
+
+static std::atomic<uint64_t> gNowNs{10000000ULL};
+uint64_t mach_absolute_time(void) { return gNowNs.load(std::memory_order_relaxed); }
 
 static uint32_t gBootLidArg = 1U;
 bool PE_parse_boot_argn(const char *arg, void *out, int len) {
@@ -831,6 +841,8 @@ static bool gSawFaultClearedAll = false;
 static bool gSawAbsentClearedAll = false;
 static bool gSawInvalidClearedAll = false;
 static bool gConcurrentMode = false;
+static bool gIdentityNtcMode = false;
+static bool gSawNtcFaultCleared = false;
 
 static thread_continue_t gThreadFn = nullptr;
 static void *gThreadArg = nullptr;
@@ -863,9 +875,15 @@ static void assertMeasurementsCleared(IOPMPowerSource *bat) {
     assert(bat->properties->getObject("AppleRawMaxCapacity") == nullptr);
     assert(bat->properties->getObject("NominalChargeCapacity") == nullptr);
     assert(bat->properties->getObject("DesignCapacity") == nullptr);
+    assert(bat->properties->getObject("MaximumCapacityPercent") == nullptr);
     assert(bat->properties->getObject("InstantAmperage") == nullptr);
     assert(bat->properties->getObject("BatteryData") == nullptr);
     assert(bat->properties->getObject("GaokunBatteryDeciC") == nullptr);
+    assert(bat->properties->getObject("Temperature") == nullptr);
+    assert(bat->properties->getObject("Manufacturer") == nullptr);
+    assert(bat->properties->getObject("DeviceName") == nullptr);
+    assert(bat->properties->getObject("Serial") == nullptr);
+    assert(bat->properties->getObject("BatterySerialNumber") == nullptr);
     assert(bat->properties->getObject("CycleCount") == nullptr);
     auto *tv = dynamic_cast<OSBoolean *>(bat->properties->getObject("GaokunBatteryTempValid"));
     assert(tv != nullptr && !tv->getValue());
@@ -876,9 +894,23 @@ static void assertMeasurementsCleared(IOPMPowerSource *bat) {
     assert(!gaokun_ec_battery_telemetry(&t, &tvOut, &mv, &ma, &pct, &ac, &chg));
 }
 
-void IODelay(unsigned) {}
+void IODelay(unsigned us) { gNowNs.fetch_add(uint64_t(us) * 1000ULL, std::memory_order_relaxed); }
 void IOSleep(unsigned ms) {
+    gNowNs.fetch_add(uint64_t(ms) * 1000000ULL, std::memory_order_relaxed);
     if (ms <= 3U) return; // ignore 3ms EC pacing sleep
+    if (gIdentityNtcMode) {
+        if (gLidConsumed == 104U) { // right after 3 consecutive EC faults in NTC mode
+            int16_t ch[20]{}, mx = 0, med = 0;
+            assert(gaokun_ec_ntc_telemetry(ch, &mx, &med) == 0U);
+            assert(mx == -32768 && med == -32768);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            assert(bat != nullptr);
+            assertMeasurementsCleared(bat);
+            gSawNtcFaultCleared = true;
+        }
+        if (gLidConsumed >= gLidFeed.size()) throw StopLoop{};
+        return;
+    }
     if (!gConcurrentMode) {
         gPollSleeps.push_back(ms);
         auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
@@ -912,13 +944,14 @@ void IOSleep(unsigned ms) {
 static uint32_t gFakeGcc[0x1000 / 4] = {};
 static uint32_t gFakeTlmm[0x1000 / 4] = {};
 static uint32_t gFakeSe[0x1000 / 4] = {};
+static uint8_t gLastReqCmd = 0;
 static uint8_t gLastReqReg = 0;
 static uint8_t gPrevReqReg = 0;
 static uint8_t gCurrentLidVal = 0x02;
 static bool gFailCurrentXfer = false;
 static bool gWriteDone = false;
 static bool gCancelDone = false;
-static uint8_t gRespVal = 0;
+static uint16_t gRespWord = 0;
 
 void *mock_map_range(uint64_t base, uint64_t) {
     if (base == 0x00100000ULL) return gFakeGcc;
@@ -972,12 +1005,27 @@ static uint8_t ecRegValue(uint8_t reg) {
         case 0x96U: return 0x88; case 0x97U: return 0x13; // 5000 mAh full
         case 0x9AU: return 0x50; case 0x9BU: return 0xFB; // -1200 mA
         case 0x9CU: return 0xB8; case 0x9DU: return 0x0B; // 3000 dK (26.9 C)
-        // EC_BAT_INFO_START = 0xA0 (12 bytes: +2 designMah, +4 designMv, +10 cycles)
+        // EC_BAT_INFO_START = 0xA0 (12 bytes: +2 designMah, +4 designMv, +6 serial, +10 cycles)
         case 0xA2U: return 0x88; case 0xA3U: return 0x13; // 5000 mAh design
         case 0xA4U: return 0x38; case 0xA5U: return 0x2D; // 11576 mV design
+        case 0xA6U: return gIdentityNtcMode ? 0x2B : 0;   // 0x1A2B serial when identity enabled
+        case 0xA7U: return gIdentityNtcMode ? 0x1A : 0;
         case 0xAAU: return 12;   case 0xABU: return 0;    // 12 cycles
-        default: return 0;
+        default:
+            if (gIdentityNtcMode) {
+                static const char kVendor[15] = "SUNWODA";
+                static const char kModel[16]  = "HB30A8P9ECW-22A";
+                if (reg >= 0x01U && reg <= 0x0FU) return static_cast<uint8_t>(kVendor[reg - 0x01U]);
+                if (reg >= 0x11U && reg <= 0x1FU) return static_cast<uint8_t>(kModel[reg - 0x11U]);
+            }
+            return 0;
     }
+}
+
+static uint16_t ecNtcValue(uint8_t sensorId) {
+    if (!gIdentityNtcMode) return 0U;
+    if (sensorId == 0x08U) return 2500U; // out-of-range open NTC must be filtered
+    return static_cast<uint16_t>(260U + uint16_t(sensorId) * 4U);
 }
 
 extern "C" uint32_t mock_ec_rd32(volatile uint32_t *b, uint32_t o) {
@@ -995,7 +1043,7 @@ extern "C" uint32_t mock_ec_rd32(volatile uint32_t *b, uint32_t o) {
             return gWriteDone ? 1U : 0U;                   // M_CMD_DONE
         }
         if (o == 0x0804U) return gFailCurrentXfer ? 0U : 1U; // RX FIFO 1 word ready
-        if (o == 0x0780U) return uint32_t(gRespVal) << 16;   // {0x00, 0x00, val}
+        if (o == 0x0780U) return uint32_t(gRespWord) << 16;  // {0x00, 0x00, lo, hi}
         return 0;
     }
     return 0;
@@ -1010,11 +1058,16 @@ extern "C" void mock_ec_wr32(volatile uint32_t *b, uint32_t o, uint32_t v) {
         gWriteDone = (op == 2U); // I2C_OP_READ completes immediately; WRITE waits for TX FIFO
     } else if (o == 0x0604U) { // SE_GENI_M_CMD_CTRL_REG (cancel/abort)
         gCancelDone = true;
-    } else if (o == 0x0700U) { // SE_GENI_TX_FIFOn: {0x02, EC_READ, 0x01, reg}
+    } else if (o == 0x0700U) { // SE_GENI_TX_FIFOn: {0x02, cmd, 0x01, reg}
+        gLastReqCmd = static_cast<uint8_t>((v >> 8) & 0xFFU);
         gPrevReqReg = gLastReqReg;
         gLastReqReg = static_cast<uint8_t>((v >> 24) & 0xFFU);
         gFailCurrentXfer = false;
-        gRespVal = ecRegValue(gLastReqReg);
+        if (gLastReqCmd == 0x61U) {
+            gRespWord = ecNtcValue(gLastReqReg);
+        } else {
+            gRespWord = ecRegValue(gLastReqReg);
+        }
         gWriteDone = true;
     }
 }
@@ -1022,6 +1075,81 @@ extern "C" void mock_ec_wr32(volatile uint32_t *b, uint32_t o, uint32_t v) {
 int main(int argc, char **argv) {
     const bool optOut = (argc > 1 && !strcmp(argv[1], "--lid-off"));
     gConcurrentMode = (argc > 1 && !strcmp(argv[1], "--concurrent"));
+    gIdentityNtcMode = (argc > 1 && !strcmp(argv[1], "--ntc-and-identity"));
+
+    if (gIdentityNtcMode) {
+        // 0..100: 101 normal ticks (ticks 20, 40, 60, 80, 100 sweep all 20 NTC channels)
+        // 101..103: 3 consecutive EC faults -> must clear NTC & battery properties
+        // 104..205: recovery + full 20-channel re-sweep
+        for (int i = 0; i <= 100; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+        gLidFeed.push_back({true, 0x02, BatMode::ProfileA});
+        gLidFeed.push_back({true, 0x02, BatMode::ProfileA});
+        gLidFeed.push_back({true, 0x02, BatMode::ProfileA});
+        for (int i = 104; i <= 205; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+
+        gaokun_ec_battery_probe();
+        assert(gThreadFn != nullptr);
+        std::atomic<bool> done{false};
+        std::atomic<uint64_t> ntcReads{0};
+        auto ntcReader = [&]() {
+            while (!done.load(std::memory_order_acquire)) {
+                int16_t ch[20]{}, mx = 0, med = 0;
+                const uint32_t mask = gaokun_ec_ntc_telemetry(ch, &mx, &med);
+                if (mask == 0U) {
+                    assert(mx == -32768 && med == -32768);
+                } else {
+                    assert((mask & (1U << 2U)) == 0U); // 0x08 open NTC filtered
+                    assert(mx >= -200 && mx <= 1200 && med >= -200 && med <= 1200 && med <= mx);
+                    ntcReads.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+        std::thread nr(ntcReader);
+        try {
+            gThreadFn(gThreadArg, 0);
+        } catch (const StopLoop &) {}
+        done.store(true, std::memory_order_release);
+        nr.join();
+
+        assert(gSawNtcFaultCleared);
+        assert(ntcReads.load() > 0);
+        int16_t ch[20]{}, mx = 0, med = 0;
+        const uint32_t mask = gaokun_ec_ntc_telemetry(ch, &mx, &med);
+        const uint32_t expectedMask = ((1U << 20U) - 1U) & ~(1U << 2U); // all 20 except ch2 (0x08)
+        assert(mask == expectedMask);
+        assert(ch[0] == 280 && ch[2] == -32768 && ch[19] == 428); // 260 + 0x05*4 = 280, 260 + 0x2A*4 = 428
+        assert(mx == 428);
+        assert(med == 392); // 19 valid channels -> middle element is index 9 = sensor 0x21 (33) -> 260+132=392
+
+        auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+        assert(bat != nullptr && bat->installed);
+        auto *mfr = dynamic_cast<OSString *>(bat->properties->getObject("Manufacturer"));
+        auto *dev = dynamic_cast<OSString *>(bat->properties->getObject("DeviceName"));
+        auto *ser = dynamic_cast<OSString *>(bat->properties->getObject("Serial"));
+        auto *bser = dynamic_cast<OSString *>(bat->properties->getObject("BatterySerialNumber"));
+        auto *temp = dynamic_cast<OSNumber *>(bat->properties->getObject("Temperature"));
+        auto *hPct = dynamic_cast<OSNumber *>(bat->properties->getObject("MaximumCapacityPercent"));
+        assert(mfr && mfr->str == "SUNWODA");
+        assert(dev && dev->str == "HB30A8P9ECW-22A");
+        assert(ser && ser->str == "1A2B");
+        assert(bser && bser->str == "1A2B");
+        assert(temp && temp->unsigned32BitValue() == 2690U); // 26.90 C centi-Celsius
+        assert(hPct && hPct->unsigned32BitValue() == 100U);
+        auto *bd = dynamic_cast<OSDictionary *>(bat->properties->getObject("BatteryData"));
+        assert(bd != nullptr);
+        assert(dynamic_cast<OSNumber *>(bd->getObject("Temperature"))->unsigned32BitValue() == 2690U);
+        assert(dynamic_cast<OSNumber *>(bd->getObject("Voltage"))->unsigned32BitValue() == 11400U);
+        assert(dynamic_cast<OSNumber *>(bd->getObject("DesignVoltage"))->unsigned32BitValue() == 11576U);
+        assert(dynamic_cast<OSNumber *>(bd->getObject("CycleCount"))->unsigned32BitValue() == 12U);
+        assert(dynamic_cast<OSString *>(bd->getObject("Serial"))->str == "1A2B");
+
+        uint32_t tx = 0, errs = 0, waits = 0, topups = 0;
+        gaokun_ec_bus_stats(&tx, &errs, &waits, &topups);
+        assert(tx > 200U && errs == 3U);
+        printf("PASS generated GaokunEcBattery identity + 20ch NTC + bus pacing (tx=%u ntcReads=%llu)\n",
+               tx, (unsigned long long)ntcReads.load());
+        return 0;
+    }
 
     if (gConcurrentMode) {
         // 4000 ticks -> 200 status publishes cycling ProfileA -> ProfileB -> Absent -> InvalidVoltage
@@ -1160,6 +1288,7 @@ int main(int argc, char **argv) {
             subprocess.run([exe], check=True)
             subprocess.run([exe, "--lid-off"], check=True)
             subprocess.run([exe, "--concurrent"], check=True)
+            subprocess.run([exe, "--ntc-and-identity"], check=True)
 
 
 if __name__ == "__main__":
