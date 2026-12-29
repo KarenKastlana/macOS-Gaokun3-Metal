@@ -121,6 +121,9 @@ def armcpu():
         suffix += "-" + digest(cover)[:12]
         cpu8 = Z / "patches/armcpu/cpu8.patch"
         suffix += "-" + digest(cpu8)[:12]
+        spi_spread = Z / "patches/armcpu/spi-spread.patch"
+        spi_header = Z / "patches/armcpu/GaokunSpiSpread.h"
+        suffix += "-" + digest(spi_spread)[:12] + digest(spi_header)[:12]
     if ordered:
         suffix += "-" + digest(ordered)[:12]
     dest = C / (
@@ -139,6 +142,8 @@ def armcpu():
         if cover:
             run("git", "apply", "--no-index", cover, cwd=stage)
             run("git", "apply", "--no-index", cpu8, cwd=stage)
+            shutil.copyfile(spi_header, stage / spi_header.name)
+            run("git", "apply", "--no-index", spi_spread, cwd=stage)
         if not dest.exists():
             stage.rename(dest)
         else:
