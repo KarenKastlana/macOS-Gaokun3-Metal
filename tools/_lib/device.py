@@ -282,12 +282,16 @@ def configure():
             "user-va47.patch",
             "dev-no-assertions.patch",
             "edge-scheduler.patch",
+            "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
+            "fg-pcore-guard.patch",
+            "vm-bind-group-unbind.patch",
             "desktop-metal.patch",
             public,
             "native-isa.patch",
             "native-journal.patch",
             "platform-transition.patch",
+            "platform-serial-string.patch",
             "pm-active-event-sources.patch",
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
@@ -309,7 +313,7 @@ def configure():
                     output.writelines("+" + line + "\n" for line in lines)
             f.write("cpu8.patch\n")
             f.write("pmap-slice.patch\n")
-            f.write("login-osk.patch\nwifi-service.patch\n")
+            f.write("login-osk.patch\nwifi-service.patch\nwifi-association-event.patch\n")
         if rebuild.release.ACTIVE:
             f.write("shared-apfs-firmlinks.patch\nshared-apfs-bootshim.patch\n")
             # The Darwin 26 libsystem_kernel stub stores x0/x1 back into
