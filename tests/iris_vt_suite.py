@@ -116,8 +116,9 @@ struct PinnedDma {
     (vt/"client.cpp").write_text('extern "C" void gk_test_vt_lifecycle();\n'+firmware_client())
     iris.common(work)
     iris.gen1(work)
+    vcc_c = iris.clocks(work)
     sources = iris_decode.stage(work)+[native/"GaokunVideoPackets.c", work/"IrisQueues.c",
-                                        work/"IrisVpu.c", vt/"IrisSessionBase.c",
+                                        work/"IrisVpu.c", vcc_c, vt/"IrisSessionBase.c",
                                         native/"iris/GaokunIrisSession.cpp"]
     sanitizer = "thread" if tsan else "address,undefined"
     flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -137,6 +138,8 @@ struct PinnedDma {
         sp.run(["xcrun","clang++","-std=gnu++20",*flags,*files,*objs,"-pthread","-o",vt/name],check=True)
         if name=="runtime":
             sp.run([vt/name,"boot"],check=True,timeout=45)
+            sp.run([vt/name,"rate-fault"],check=True,timeout=45)
+            sp.run([vt/name,"pll-lock"],check=True,timeout=45)
         if name=="host":
             sp.run([vt/name,"avc-only"],check=True,timeout=45)
         sp.run([vt/name],check=True,timeout=45)

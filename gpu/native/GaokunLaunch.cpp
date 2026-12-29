@@ -117,9 +117,15 @@ int zap(void *ctx, const Device &d, NativeAdrenoRing &ring) {
 }
 } // namespace
 #if GK3_DEVICE
+extern "C" void gaokun_flush_set_fence_word(const volatile uint32_t *);
 int startDesktop(Platform &,Cp &,NativeAdrenoRingClock,int (*)(void *,uint32_t,uint32_t *));
 int publishDesktop(Platform &p,Cp &cp) {
     if(observe(p)) return -218;
+    if(p.device && p.device->in.command.cpu) {
+        const auto *fencePage = reinterpret_cast<const volatile uint32_t *>(
+            static_cast<const uint8_t *>(p.device->in.command.cpu) + (fenceVa - ringVa));
+        gaokun_flush_set_fence_word(&fencePage[1]);
+    }
     return startDesktop(p,cp,timer(p),readReg);
 }
 #endif

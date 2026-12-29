@@ -55,7 +55,18 @@ struct Report {
     const char *(*diagnose)(Report &, uint32_t *);
     const char *(*serve)(Report &, uint32_t *);
     char model[41];
+    char serial[21];
+    char firmware[9];
 };
+
+inline void trimIdentifyAscii(const uint8_t *src, unsigned len, char *dst) {
+    for (unsigned j = 0; j < len; ++j) {
+        const uint8_t c = src[j];
+        dst[j] = c >= 32 && c < 127 ? char(c) : ' ';
+    }
+    dst[len] = 0;
+    for (int j = int(len) - 1; j >= 0 && dst[j] == ' '; --j) dst[j] = 0;
+}
 
 // Validate the entire logical request before mapping any part of it.
 inline bool mapRead(uint64_t base, uint64_t capacity, uint64_t block, uint64_t count, uint64_t &lba) {
@@ -446,11 +457,9 @@ const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepare
             const uint8_t *bytes = reinterpret_cast<const uint8_t *>(data);
             if (n == 0) {
                 if ((data[0] & 0xffffU) != (r.id & 0xffffU)) { result = "bad-id"; break; }
-                for (unsigned j = 0; j < 40; ++j) {
-                    const uint8_t c = bytes[24 + j];
-                    r.model[j] = c >= 32 && c < 127 ? char(c) : ' ';
-                }
-                for (int j = 39; j >= 0 && r.model[j] == ' '; --j) r.model[j] = 0;
+                trimIdentifyAscii(bytes + 4, 20, r.serial);
+                trimIdentifyAscii(bytes + 24, 40, r.model);
+                trimIdentifyAscii(bytes + 64, 8, r.firmware);
                 r.namespaces = data[129];
             } else if (n == 1) {
                 r.nsid = data[0];

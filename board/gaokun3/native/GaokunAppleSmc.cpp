@@ -67,9 +67,38 @@ __attribute__((weak)) bool gaokun_ec_ucsi_pd_telemetry(
     (void)watts; (void)isPd; (void)dpAltMask; (void)dpHpdMask;
     return false;
 }
+__attribute__((weak)) bool gaokun_pm_policy_on_smc_zetm(const uint8_t *payload, size_t len) {
+    (void)payload;
+    (void)len;
+    return false;
+}
 }
 
 namespace {
+
+struct __attribute__((packed)) SmcParam168 {
+    uint32_t key;
+    uint8_t  pad0[24];
+    uint32_t dataSize;
+    uint32_t dataType;
+    uint8_t  dataAttributes;
+    uint8_t  pad1[3];
+    uint8_t  result;
+    uint8_t  status;
+    uint8_t  data8;
+    uint8_t  pad2;
+    uint32_t data32;
+    uint8_t  bytes[120];
+};
+static_assert(sizeof(SmcParam168) == gaokun_smc::kStructSize168, "SmcParam168 must be 168 bytes");
+static_assert(offsetof(SmcParam168, key) == 0x00u, "SmcParam168 key offset");
+static_assert(offsetof(SmcParam168, dataSize) == 0x1cu, "SmcParam168 dataSize offset");
+static_assert(offsetof(SmcParam168, result) == 0x28u, "SmcParam168 result offset");
+static_assert(offsetof(SmcParam168, data8) == 0x2au, "SmcParam168 data8 offset");
+static_assert(offsetof(SmcParam168, bytes) == 0x30u, "SmcParam168 bytes offset");
+
+static constexpr uint32_t kKeyZetm   = gaokun_smc::fourcc('z', 'E', 'T', 'M');
+static constexpr uint32_t kZetmBytes = 120u;
 
 inline IOReturn toIoReturn(gaokun_smc::SmcIoStatus st) {
     switch (st) {
@@ -174,12 +203,37 @@ public:
     }
 
     IOReturn handleStructCall(const void *inBuf, size_t inSize,
-                              void *outBuf, size_t outSize) {
+                              void *outBuf, size_t outSize,
+                              bool callerIsAdmin = false) {
         if (!inBuf || !outBuf || !gaokun_smc::isValidStructSize(inSize, outSize))
             return kIOReturnBadArgument;
 
         gaokun_smc::SmcParam80 peek{};
         memcpy(&peek, inBuf, sizeof(peek));
+
+        // Admin-only thermalmonitord -> AppleSMC 'zETM' SensorExchange write (120B).
+        // Unlisted in #KEY; delegates to GaokunPmPolicy (EPSS Gear 3 LPM cap).
+        // Non-admin, disabled (gk-lpm=0), unlinked, or malformed writes fall through
+        // cleanly to evaluateStructCall() -> kIOReturnNotWritable.
+        if (callerIsAdmin &&
+            inSize == gaokun_smc::kStructSize168 &&
+            outSize == gaokun_smc::kStructSize168 &&
+            peek.data8 == gaokun_smc::kCmdWriteKey &&
+            peek.key == kKeyZetm &&
+            peek.dataSize == kZetmBytes) {
+            const uint8_t *payload =
+                static_cast<const uint8_t *>(inBuf) + offsetof(SmcParam168, bytes);
+            if (gaokun_pm_policy_on_smc_zetm(payload, kZetmBytes)) {
+                memset(outBuf, 0, outSize);
+                gaokun_smc::SmcParam80 out{};
+                out.key      = kKeyZetm;
+                out.dataSize = kZetmBytes;
+                out.data8    = gaokun_smc::kCmdWriteKey;
+                out.result   = gaokun_smc::kSmcSuccess;
+                memcpy(outBuf, &out, sizeof(out));
+                return kIOReturnSuccess;
+            }
+        }
 
         gaokun_smc::SensorSnapshot snap{};
         if (peek.data8 == gaokun_smc::kCmdReadKey && !gaokun_smc::isStaticKey(peek.key)) {
@@ -215,6 +269,8 @@ public:
         return kIOReturnSuccess;
     }
 
+    void setAdmin(bool isAdmin) { fIsAdmin = isAdmin; }
+
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *dispatch, OSObject *target,
                             void *reference) override {
@@ -224,14 +280,21 @@ public:
         if (selector == 0u || selector == 1u) return kIOReturnSuccess;
         if (selector == 2u) {
             if (!fOwner || !args) return kIOReturnBadArgument;
+            const bool isAdmin =
+                fIsAdmin &&
+                (IOUserClient::clientHasPrivilege(
+                     reinterpret_cast<void *>(current_task()),
+                     kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
             return fOwner->handleStructCall(args->structureInput, args->structureInputSize,
-                                            args->structureOutput, args->structureOutputSize);
+                                            args->structureOutput, args->structureOutputSize,
+                                            isAdmin);
         }
         return kIOReturnUnsupported;
     }
 
 private:
     AppleSMC *fOwner = nullptr;
+    bool      fIsAdmin = false;
 };
 
 OSDefineMetaClassAndStructors(AppleSMCFamily, IOService)
@@ -263,6 +326,11 @@ IOReturn AppleSMC::newUserClient(task_t owningTask, void *securityID, UInt32 typ
         client->release();
         return kIOReturnError;
     }
+    const bool isAdmin = (owningTask != nullptr) &&
+                         (IOUserClient::clientHasPrivilege(
+                              reinterpret_cast<void *>(owningTask),
+                              kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+    client->setAdmin(isAdmin);
     if (!client->attach(this)) {
         client->release();
         return kIOReturnError;
