@@ -318,6 +318,18 @@ int main(int argc, char **argv) {
             for mode in ("0", "2", "1"):
                 subprocess.run([exe, mode], check=True)
 
+    def test_device_package_whitelists_gk_pcc_modes(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "tools/_lib"))
+        import device_package as dp
+
+        for v in ("0", "1", "2"):
+            sel = dp.effective(f"gk-pcc={v}")
+            self.assertEqual(sel.get("gk-pcc"), v)
+        for bad in ("gk-pcc=3", "gk-pcc=-1", "gk-pcc=01", "gk-pcc=abc", "gk-pcc=1 gk-pcc=2"):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad}"):
+                dp.effective(bad)
+
 
 if __name__ == "__main__":
     unittest.main()
