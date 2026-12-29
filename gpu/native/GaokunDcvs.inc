@@ -7,6 +7,7 @@
 #include <kern/cpu_data.h>
 
 extern "C" uint32_t gk_display_submit;
+extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" void gaokun_dcvs_retire(char *,size_t);
 extern "C" void gaokun_dcvs_notify_input(void);
 extern "C" void gaokun_dcvs_notify_submit(void);
@@ -20,6 +21,7 @@ struct State {
     unsigned enabled, stop, stage, current, reason, changes, high, bad, error, fwError;
     unsigned cooling, hottest, polls, busy, demand, recoveries, temperature, invalidReason;
     unsigned inputSeq, wakeArmed, wakePending, wakes;
+    unsigned frameBudgetOn, frameBoosts, lastFrameUs, deafCount;
 };
 static State st{};
 static unsigned get(const unsigned &n) {return __atomic_load_n(&n,__ATOMIC_ACQUIRE);}
@@ -129,6 +131,15 @@ static void run(void *cookie,wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-gpu-dcvs");
     Policy policy{};
     ReadingWindow window{};
+    unsigned fbArg=1u;
+    GK_BOOT_ARG("gk-dcvs-frame",&fbArg,sizeof(fbArg));
+    const bool frameBudgetOn=(fbArg!=0u);
+    put(st.frameBudgetOn,unsigned(frameBudgetOn));
+    FenceTracker fenceTracker{};
+    fenceTracker.seed(
+        __atomic_load_n(&native_legacy_direct[9],__ATOMIC_RELAXED),
+        __atomic_load_n(&native_legacy_direct[10],__ATOMIC_RELAXED),
+        __atomic_load_n(&native_legacy_direct[13],__ATOMIC_RELAXED));
     uint32_t submitted=get(gk_display_submit);
     uint32_t inputSeen=get(st.inputSeq);
     unsigned misses=0, faults=0;
@@ -181,8 +192,19 @@ static void run(void *cookie,wait_result_t) {
         if(ok)window.record(sample,checkCp);
         else window.reset();
         const unsigned cur=get(st.current);
-        auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid,inputWake && !recheck);
+        const FrameSample frame=fenceTracker.sample(
+            __atomic_load_n(&native_legacy_direct[9],__ATOMIC_RELAXED),
+            __atomic_load_n(&native_legacy_direct[10],__ATOMIC_RELAXED),
+            __atomic_load_n(&native_legacy_direct[13],__ATOMIC_RELAXED),
+            gaokun::gaokun_runtime_hz(),frameBudgetOn && !recheck);
+        const bool prevDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);
+        auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid,
+                                  inputWake && !recheck,frame);
         if(get(st.stop))break;
+        const bool nowDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);
+        if(policy.frameBoosted)put(st.frameBoosts,get(st.frameBoosts)+1u);
+        put(st.lastFrameUs,policy.lastFrameUs);
+        if(!prevDeaf && nowDeaf)put(st.deafCount,get(st.deafCount)+1u);
         put(st.reason,decision.reason);
         put(st.polls,get(st.polls)+1);
         put(st.demand,get(st.demand)+unsigned(demand));
@@ -278,10 +300,11 @@ extern "C" int gaokun_dcvs_read(char *text,size_t bytes) {
     if(!text || !bytes)return 0;
     const int n=snprintf(text,bytes,
         "state=%u ack=%u high=%u votes=%u reason=%u err=%u fw=%u polls=%u active=%u "
-        "busy=%u bad=%u lastBad=%u cooling=%u max_dC=%u wakes=%u",
+        "busy=%u bad=%u lastBad=%u cooling=%u max_dC=%u wakes=%u fb=%u fhit=%u fus=%u deaf=%u",
         get(st.stage),get(st.current),get(st.high),get(st.changes),get(st.reason),
         get(st.error),get(st.fwError),get(st.polls),get(st.demand),get(st.busy),
-        get(st.bad),get(st.invalidReason),get(st.cooling),get(st.hottest),get(st.wakes));
+        get(st.bad),get(st.invalidReason),get(st.cooling),get(st.hottest),get(st.wakes),
+        get(st.frameBudgetOn),get(st.frameBoosts),get(st.lastFrameUs),get(st.deafCount));
     return n>0 && size_t(n)<bytes?n+1:0;
 }
 

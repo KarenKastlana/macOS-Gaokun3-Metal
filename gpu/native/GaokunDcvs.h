@@ -28,13 +28,89 @@ namespace gaokun::dcvs {
 // Board-local trial limits, in tenths of a degree. Not the A740 thermal
 // curve. The cold HFI table includes off at index 0; never request it.
 constexpr unsigned floorLevel = 1;
+constexpr unsigned kMaxLevel = 6;
+// Verified SC8280XP Adreno 690 HFI OPPs L1..L6 (MHz, matching GaokunGmuAcd.h & dcvsBudget(1..6)).
+constexpr uint32_t kLevelMhz[7] = {0u, 270u, 410u, 500u, 547u, 606u, 640u};
 constexpr int warm = 600, warmMid = 625, hot = 650, cool = 550;
 // Policy inactivity threshold (350 ms) before returning to floorLevel.
 // Bridges typical 200-300 ms interactive focus/click spacing without cold-dropping
-// to 305 MHz between consecutive clicks, while still returning promptly at idle.
+// to 270 MHz between consecutive clicks, while still returning promptly at idle.
 constexpr uint64_t idleUs = 350000;
+constexpr uint64_t kInputFloorHoldUs   = 380000ULL;  // Active human touch/trackpad/drag floor window
+constexpr uint64_t kOverBudgetHoldUs   = 320000ULL;  // Over-budget GPU frame floor hold window
+constexpr uint64_t kDeafBackoffUs      = 1000000ULL; // Non-GPU-bound stall backoff window (1.0 s)
+constexpr unsigned kDeafPollThreshold  = 8u;         // Consecutive stalled polls at cap before backoff
+constexpr unsigned kDeafBusyMaxPct     = 15u;        // Only classify deaf when GPU busy < 15%
+constexpr uint32_t kDeafFenceMinUs     = 12000u;     // And wait >= 12 ms (non-GPU-bound stall)
+constexpr unsigned kInteractiveFloorLv = 4u;         // L4 = 547 MHz interactive/drag floor
+constexpr unsigned kHeavyFrameFloorLv  = 5u;         // L5 = 606 MHz over-target single-frame floor
+constexpr unsigned kOverBudgetBoostLv  = 6u;         // L6 = 640 MHz deadline-miss boost
+constexpr uint32_t kFrameUsClampMax    = 250000u;    // Clamp per-frame sample to 250 ms (overflow guard)
+constexpr uint32_t kTarget120Us        = 5600u;      // 120 Hz GPU budget (leaves 2.73 ms for rot+DPU)
+constexpr uint32_t kOver120Us          = 7200u;      // 120 Hz imminent flip-miss threshold
+constexpr uint32_t kDownTarget120Us    = 4800u;      // 120 Hz predictive step-down hysteresis ceiling
+constexpr uint32_t kTarget60Us         = 11200u;     // 60 Hz GPU budget
+constexpr uint32_t kOver60Us           = 14400u;     // 60 Hz imminent flip-miss threshold
+constexpr uint32_t kDownTarget60Us     = 9600u;      // 60 Hz predictive step-down hysteresis ceiling
 enum Reason : unsigned { Quiet, Hold, Demand, Load, Warm, Cooling, Invalid, Shutdown };
 struct Decision { unsigned level; Reason reason; };
+
+// Per-poll delta from NativeLegacyDisplay::gpuWrote (native_legacy_direct[9,10,13]).
+struct FrameSample {
+    uint32_t waits = 0u;   // delta native_legacy_direct[9]  (waits started)
+    uint32_t sumUs = 0u;   // delta native_legacy_direct[10] (completed wait sum us)
+    uint32_t over8 = 0u;   // delta native_legacy_direct[13] (completed waits >= 8000 us)
+    uint32_t panelHz = 0u; // gaokun_runtime_hz() (120 or 60; 0 -> conservative 60)
+    bool enabled = false;  // gated by gk-dcvs-frame (default 1 in kernel; false for legacy unit tests)
+};
+
+// Wrap-safe 32-bit delta tracker for native_legacy_direct[9,10,13].
+struct FenceTracker {
+    uint32_t prevWaits = 0u;
+    uint32_t prevSumUs = 0u;
+    uint32_t prevOver8 = 0u;
+    bool initialized = false;
+
+    void seed(uint32_t waits, uint32_t sumUs, uint32_t over8) {
+        prevWaits = waits;
+        prevSumUs = sumUs;
+        prevOver8 = over8;
+        initialized = true;
+    }
+
+    FrameSample sample(uint32_t waits, uint32_t sumUs, uint32_t over8,
+                       uint32_t panelHz, bool enabled) {
+        FrameSample out{};
+        out.panelHz = panelHz;
+        out.enabled = enabled;
+        if (!initialized) {
+            seed(waits, sumUs, over8);
+            return out;
+        }
+        out.waits = waits - prevWaits;
+        out.sumUs = sumUs - prevSumUs;
+        out.over8 = over8 - prevOver8;
+        prevWaits = waits;
+        prevSumUs = sumUs;
+        prevOver8 = over8;
+        return out;
+    }
+};
+
+// Handles mid-wait poll splits where waits incremented on poll N and sumUs
+// completes on poll N+1 (waits==0 && sumUs>0 -> denom=1).
+inline uint32_t frameAvgUs(const FrameSample &f) {
+    if (!f.sumUs) return 0u;
+    const uint32_t denom = f.waits ? f.waits : 1u;
+    const uint32_t avg = f.sumUs / denom;
+    return avg > kFrameUsClampMax ? kFrameUsClampMax : avg;
+}
+
+inline unsigned levelForMhz(uint64_t needMhz) {
+    for (unsigned lv = floorLevel; lv <= kMaxLevel; ++lv)
+        if (kLevelMhz[lv] >= needMhz) return lv;
+    return kMaxLevel;
+}
 
 struct Reading { telemetry::Counters c; uint64_t us; };
 
@@ -151,9 +227,29 @@ struct Policy {
     // cleared on idle (Quiet), user input, thermal/invalid reset, or promotion.
     // Prevents 1 <-> 2 oscillation on steady light animations (e.g. blinking cursor).
     bool settledLow;
+    // Frame-budget & interactive hold state (active only when frame.enabled == true).
+    uint64_t inputHoldUntilUs = 0ULL;
+    uint64_t overBudgetUntilUs = 0ULL;
+    uint64_t deafUntilUs = 0ULL;
+    unsigned holdFloor = floorLevel;
+    unsigned deafStreak = 0u;
+    uint32_t lastFrameUs = 0u;
+    bool frameBoosted = false;
+
+    void clearFrameHolds() {
+        inputHoldUntilUs = 0ULL;
+        overBudgetUntilUs = 0ULL;
+        deafUntilUs = 0ULL;
+        holdFloor = floorLevel;
+        deafStreak = 0u;
+        lastFrameUs = 0u;
+        frameBoosted = false;
+    }
 
     Decision step(unsigned level, uint64_t now, bool submitted, unsigned busyPct,
-                  unsigned sensorMask, int peak, bool valid, bool input = false) {
+                  unsigned sensorMask, int peak, bool valid, bool input = false,
+                  const FrameSample &frame = {}) {
+        frameBoosted = false;
         if (!valid || sensorMask != 255 || peak <= 0 || peak > 1250 ||
             busyPct > 100 || now < lastDemand) {
             lowSamples = 0;
@@ -161,6 +257,7 @@ struct Policy {
             cooling = true;
             settledLow = false;
             rearm = 3;
+            clearFrameHolds();
             return {floorLevel, Invalid};
         }
         if (peak >= hot) cooling = true;
@@ -173,6 +270,7 @@ struct Policy {
             lowSamples = 0;
             lastDemand = 0;
             settledLow = false;
+            clearFrameHolds();
             return {floorLevel, Cooling};
         }
         // High GPU busy alone (e.g. a stuck CP) never starts a boost.
@@ -180,41 +278,146 @@ struct Policy {
         if (!lastDemand || now - lastDemand >= idleUs) {
             lowSamples = 0;
             settledLow = false;
+            clearFrameHolds();
             return {floorLevel, Quiet};
         }
+        const unsigned curLv = (level >= floorLevel && level <= kMaxLevel) ? level : floorLevel;
         // Progressive thermal cap: >=62.5 C caps at Level 3 (500 MHz),
         // >=60.0 C caps at Level 4 (547 MHz). Never bump upward while warm.
-        unsigned cap = 6u;
+        unsigned cap = kMaxLevel;
         if (peak >= warmMid) cap = 3u;
         else if (peak >= warm) cap = 4u;
-        if (level > cap) {
+        if (curLv > cap) {
             lowSamples = 0;
             settledLow = false;
+            deafStreak = 0u;
             return {cap, Warm};
         }
+
+        // Frame-deadline & interactive hold solver (never overrides thermal cap above).
+        unsigned activeFloor = floorLevel;
+        bool vetoStepDown = false;
+        bool frameUrgent = false;
+        if (frame.enabled) {
+            const bool highRefresh = (frame.panelHz >= 90u);
+            bool deafActive = (deafUntilUs && now < deafUntilUs);
+            const uint32_t targetUs = highRefresh ? kTarget120Us : kTarget60Us;
+            const uint32_t overUs   = highRefresh ? kOver120Us   : kOver60Us;
+            const uint32_t downUs   = highRefresh ? kDownTarget120Us : kDownTarget60Us;
+
+            const uint32_t avgUs = frameAvgUs(frame);
+            const bool hitOver8 = highRefresh && (frame.over8 > 0u);
+            const bool haveFrame = (avgUs > 0u) || hitOver8;
+            if (haveFrame) {
+                lastFrameUs = (hitOver8 && avgUs < 8000u) ? 8000u : avgUs;
+            }
+
+            const auto addSat = [](uint64_t a, uint64_t b) {
+                return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+            };
+            if (input) {
+                const uint64_t nextHold = addSat(now, kInputFloorHoldUs);
+                if (nextHold > inputHoldUntilUs) inputHoldUntilUs = nextHold;
+            }
+            if (inputHoldUntilUs && now < inputHoldUntilUs) {
+                if (kInteractiveFloorLv > activeFloor) activeFloor = kInteractiveFloorLv;
+            }
+
+            if (haveFrame) {
+                const uint32_t sampleUs = lastFrameUs;
+                if (!deafActive) {
+                    const bool nonGpuStall = (curLv >= cap) && (busyPct < kDeafBusyMaxPct) &&
+                                             (sampleUs >= kDeafFenceMinUs);
+                    if (nonGpuStall) {
+                        if (deafStreak < kDeafPollThreshold) ++deafStreak;
+                        if (deafStreak >= kDeafPollThreshold) {
+                            deafUntilUs = addSat(now, kDeafBackoffUs);
+                            deafStreak = 0u;
+                            overBudgetUntilUs = 0ULL;
+                            holdFloor = floorLevel;
+                            deafActive = true;
+                        }
+                    } else {
+                        deafStreak = 0u;
+                    }
+                }
+
+                if (!deafActive) {
+                    const uint64_t denomUs = uint64_t(targetUs) * 100ULL;
+                    const uint64_t needMhz = (uint64_t(kLevelMhz[curLv]) * uint64_t(sampleUs) * 110ULL +
+                                              denomUs - 1ULL) / denomUs;
+                    const unsigned frameAskLv = levelForMhz(needMhz);
+
+                    if (hitOver8 || sampleUs >= overUs) {
+                        const unsigned boostLv = frameAskLv > kOverBudgetBoostLv ? frameAskLv : kOverBudgetBoostLv;
+                        if (boostLv > activeFloor) activeFloor = boostLv;
+                        if (boostLv > holdFloor || now >= overBudgetUntilUs) holdFloor = boostLv;
+                        overBudgetUntilUs = addSat(now, kOverBudgetHoldUs);
+                        frameUrgent = true;
+                        vetoStepDown = true;
+                    } else if (sampleUs >= targetUs) {
+                        const unsigned boostLv = frameAskLv > kHeavyFrameFloorLv ? frameAskLv : kHeavyFrameFloorLv;
+                        if (boostLv > activeFloor) activeFloor = boostLv;
+                        if (boostLv > holdFloor || now >= overBudgetUntilUs) holdFloor = boostLv;
+                        overBudgetUntilUs = addSat(now, kOverBudgetHoldUs);
+                        frameUrgent = true;
+                        vetoStepDown = true;
+                    } else if (curLv > floorLevel) {
+                        // Predictive step-down hysteresis: keep curLv if dropping to curLv-1
+                        // would push this frame past downUs (eliminates L5<->L4<->L3 sawtooth).
+                        if (uint64_t(kLevelMhz[curLv]) * uint64_t(sampleUs) >
+                            uint64_t(kLevelMhz[curLv - 1u]) * uint64_t(downUs)) {
+                            vetoStepDown = true;
+                        }
+                    }
+                }
+            }
+
+            if (!deafActive && overBudgetUntilUs && now < overBudgetUntilUs) {
+                if (holdFloor > activeFloor) activeFloor = holdFloor;
+            } else {
+                holdFloor = floorLevel;
+            }
+            if (activeFloor >= curLv && activeFloor > floorLevel) {
+                vetoStepDown = true;
+            }
+        }
+
         // Full-ladder asymmetric step-down (6->5->4->3->2->1) so low-busy
         // desktop animations (cursor blink, status bar) never hover at Level 4.
         // Active user input resets the L2 -> floorLevel demotion streak so a
         // touch/trackpad contact never drops to Level 1 on the input sample
         // itself (thermal caps above have already run and are never bypassed).
-        const bool low = (level == 6 && busyPct < 42) ||
-                         (level == 5 && busyPct < 32) ||
-                         (level == 4 && busyPct < 24) ||
-                         (level == 3 && busyPct < 18) ||
-                         (level == 2 && busyPct < 12 && !input);
+        const bool wouldLow = (curLv == 6 && busyPct < 42) ||
+                              (curLv == 5 && busyPct < 32) ||
+                              (curLv == 4 && busyPct < 24) ||
+                              (curLv == 3 && busyPct < 18) ||
+                              (curLv == 2 && busyPct < 12 && !input);
+        const bool low = wouldLow && !vetoStepDown;
+        if (wouldLow && vetoStepDown) frameBoosted = true;
         lowSamples = low ? lowSamples + 1 : 0;
         if (lowSamples >= 3) {
             lowSamples = 0;
-            if (level <= 2) {
+            if (curLv <= 2) {
                 settledLow = true;
                 return {floorLevel, Load};
             }
-            return {level - 1, Load};
+            return {curLv - 1, Load};
         }
-        if (!submitted) return {level, peak >= warm && level == cap ? Warm : Hold};
-        unsigned want = level;
+        if (!submitted) {
+            if (frameUrgent && activeFloor > curLv) {
+                const unsigned target = activeFloor > cap ? cap : activeFloor;
+                if (target > curLv) {
+                    settledLow = false;
+                    frameBoosted = true;
+                    return {target, activeFloor > cap ? Warm : Demand};
+                }
+            }
+            return {curLv, peak >= warm && curLv == cap ? Warm : Hold};
+        }
+        unsigned want = curLv;
         Reason why = Hold;
-        if (level == floorLevel) {
+        if (curLv == floorLevel) {
             if (!settledLow || input) {
                 // Fresh wake from idle/quiet or explicit user input: instant boost.
                 settledLow = false;
@@ -235,32 +438,40 @@ struct Policy {
                 want = 2u;
                 why = Load;
             } else {
-                return {floorLevel, Hold};
+                want = floorLevel;
+                why = Hold;
             }
         } else {
             settledLow = false;
-            if (busyPct >= 75 && level < 6) {
-                want = level + 2u > 6u ? 6u : level + 2u;
+            if (busyPct >= 75 && curLv < kMaxLevel) {
+                want = curLv + 2u > kMaxLevel ? kMaxLevel : curLv + 2u;
                 why = Load;
-            } else if (level == 2 && busyPct >= 40) {
+            } else if (curLv == 2 && busyPct >= 40) {
                 want = 4u;
                 why = Load;
-            } else if (busyPct >= 52 && level < 6) {
-                want = level + 1u;
+            } else if (busyPct >= 52 && curLv < kMaxLevel) {
+                want = curLv + 1u;
                 why = Load;
-            } else if (level == 4 && busyPct >= 44) {
+            } else if (curLv == 4 && busyPct >= 44) {
                 // Interleaved UI/compositor focus switches sit in 44..51% busy;
-                // at L5 (615/547 MHz) 44% scales to ~39%, well above L5's <32%
+                // at L5 (606/547 MHz) 44% scales to ~39%, well above L5's <32%
                 // demotion threshold so 4 <-> 5 cannot oscillate.
                 want = 5u;
                 why = Load;
-            } else if (level == 2 && busyPct >= 28) {
+            } else if (curLv == 2 && busyPct >= 28) {
                 want = 3u;
                 why = Load;
-            } else if (level == 3 && busyPct >= 40) {
+            } else if (curLv == 3 && busyPct >= 40) {
                 want = 4u;
                 why = Load;
             }
+        }
+        const unsigned effFloor = activeFloor > cap ? cap : activeFloor;
+        if (effFloor > want) {
+            settledLow = false;
+            want = effFloor;
+            why = activeFloor > cap ? Warm : Demand;
+            frameBoosted = true;
         }
         if (want > cap) return {cap, Warm};
         return {want, why};

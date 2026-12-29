@@ -323,5 +323,203 @@ int main() {
         assert(quiet.level == floorLevel && quiet.reason == Quiet);
     }
 
-    std::puts("PASS A690 DCVS counters, switch retirement and thermal limits");
+    // 4. Frame-budget DCVS solver (R2) regressions:
+    // 4a. FenceTracker boot-history seed, 32-bit wraparound, mid-wait split, and overflow clamp.
+    {
+        FenceTracker tr{};
+        tr.seed(500u, 2500000u, 40u);
+        auto zero = tr.sample(500u, 2500000u, 40u, 120u, true);
+        assert(zero.waits == 0u && zero.sumUs == 0u && zero.over8 == 0u && frameAvgUs(zero) == 0u);
+        // 32-bit wraparound across UINT32_MAX -> 0
+        tr.seed(UINT32_MAX - 1u, UINT32_MAX - 100u, UINT32_MAX);
+        auto wrapped = tr.sample(1u, 7899u, 0u, 120u, true);
+        assert(wrapped.waits == 3u && wrapped.sumUs == 8000u && wrapped.over8 == 1u);
+        assert(frameAvgUs(wrapped) == 8000u / 3u);
+        // Mid-wait split: waits started on poll N (sumUs==0), finished on poll N+1 (waits==0, sumUs==9400)
+        auto splitStart = tr.sample(2u, 7899u, 0u, 120u, true);
+        assert(splitStart.waits == 1u && splitStart.sumUs == 0u && frameAvgUs(splitStart) == 0u);
+        auto splitEnd = tr.sample(2u, 7899u + 9400u, 1u, 120u, true);
+        assert(splitEnd.waits == 0u && splitEnd.sumUs == 9400u && frameAvgUs(splitEnd) == 9400u);
+        // Extreme sum clamp prevents uint64/uint32 overflow
+        FrameSample huge{1u, UINT32_MAX, 1u, 120u, true};
+        assert(frameAvgUs(huge) == kFrameUsClampMax);
+        assert(levelForMhz(270u) == 1u && levelForMhz(547u) == 4u &&
+               levelForMhz(607u) == 6u && levelForMhz(9999u) == 6u);
+    }
+
+    // 4b. swiftui_settings (#233 reproduction): L3 500 MHz, busy=20%, 40 ms frame spacing
+    //     straddling 36 ms polls, 9.41 ms / over8=1 -> climbs to L6 and holds rock-solid without deaf.
+    {
+        Policy p{};
+        unsigned lv = 3u;
+        uint64_t t = 100000ULL;
+        auto d0 = p.step(lv, t, true, 20u, 255u, 480, true, false, {1u, 9410u, 1u, 120u, true});
+        assert(d0.level == 6u && d0.reason == Demand && p.frameBoosted);
+        lv = d0.level;
+        // 40 consecutive polls (~1.44 s): alternating inter-frame gap (!submitted, 0 waits)
+        // and completed 7.35 ms frame at L6 (~20% busy) must NEVER drop below L6 or fire deaf!
+        for (unsigned i = 1; i <= 40; ++i) {
+            t += 36000ULL;
+            const bool frameTick = (i % 2 == 0);
+            FrameSample fs = frameTick ? FrameSample{1u, 7350u, 0u, 120u, true}
+                                       : FrameSample{0u, 0u, 0u, 120u, true};
+            auto d = p.step(lv, t, frameTick, 20u, 255u, 480, true, false, fs);
+            assert(d.level == 6u && p.deafUntilUs == 0ULL);
+            lv = d.level;
+        }
+        // True idle (>= idleUs without submit) returns cleanly to L1 and clears lastFrameUs.
+        auto quiet = p.step(lv, t + idleUs, false, 0u, 255u, 480, true, false, {0u, 0u, 0u, 120u, true});
+        assert(quiet.level == floorLevel && quiet.reason == Quiet && p.lastFrameUs == 0u);
+    }
+
+    // 4c. finder_like (#233 reproduction): L2 410 MHz, busy=22%, 6.87 ms -> climbs to L5/L6,
+    //     then predictive step-down hysteresis stabilizes at L5 (606 MHz) with 0 sawtooth!
+    {
+        Policy p{};
+        unsigned lv = 2u;
+        uint64_t t = 100000ULL;
+        auto d0 = p.step(lv, t, true, 22u, 255u, 470, true, false, {1u, 6870u, 1u, 120u, true});
+        assert(d0.level == 6u);
+        lv = d0.level;
+        // At L6 (640 MHz), 6.87ms * (410/640) = 4.40 ms -> after 320 ms hold expires, steps L6 -> L5
+        // where 4.40ms * (640/606) = 4.65 ms (which at L4=547 MHz would be 5.15 ms > 4.80 ms downUs).
+        unsigned changes = 0u;
+        for (unsigned i = 1; i <= 50; ++i) {
+            t += 36000ULL;
+            const uint32_t fUs = (lv == 6u) ? 4400u : 4650u;
+            auto d = p.step(lv, t, true, 22u, 255u, 470, true, false, {1u, fUs, 0u, 120u, true});
+            if (d.level != lv) ++changes;
+            lv = d.level;
+        }
+        assert(lv == 5u && changes == 1u); // single clean 6 -> 5 step, ZERO 5<->4<->3 sawtooth!
+    }
+
+    // 4d. glass control (#233): light 120 Hz frames (2.58 ms, over8=0, busy=15%) step down cleanly!
+    {
+        Policy p{};
+        unsigned lv = 6u;
+        uint64_t t = 100000ULL;
+        for (unsigned i = 1; i <= 25; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 15u, 255u, 470, true, false, {2u, 5160u, 0u, 120u, true});
+            lv = d.level;
+        }
+        assert(lv == 2u); // stepped 6 -> 5 -> 4 -> 3 -> 2 without over-boosting
+    }
+
+    // 4e. Idle blinking cursor (500 ms > idleUs, busy=3%, 400 us frame, input=false):
+    //     must NEVER bounce to L4 (547 MHz); wakes only to L2 and settles cleanly to L1.
+    {
+        Policy p{};
+        unsigned lv = floorLevel;
+        uint64_t t = 100000ULL;
+        for (unsigned blink = 0; blink < 10; ++blink) {
+            t += 500000ULL;
+            auto q = p.step(lv, t - 50000ULL, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true});
+            assert(q.level == floorLevel && q.reason == Quiet);
+            auto w = p.step(q.level, t, true, 3u, 255u, 460, true, false, {1u, 400u, 0u, 120u, true});
+            assert(w.level == 2u && !p.frameBoosted);
+            lv = w.level;
+        }
+    }
+
+    // 4f. Human drag inputHold (380 ms L4 floor) + clean release back to L1.
+    {
+        Policy p{};
+        uint64_t t = 100000ULL;
+        auto d0 = p.step(floorLevel, t, true, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true});
+        assert(d0.level == kInteractiveFloorLv && p.frameBoosted);
+        unsigned lv = d0.level;
+        // Hold L4 through light submits within 380 ms window
+        for (unsigned i = 1; i <= 9; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
+            assert(d.level == kInteractiveFloorLv);
+            lv = d.level;
+        }
+        // After 380 ms expires with light 1.5 ms frames & 10% busy -> decays 4 -> 3 -> 2 -> 1
+        for (unsigned i = 1; i <= 20; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
+            lv = d.level;
+        }
+        assert(lv == floorLevel);
+    }
+
+    // 4g. 60 Hz mode: 8.5 ms frame with over8=1 MUST NOT trigger 120 Hz boost,
+    //     while 11.5 ms boosts L5 and 15.0 ms boosts L6.
+    {
+        Policy p{};
+        uint64_t t = 100000ULL;
+        auto ok60 = p.step(2u, t, true, 15u, 255u, 460, true, false, {1u, 8500u, 1u, 60u, true});
+        assert(ok60.level == 2u && !p.frameBoosted);
+        auto heavy60 = p.step(2u, t + 36000ULL, true, 15u, 255u, 460, true, false, {1u, 11500u, 1u, 60u, true});
+        assert(heavy60.level == 5u && p.frameBoosted);
+        auto miss60 = p.step(5u, t + 72000ULL, true, 15u, 255u, 460, true, false, {1u, 15000u, 1u, 60u, true});
+        assert(miss60.level == 6u && p.frameBoosted);
+    }
+
+    // 4h. Non-GPU-bound stall deaf backoff (8 polls at L6 with busy=5% & 18 ms wait -> 1 s backoff).
+    {
+        Policy p{};
+        unsigned lv = 6u;
+        uint64_t t = 100000ULL;
+        for (unsigned i = 1; i <= 7; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 5u, 255u, 470, true, false, {1u, 18000u, 1u, 120u, true});
+            assert(d.level == 6u && p.deafUntilUs == 0ULL);
+            lv = d.level;
+        }
+        // 8th stalled poll arms 1.0 s deaf backoff and releases overBudget hold
+        t += 36000ULL;
+        auto trig = p.step(lv, t, true, 5u, 255u, 470, true, false, {1u, 18000u, 1u, 120u, true});
+        assert(p.deafUntilUs == t + kDeafBackoffUs);
+        lv = trig.level;
+        // During deaf window, GPU steps down cleanly via busyPct=5% instead of pinning L6!
+        for (unsigned i = 1; i <= 15; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 5u, 255u, 470, true, false, {1u, 18000u, 1u, 120u, true});
+            lv = d.level;
+        }
+        assert(lv < 6u && lv <= 2u);
+        // After 1.0 s deaf backoff expires, real GPU work can boost again cleanly.
+        t += kDeafBackoffUs;
+        auto rearmed = p.step(lv, t, true, 25u, 255u, 470, true, false, {1u, 9000u, 1u, 120u, true});
+        assert(rearmed.level == 6u);
+    }
+
+    // 4i. Thermal wall ABSOLUTE priority over frame-budget + inputHold!
+    {
+        Policy p{};
+        const FrameSample hotFrame{1u, 15000u, 1u, 120u, true};
+        auto w1 = p.step(2u, 100000ULL, true, 30u, 255u, warm, true, true, hotFrame);
+        assert(w1.level == 4u && w1.reason == Warm);
+        auto w2 = p.step(4u, 136000ULL, true, 30u, 255u, warmMid, true, true, hotFrame);
+        assert(w2.level == 3u && w2.reason == Warm);
+        auto w2Hold = p.step(3u, 172000ULL, true, 30u, 255u, warmMid, true, true, hotFrame);
+        assert(w2Hold.level == 3u && !p.frameBoosted);
+        auto w3 = p.step(3u, 208000ULL, true, 30u, 255u, hot, true, true, hotFrame);
+        assert(w3.level == floorLevel && w3.reason == Cooling);
+    }
+
+    // 4j. Mid-wait completion from settledLow at L1 (!submitted) + gk-dcvs-frame=0 rollback + edge guards.
+    {
+        Policy p{};
+        p.lastDemand = 100000ULL;
+        p.settledLow = true;
+        auto midDone = p.step(floorLevel, 136000ULL, false, 10u, 255u, 460, true, false, {0u, 9000u, 1u, 120u, true});
+        assert(midDone.level == 6u && midDone.reason == Demand && !p.settledLow && p.frameBoosted);
+        // Rollback (frame.enabled == false): heavy frame ignored, identical to legacy busy-only policy.
+        Policy off{};
+        auto r = off.step(2u, 100000ULL, true, 20u, 255u, 460, true, false, {1u, 12000u, 1u, 120u, false});
+        assert(r.level == 2u && !off.frameBoosted && off.lastFrameUs == 0u);
+        // Out-of-range level and UINT64_MAX timestamp saturation safety.
+        Policy sat{};
+        auto s1 = sat.step(0u, UINT64_MAX - 10ULL, true, 20u, 255u, 460, true, true, {1u, 9000u, 1u, 120u, true});
+        assert(s1.level == 6u && sat.overBudgetUntilUs == UINT64_MAX && sat.inputHoldUntilUs == UINT64_MAX);
+        auto s2 = sat.step(99u, UINT64_MAX, true, 20u, 255u, 460, true, false, {1u, 9000u, 1u, 120u, true});
+        assert(s2.level == 6u);
+    }
+
+    std::puts("PASS A690 DCVS counters, switch retirement, thermal limits and frame-budget solver");
 }
