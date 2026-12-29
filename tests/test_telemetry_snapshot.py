@@ -337,6 +337,25 @@ int mock_host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_numbe
 static uint32_t gMockMtpl = UINT32_MAX;
 extern "C" uint32_t gaokun_thermal_pressure_level(void) { return gMockMtpl; }
 
+static bool gMockBatValid = false;
+static unsigned gMockBatMv = 0u;
+static int gMockBatMa = 0;
+static bool gMockBatAc = false;
+static bool gMockBatChg = false;
+extern "C" bool gaokun_ec_battery_telemetry(
+    int *tempDeciC, bool *tempValid, unsigned *voltageMv, int *currentMa,
+    unsigned *percent, bool *acOnline, bool *charging) {
+    if (!gMockBatValid) return false;
+    if (tempDeciC) *tempDeciC = 320;
+    if (tempValid) *tempValid = true;
+    if (voltageMv) *voltageMv = gMockBatMv;
+    if (currentMa) *currentMa = gMockBatMa;
+    if (percent) *percent = 80u;
+    if (acOnline) *acOnline = gMockBatAc;
+    if (charging) *charging = gMockBatChg;
+    return true;
+}
+
 static uint64_t gNowMs = 0ULL;
 uint64_t mach_absolute_time(void) { return gNowMs * 1000000ULL; }
 task_t current_task(void) { return reinterpret_cast<task_t>(0x1001); }
@@ -464,6 +483,37 @@ int main() {
     setGpuRegs(true, 620, 620);
     assert(gaokun_gpuss_temperature(nullptr) == 0xFFu);
     assert(gaokun_gpuss_temperature_cached(&cpk, &cavg) == 0xFFu && cpk == 620 && cavg == 620);
+
+    // 6. Real AppleSMC IOUserClient PSTR (discharge-only) & IBAC (signed Amps) end-to-end.
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcKeyNotFound);
+    // Pure battery discharge -> PSTR = |V*I| W, IBAC = negative A.
+    gMockBatValid = true;
+    gMockBatMv = 8200u;
+    gMockBatMa = -1500;
+    gMockBatAc = false;
+    gMockBatChg = false;
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcSuccess);
+    assert(fabsf(decodeFltLe(bytes) - 12.3f) < 0.01f);
+    assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcSuccess);
+    assert(fabsf(decodeFltLe(bytes) - (-1.5f)) < 0.01f);
+    // Plugged into AC charging -> PSTR strictly 0x84, IBAC = positive A, PPBR still valid.
+    gMockBatAc = true;
+    gMockBatChg = true;
+    gMockBatMa = 1000;
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcSuccess);
+    assert(fabsf(decodeFltLe(bytes) - 1.0f) < 0.01f);
+    assert(readSmcKey(uc, gaokun_smc::kKeyPPBR, bytes) == gaokun_smc::kSmcSuccess);
+    assert(fabsf(decodeFltLe(bytes) - 8.2f) < 0.01f);
+    // Plugged into AC at 100% idle (ma == 0) -> PSTR strictly 0x84, IBAC = 0.0 A.
+    gMockBatChg = false;
+    gMockBatMa = 0;
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcSuccess);
+    assert(fabsf(decodeFltLe(bytes) - 0.0f) < 0.001f);
+    assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
+    assert(strstr(snap, "smc=36/0") != nullptr);
 
     uc->release();
     smc->release();

@@ -89,7 +89,9 @@ static constexpr uint32_t kKeyB0AV     = fourcc('B', '0', 'A', 'V'); // Battery 
 static constexpr uint32_t kKeyB0AC     = fourcc('B', '0', 'A', 'C'); // Battery mA (si16 LE)
 static constexpr uint32_t kKeyVB0R     = fourcc('V', 'B', '0', 'R'); // Battery V (flt)
 static constexpr uint32_t kKeyIB0R     = fourcc('I', 'B', '0', 'R'); // Battery |A| (flt)
+static constexpr uint32_t kKeyIBAC     = fourcc('I', 'B', 'A', 'C'); // Battery signed A (flt)
 static constexpr uint32_t kKeyPPBR     = fourcc('P', 'P', 'B', 'R'); // Battery pack |V*I| W (flt)
+static constexpr uint32_t kKeyPSTR     = fourcc('P', 'S', 'T', 'R'); // System total W (flt, discharge-only)
 static constexpr uint32_t kKeyVD0R     = fourcc('V', 'D', '0', 'R'); // Negotiated UCSI PD V (flt)
 
 // Extended TSENS channel indices matching S2-a gaokun_tsens_ext_temperatures(int outDeciC[8]).
@@ -117,8 +119,10 @@ static constexpr KeyDesc kKeyTable[] = {
     { kKeyB0AV,     2u, kTypeUi16, kAttrRead }, // 'B0AV'
     { kKeyFNum,     1u, kTypeUi8,  kAttrRead }, // 'FNum'
     { kKeyIB0R,     4u, kTypeFlt,  kAttrRead }, // 'IB0R'
+    { kKeyIBAC,     4u, kTypeFlt,  kAttrRead }, // 'IBAC'
     { kKeyMSLD,     1u, kTypeUi8,  kAttrRead }, // 'MSLD'
     { kKeyPPBR,     4u, kTypeFlt,  kAttrRead }, // 'PPBR'
+    { kKeyPSTR,     4u, kTypeFlt,  kAttrRead }, // 'PSTR'
     { kKeyTB0T,     4u, kTypeFlt,  kAttrRead }, // 'TB0T'
     { kKeyTB1T,     4u, kTypeFlt,  kAttrRead }, // 'TB1T'
     { kKeyTB2T,     4u, kTypeFlt,  kAttrRead }, // 'TB2T'
@@ -259,6 +263,14 @@ constexpr uint32_t batteryPackAbsMw(uint16_t voltageMv, int16_t currentMa) {
                                ? static_cast<uint64_t>(-static_cast<int32_t>(currentMa))
                                : static_cast<uint64_t>(currentMa);
     return static_cast<uint32_t>((static_cast<uint64_t>(voltageMv) * absMa + 500ULL) / 1000ULL);
+}
+
+// Strictly measured system total power is identical to battery discharge |V * I|
+// ONLY when external AC power is disconnected and the battery is actively discharging.
+// On external AC power, charging, or zero current, system draw is unmeasured (return 0x84).
+constexpr bool hasMeasuredSystemDischargePower(const SensorSnapshot &s) {
+    return s.batValid && !s.batAcOnline && !s.batCharging &&
+           s.batVoltageMv > 0u && s.batCurrentMa < 0;
 }
 
 inline void formatFourCC(uint32_t cc, char out[5]) {
@@ -557,8 +569,21 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
             }
             break;
         }
+        case kKeyIBAC:
+            avail = snap.batValid;
+            if (avail) {
+                putFloatRatioLe(plan.out.bytes, static_cast<int32_t>(snap.batCurrentMa), 1000u);
+            }
+            break;
         case kKeyPPBR:
             avail = snap.batValid && snap.batVoltageMv > 0u;
+            if (avail) {
+                putFloatRatioLe(plan.out.bytes,
+                                batteryPackAbsMw(snap.batVoltageMv, snap.batCurrentMa), 1000u);
+            }
+            break;
+        case kKeyPSTR:
+            avail = hasMeasuredSystemDischargePower(snap);
             if (avail) {
                 putFloatRatioLe(plan.out.bytes,
                                 batteryPackAbsMw(snap.batVoltageMv, snap.batCurrentMa), 1000u);

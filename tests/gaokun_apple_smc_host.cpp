@@ -209,21 +209,89 @@ static void testProtocolAndMeasuredSensors() {
     plan = readKey(kKeyB0AC, snap);
     assert(out.result == kSmcSuccess && out.dataType == kTypeSi16 && static_cast<int16_t>(decodeLe16(out.bytes)) == -1250);
 
-    // 4. Real measured electrical conversions: VB0R, IB0R, PPBR (battery pack |V*I| only), VD0R.
+    // 4. Real measured electrical conversions: VB0R, IB0R, IBAC, PPBR, PSTR (discharge-only), VD0R.
     plan = readKey(kKeyVB0R, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 8.703f) < 0.005f);
     plan = readKey(kKeyIB0R, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 1.25f) < 0.005f);
+    plan = readKey(kKeyIBAC, snap);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - (-1.25f)) < 0.005f);
     plan = readKey(kKeyPPBR, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 10.879f) < 0.005f);
+    // snap has batAcOnline == true: PSTR MUST return 0x84 even if batCurrentMa < 0!
+    plan = readKey(kKeyPSTR, snap);
+    assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
     plan = readKey(kKeyVD0R, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 20.0f) < 0.01f);
+
+    // 4b. Exhaustive PSTR (strictly discharge-only) & signed IBAC verification.
+    SensorSnapshot disch = snap;
+    disch.batAcOnline = false;
+    disch.batCharging = false;
+    disch.batVoltageMv = 8703u;
+    disch.batCurrentMa = -1250;
+    plan = readKey(kKeyPSTR, disch);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 10.879f) < 0.005f);
+    plan = readKey(kKeyIBAC, disch);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - (-1.25f)) < 0.005f);
+
+    // AC charging (positive current): PSTR = 0x84, IBAC = +0.985 A, PPBR = 8.221 W.
+    SensorSnapshot acChg = disch;
+    acChg.batAcOnline = true;
+    acChg.batCharging = true;
+    acChg.batVoltageMv = 8346u;
+    acChg.batCurrentMa = 985;
+    plan = readKey(kKeyPSTR, acChg);
+    assert(out.result == kSmcKeyNotFound);
+    plan = readKey(kKeyIBAC, acChg);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 0.985f) < 0.005f);
+    plan = readKey(kKeyIB0R, acChg);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 0.985f) < 0.005f);
+    plan = readKey(kKeyPPBR, acChg);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 8.221f) < 0.005f);
+
+    // AC 100% full idle (ma == 0): PSTR = 0x84, IBAC = 0.000 A, PPBR = 0.000 W.
+    SensorSnapshot acFull = disch;
+    acFull.batAcOnline = true;
+    acFull.batCharging = false;
+    acFull.batVoltageMv = 8725u;
+    acFull.batCurrentMa = 0;
+    plan = readKey(kKeyPSTR, acFull);
+    assert(out.result == kSmcKeyNotFound);
+    plan = readKey(kKeyIBAC, acFull);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 0.0f) < 0.0001f);
+    plan = readKey(kKeyPPBR, acFull);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 0.0f) < 0.0001f);
+
+    // Battery unplugged edge cases: ma == 0, ma > 0, chg == true, or mv == 0 -> PSTR = 0x84.
+    SensorSnapshot edge = disch;
+    edge.batCurrentMa = 0;
+    plan = readKey(kKeyPSTR, edge);
+    assert(out.result == kSmcKeyNotFound);
+    edge.batCurrentMa = 500;
+    plan = readKey(kKeyPSTR, edge);
+    assert(out.result == kSmcKeyNotFound);
+    edge.batCurrentMa = -500;
+    edge.batCharging = true;
+    plan = readKey(kKeyPSTR, edge);
+    assert(out.result == kSmcKeyNotFound);
+    edge.batCharging = false;
+    edge.batVoltageMv = 0u;
+    plan = readKey(kKeyPSTR, edge);
+    assert(out.result == kSmcKeyNotFound);
+    // INT16_MIN current safe under UBSan (-32.768 A).
+    edge.batVoltageMv = 8000u;
+    edge.batCurrentMa = INT16_MIN;
+    plan = readKey(kKeyIBAC, edge);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - (-32.768f)) < 0.01f);
+    plan = readKey(kKeyPSTR, edge);
+    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 262.144f) < 0.05f);
 
     // 5. Unmeasured/modeled power keys, spoofed board IDs, and unbacked control keys
     //    must be unavailable (0x84) on info/read and rejected with NotWritable on write.
     const uint32_t unsupported[] = {
         fourcc('R','P','l','t'),
-        fourcc('P','D','0','R'), fourcc('P','S','T','R'), fourcc('P','D','T','R'),
+        fourcc('P','D','0','R'), fourcc('P','D','T','R'),
         fourcc('P','C','P','R'), fourcc('P','G','0','R'), fourcc('P','M','T','R'),
         fourcc('P','B','w','o'),
         fourcc('C','H','L','S'), fourcc('B','S','E','C'),
@@ -241,7 +309,7 @@ static void testProtocolAndMeasuredSensors() {
     }
 
     // 6. All known telemetry keys reject writes cleanly with NotWritable (0x85).
-    for (uint32_t k : {kKeyFNum, kKeyTp00, kKeyPPBR, kKeyMSLD, kKeyVD0R}) {
+    for (uint32_t k : {kKeyFNum, kKeyTp00, kKeyIBAC, kKeyPPBR, kKeyPSTR, kKeyMSLD, kKeyVD0R}) {
         plan = writeKey(k, 1u, 1u, snap);
         assert(plan.ioStatus == SmcIoStatus::NotWritable && out.result == kSmcNotWritable);
     }
@@ -255,7 +323,7 @@ static void testProtocolAndMeasuredSensors() {
         kKeyTs0P, kKeyTs1P, kKeyTg05, kKeyTg0D,
         kKeyTN0P, kKeyTm02, kKeyTH0x, kKeyTW0P,
         kKeyTm0P, kKeyTm0S, kKeyTB0T, kKeyTB1T, kKeyTB2T,
-        kKeyB0AV, kKeyB0AC, kKeyVB0R, kKeyIB0R, kKeyPPBR, kKeyVD0R,
+        kKeyB0AV, kKeyB0AC, kKeyVB0R, kKeyIB0R, kKeyIBAC, kKeyPPBR, kKeyPSTR, kKeyVD0R,
     };
     for (uint32_t k : dynamicKeys) {
         plan = readKey(k, empty);
@@ -296,7 +364,7 @@ static void testTelemetrySnapshotFormat() {
     assert(n > 0 && static_cast<size_t>(n) <= sizeof(buf));
     assert(static_cast<size_t>(n) == strlen(buf) + 1u);
     assert(strstr(buf, "v=1 mtpl_ok=0 mtpl=-1 cpu=-32768 ") != nullptr);
-    assert(strstr(buf, "smc=34/0") != nullptr);
+    assert(strstr(buf, "smc=36/0") != nullptr);
     // Confirm zero modeled rail power fields appear in hw.gaokun.telemetry.
     assert(strstr(buf, "psys=") == nullptr && strstr(buf, "pcpu=") == nullptr &&
            strstr(buf, "pdcin=") == nullptr && strstr(buf, "cal=") == nullptr);
