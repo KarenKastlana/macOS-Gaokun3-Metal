@@ -230,6 +230,7 @@ static unsigned gRoMapCalls = 0U;
 static unsigned gSleeps = 0U;
 static bool gAutoClearSubFlush = true;
 static bool gResidentBit29 = false;
+static bool gDropDspp1BlueOnce = false;
 static std::string gPropVal;
 static IOService gPlat{};
 
@@ -262,6 +263,10 @@ IOMemoryMap *IODeviceMemory::map(IOOptionBits opts) {
 void IOSleep(unsigned ms) {
     gSleeps += ms;
     if (gAutoClearSubFlush) {
+        if (gDropDspp1BlueOnce) {
+            gDropDspp1BlueOnce = false;
+            gDpuMem[(dsppPccBase(1U) + 0x30U) / 4U] = 0U;
+        }
         gDpuMem[ctlDsppFlushReg(0U) / 4U] &= ~kDsppFlushPccBit;
         gDpuMem[ctlDsppFlushReg(1U) / 4U] &= ~kDsppFlushPccBit;
         if (!gResidentBit29)
@@ -360,12 +365,19 @@ int main(int argc, char **argv) {
         assert(nsWarmB > 0U && nsWarmB < 0x04000U);
         assert(gPropVal.find("act=1 flt=0 b29=1") != std::string::npos);
 
-        // All-zero blanking matrix MUST preserve active warm PCC (0 blackout!)
+        // All-zero blanking matrix and sub-LSB {1,1,1} matrix MUST preserve active warm PCC (0 blackout!)
         const unsigned sleepsBeforeBlank = gSleeps;
         assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsBlank) == kIOReturnSuccess);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U && gDpuMem[(dsppPccBase(0U) + 0x30U) / 4U] == nsWarmB);
+        Matrix nsSubLsb{{1LL, 0, 0, 0, 1LL, 0, 0, 0, 1LL}};
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsSubLsb) == kIOReturnSuccess);
+        assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U && gDpuMem[(dsppPccBase(0U) + 0x30U) / 4U] == nsWarmB);
+        SwapMatrix axZero{};
+        assert(gaokun_dpu_set_color_matrix(&axZero, 2U, 0U) == kIOReturnSuccess);
+        assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U && gDpuMem[(dsppPccBase(0U) + 0x30U) / 4U] == nsWarmB);
         assert(gSleeps == sleepsBeforeBlank);
-        assert(gPropVal.find("ns=3/1/0") != std::string::npos);
+        assert(gPropVal.find("ns=4/2/0") != std::string::npos);
+        assert(gPropVal.find("den=2") != std::string::npos);
 
         // Compose Accessibility filter (slot 343) on top of active Night Shift -> dual DSPP updated
         assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
@@ -388,6 +400,17 @@ int main(int argc, char **argv) {
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 0U && gDpuMem[dsppPccBase(1U) / 4U] == 0U);
         assert(gDpuMem[(dsppPccBase(0U) + 0x10U) / 4U] == 0x08000U);
         assert(gPropVal.find("act=0 flt=0 b29=1") != std::string::npos);
+
+        // Dropped DSPP_1 + 0x30 coefficient write detected by full readback -> err=1, dirty=true;
+        // identical retry rewrites both pipes & recovers cleanly!
+        gDropDspp1BlueOnce = true;
+        assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
+        assert(gPropVal.find("act=0 flt=0") != std::string::npos && gPropVal.find("err=1") != std::string::npos);
+        assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
+        assert(gDpuMem[(dsppPccBase(1U) + 0x30U) / 4U] == 0x04000U);
+        assert(gPropVal.find("act=1 flt=0") != std::string::npos && gPropVal.find("err=1") != std::string::npos);
+        assert(gaokun_dpu_set_color_matrix(nullptr, 2U, 0U) == kIOReturnSuccess);
+        assert(gPropVal.find("act=0 flt=0") != std::string::npos);
 
         // Sticky PCC sub-flush: swapSetColorMatrix ALWAYS returns kIOReturnSuccess (no WindowServer
         // 18ms retry storm!), writes 0 PCC regs, and after 2 faults latches flt=1 so subsequent calls

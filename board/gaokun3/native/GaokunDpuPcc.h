@@ -56,8 +56,10 @@ constexpr unsigned kDsppCount   = 2U;
 constexpr uint32_t kDsppBase    = 0x54000U;
 constexpr uint32_t kDsppStride  = 0x02000U;
 constexpr uint32_t kPccSubOff   = 0x01700U;
-constexpr unsigned kPccRegCount = 34U; // PCC_OP + 11 polynomial terms * 3 channels
-constexpr uint32_t kPccEnBit    = 1U;
+constexpr unsigned kPccRegCount  = 34U; // PCC_OP + 11 polynomial terms * 3 channels
+constexpr unsigned kPccLinearEnd = 13U; // PCC_OP + C/R/G/B affine terms (+0x04..+0x30)
+constexpr uint32_t kPccEnBit     = 1U;
+constexpr uint32_t kPccCoeffMask = 0x3ffffU; // 18-bit two's-complement S3.15 register mask
 
 constexpr uint32_t dsppPccBase(unsigned pipe) {
     return kDsppBase + pipe * kDsppStride + kPccSubOff;
@@ -313,6 +315,15 @@ inline void encodePccRegs(const AffineMatrix &a, uint32_t (&regs)[kPccRegCount])
     regs[0] = hwUnity ? 0U : kPccEnBit;
 }
 
+// True when all 12 quantized S3.15 affine registers (+0x04..+0x30) are zero
+// (both exact zero and sub-LSB matrices that quantize to all-zero hardware output).
+inline bool isAllZeroPccOutput(const uint32_t (&regs)[kPccRegCount]) {
+    for (unsigned n = 1U; n < kPccLinearEnd; ++n) {
+        if ((regs[n] & kPccCoeffMask) != 0U) return false;
+    }
+    return true;
+}
+
 struct ProbeSnapshot {
     bool valid = false;
     bool topologyOk = false;
@@ -478,20 +489,13 @@ struct Controller {
         lastFunc = function;
         lastIndex = index;
         AffineMatrix nextAx = kUnityAffine;
-        if (!input) {
-            ++unityCalls;
-            lastDiag[0] = lastDiag[1] = lastDiag[2] = encodeS315(kQ32One);
-            lastOffDiag = false;
-        } else {
+        bool isUnity = true;
+        if (input) {
             if (!swapToAffine(*input, nextAx)) {
                 ++denied;
                 return ApplyStatus::Unsupported;
             }
-            if (isUnityAffine(nextAx)) ++unityCalls;
-            lastDiag[0] = encodeS315(nextAx.m.q[0]);
-            lastDiag[1] = encodeS315(nextAx.m.q[4]);
-            lastDiag[2] = encodeS315(nextAx.m.q[8]);
-            lastOffDiag = hasOffDiagOrOffset(nextAx);
+            isUnity = isUnityAffine(nextAx);
         }
         if (function > 3U || index > 3U) {
             ++denied;
@@ -502,6 +506,17 @@ struct Controller {
             ++denied;
             return ApplyStatus::Unsupported;
         }
+        uint32_t testRegs[kPccRegCount]{};
+        encodePccRegs(nextComposed, testRegs);
+        if (isAllZeroPccOutput(testRegs)) {
+            ++denied;
+            return ApplyStatus::Unsupported;
+        }
+        if (isUnity) ++unityCalls;
+        lastDiag[0] = encodeS315(nextAx.m.q[0]);
+        lastDiag[1] = encodeS315(nextAx.m.q[4]);
+        lastDiag[2] = encodeS315(nextAx.m.q[8]);
+        lastOffDiag = hasOffDiagOrOffset(nextAx);
         axState = nextAx;
         composed = nextComposed;
         updateComposedDiag();
@@ -533,10 +548,13 @@ struct Controller {
             ++denied;
             return ApplyStatus::Unsupported;
         }
-        lastNsRawDiag[0] = encodeS315(input->q[0]);
-        lastNsRawDiag[1] = encodeS315(input->q[4]);
-        lastNsRawDiag[2] = encodeS315(input->q[8]);
-        lastNsRawOffDiag = hasMatrixOffDiag(*input);
+        uint32_t testRegs[kPccRegCount]{};
+        encodePccRegs(AffineMatrix{*input, {0, 0, 0}}, testRegs);
+        if (isAllZeroPccOutput(testRegs)) {
+            ++nsBlankCalls;
+            ++denied;
+            return ApplyStatus::NoOp;
+        }
 
         // Capture boot adaptation baseline once on first well-conditioned non-blank
         // loc=9 matrix so Night Shift OFF remains exact neutral UEFI bypass.
@@ -560,12 +578,28 @@ struct Controller {
                 return ApplyStatus::Unsupported;
             }
         }
+        encodePccRegs(AffineMatrix{nextNsRel, {0, 0, 0}}, testRegs);
+        if (isAllZeroPccOutput(testRegs)) {
+            ++nsBlankCalls;
+            ++denied;
+            return ApplyStatus::NoOp;
+        }
 
         AffineMatrix nextComposed{};
         if (!combineAffine(axState, nextNsRel, nextComposed)) {
             ++denied;
             return ApplyStatus::Unsupported;
         }
+        encodePccRegs(nextComposed, testRegs);
+        if (isAllZeroPccOutput(testRegs)) {
+            ++nsBlankCalls;
+            ++denied;
+            return ApplyStatus::NoOp;
+        }
+        lastNsRawDiag[0] = encodeS315(input->q[0]);
+        lastNsRawDiag[1] = encodeS315(input->q[4]);
+        lastNsRawDiag[2] = encodeS315(input->q[8]);
+        lastNsRawOffDiag = hasMatrixOffDiag(*input);
         if (capturedRef) {
             nsRef = nextRef;
             nsInvRef = nextInvRef;
@@ -584,6 +618,10 @@ struct Controller {
         uint32_t regs[kPccRegCount]{};
         encodePccRegs(next, regs);
         const bool usePcc = (regs[0] & kPccEnBit) != 0U;
+        if (usePcc && isAllZeroPccOutput(regs)) {
+            ++denied;
+            return ApplyStatus::Unsupported;
+        }
 
         if (!dirty && ((!usePcc && !active) ||
                        (usePcc && active && memcmp(regs, appliedRegs, sizeof(regs)) == 0))) {
@@ -636,13 +674,25 @@ struct Controller {
             return ApplyStatus::Timeout;
         }
         for (unsigned i = 0U; i < kDsppCount; ++i) {
-            const uint32_t expectedOp = usePcc ? 1U : (originalPcc[i][0] & 1U);
-            const uint32_t gotOp = dpu.read(dsppPccBase(i));
-            if (gotOp == UINT32_MAX || (gotOp & 1U) != expectedOp) {
+            const uint32_t b = dsppPccBase(i);
+            const uint32_t expectedOp = usePcc ? kPccEnBit : (originalPcc[i][0] & kPccEnBit);
+            const uint32_t gotOp = dpu.read(b);
+            if (gotOp == UINT32_MAX || (gotOp & kPccEnBit) != expectedOp) {
                 ++readbackErrors;
                 dirty = true;
                 recordHwFault();
                 return ApplyStatus::ReadbackError;
+            }
+            for (unsigned n = 1U; n < kPccLinearEnd; ++n) {
+                const uint32_t expectedReg =
+                    (usePcc ? regs[n] : originalPcc[i][n]) & kPccCoeffMask;
+                const uint32_t gotReg = dpu.read(b + n * 4U);
+                if (gotReg == UINT32_MAX || (gotReg & kPccCoeffMask) != expectedReg) {
+                    ++readbackErrors;
+                    dirty = true;
+                    recordHwFault();
+                    return ApplyStatus::ReadbackError;
+                }
             }
         }
 

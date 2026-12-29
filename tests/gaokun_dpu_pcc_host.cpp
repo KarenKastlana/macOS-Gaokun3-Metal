@@ -27,6 +27,8 @@ struct MockDpu {
     bool stickyBit29 = false;
     bool stickySubFlush = false;
     bool corruptReadback = false;
+    uint32_t dropWriteAddr = UINT32_MAX;
+    uint32_t readReservedBits = 0U;
     uint32_t faultReadAddr = UINT32_MAX;
 
     MockDpu() {
@@ -75,12 +77,21 @@ struct MockDpu {
         if (corruptReadback && (off == dsppPccBase(0U) || off == dsppPccBase(1U)))
             return 0U;
         auto it = regs.find(off);
-        return (it != regs.end()) ? it->second : 0U;
+        const uint32_t v = (it != regs.end()) ? it->second : 0U;
+        if (readReservedBits != 0U) {
+            for (unsigned i = 0U; i < kDsppCount; ++i) {
+                const uint32_t b = dsppPccBase(i);
+                if (off > b && off < b + kPccLinearEnd * 4U)
+                    return v | readReservedBits;
+            }
+        }
+        return v;
     }
 
     void write(uint32_t off, uint32_t val) {
         assert(pccWriteAllowed(off, val));
         writes.push_back({off, val});
+        if (off == dropWriteAddr) return; // simulate dropped register write
         if (off == kCtl0Base + kCtlFlushOff) {
             regs[off] |= val; // W1S hardware semantics
             flushPolls = 0U;
@@ -451,6 +462,121 @@ void testNightShiftBootRefBlankingAndDualComposition() {
     assert(!ctrl.active && dpu.writes.size() == writesBeforeNear);
 }
 
+void testZeroOutputBlackScreenGuardsAndCoeffReadback() {
+    // 1. Sub-LSB Q32.32 loc=9 matrix {1, 1, 1} quantizes to all-zero S3.15:
+    //    must be rejected BEFORE establishing nsRefValid and AFTER establishing unity nsRef,
+    //    even while Invert Colors (+1 offset) is active, with 0 MMIO writes and state intact!
+    {
+        MockDpu dpu{};
+        Controller ctrl{};
+        auto sleep = [&](unsigned ms) { dpu.sleeps += ms; };
+        const Matrix subLsb{{1LL, 0, 0, 0, 1LL, 0, 0, 0, 1LL}};
+
+        // Before nsRefValid: ignored cleanly, does not establish nsRefValid
+        assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &subLsb) == ApplyStatus::NoOp);
+        assert(!ctrl.nsRefValid && ctrl.nsBlankCalls == 1U && ctrl.denied == 1U && dpu.writes.empty());
+
+        // Establish unity nsRef, then apply valid warm matrix
+        assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &kUnityMatrix) == ApplyStatus::NoOp);
+        assert(ctrl.nsRefValid && dpu.writes.empty());
+        Matrix warmNs{{kQ32One, 0, 0, 0, (kQ32One * 3) / 4, 0, 0, 0, kQ32One / 2}};
+        assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &warmNs) == ApplyStatus::Ok);
+        assert(ctrl.active && ctrl.flushed == 1U);
+        const size_t writesAfterWarm = dpu.writes.size();
+
+        // Replay sub-LSB {1, 1, 1} on loc=9 -> 0 MMIO writes, warm state preserved!
+        assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &subLsb) == ApplyStatus::NoOp);
+        assert(dpu.writes.size() == writesAfterWarm && ctrl.active);
+        assert(ctrl.nsBlankCalls == 2U && ctrl.denied == 2U);
+        assert(ctrl.composedDiag[0] == 0x08000U && ctrl.composedDiag[1] == 0x06000U && ctrl.composedDiag[2] == 0x04000U);
+
+        // Even with Invert Colors (offset=+1) active, sub-LSB loc=9 MUST NOT produce a whiteout!
+        SwapMatrix invert{};
+        invert.pre[0] = invert.pre[1] = invert.pre[2] = -kQ32One;
+        invert.transform.q[0] = invert.transform.q[4] = invert.transform.q[8] = -kQ32One;
+        assert(ctrl.apply(dpu, sleep, &invert, 2U, 0U) == ApplyStatus::Ok);
+        const size_t writesAfterInv = dpu.writes.size();
+        assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &subLsb) == ApplyStatus::NoOp);
+        assert(dpu.writes.size() == writesAfterInv && ctrl.denied == 3U);
+
+        // Subsequent valid warm matrix still applies cleanly
+        Matrix warmerNs{{kQ32One, 0, 0, 0, (kQ32One * 5) / 8, 0, 0, 0, kQ32One / 4}};
+        assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &warmerNs) == ApplyStatus::Ok);
+        assert(ctrl.active && ctrl.flushed == 3U);
+    }
+
+    // 2. Slot 343 SwapMatrix all-zero & sub-LSB black-screen replays:
+    //    0 MMIO writes, previous state preserved, subsequent Grayscale applies cleanly!
+    {
+        MockDpu dpu{};
+        Controller ctrl{};
+        auto sleep = [&](unsigned ms) { dpu.sleeps += ms; };
+        SwapMatrix warmAx{};
+        warmAx.transform = {{kQ32One, 0, 0, 0, (kQ32One * 3) / 4, 0, 0, 0, kQ32One / 2}};
+        assert(ctrl.apply(dpu, sleep, &warmAx, 2U, 0U) == ApplyStatus::Ok);
+        const size_t writesBeforeZero = dpu.writes.size();
+
+        const SwapMatrix zeroSwap{};
+        assert(ctrl.apply(dpu, sleep, &zeroSwap, 2U, 0U) == ApplyStatus::Unsupported);
+        assert(dpu.writes.size() == writesBeforeZero && ctrl.denied == 1U && ctrl.active);
+        assert(ctrl.composedDiag[0] == 0x08000U && ctrl.composedDiag[1] == 0x06000U && ctrl.composedDiag[2] == 0x04000U);
+
+        SwapMatrix subLsbSwap{};
+        subLsbSwap.transform = {{1LL, 0, 0, 0, 1LL, 0, 0, 0, 1LL}};
+        assert(ctrl.apply(dpu, sleep, &subLsbSwap, 2U, 0U) == ApplyStatus::Unsupported);
+        assert(dpu.writes.size() == writesBeforeZero && ctrl.denied == 2U && ctrl.active);
+
+        // Direct defensive guard inside commitComposed()
+        AffineMatrix zeroAff{};
+        assert(ctrl.commitComposed(dpu, sleep, zeroAff) == ApplyStatus::Unsupported);
+        assert(dpu.writes.size() == writesBeforeZero && ctrl.denied == 3U);
+
+        // Subsequent valid Grayscale SwapMatrix applies cleanly
+        SwapMatrix gray{};
+        const int64_t rW = (kQ32One * 3) / 10, gW = (kQ32One * 6) / 10, bW = kQ32One / 10;
+        gray.transform = {{rW, gW, bW, rW, gW, bW, rW, gW, bW}};
+        assert(ctrl.apply(dpu, sleep, &gray, 2U, 0U) == ApplyStatus::Ok);
+        assert(ctrl.active && ctrl.flushed == 2U);
+    }
+
+    // 3. Dropped coefficient write to DSPP_1 + 0x30 (blue diag = 0 while PCC_OP = 1):
+    //    detected as ReadbackError, dirty stays true, appliedRegs NOT poisoned,
+    //    identical retry rewrites both pipes & recovers cleanly!
+    //    Also verifies reserved upper bits [31:18] on readback are masked by 0x3ffffU.
+    {
+        MockDpu dpu{};
+        Controller ctrl{};
+        auto sleep = [&](unsigned ms) { dpu.sleeps += ms; };
+        SwapMatrix warm{};
+        warm.transform = {{kQ32One, 0, 0, 0, (kQ32One * 3) / 4, 0, 0, 0, kQ32One / 2}};
+
+        dpu.dropWriteAddr = dsppPccBase(1U) + 0x30U;
+        assert(ctrl.apply(dpu, sleep, &warm, 2U, 0U) == ApplyStatus::ReadbackError);
+        assert(ctrl.readbackErrors == 1U && ctrl.dirty && !ctrl.active && !ctrl.faultLatched);
+        assert(ctrl.flushed == 0U && ctrl.appliedRegs[12] == 0U);
+        assert(dpu.regs[dsppPccBase(1U)] == 1U && dpu.regs[dsppPccBase(1U) + 0x30U] == 0U);
+
+        // Identical retry with write restored + upper reserved bits set in hardware readback
+        dpu.dropWriteAddr = UINT32_MAX;
+        dpu.readReservedBits = 0xfffc0000U;
+        assert(ctrl.apply(dpu, sleep, &warm, 2U, 0U) == ApplyStatus::Ok);
+        assert(!ctrl.dirty && ctrl.active && ctrl.consecutiveFaults == 0U && ctrl.flushed == 1U);
+        assert(dpu.regs[dsppPccBase(1U) + 0x30U] == 0x04000U);
+        assert(ctrl.appliedRegs[12] == 0x04000U);
+
+        // Read fault (UINT32_MAX) on a coefficient register during readback MUST fail even if expected == 0x3ffffU
+        SwapMatrix negLsb{};
+        negLsb.transform = {{kQ32One, 0, 0, 0, kQ32One, 0, 0, 0, -(1LL << 17)}}; // B_B = 0x3ffffU
+        dpu.readReservedBits = 0U;
+        dpu.faultReadAddr = dsppPccBase(1U) + 0x30U;
+        assert(ctrl.apply(dpu, sleep, &negLsb, 2U, 0U) == ApplyStatus::ReadbackError);
+        assert(ctrl.readbackErrors == 2U && ctrl.dirty && ctrl.consecutiveFaults == 1U);
+        dpu.faultReadAddr = UINT32_MAX;
+        assert(ctrl.apply(dpu, sleep, &negLsb, 2U, 0U) == ApplyStatus::Ok);
+        assert(!ctrl.dirty && ctrl.consecutiveFaults == 0U && ctrl.flushed == 2U);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -459,6 +585,7 @@ int main() {
     testAffineFoldingAndColumnMajorEncoding();
     testControllerLifecycleSaveRestoreAndErrors();
     testNightShiftBootRefBlankingAndDualComposition();
+    testZeroOutputBlackScreenGuardsAndCoeffReadback();
     puts("PASS gaokun_dpu_pcc_host");
     return 0;
 }
