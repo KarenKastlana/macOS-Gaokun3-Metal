@@ -175,6 +175,8 @@ extern "C" void gaokun_publish_window(bool) {}
 extern "C" unsigned gk_display_submit = 0u;
 extern "C" void gaokun_frame_trace_submit(uint32_t) {}
 extern "C" void gaokun_dcvs_notify_submit(void) {}
+static uint64_t gFaultCount = 0;
+extern "C" void gaokun_gpu_note_fault(void) { ++gFaultCount; }
 namespace gkcache {
 Counters stats{};
 bool singleClient(const NativeAdrenoVm *) { return true; }

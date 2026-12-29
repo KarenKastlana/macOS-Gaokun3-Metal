@@ -5,6 +5,7 @@
 #include "GaokunIrq.h"
 #if GK3_DEVICE
 #include "GaokunWait.inc"
+extern "C" void gaokun_gpu_note_fault(void);
 #endif
 namespace gaokun {
 namespace {
@@ -24,9 +25,15 @@ void maskOne(Route &route) {
 void fail(Route &route) {
     auto &e = *route.owner;
     uint32_t none = 0;
-    __atomic_compare_exchange_n(&e.first, &none, route.intid, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    const bool first = __atomic_compare_exchange_n(&e.first, &none, route.intid, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     mark(e.failed, bit(route.source));
     maskOne(route);
+    if (first) {
+        if (e.onFault) e.onFault(e.onFaultCtx);
+#if GK3_DEVICE
+        else gaokun_gpu_note_fault();
+#endif
+    }
 }
 bool read(const ArmSmmu4KIo &io, unsigned reg, uint32_t &v) {
     return !io.read32(io.cookie, size_t(reg)*4, &v) && !io.barrier(io.cookie) && v != UINT32_MAX;
