@@ -47,7 +47,7 @@ class TestGpuAppUsageStage(unittest.TestCase):
             self.assertIn("ml_gpu_stat_update(deltaNs)", pub)
             self.assertIn('removeProperty("AppUsage")', pub)
             self.assertEqual(pub.count('removeProperty("AppUsage")'), 2)
-            self.assertIn('if(!status){removeProperty("AppUsage");releaseAccountingSlot();ownerTask_=nullptr;terminate();}', pub)
+            self.assertIn('if(!status){removeProperty("AppUsage");if(accountingSlot_)gAppUsagePool.markClosing(accountingSlot_,accountingGen_);terminate();}', pub)
             self.assertIn("__atomic_load_n(&state,__ATOMIC_RELAXED)", pub)
             self.assertIn("detachAccounting(accountingSlot_,accountingGen_)", pub)
             self.assertIn("gk-gpustat", pub)

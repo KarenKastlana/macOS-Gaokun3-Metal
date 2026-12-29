@@ -110,7 +110,20 @@ int main() {
         uint32_t qCnt = 0;
         assert(LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt) && gpuNs == 5000ULL && qCnt == 1u);
 
-        // Client closes & frees; double release is idempotent.
+        // Client enters clientClose() -> markClosing() stops OSSerializer & retire while
+        // preventing slot reuse until free() runs!
+        pool.markClosing(s1, g1);
+        assert(!LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt));
+        assert(tl.retireSlot(s1, g1, 6500ULL, 7000ULL) == 500ULL);
+        // Pending coalition drain from racing run() still reads s1's own unrecycled slot safely!
+        assert(s1->ledger.drainPendingCoalitionNs() == 5000ULL);
+        // Acquiring another client while s1 is CLOSING MUST NOT reuse s1!
+        uint64_t gOther = 0;
+        ClientSlot *sOther = pool.acquire(600, "Other", gOther);
+        assert(sOther != nullptr && sOther != s1);
+        pool.release(sOther, gOther);
+
+        // Client reaches free() -> release() transitions CLOSING -> FREE; double release is idempotent.
         pool.release(s1, g1);
         pool.release(s1, g1);
 

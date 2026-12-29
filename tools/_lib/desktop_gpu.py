@@ -993,7 +993,7 @@ static bool appTask() {
         require(pc.count(pc_close_end) == 1, "Publish.cpp clientClose return changed")
         pc = pc.replace(pc_close_end, (
             "    flushCoalitionGpuTime();\n"
-            '    if(!status){removeProperty("AppUsage");releaseAccountingSlot();ownerTask_=nullptr;terminate();}\n'
+            '    if(!status){removeProperty("AppUsage");if(accountingSlot_)gAppUsagePool.markClosing(accountingSlot_,accountingGen_);terminate();}\n'
             "    return status;"
         ), 1)
 
@@ -1003,8 +1003,7 @@ static bool appTask() {
             "void AGXDeviceUserClient::free()\n{\n"
             '    removeProperty("AppUsage");\n'
             "    if(g.lock && g.submit && accountingSlot_){IOLockLock(g.lock);g.submit->detachAccounting(accountingSlot_,accountingGen_);IOLockUnlock(g.lock);}\n"
-            "    releaseAccountingSlot();\n"
-            "    ownerTask_=nullptr;"
+            "    releaseAccountingSlot();"
         ), 1)
 
         pc_run = "    return runCore(this,method,input,input_size,output,output_size);"

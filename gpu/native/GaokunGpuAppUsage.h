@@ -95,7 +95,10 @@ struct ClientLedger {
 };
 
 struct ClientSlot {
-    // 3-state monotonic generation (mod 4): 0 = FREE, 1 = INIT, 2 = LIVE.
+    // 4-state monotonic generation (mod 4):
+    //   0 = FREE, 1 = INIT, 2 = LIVE, 3 = CLOSING (stops OSSerializer & retire
+    //   on clientClose while keeping the slot unrecycled until free() so racing
+    //   run() coalition flushes never touch another client's slot).
     uint64_t     gen = 0ULL;
     ClientLedger ledger{};
 };
@@ -112,7 +115,7 @@ struct LedgerPool {
         outGen = 0ULL;
         for (size_t i = 0; i < kMaxClients; ++i) {
             uint64_t g = __atomic_load_n(&slots[i].gen, __ATOMIC_ACQUIRE);
-            if ((g & 3ULL) != 0ULL) continue; // INIT or LIVE
+            if ((g & 3ULL) != 0ULL) continue; // INIT, LIVE, or CLOSING
             if (__atomic_compare_exchange_n(&slots[i].gen, &g, g + 1ULL, false,
                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 slots[i].ledger.init(pid, name);
@@ -125,12 +128,27 @@ struct LedgerPool {
         return nullptr;
     }
 
-    // Idempotent release: transitions LIVE (g%4==2) -> FREE (g+2, %4==0).
-    // Safe to call in both clientClose() and free(); never affects a recycled slot.
-    void release(ClientSlot *slot, uint64_t expectedGen) {
+    // Called on clientClose(): transitions LIVE (g%4==2) -> CLOSING (g+1, %4==3).
+    // Immediately invalidates OSSerializer & retireSlot while blocking slot reuse until free().
+    void markClosing(ClientSlot *slot, uint64_t expectedGen) {
         if (!slot || !isLiveGen(expectedGen)) return;
         uint64_t expected = expectedGen;
-        (void)__atomic_compare_exchange_n(&slot->gen, &expected, expectedGen + 2ULL, false,
+        (void)__atomic_compare_exchange_n(&slot->gen, &expected, expectedGen + 1ULL, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    // Called ONLY on mount() failure or AGXDeviceUserClient::free() (zero live methods):
+    // transitions LIVE (g%4==2) or CLOSING (g+1, %4==3) -> FREE (g+2, %4==0).
+    void release(ClientSlot *slot, uint64_t expectedGen) {
+        if (!slot || !isLiveGen(expectedGen)) return;
+        const uint64_t freeGen = expectedGen + 2ULL;
+        uint64_t expected = expectedGen;
+        if (__atomic_compare_exchange_n(&slot->gen, &expected, freeGen, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        expected = expectedGen + 1ULL;
+        (void)__atomic_compare_exchange_n(&slot->gen, &expected, freeGen, false,
                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
 
