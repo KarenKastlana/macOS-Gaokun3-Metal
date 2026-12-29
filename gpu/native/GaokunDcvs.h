@@ -55,16 +55,63 @@ constexpr uint32_t kDownTarget60Us     = 9600u;      // 60 Hz predictive step-do
 enum Reason : unsigned { Quiet, Hold, Demand, Load, Warm, Cooling, Invalid, Shutdown };
 struct Decision { unsigned level; Reason reason; };
 
-// Per-poll delta from NativeLegacyDisplay::gpuWrote (native_legacy_direct[9,10,13]).
+// Consistent single-writer completion snapshot from NativeLegacyDisplay::gpuWrote.
+struct FenceCompleteSnapshot {
+    uint32_t completed = 0u; // completed waits (matched 1:1 with sumUs/over8)
+    uint32_t sumUs = 0u;     // sum of completed wait durations (us)
+    uint32_t over8 = 0u;     // completed waits >= 8000 us
+};
+
+// Lock-free single-writer seqlock publishing (completed, sumUs, over8) atomically.
+// Writer runs serialized inside NativeLegacyDisplay's IOWorkLoop gate; the DCVS
+// worker thread is the sole reader.
+struct FenceCompleteCounter {
+    uint32_t seq = 0u;
+    uint32_t completed = 0u;
+    uint32_t sumUs = 0u;
+    uint32_t over8 = 0u;
+
+    void record(uint32_t us) {
+        const uint32_t s = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&seq, s + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&completed, __atomic_load_n(&completed, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&sumUs, __atomic_load_n(&sumUs, __ATOMIC_RELAXED) + us, __ATOMIC_RELAXED);
+        if (us >= 8000u)
+            __atomic_store_n(&over8, __atomic_load_n(&over8, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&seq, s + 2u, __ATOMIC_RELEASE);
+    }
+
+    bool snapshot(FenceCompleteSnapshot &out) const {
+        for (unsigned tries = 0u; tries < 8u; ++tries) {
+            const uint32_t s1 = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            const uint32_t c = __atomic_load_n(&completed, __ATOMIC_RELAXED);
+            const uint32_t u = __atomic_load_n(&sumUs, __ATOMIC_RELAXED);
+            const uint32_t o = __atomic_load_n(&over8, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2 = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+            if (s1 == s2) {
+                out.completed = c;
+                out.sumUs = u;
+                out.over8 = o;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// Per-poll delta from NativeLegacyDisplay::gpuWrote atomic completion snapshot.
 struct FrameSample {
-    uint32_t waits = 0u;   // delta native_legacy_direct[9]  (waits started)
-    uint32_t sumUs = 0u;   // delta native_legacy_direct[10] (completed wait sum us)
-    uint32_t over8 = 0u;   // delta native_legacy_direct[13] (completed waits >= 8000 us)
+    uint32_t waits = 0u;   // delta completed waits (matched 1:1 with sumUs/over8)
+    uint32_t sumUs = 0u;   // delta completed wait sum (us)
+    uint32_t over8 = 0u;   // delta completed waits >= 8000 us
     uint32_t panelHz = 0u; // gaokun_runtime_hz() (120 or 60; 0 -> conservative 60)
     bool enabled = false;  // gated by gk-dcvs-frame (default 1 in kernel; false for legacy unit tests)
 };
 
-// Wrap-safe 32-bit delta tracker for native_legacy_direct[9,10,13].
+// Wrap-safe 32-bit delta tracker over FenceCompleteSnapshot.
 struct FenceTracker {
     uint32_t prevWaits = 0u;
     uint32_t prevSumUs = 0u;
@@ -76,6 +123,12 @@ struct FenceTracker {
         prevSumUs = sumUs;
         prevOver8 = over8;
         initialized = true;
+    }
+
+    void seed(const FenceCompleteCounter &counter) {
+        FenceCompleteSnapshot snap{};
+        if (counter.snapshot(snap))
+            seed(snap.completed, snap.sumUs, snap.over8);
     }
 
     FrameSample sample(uint32_t waits, uint32_t sumUs, uint32_t over8,
@@ -95,14 +148,26 @@ struct FenceTracker {
         prevOver8 = over8;
         return out;
     }
+
+    FrameSample sample(const FenceCompleteCounter &counter,
+                       uint32_t panelHz, bool enabled) {
+        FenceCompleteSnapshot snap{};
+        if (!counter.snapshot(snap)) {
+            FrameSample out{};
+            out.panelHz = panelHz;
+            out.enabled = enabled;
+            return out;
+        }
+        return sample(snap.completed, snap.sumUs, snap.over8, panelHz, enabled);
+    }
 };
 
-// Handles mid-wait poll splits where waits incremented on poll N and sumUs
-// completes on poll N+1 (waits==0 && sumUs>0 -> denom=1).
+// Exact per-completion average from the atomic completion snapshot.
+// Because completed, sumUs, and over8 are updated together at wait completion,
+// waits == 0 means zero waits completed in this poll (no denom=1 fabrication).
 inline uint32_t frameAvgUs(const FrameSample &f) {
-    if (!f.sumUs) return 0u;
-    const uint32_t denom = f.waits ? f.waits : 1u;
-    const uint32_t avg = f.sumUs / denom;
+    if (!f.waits || !f.sumUs) return 0u;
+    const uint32_t avg = f.sumUs / f.waits;
     return avg > kFrameUsClampMax ? kFrameUsClampMax : avg;
 }
 
@@ -371,6 +436,10 @@ struct Policy {
                         }
                     }
                 }
+            } else {
+                // Only genuinely consecutive stalled polls count toward deaf backoff;
+                // a no-wait/healthy poll breaks any prior stall streak.
+                deafStreak = 0u;
             }
 
             if (!deafActive && overBudgetUntilUs && now < overBudgetUntilUs) {

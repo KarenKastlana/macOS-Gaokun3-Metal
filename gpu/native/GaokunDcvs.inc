@@ -7,10 +7,10 @@
 #include <kern/cpu_data.h>
 
 extern "C" uint32_t gk_display_submit;
-extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" void gaokun_dcvs_retire(char *,size_t);
 extern "C" void gaokun_dcvs_notify_input(void);
 extern "C" void gaokun_dcvs_notify_submit(void);
+extern "C" void gaokun_dcvs_observe_fence_complete(uint32_t us);
 
 extern "C" int gaokun_dcvs_read(char *,size_t);
 extern "C" void gaokun_dcvs_thermal_state(unsigned *,unsigned *);
@@ -24,6 +24,7 @@ struct State {
     unsigned frameBudgetOn, frameBoosts, lastFrameUs, deafCount;
 };
 static State st{};
+static FenceCompleteCounter gFenceComplete{};
 static unsigned get(const unsigned &n) {return __atomic_load_n(&n,__ATOMIC_ACQUIRE);}
 static void put(unsigned &n,unsigned value) {__atomic_store_n(&n,value,__ATOMIC_RELEASE);}
 static uint64_t nowUs() {
@@ -136,10 +137,7 @@ static void run(void *cookie,wait_result_t) {
     const bool frameBudgetOn=(fbArg!=0u);
     put(st.frameBudgetOn,unsigned(frameBudgetOn));
     FenceTracker fenceTracker{};
-    fenceTracker.seed(
-        __atomic_load_n(&native_legacy_direct[9],__ATOMIC_RELAXED),
-        __atomic_load_n(&native_legacy_direct[10],__ATOMIC_RELAXED),
-        __atomic_load_n(&native_legacy_direct[13],__ATOMIC_RELAXED));
+    fenceTracker.seed(gFenceComplete);
     uint32_t submitted=get(gk_display_submit);
     uint32_t inputSeen=get(st.inputSeq);
     unsigned misses=0, faults=0;
@@ -193,10 +191,7 @@ static void run(void *cookie,wait_result_t) {
         else window.reset();
         const unsigned cur=get(st.current);
         const FrameSample frame=fenceTracker.sample(
-            __atomic_load_n(&native_legacy_direct[9],__ATOMIC_RELAXED),
-            __atomic_load_n(&native_legacy_direct[10],__ATOMIC_RELAXED),
-            __atomic_load_n(&native_legacy_direct[13],__ATOMIC_RELAXED),
-            gaokun::gaokun_runtime_hz(),frameBudgetOn && !recheck);
+            gFenceComplete,gaokun::gaokun_runtime_hz(),frameBudgetOn && !recheck);
         const bool prevDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);
         auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid,
                                   inputWake && !recheck,frame);
@@ -286,6 +281,10 @@ extern "C" void gaokun_dcvs_notify_input(void) {
 extern "C" void gaokun_dcvs_notify_submit(void) {
     using namespace gaokun::dcvs;
     wakeWorker(WakeSubmit);
+}
+
+extern "C" void gaokun_dcvs_observe_fence_complete(uint32_t us) {
+    gaokun::dcvs::gFenceComplete.record(us);
 }
 
 extern "C" void gaokun_dcvs_thermal_state(unsigned *level,unsigned *tempDeciC) {

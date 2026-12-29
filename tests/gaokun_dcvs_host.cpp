@@ -324,7 +324,8 @@ int main() {
     }
 
     // 4. Frame-budget DCVS solver (R2) regressions:
-    // 4a. FenceTracker boot-history seed, 32-bit wraparound, mid-wait split, and overflow clamp.
+    // 4a. FenceCompleteCounter seqlock (contention + 32-bit wrap), FenceTracker seed/wrap,
+    //     no denom=1 fabrication on waits==0, and overflow clamp.
     {
         FenceTracker tr{};
         tr.seed(500u, 2500000u, 40u);
@@ -335,16 +336,92 @@ int main() {
         auto wrapped = tr.sample(1u, 7899u, 0u, 120u, true);
         assert(wrapped.waits == 3u && wrapped.sumUs == 8000u && wrapped.over8 == 1u);
         assert(frameAvgUs(wrapped) == 8000u / 3u);
-        // Mid-wait split: waits started on poll N (sumUs==0), finished on poll N+1 (waits==0, sumUs==9400)
-        auto splitStart = tr.sample(2u, 7899u, 0u, 120u, true);
-        assert(splitStart.waits == 1u && splitStart.sumUs == 0u && frameAvgUs(splitStart) == 0u);
-        auto splitEnd = tr.sample(2u, 7899u + 9400u, 1u, 120u, true);
-        assert(splitEnd.waits == 0u && splitEnd.sumUs == 9400u && frameAvgUs(splitEnd) == 9400u);
+        // Zero completions must NEVER fabricate denom=1 even if sumUs were non-zero.
+        FrameSample bogus{0u, 9400u, 0u, 120u, true};
+        assert(frameAvgUs(bogus) == 0u);
         // Extreme sum clamp prevents uint64/uint32 overflow
         FrameSample huge{1u, UINT32_MAX, 1u, 120u, true};
         assert(frameAvgUs(huge) == kFrameUsClampMax);
         assert(levelForMhz(270u) == 1u && levelForMhz(547u) == 4u &&
                levelForMhz(607u) == 6u && levelForMhz(9999u) == 6u);
+
+        // FenceCompleteCounter seqlock: odd-seq contention (both seed and mid-run) + 32-bit wrap.
+        FenceCompleteCounter fc{};
+        fc.seq = UINT32_MAX - 1u; // even (0xfffffffe)
+        fc.completed = UINT32_MAX;
+        fc.sumUs = UINT32_MAX - 1000u;
+        fc.over8 = UINT32_MAX;
+        // Odd seq simulates active writer: snapshot() must fail cleanly, seed stays uninitialized.
+        fc.seq = UINT32_MAX; // odd
+        FenceCompleteSnapshot snap{};
+        assert(!fc.snapshot(snap));
+        FenceTracker tr2{};
+        tr2.seed(fc);
+        assert(!tr2.initialized);
+        // Restore even seq -> first sample seeds baseline without emitting a boot-history spike.
+        fc.seq = UINT32_MAX - 1u;
+        auto first = tr2.sample(fc, 120u, true);
+        assert(tr2.initialized && first.waits == 0u && first.sumUs == 0u && first.over8 == 0u);
+        // Record two waits across 32-bit wrap (8500 us >= 8000 + 2500 us < 8000).
+        fc.record(8500u);
+        fc.record(2500u);
+        assert(fc.seq == 2u);
+        // Mid-run odd-seq contention leaves prev* untouched and returns empty sample.
+        fc.seq = 3u;
+        auto torn = tr2.sample(fc, 120u, true);
+        assert(torn.waits == 0u && torn.sumUs == 0u && torn.over8 == 0u);
+        // Next consistent poll captures the full wrapped delta cleanly.
+        fc.seq = 2u;
+        auto full = tr2.sample(fc, 120u, true);
+        assert(full.waits == 2u && full.sumUs == 11000u && full.over8 == 1u);
+        assert(frameAvgUs(full) == 5500u);
+    }
+
+    // 4a-2. PR #102 window-boundary regressions via real FenceCompleteCounter + FenceTracker:
+    //   (i) Upward bias: Wait 1 (33-37 ms, 4 ms) crosses into poll 2 + Wait 2 (54-58 ms, 4 ms)
+    //       in poll 2 -> poll 2 sees 2 completions / 8000 us (avg 4000 us) -> stays L3 (NO false L6!).
+    //   (ii) Downward bias: Wait 1 (38-45.4 ms, 7.4 ms) completes in poll 2 while Wait 2 starts
+    //        at 71 ms (unfinished at 72 ms) -> poll 2 sees 1 completion / 7400 us -> boosts L6!
+    {
+        // (i) Upward bias replay (120 Hz, L3, busy=22%, 46 C, 36 ms polls)
+        FenceCompleteCounter fc{};
+        FenceTracker tr{};
+        tr.seed(fc);
+        Policy p{};
+        uint64_t t = 100000ULL;
+        // Poll 1 at t=36 ms: Wait 1 started at 33 ms (not yet complete) -> 0 completions
+        auto f1 = tr.sample(fc, 120u, true);
+        assert(f1.waits == 0u && f1.sumUs == 0u);
+        auto d1 = p.step(3u, t, true, 22u, 255u, 460, true, false, f1);
+        assert(d1.level == 3u && !p.frameBoosted);
+        // Between poll 1 and poll 2: Wait 1 completes at 37 ms (4000 us) & Wait 2 completes at 58 ms (4000 us)
+        fc.record(4000u);
+        fc.record(4000u);
+        // Poll 2 at t=72 ms: 2 completions, sum=8000 us -> avg=4000 us (< 5600 target) -> stays L3!
+        t += 36000ULL;
+        auto f2 = tr.sample(fc, 120u, true);
+        assert(f2.waits == 2u && f2.sumUs == 8000u && f2.over8 == 0u && frameAvgUs(f2) == 4000u);
+        auto d2 = p.step(d1.level, t, true, 22u, 255u, 460, true, false, f2);
+        assert(d2.level == 3u && !p.frameBoosted && p.overBudgetUntilUs == 0ULL);
+    }
+    {
+        // (ii) Downward bias replay (120 Hz, L3, busy=22%, 46 C, 36 ms polls)
+        FenceCompleteCounter fc{};
+        FenceTracker tr{};
+        tr.seed(fc);
+        Policy p{};
+        uint64_t t = 100000ULL;
+        // Poll 1 at t=36 ms: idle / 0 completions
+        auto f1 = tr.sample(fc, 120u, true);
+        auto d1 = p.step(3u, t, true, 22u, 255u, 460, true, false, f1);
+        assert(d1.level == 3u);
+        // Wait 1 (38-45.4 ms) completes with 7400 us; Wait 2 starts at 71 ms (unfinished at 72 ms -> not recorded).
+        fc.record(7400u);
+        t += 36000ULL;
+        auto f2 = tr.sample(fc, 120u, true);
+        assert(f2.waits == 1u && f2.sumUs == 7400u && f2.over8 == 0u && frameAvgUs(f2) == 7400u);
+        auto d2 = p.step(d1.level, t, true, 22u, 255u, 460, true, false, f2);
+        assert(d2.level == 6u && d2.reason == Demand && p.frameBoosted);
     }
 
     // 4b. swiftui_settings (#233 reproduction): L3 500 MHz, busy=20%, 40 ms frame spacing
@@ -488,6 +565,25 @@ int main() {
         assert(rearmed.level == 6u);
     }
 
+    // 4h-2. PR #102 non-consecutive deafStreak regression: alternating 18 ms slow waits with
+    //       healthy no-wait polls (haveFrame=false, busy=90%) at L6 for 20 rounds must reset
+    //       deafStreak on every no-wait poll and NEVER trip the 1.0 s deaf backoff!
+    {
+        Policy p{};
+        unsigned lv = 6u;
+        uint64_t t = 100000ULL;
+        for (unsigned round = 0; round < 20; ++round) {
+            t += 36000ULL;
+            auto slow = p.step(lv, t, true, 5u, 255u, 470, true, false, {1u, 18000u, 1u, 120u, true});
+            assert(slow.level == 6u && p.deafStreak == 1u && p.deafUntilUs == 0ULL);
+            lv = slow.level;
+            t += 36000ULL;
+            auto healthy = p.step(lv, t, true, 90u, 255u, 470, true, false, {0u, 0u, 0u, 120u, true});
+            assert(healthy.level == 6u && p.deafStreak == 0u && p.deafUntilUs == 0ULL);
+            lv = healthy.level;
+        }
+    }
+
     // 4i. Thermal wall ABSOLUTE priority over frame-budget + inputHold!
     {
         Policy p{};
@@ -502,12 +598,12 @@ int main() {
         assert(w3.level == floorLevel && w3.reason == Cooling);
     }
 
-    // 4j. Mid-wait completion from settledLow at L1 (!submitted) + gk-dcvs-frame=0 rollback + edge guards.
+    // 4j. Completion on !submitted poll from settledLow at L1 + gk-dcvs-frame=0 rollback + edge guards.
     {
         Policy p{};
         p.lastDemand = 100000ULL;
         p.settledLow = true;
-        auto midDone = p.step(floorLevel, 136000ULL, false, 10u, 255u, 460, true, false, {0u, 9000u, 1u, 120u, true});
+        auto midDone = p.step(floorLevel, 136000ULL, false, 10u, 255u, 460, true, false, {1u, 9000u, 1u, 120u, true});
         assert(midDone.level == 6u && midDone.reason == Demand && !p.settledLow && p.frameBoosted);
         // Rollback (frame.enabled == false): heavy frame ignored, identical to legacy busy-only policy.
         Policy off{};
