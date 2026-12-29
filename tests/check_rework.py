@@ -42,6 +42,11 @@ def hosts(work):
     sp.run(["clang", "-std=c11", *flags, "-I", ROOT / "efi/usb",
             ROOT / "tests/gaokun_usb_efi_host.c", "-o", work / "usb_efi"], check=True)
     sp.run([work / "usb_efi"], check=True)
+    sp.run(["clang", "-std=c11", *flags, "-I", ROOT / "tools/cdsp-npu/dsp",
+            ROOT / "tests/npu_v68_vm_host.c", ROOT / "tools/cdsp-npu/dsp/npu_v68_skel.c",
+            "-lm", "-o", work / "npu_v68_vm_host"], check=True)
+    sp.run([work / "npu_v68_vm_host"], check=True)
+    print("PASS npu_v68_vm_host", flush=True)
     sp.run(["clang", "-std=c11", "-c", *flags, "-I", work,
             ROOT / "board/gaokun3/native/Himax/HimaxFrame.c", "-o", work / "HimaxFrame.o"], check=True)
     sp.run(["clang++", "-std=c++17", *flags, "-I", work,
