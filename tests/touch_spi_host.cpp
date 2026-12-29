@@ -36,6 +36,9 @@ struct MockSeBus {
     uint32_t txLen = 0, rxLen = 0;
     uint32_t mIrq = 0;
     uint32_t statusReads = 0;
+    uint32_t txFifoStatusReads = 0;
+    uint32_t mIrqStatusReads = 0;
+    size_t injectErrAfterBytes = SIZE_MAX;
     bool injectErr = false;
     bool active = false;
 
@@ -45,9 +48,11 @@ struct MockSeBus {
             return active ? GaokunGeniSpi::kStatusMActive : 0U;
         }
         if (off == GaokunGeniSpi::kGeniMIrqStatus) {
+            ++mIrqStatusReads;
             return mIrq;
         }
         if (off == GaokunGeniSpi::kGeniTxFifoStatus) {
+            ++txFifoStatusReads;
             return 0U; // always room in mock TX FIFO
         }
         if (off == GaokunGeniSpi::kGeniRxFifoStatus) {
@@ -92,6 +97,9 @@ struct MockSeBus {
                 txLog.push_back(static_cast<uint8_t>((val >> (i * 8U)) & 0xffU));
             }
             if (rxLen > 0) rxFifoBytes += take;
+            if (txLog.size() >= injectErrAfterBytes) {
+                mIrq |= (1U << 24);
+            }
             if (txLog.size() == txLen && rxLen == 0) {
                 mIrq |= GaokunGeniSpi::kMIrqCmdDone;
                 active = false;
@@ -124,6 +132,43 @@ void testGeniFifoFastPath() {
     assert(rx == expected);
     // kGeniStatus should only be read twice: initial idle check + CMD_DONE.
     assert(bus.statusReads == 2U);
+    // Full-duplex bounded mode (txFifoDepth >= rxFifoDepth) must skip kGeniTxFifoStatus
+    // and defer kGeniMIrqStatus to every 16th iteration / completion / stall.
+    assert(bus.txFifoStatusReads == 0U);
+    assert(bus.mIrqStatusReads > 0U && bus.mIrqStatusReads <= (st.polls / 16U) + 4U);
+
+    // Asymmetric FIFO (txFifoDepth < rxFifoDepth) must fall back to reading kGeniTxFifoStatus.
+    {
+        GaokunGeniSpi::Info asym = info;
+        asym.txFifoDepth = 8U;
+        asym.rxFifoDepth = 16U;
+        MockSeBus ab;
+        ab.rxSrc = expected;
+        std::vector<uint8_t> arx(kLen, 0U);
+        GaokunGeniSpi::TransferStats ast{};
+        assert(GaokunGeniSpi::transferFifo(ab, asym, tx.data(), arx.data(), kLen, false, 10000U, ast) == nullptr);
+        assert(ab.txFifoStatusReads > 0U);
+        assert(ab.txLog == tx && arx == expected);
+    }
+
+    // TX-only transfer reads kGeniTxFifoStatus and completes cleanly.
+    {
+        MockSeBus tb;
+        std::vector<uint8_t> ttx(64U, 0x5aU);
+        GaokunGeniSpi::TransferStats tst{};
+        assert(GaokunGeniSpi::transferFifo(tb, info, ttx.data(), nullptr, ttx.size(), false, 100U, tst) == nullptr);
+        assert(tb.txFifoStatusReads > 0U && tb.txLog == ttx);
+    }
+
+    // Mid-transfer fault injection is still caught promptly under deferred IRQ polling.
+    {
+        MockSeBus mb;
+        mb.rxSrc = expected;
+        mb.injectErrAfterBytes = 128U;
+        GaokunGeniSpi::TransferStats mst{};
+        assert(strcmp(GaokunGeniSpi::transferFifo(mb, info, tx.data(), rx.data(), kLen, false, 10000U, mst), "geni-err") == 0);
+        assert(mst.cancelled && mst.txBytes < kLen);
+    }
 
     // Test odd short lengths 1..7 bytes.
     for (size_t len = 1U; len <= 7U; ++len) {
@@ -210,13 +255,19 @@ struct MockGccBus {
     bool mapped = false;
     bool gpll0Locked = false;
     bool gpll0NeverLocks = false;
+    bool dfsActiveNeverUpdates = false;
     bool ignoreCfgWrites = false;
     bool stickCmdUpdateUntilRestore = false;
     uint32_t *gpll0VoteRef = nullptr;
     uint32_t *appsVoteRef = nullptr;
     uint32_t *seSerMClkRef = nullptr;
+    uint32_t *seClkSelRef = nullptr;
     bool sawSerMClkZeroBeforeRcgWrite = false;
 
+    // Default SC8280XP Lucid 5LPE GPLL0 = 600 MHz (L=31, alpha=0x4000), OUT_EVEN = /2 (300 MHz).
+    uint32_t gpll0L = 31U;
+    uint32_t gpll0Alpha = 0x4000U;
+    uint32_t gpll0UserCtl = (1U << 8);
     uint32_t rcgCmd = 0U;
     uint32_t rcgCfg = 0U;
     uint32_t rcgCfgOrigSnapshot = 0U;
@@ -243,6 +294,9 @@ struct MockGccBus {
                 return GaokunGeniSpi::kGccGpll0ActiveBit;
             return 0U;
         }
+        if (off == GaokunGeniSpi::kGccGpll0LValOff) return gpll0L;
+        if (off == GaokunGeniSpi::kGccGpll0AlphaOff) return gpll0Alpha;
+        if (off == GaokunGeniSpi::kGccGpll0UserCtlOff) return gpll0UserCtl;
         for (unsigned i = 0U; i < 5U; ++i) {
             if (off == GaokunGeniSpi::kGccBranchOffs[i]) {
                 const bool voted = appsVoteRef && ((*appsVoteRef & GaokunGeniSpi::kGccVoteBits[i]) != 0U);
@@ -253,7 +307,16 @@ struct MockGccBus {
         }
         if (off == GaokunGeniSpi::kGccSe6RcgCmdOff) return rcgCmd;
         if (off == GaokunGeniSpi::kGccSe6RcgCfgOff) return rcgCfg;
-        if (off == GaokunGeniSpi::kGccSe6RcgDfsrOff) return rcgDfsr;
+        if (off == GaokunGeniSpi::kGccSe6RcgDfsrOff) {
+            uint32_t v = rcgDfsr;
+            if ((v & GaokunGeniSpi::kGccDfsEnableBit) != 0U &&
+                !dfsActiveNeverUpdates && seClkSelRef && seSerMClkRef &&
+                (*seSerMClkRef & 1U) != 0U) {
+                v = (v & ~(GaokunGeniSpi::kGccDfsActiveMask << GaokunGeniSpi::kGccDfsActiveShift)) |
+                    ((*seClkSelRef & GaokunGeniSpi::kGccDfsActiveMask) << GaokunGeniSpi::kGccDfsActiveShift);
+            }
+            return v;
+        }
         if (off >= GaokunGeniSpi::kGccSe6DfsPerfCfgBase &&
             off < GaokunGeniSpi::kGccSe6DfsPerfCfgBase + GaokunGeniSpi::kGccDfsLevels * 4U) {
             return dfsCfg[(off - GaokunGeniSpi::kGccSe6DfsPerfCfgBase) / 4U];
@@ -422,6 +485,31 @@ void testDfsDecodeAndSelection() {
     static_assert(kGccSe6DfsPerfNBase + (kGccDfsLevels - 1U) * 4U + 4U <= kGccBranchLen);
     static_assert(kGccSe6CfgMask == 0x0010371FU);
     static_assert(kGccSe6Cfg120MHz == 0x00000109U);
+    static_assert(kGccGpll0LValOff == 0x00004U);
+    static_assert(kGccGpll0UserCtlOff == 0x0000cU);
+    static_assert(kGccGpll0AlphaOff == 0x00040U);
+
+    // Lucid 5LPE GPLL0 rate derivation from L_VAL / ALPHA_VAL / USER_CTL.
+    {
+        uint64_t mainHz = 0ULL, evenHz = 0ULL;
+        assert(calcGpll0Rates(31U, 0x4000U, (1U << 8), mainHz, evenHz));
+        assert(mainHz == 600000000ULL && evenHz == 300000000ULL);
+        // Post-div variants: 0->/1, 3->/4, 7->/8, 15->/16.
+        assert(calcGpll0Rates(31U, 0x4000U, 0U, mainHz, evenHz) && evenHz == 600000000ULL);
+        assert(calcGpll0Rates(31U, 0x4000U, (3U << 8), mainHz, evenHz) && evenHz == 150000000ULL);
+        assert(calcGpll0Rates(31U, 0x4000U, (7U << 8), mainHz, evenHz) && evenHz == 75000000ULL);
+        assert(calcGpll0Rates(31U, 0x4000U, (15U << 8), mainHz, evenHz) && evenHz == 37500000ULL);
+        // Alternate GPLL0 (e.g. 512 MHz -> L=26, alpha=0xaaab -> 512.000 MHz / 256.000 MHz).
+        assert(calcGpll0Rates(26U, 0xaaabU, (1U << 8), mainHz, evenHz));
+        assert(mainHz >= 511999000ULL && mainHz <= 512001000ULL);
+        assert(evenHz == mainHz / 2ULL);
+        // Invalid / unreadable registers rejected.
+        assert(!calcGpll0Rates(0U, 0U, 0U, mainHz, evenHz));
+        assert(!calcGpll0Rates(1U, 0U, 0U, mainHz, evenHz)); // 19.2 MHz < 100 MHz floor
+        assert(!calcGpll0Rates(UINT32_MAX, 0U, 0U, mainHz, evenHz));
+        assert(!calcGpll0Rates(31U, UINT32_MAX, 0U, mainHz, evenHz));
+        assert(!calcGpll0Rates(31U, 0U, UINT32_MAX, mainHz, evenHz));
+    }
 
     // Exact Linux ftbl_gcc_qupv3_wrap0_s6_clk_src rate decoding.
     assert(decodeDfsLevelHz(0U, 0U, 0U) == 19200000ULL);
@@ -473,6 +561,7 @@ void testAcquireSessionDualModeAndFailClosed() {
         gcc.gpll0VoteRef = &vote.gpll0Vote;
         gcc.appsVoteRef  = &vote.appsVote;
         gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
         gcc.rcgDfsr      = kGccDfsEnableBit;
         populateSc8280xpDfsTable(gcc);
 
@@ -483,7 +572,8 @@ void testAcquireSessionDualModeAndFailClosed() {
         assert(gcc.writes == 0U);
         assert(vote.gpll0Writes == 1U && (vote.gpll0Vote & kGccGpll0VoteBit) != 0U);
         assert(sess.clockMode == kClkModeDfs);
-        assert(sess.clkSel == 1U && sess.clkDiv == 4U);
+        assert(sess.clkSel == 1U && sess.clkDiv == 4U && sess.dfsActiveLevel == 1U);
+        assert(sess.gpll0MainHz == 600000000U && sess.gpll0EvenHz == 300000000U);
         assert(sess.sclkHz == 48000000U && sess.actualSpeedHz == 12000000U);
         assert(se.clkSel == 1U && se.serMClkCfg == ((4U << 4) | 1U));
 
@@ -504,6 +594,8 @@ void testAcquireSessionDualModeAndFailClosed() {
         MockGccBus gcc{};
         gcc.gpll0VoteRef = &vote.gpll0Vote;
         gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
         gcc.rcgDfsr      = kGccDfsEnableBit;
         populateSc8280xpDfsTable(gcc);
 
@@ -512,6 +604,73 @@ void testAcquireSessionDualModeAndFailClosed() {
         assert(gcc.writes == 0U);
         assert(sess.clockMode == kClkModeTcxo);
         assert(sess.clkSel == 0U && sess.clkDiv == 2U && sess.actualSpeedHz == kSpiFallbackHz9M6);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 2b. Path A (DFS=1) SE_CMD_DFSR[4:1] never latches chosenSel -> fail-closed 9.6 MHz.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
+        gcc.rcgDfsr      = kGccDfsEnableBit;
+        gcc.dfsActiveNeverUpdates = true;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(gcc.writes == 0U);
+        assert(sess.clockMode == kClkModeTcxo);
+        assert(sess.dfsActiveLevel == 0U);
+        assert(se.clkSel == 0U && sess.clkSel == 0U && sess.clkDiv == 2U && sess.actualSpeedHz == kSpiFallbackHz9M6);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 2c. Path A (DFS=1) hardware GPLL0 rate != 600 MHz (e.g. 512 MHz) -> honest rate & divider (no fake 12 MHz).
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
+        gcc.gpll0L       = 26U;
+        gcc.gpll0Alpha   = 0xaaabU; // 512 MHz main, 256 MHz even
+        gcc.rcgDfsr      = kGccDfsEnableBit;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(sess.clockMode == kClkModeDfs);
+        // 120M-table slot becomes 512M/5 = 102.4 MHz; /9 = 11.377 MHz (<= 12 MHz, never overclocks, honest Hz!).
+        assert(sess.actualSpeedHz <= kSpiTargetHz12M && sess.actualSpeedHz > 11000000U);
+        assert(sess.actualSpeedHz == sess.sclkHz / sess.clkDiv);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 2d. Unreadable/zero GPLL0 L_VAL -> fail-closed 9.6 MHz.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
+        gcc.gpll0L       = 0U;
+        gcc.rcgDfsr      = kGccDfsEnableBit;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(sess.clockMode == kClkModeTcxo && sess.clkDiv == 2U && sess.actualSpeedHz == kSpiFallbackHz9M6);
         releaseFifoSession(gcc, vote, se, sess);
     }
 

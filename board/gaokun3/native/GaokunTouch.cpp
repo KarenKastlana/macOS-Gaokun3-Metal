@@ -116,6 +116,8 @@ public:
         setProperty("GaokunTouchChunked",gaokun::geniTrunks());
         setProperty("GaokunTouchSpiHz",get(gTouch.spiHz),32);
         setProperty("GaokunTouchSpiClkMode",get(gTouch.spiClkMode),32);
+        setProperty("GaokunTouchSpiSclkHz",get(gTouch.spiSclkHz),32);
+        setProperty("GaokunTouchSpiClkCfg",get(gTouch.spiClkCfg),32);
         setProperty("GaokunTouchReadUs",get(gTouch.rawUs),32);
         setProperty("GaokunTouchScans",get(gTouch.rawOk),32);
         setProperty("GaokunTouchBad",get(gTouch.checksum),32);

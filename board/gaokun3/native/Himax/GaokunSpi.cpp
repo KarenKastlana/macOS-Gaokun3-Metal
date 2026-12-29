@@ -597,8 +597,19 @@ bool openSpi() {
             if(!grc && bus.dev.ic_id==HIMAX_IC_ID) {
                 bus.rawChanged=false;
                 bus.mailbox={};
+                const uint32_t clkCfg = (uint32_t(bus.geni.dfsActiveLevel) << 24) |
+                                        ((bus.geni.clkSel & 0xffU) << 16) |
+                                        (bus.geni.clkDiv & 0xffffU);
+                IOLog("GK3Touch: SE6 clk mode=%u hz=%u sclk=%u sel=%u div=%u dfsr=%x->%x act=%u perf=%x/%x/%x pll=%x/%x/%x\n",
+                      unsigned(bus.geni.clockMode),bus.geni.actualSpeedHz,
+                      bus.geni.sclkHz,bus.geni.clkSel,bus.geni.clkDiv,
+                      bus.geni.rcgDfsr,bus.geni.rcgDfsrAfter,unsigned(bus.geni.dfsActiveLevel),
+                      bus.geni.dfsPerfCfg,bus.geni.dfsPerfM,bus.geni.dfsPerfN,
+                      bus.geni.gpll0L,bus.geni.gpll0Alpha,bus.geni.gpll0UserCtl);
                 GaokunTouchStats::set(gTouch.spiHz,bus.geni.actualSpeedHz);
                 GaokunTouchStats::set(gTouch.spiClkMode,unsigned(bus.geni.clockMode));
+                GaokunTouchStats::set(gTouch.spiSclkHz,bus.geni.sclkHz);
+                GaokunTouchStats::set(gTouch.spiClkCfg,clkCfg);
                 IOSleep(25);
                 GaokunTouchStats::set(gTouch.bus,3);
                 return true;
@@ -615,6 +626,8 @@ bool openSpi() {
         }
         GaokunTouchStats::set(gTouch.spiHz,0U);
         GaokunTouchStats::set(gTouch.spiClkMode,0U);
+        GaokunTouchStats::set(gTouch.spiSclkHz,0U);
+        GaokunTouchStats::set(gTouch.spiClkCfg,0U);
         if(!bus.configureGpioSpiPins()) {
             closeSpi();return false;
         }
