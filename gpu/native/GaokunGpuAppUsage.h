@@ -2,6 +2,13 @@
 // Pure C++ host-testable per-process GPU time accounting for AGXDeviceUserClient
 // (IORegistry IOUserClientCreator + AppUsage[].accumulatedGPUTime) and XNU
 // coalition gpu_time (ml_gpu_stat_update). Strictly integer-only (-mgeneral-regs-only).
+//
+// Lifetime safety: ClientSlot objects live in an immortal static LedgerPool (.bss)
+// indexed by a monotonic 64-bit 3-state generation token (gen % 4: 0=FREE, 1=INIT,
+// 2=LIVE). OSSerializer::forTarget() (which does not retain its void* target) and
+// NativeAdrenoSubmit::Job hold only (ClientSlot*, expectedGen), making use-after-free
+// and cross-client ABA reuse impossible even if copyProperty("AppUsage") outlives
+// AGXDeviceUserClient::free().
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -12,6 +19,7 @@ namespace gaokun::appusage {
 // Single-job accounting ceiling matches NativeAdrenoUserClient::releaseAll() timeout (2 s).
 constexpr uint64_t kMaxSingleJobNs = 2000000000ULL;
 constexpr size_t   kCreatorBytes   = 48u;
+constexpr size_t   kMaxClients     = 256u;
 
 inline void formatCreator(int32_t pid, const char *name, char out[kCreatorBytes]) {
     if (!out) return;
@@ -86,6 +94,68 @@ struct ClientLedger {
     }
 };
 
+struct ClientSlot {
+    // 3-state monotonic generation (mod 4): 0 = FREE, 1 = INIT, 2 = LIVE.
+    uint64_t     gen = 0ULL;
+    ClientLedger ledger{};
+};
+
+struct LedgerPool {
+    ClientSlot slots[kMaxClients]{};
+
+    static bool isLiveGen(uint64_t gen) {
+        return gen != 0ULL && (gen & 3ULL) == 2ULL;
+    }
+
+    // Lock-free acquisition of an immortal slot. Returns nullptr (outGen=0) when full.
+    ClientSlot *acquire(int32_t pid, const char *name, uint64_t &outGen) {
+        outGen = 0ULL;
+        for (size_t i = 0; i < kMaxClients; ++i) {
+            uint64_t g = __atomic_load_n(&slots[i].gen, __ATOMIC_ACQUIRE);
+            if ((g & 3ULL) != 0ULL) continue; // INIT or LIVE
+            if (__atomic_compare_exchange_n(&slots[i].gen, &g, g + 1ULL, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                slots[i].ledger.init(pid, name);
+                const uint64_t liveGen = g + 2ULL;
+                __atomic_store_n(&slots[i].gen, liveGen, __ATOMIC_RELEASE);
+                outGen = liveGen;
+                return &slots[i];
+            }
+        }
+        return nullptr;
+    }
+
+    // Idempotent release: transitions LIVE (g%4==2) -> FREE (g+2, %4==0).
+    // Safe to call in both clientClose() and free(); never affects a recycled slot.
+    void release(ClientSlot *slot, uint64_t expectedGen) {
+        if (!slot || !isLiveGen(expectedGen)) return;
+        uint64_t expected = expectedGen;
+        (void)__atomic_compare_exchange_n(&slot->gen, &expected, expectedGen + 2ULL, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    // Lock-free tear-proof snapshot for OSSerializer callbacks.
+    // Returns false if the client closed or the slot was recycled before/during the read.
+    static bool readSnapshot(const ClientSlot *slot, uint64_t expectedGen,
+                             uint64_t &outGpuNs, uint32_t &outQueueCount) {
+        if (!slot || !isLiveGen(expectedGen)) return false;
+        if (__atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != expectedGen) return false;
+        const uint64_t gpuNs = slot->ledger.readAccumulatedGpuNs();
+        const uint32_t qCnt = slot->ledger.readQueueCount();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != expectedGen) return false;
+        outGpuNs = gpuNs;
+        outQueueCount = qCnt;
+        return true;
+    }
+
+    static void addGpuTimeIfLive(ClientSlot *slot, uint64_t expectedGen, uint64_t deltaNs) {
+        if (!slot || !deltaNs || !isLiveGen(expectedGen)) return;
+        if (__atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != expectedGen) return;
+        slot->ledger.addGpuTime(deltaNs);
+    }
+};
+
 // Serializes non-overlapping GPU execution slices across all clients sharing
 // the single Adreno 690 FIFO ring so sum(delta) <= wall interval (% GPU <= 100%).
 struct RingTimeline {
@@ -108,6 +178,13 @@ struct RingTimeline {
         uint64_t delta = endNs - execStart;
         if (delta > kMaxSingleJobNs) delta = kMaxSingleJobNs;
         if (client) client->addGpuTime(delta);
+        return delta;
+    }
+
+    uint64_t retireSlot(ClientSlot *slot, uint64_t expectedGen, uint64_t submitNs,
+                        uint64_t nowNs, uint64_t irqEndNs = 0ULL) {
+        const uint64_t delta = retire(nullptr, submitNs, nowNs, irqEndNs);
+        LedgerPool::addGpuTimeIfLive(slot, expectedGen, delta);
         return delta;
     }
 };

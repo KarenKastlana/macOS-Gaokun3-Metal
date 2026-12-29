@@ -55,7 +55,9 @@ def hosts(work):
         c = name == "slbounce_host"
         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
-        fixture = ["-I", work] if name in ("gaokun_nvme_probe_host", "gaokun_usb_media_host") else []
+        fixture = ["-I", work] if name in ("gaokun_nvme_probe_host", "gaokun_usb_media_host") else (
+            ["-I", ROOT / "gpu/native"] if name == "gaokun_gpu_appusage_host" else []
+        )
         sp.run([*compiler, *flags, *fixture, source, "-o", work/name], check=True)
         sp.run([work/name], check=True)
         print("PASS", name, flush=True)

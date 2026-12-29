@@ -733,7 +733,8 @@ static bool appTask() {
         sh = sh.replace(sh_job, (
             "        NativeAdrenoVm *vm=nullptr;\n"
             "        uint64_t submit_ns=0;\n"
-            "        gaokun::appusage::ClientLedger *accounting=nullptr;"
+            "        gaokun::appusage::ClientSlot *accounting=nullptr;\n"
+            "        uint64_t accounting_gen=0;"
         ), 1)
         sh_tvm = "    NativeAdrenoVm *table_vm_=nullptr;"
         require(sh.count(sh_tvm) == 1, "Submit.h table_vm_ changed")
@@ -747,12 +748,12 @@ static bool appTask() {
         )
         require(sh.count(sh_sub) == 1, "Submit.h per-proc submit sig changed")
         sh = sh.replace(sh_sub, (
-            "    void detachAccounting(const gaokun::appusage::ClientLedger *acct) {\n"
-            "        for(auto &j:jobs_)if(j.accounting==acct)j.accounting=nullptr;\n"
+            "    void detachAccounting(const gaokun::appusage::ClientSlot *acct,uint64_t gen) {\n"
+            "        for(auto &j:jobs_)if(j.accounting==acct && j.accounting_gen==gen){j.accounting=nullptr;j.accounting_gen=0;}\n"
             "    }\n"
             "    IOReturn submit(const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,\n"
             "        uint32_t *fence,const gkcache::Plan *plan=nullptr,NativeAdrenoVm *jobVm=nullptr,const NativeAdrenoRingClock *clock=nullptr,\n"
-            "        gaokun::appusage::ClientLedger *acct=nullptr);"
+            "        gaokun::appusage::ClientSlot *acct=nullptr,uint64_t acctGen=0);"
         ), 1)
         (ring / "NativeAdrenoSubmit.h").write_text(sh)
 
@@ -772,7 +773,7 @@ static bool appTask() {
             "        absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);\n"
             "        const uint64_t irqTicks=gaokun_flush_last_ticks();\n"
             "        if(irqTicks)absolutetime_to_nanoseconds(irqTicks,&irqNs);\n"
-            "        timeline_.retire(job.accounting,job.submit_ns,nowNs,irqNs);\n"
+            "        timeline_.retireSlot(job.accounting,job.accounting_gen,job.submit_ns,nowNs,irqNs);\n"
             "    }\n"
             "    job={};return kIOReturnSuccess;\n}"
         ), 1)
@@ -784,14 +785,14 @@ static bool appTask() {
         sc = sc.replace(sc_sub_hdr, (
             "IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,\n"
             "    uint32_t queue,uint32_t *fence,const gkcache::Plan *plan,NativeAdrenoVm *jobVm,const NativeAdrenoRingClock *clock,\n"
-            "    gaokun::appusage::ClientLedger *acct)\n{"
+            "    gaokun::appusage::ClientSlot *acct,uint64_t acctGen)\n{"
         ), 1)
         sc_job_ok = "    job->count=handle_count;job->fence=value;job->queue=queue;job->active=true;job->vm=avm;job->vm_next=avm->nextHandle();"
         require(sc.count(sc_job_ok) == 1, "Submit.cpp job record anchor changed")
         sc = sc.replace(sc_job_ok, (
             sc_job_ok + "\n"
             "    if(acct) { uint64_t submitNs=0; absolutetime_to_nanoseconds(mach_absolute_time(),&submitNs);"
-            " job->submit_ns=submitNs; job->accounting=acct; }"
+            " job->submit_ns=submitNs; job->accounting=acct; job->accounting_gen=acctGen; }"
         ), 1)
         sc_retire_old = (
             "IOReturn NativeAdrenoSubmit::retireCompleted()\n{\n"
@@ -834,13 +835,13 @@ static bool appTask() {
         uch_mem = "    const NativeAdrenoAbiDeviceInfo *info_=nullptr;"
         require(uch.count(uch_mem) == 1, "UserClient.h info_ member changed")
         uch = uch.replace(uch_mem, (
-            uch_mem + "\n    gaokun::appusage::ClientLedger *accounting_=nullptr;"
+            uch_mem + "\n    gaokun::appusage::ClientSlot *accounting_=nullptr;\n    uint64_t accounting_gen_=0;"
         ), 1)
         uch_pub = "    IOReturn attachDeviceInfo(const NativeAdrenoAbiDeviceInfo *);"
         require(uch.count(uch_pub) == 1, "UserClient.h attachDeviceInfo changed")
         uch = uch.replace(uch_pub, (
             uch_pub + "\n"
-            "    void attachAccounting(gaokun::appusage::ClientLedger *acct) {accounting_=acct;}\n"
+            "    void attachAccounting(gaokun::appusage::ClientSlot *acct,uint64_t gen) {accounting_=acct;accounting_gen_=gen;}\n"
             "    uint32_t activeQueueCount() const {uint32_t n=0;for(const auto &q:queues_)if(q.active)++n;return n?n:1u;}"
         ), 1)
         (ring / "NativeAdrenoUserClient.h").write_text(uch)
@@ -848,27 +849,27 @@ static bool appTask() {
         uc = (ring / "NativeAdrenoUserClient.cpp").read_text()
         uc_close = "info_=nullptr;"
         require(uc.count(uc_close) == 1, "UserClient.cpp close info_ changed")
-        uc = uc.replace(uc_close, "info_=nullptr;accounting_=nullptr;", 1)
+        uc = uc.replace(uc_close, "info_=nullptr;accounting_=nullptr;accounting_gen_=0;", 1)
         uc_sub = "queue_base_+static_cast<uint32_t>(request->queue),&fence,plan,vm_,clock);"
         require(uc.count(uc_sub) == 1, "UserClient.cpp per-proc submit call changed")
-        uc = uc.replace(uc_sub, "queue_base_+static_cast<uint32_t>(request->queue),&fence,plan,vm_,clock,accounting_);", 1)
+        uc = uc.replace(uc_sub, "queue_base_+static_cast<uint32_t>(request->queue),&fence,plan,vm_,clock,accounting_,accounting_gen_);", 1)
         uc_cq = "        queues_[i]={static_cast<uint32_t>(i),true};\n        reply->queue=i;"
         require(uc.count(uc_cq) == 1, "UserClient.cpp createQueue changed")
         uc = uc.replace(uc_cq, (
             "        queues_[i]={static_cast<uint32_t>(i),true};\n"
-            "        if(accounting_)accounting_->setQueueCount(activeQueueCount());\n"
+            "        if(accounting_)accounting_->ledger.setQueueCount(activeQueueCount());\n"
             "        reply->queue=i;"
         ), 1)
         uc_dq = "    queue={};\n    return kIOReturnSuccess;"
         require(uc.count(uc_dq) == 1, "UserClient.cpp closeQueue changed")
         uc = uc.replace(uc_dq, (
             "    queue={};\n"
-            "    if(accounting_)accounting_->setQueueCount(activeQueueCount());\n"
+            "    if(accounting_)accounting_->ledger.setQueueCount(activeQueueCount());\n"
             "    return kIOReturnSuccess;"
         ), 1)
         (ring / "NativeAdrenoUserClient.cpp").write_text(uc)
 
-        # 7) NativeAdrenoPublish.cpp: IOUserClientCreator + OSSerializer AppUsage + owner-task ml_gpu_stat_update
+        # 7) NativeAdrenoPublish.cpp: IOUserClientCreator + immortal-pool OSSerializer AppUsage + owner-task ml_gpu_stat_update
         pc_hdr = '#include "NativeAdrenoUserClient.h"\n'
         require(pc.count(pc_hdr) == 1, "Publish.cpp UserClient include changed")
         pc = pc.replace(pc_hdr, (
@@ -882,6 +883,7 @@ static bool appTask() {
             + 'extern "C" int proc_selfpid(void);\n'
             + 'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
             + 'extern "C" void ml_gpu_stat_update(uint64_t);\n'
+            + "static gaokun::appusage::LedgerPool gAppUsagePool{};\n"
             + "static bool gkGpuStatEnabled() {\n"
             + "    static uint32_t state=0u;\n"
             + "    uint32_t s=__atomic_load_n(&state,__ATOMIC_RELAXED);\n"
@@ -892,15 +894,23 @@ static bool appTask() {
             + "    }\n"
             + "    return s==2u;\n"
             + "}\n"
-            + "static bool serializeClientAppUsage(void *target,void *,OSSerialize *s) {\n"
-            + "    const auto *ledger=static_cast<const gaokun::appusage::ClientLedger *>(target);\n"
-            + "    if(!ledger || !s)return false;\n"
+            + "static bool serializeClientAppUsage(void *target,void *ref,OSSerialize *s) {\n"
+            + "    const auto *slot=static_cast<const gaokun::appusage::ClientSlot *>(target);\n"
+            + "    if(!slot || !s)return false;\n"
+            + "    uint64_t gpuNsVal=0ULL; uint32_t qCntVal=1u;\n"
+            + "    if(!gaokun::appusage::LedgerPool::readSnapshot(slot,uint64_t(uintptr_t(ref)),gpuNsVal,qCntVal)) {\n"
+            + "        auto *empty=OSArray::withCapacity(0);\n"
+            + "        if(!empty)return false;\n"
+            + "        const bool ok=empty->serialize(s);\n"
+            + "        empty->release();\n"
+            + "        return ok;\n"
+            + "    }\n"
             + "    auto *arr=OSArray::withCapacity(1);\n"
             + "    auto *dict=OSDictionary::withCapacity(3);\n"
             + "    if(!arr || !dict){OSSafeReleaseNULL(dict);OSSafeReleaseNULL(arr);return false;}\n"
             + '    auto *api=OSString::withCString("Metal");\n'
-            + "    auto *gpuNs=OSNumber::withNumber(ledger->readAccumulatedGpuNs(),64);\n"
-            + "    auto *qCnt=OSNumber::withNumber(uint64_t(ledger->readQueueCount()),32);\n"
+            + "    auto *gpuNs=OSNumber::withNumber(gpuNsVal,64);\n"
+            + "    auto *qCnt=OSNumber::withNumber(uint64_t(qCntVal),32);\n"
             + "    bool ok=api && gpuNs && qCnt &&\n"
             + '            dict->setObject("API",api) &&\n'
             + '            dict->setObject("accumulatedGPUTime",gpuNs) &&\n'
@@ -917,11 +927,20 @@ static bool appTask() {
         pc = pc.replace(pc_fld, (
             pc_fld + "\n"
             "    task_t ownerTask_=nullptr;\n"
-            "    gaokun::appusage::ClientLedger accounting_{};\n"
+            "    char creator_[gaokun::appusage::kCreatorBytes]{};\n"
+            "    gaokun::appusage::ClientSlot *accountingSlot_=nullptr;\n"
+            "    uint64_t accountingGen_=0;\n"
             "    void flushCoalitionGpuTime() {\n"
-            "        if(gkGpuStatEnabled() && ownerTask_ && current_task()==ownerTask_) {\n"
-            "            if(const uint64_t deltaNs=accounting_.drainPendingCoalitionNs())\n"
+            "        if(accountingSlot_ && gkGpuStatEnabled() && ownerTask_ && current_task()==ownerTask_) {\n"
+            "            if(const uint64_t deltaNs=accountingSlot_->ledger.drainPendingCoalitionNs())\n"
             "                ml_gpu_stat_update(deltaNs);\n"
+            "        }\n"
+            "    }\n"
+            "    void releaseAccountingSlot() {\n"
+            "        if(accountingSlot_) {\n"
+            "            gAppUsagePool.release(accountingSlot_,accountingGen_);\n"
+            "            accountingSlot_=nullptr;\n"
+            "            accountingGen_=0;\n"
             "        }\n"
             "    }"
         ), 1)
@@ -934,25 +953,30 @@ static bool appTask() {
 
         pc_mount_s = "    proc_selfname(name_,sizeof name_);"
         require(pc.count(pc_mount_s) == 1, "Publish.cpp mount proc_selfname changed")
-        pc = pc.replace(pc_mount_s, pc_mount_s + "\n    accounting_.init(proc_selfpid(),name_);", 1)
+        pc = pc.replace(pc_mount_s, pc_mount_s + "\n    gaokun::appusage::formatCreator(proc_selfpid(),name_,creator_);", 1)
 
         pc_devinfo = "        if(g.info)core->attachDeviceInfo(g.info);"
         require(pc.count(pc_devinfo) == 1, "Publish.cpp attachDeviceInfo anchor changed")
         pc = pc.replace(pc_devinfo, (
-            pc_devinfo + "\n        if(!kernel && gkGpuStatEnabled())core->attachAccounting(&accounting_);"
+            pc_devinfo + "\n"
+            "        if(!kernel && gkGpuStatEnabled()) {\n"
+            "            accountingSlot_=gAppUsagePool.acquire(proc_selfpid(),name_,accountingGen_);\n"
+            "            if(accountingSlot_)core->attachAccounting(accountingSlot_,accountingGen_);\n"
+            "        }"
         ), 1)
 
         pc_mount_ret = "    if(core)delete core;\n    return ok;"
         require(pc.count(pc_mount_ret) == 1, "Publish.cpp mount return changed")
         pc = pc.replace(pc_mount_ret, (
             "    if(core)delete core;\n"
+            "    if(!ok)releaseAccountingSlot();\n"
             "    if(ok && !kernel) {\n"
-            "        if(auto *creator=OSString::withCString(accounting_.creator)) {\n"
+            "        if(auto *creator=OSString::withCString(creator_)) {\n"
             '            setProperty("IOUserClientCreator",creator);\n'
             "            creator->release();\n"
             "        }\n"
-            "        if(gkGpuStatEnabled()) {\n"
-            "            if(auto *ser=OSSerializer::forTarget(&accounting_,&serializeClientAppUsage,nullptr)) {\n"
+            "        if(accountingSlot_ && gkGpuStatEnabled()) {\n"
+            "            if(auto *ser=OSSerializer::forTarget(accountingSlot_,&serializeClientAppUsage,reinterpret_cast<void *>(uintptr_t(accountingGen_)))) {\n"
             '                setProperty("AppUsage",ser);\n'
             "                ser->release();\n"
             "            }\n"
@@ -963,18 +987,24 @@ static bool appTask() {
 
         pc_close_d = "            live_=false;"
         require(pc.count(pc_close_d) == 1, "Publish.cpp clientClose live_=false changed")
-        pc = pc.replace(pc_close_d, "            if(g.submit)g.submit->detachAccounting(&accounting_);\n            live_=false;", 1)
+        pc = pc.replace(pc_close_d, "            if(g.submit && accountingSlot_)g.submit->detachAccounting(accountingSlot_,accountingGen_);\n            live_=false;", 1)
 
         pc_close_end = "    if(!status)terminate();\n    return status;"
         require(pc.count(pc_close_end) == 1, "Publish.cpp clientClose return changed")
-        pc = pc.replace(pc_close_end, '    flushCoalitionGpuTime();\n    if(!status){removeProperty("AppUsage");terminate();}\n    return status;', 1)
+        pc = pc.replace(pc_close_end, (
+            "    flushCoalitionGpuTime();\n"
+            '    if(!status){removeProperty("AppUsage");releaseAccountingSlot();ownerTask_=nullptr;terminate();}\n'
+            "    return status;"
+        ), 1)
 
         pc_free = "void AGXDeviceUserClient::free()\n{"
         require(pc.count(pc_free) == 1, "Publish.cpp free() changed")
         pc = pc.replace(pc_free, (
             "void AGXDeviceUserClient::free()\n{\n"
             '    removeProperty("AppUsage");\n'
-            "    if(g.lock && g.submit){IOLockLock(g.lock);g.submit->detachAccounting(&accounting_);IOLockUnlock(g.lock);}"
+            "    if(g.lock && g.submit && accountingSlot_){IOLockLock(g.lock);g.submit->detachAccounting(accountingSlot_,accountingGen_);IOLockUnlock(g.lock);}\n"
+            "    releaseAccountingSlot();\n"
+            "    ownerTask_=nullptr;"
         ), 1)
 
         pc_run = "    return runCore(this,method,input,input_size,output,output_size);"

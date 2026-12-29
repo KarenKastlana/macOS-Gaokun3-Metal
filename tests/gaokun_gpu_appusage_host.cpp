@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ASan/UBSan tests for per-process GPU time accounting (GaokunGpuAppUsage.h).
-#include "../gpu/native/GaokunGpuAppUsage.h"
+#include "GaokunGpuAppUsage.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -95,6 +95,42 @@ int main() {
         assert(c.readQueueCount() == 1u);
         c.setQueueCount(4u);
         assert(c.readQueueCount() == 4u);
+    }
+
+    // 6. Immortal LedgerPool lifetime & generation ABA safety (OSSerializer after free/reuse).
+    {
+        static LedgerPool pool{};
+        uint64_t g1 = 0;
+        ClientSlot *s1 = pool.acquire(500, "Safari", g1);
+        assert(s1 != nullptr && LedgerPool::isLiveGen(g1));
+
+        RingTimeline tl{};
+        assert(tl.retireSlot(s1, g1, 1000ULL, 6000ULL) == 5000ULL);
+        uint64_t gpuNs = 0;
+        uint32_t qCnt = 0;
+        assert(LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt) && gpuNs == 5000ULL && qCnt == 1u);
+
+        // Client closes & frees; double release is idempotent.
+        pool.release(s1, g1);
+        pool.release(s1, g1);
+
+        // Stale OSSerializer holding (s1, g1) reads cleanly without UAF and sees stale=false!
+        assert(!LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt));
+        // Late retire against released slot does not mutate counters.
+        assert(tl.retireSlot(s1, g1, 7000ULL, 9000ULL) == 2000ULL);
+
+        // New client reuses the same physical slot with a strictly higher generation g2 != g1.
+        uint64_t g2 = 0;
+        ClientSlot *s2 = pool.acquire(900, "Finder", g2);
+        assert(s2 == s1 && g2 != g1 && LedgerPool::isLiveGen(g2));
+        // Stale OSSerializer holding g1 STILL sees false (zero ABA cross-client leakage)!
+        assert(!LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt));
+        // Fresh client reads 0 ns (cleanly reset).
+        assert(LedgerPool::readSnapshot(s2, g2, gpuNs, qCnt) && gpuNs == 0ULL && qCnt == 1u);
+        // Stale double-release with g1 CANNOT release g2's live slot!
+        pool.release(s1, g1);
+        assert(LedgerPool::readSnapshot(s2, g2, gpuNs, qCnt));
+        pool.release(s2, g2);
     }
 
     puts("PASS gaokun_gpu_appusage_host");
