@@ -168,10 +168,11 @@ USB_STORE = "gaokun-usb-store"
 NVME_SMART = "gaokun-nvme-smart"
 USB_SS_MASK = "gk-ssmask"
 GPU_TTBR = "gpu-ttbr"
+GPU_IFPC = "gk-ifpc"
 LIVE_COVER = "gk-live-cover"
 SMART_CHG = "gk-smart-chg"
 HID_SENSORS = "gaokun-hid-sensors"
-EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -650,10 +651,11 @@ def validate_video_options(selected, kernel):
 
 
 def validate_gpu_options(selected, kernel):
-    """Check opt-in scanout and page-table support in the selected payload."""
+    """Check opt-in scanout, page-table and IFPC support in the selected payload."""
     scan = selected.get(UBWC_SCAN) == "1"
     ttbr = selected.get(GPU_TTBR, "0")
-    if not scan and ttbr == "0":
+    ifpc = selected.get(GPU_IFPC) == "1"
+    if not scan and ttbr == "0" and not ifpc:
         return
     image = kernel.read_bytes()
     if scan:
@@ -666,6 +668,9 @@ def validate_gpu_options(selected, kernel):
         marker = b"GKPT checkCpSwitch=" if ttbr == "2" else b"GKPT mode=1"
         require(b"gpu-ttbr\0" in image and marker in image,
                 "selected image lacks the requested GPU page-table mode")
+    if ifpc:
+        require(b"gk-ifpc\0" in image and b"GMU IFPC active" in image,
+                "selected image lacks A690 GMU IFPC support")
 
 
 def requires_mp_probe(selected):

@@ -3,6 +3,7 @@
 // fence and RBBM clear order. The primary handler never completes a DMA
 // fence itself. Only NativeAdrenoRing can retire a timestamp from memory.
 #include "GaokunIrq.h"
+#include "GaokunGpuIfpc.h"
 #if GK3_DEVICE
 #include "GaokunWait.inc"
 extern "C" void gaokun_gpu_note_fault(void);
@@ -52,8 +53,16 @@ void primary(void *ctx) {
     if (route.source != Line::Gpu) { fail(route); return; }
     uint32_t fence = 0, status = 0;
     if (!write(e.gmu, 0x50c3, 1)) { fail(route); return; }
-    bool ok = read(e.gmu, 0x9310, fence) && !fence && !faulted(e) &&
-              read(e.gpu, 0x201, status);
+    bool fenceOk = false;
+    if (e.pollFence) {
+        fenceOk = ifpc::irqPollFence(
+            [&](uint32_t &f) { return read(e.gmu, 0x9310, f); },
+            [&](unsigned us) { if (e.delayUs) e.delayUs(us); },
+            e.fencePolls, e.fenceTimeouts);
+    } else {
+        fenceOk = read(e.gmu, 0x9310, fence) && !fence;
+    }
+    bool ok = fenceOk && !faulted(e) && read(e.gpu, 0x201, status);
     if (ok) {
         mark(e.seen, status);
         const uint32_t asserted = status & enabled;
