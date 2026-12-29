@@ -604,7 +604,7 @@ jobs:
           curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_universal.tar.gz" \
             | tar -C "$HOME/.local/bin" -xz ipsw
           chmod +x "$HOME/.local/bin/ipsw"
-          ipsw --version
+          ipsw version
 
           # 2. zstd (already preinstalled on macOS runners; fallback to Homebrew only if absent)
           if ! command -v zstd >/dev/null 2>&1; then
