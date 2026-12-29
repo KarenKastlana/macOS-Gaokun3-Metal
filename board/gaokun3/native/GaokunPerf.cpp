@@ -37,6 +37,7 @@ __attribute__((weak)) bool gaokun_cpu_usage_mach(int,uint64_t *,uint64_t *) {
 __attribute__((weak)) void gaokun_sched_set_pcluster_throttled(bool) {}
 #if GK3_MAIN
 unsigned gaokun_gpuss_temperature(int *);
+unsigned gaokun_gpuss_temperature_cached(int *, int *);
 unsigned gaokun_gpuss_temperature_stats(int *, int *);
 int gaokun_cpu8_online(void);
 void gaokun_dcvs_notify_input(void);
@@ -61,8 +62,10 @@ uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
 int32_t tsens0DeciC[10];
 uint32_t tsens0Mask;
 #if GK3_MAIN
+constexpr uint64_t kMaxGpuTempAgeMs = 10000ULL;
 int32_t gpussPeakDeciC,gpussAvgDeciC;
 uint32_t gpussMask;
+uint64_t gpussUpdatedMs;
 #endif
 uint32_t inputSeq,mediaBurstSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,lowPowerState,activeGear;
 uint64_t nowMs() {
@@ -390,10 +393,14 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
     static bool attempted;
     if (!attempted) {
         attempted=true;
-        if (!tm.init(0x0c250000,0x4000,true)) return 0;
+        (void)tm.init(0x0c250000,0x4000,true);
     }
-    if (!tm.base) return 0;
+    if (!tm.base) {
+        if (peak) *peak=0;
+        return 0;
+    }
     unsigned mask=0;
+    int localPeak=0;
     int64_t sum=0;
     unsigned count=0;
     // Linux sc8280xp.dtsi gpuss-0..7 (<&tsens2 1..4>, <&tsens3 1..4>) and
@@ -411,28 +418,55 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
             if (status==UINT32_MAX || !(status&(1u<<21))) continue;
             const int deciC=int((status&0xfff)^0x800)-0x800;
             if (deciC < -2040 || deciC > 2040) continue;
-            if (!mask || deciC>*peak) *peak=deciC;
+            if (!mask || deciC>localPeak) localPeak=deciC;
             sum+=deciC;
             ++count;
             mask|=1u<<(4*bank+id-1);
         }
     }
     if (mask && count) {
-        store(gpussPeakDeciC,int32_t(*peak));
+        if (peak) *peak=localPeak;
+        store(gpussPeakDeciC,int32_t(localPeak));
         store(gpussAvgDeciC,int32_t(sum/int64_t(count)));
+        store(gpussUpdatedMs,nowMs());
         store(gpussMask,mask);
+    } else {
+        if (peak) *peak=0;
+        store(gpussMask,0u);
     }
     return mask;
 }
+extern "C" unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC) {
+    const unsigned mask=load(gpussMask);
+    if (!mask) {
+        if (peakDeciC) *peakDeciC=0;
+        if (avgDeciC) *avgDeciC=0;
+        return 0u;
+    }
+    const uint64_t curMs=nowMs();
+    const uint64_t updatedMs=load(gpussUpdatedMs);
+    if (curMs>=updatedMs && (curMs-updatedMs)>kMaxGpuTempAgeMs) {
+        if (peakDeciC) *peakDeciC=0;
+        if (avgDeciC) *avgDeciC=0;
+        return 0u;
+    }
+    if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
+    if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
+    return mask;
+}
 extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
-    unsigned mask=load(gpussMask);
+    unsigned mask=gaokun_gpuss_temperature_cached(peakDeciC,avgDeciC);
     if (!mask) {
         int pk=0;
         mask=gaokun_gpuss_temperature(&pk);
+        if (!mask) {
+            if (peakDeciC) *peakDeciC=0;
+            if (avgDeciC) *avgDeciC=0;
+            return 0u;
+        }
+        if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
+        if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
     }
-    if (!mask) return 0u;
-    if (peakDeciC) *peakDeciC=load(gpussPeakDeciC);
-    if (avgDeciC) *avgDeciC=load(gpussAvgDeciC);
     return mask;
 }
 #endif

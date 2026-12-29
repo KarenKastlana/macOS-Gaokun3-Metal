@@ -295,11 +295,18 @@ static void testTelemetrySnapshotFormat() {
     int n = formatTelemetrySnapshot(buf, sizeof(buf), empty, 0u);
     assert(n > 0 && static_cast<size_t>(n) <= sizeof(buf));
     assert(static_cast<size_t>(n) == strlen(buf) + 1u);
-    assert(strstr(buf, "v=1 mtpl=0 cpu=-32768 ") != nullptr);
+    assert(strstr(buf, "v=1 mtpl_ok=0 mtpl=-1 cpu=-32768 ") != nullptr);
     assert(strstr(buf, "smc=34/0") != nullptr);
     // Confirm zero modeled rail power fields appear in hw.gaokun.telemetry.
     assert(strstr(buf, "psys=") == nullptr && strstr(buf, "pcpu=") == nullptr &&
            strstr(buf, "pdcin=") == nullptr && strstr(buf, "cal=") == nullptr);
+
+    // Valid Nominal thermal pressure (0) must be unambiguous vs absent (-1).
+    SensorSnapshot nomMtpl{};
+    nomMtpl.thermalPressureValid = true;
+    nomMtpl.thermalPressureLevel = 0u;
+    n = formatTelemetrySnapshot(buf, sizeof(buf), nomMtpl, 0u);
+    assert(n > 0 && strstr(buf, "v=1 mtpl_ok=1 mtpl=0 ") != nullptr);
 
     // Disabled SMC (gaokun-smc=0) reports smc=0/0 honestly.
     n = formatTelemetrySnapshot(buf, sizeof(buf), empty, 0u, 0u);

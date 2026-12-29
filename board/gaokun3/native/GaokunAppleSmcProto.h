@@ -596,15 +596,16 @@ inline int formatTelemetrySnapshot(char *text, size_t capacity,
     const int ntcMed = s.ntcValidMask ? int(s.ntcMedianDeciC) : -32768;
     const int ntcMax = s.ntcValidMask ? int(s.ntcMaxDeciC) : -32768;
     const int batDc  = (s.batValid && s.batTempValid) ? int(s.batTempDeciC) : -32768;
-    const unsigned mtpl = s.thermalPressureValid ? unsigned(s.thermalPressureLevel) : 0u;
+    const unsigned mtplOk = s.thermalPressureValid ? 1u : 0u;
+    const int mtpl = s.thermalPressureValid ? int(s.thermalPressureLevel) : -1;
     const unsigned pbatMw = (s.batValid && s.batVoltageMv > 0u)
                                 ? unsigned(batteryPackAbsMw(s.batVoltageMv, s.batCurrentMa))
                                 : 0u;
     const int n = snprintf(
         text, capacity,
-        "v=1 mtpl=%u cpu=%d gpu=%d ddr=%d nvme=%d wifi=%d skin=%d ntc=%d/%d bat=%d "
+        "v=1 mtpl_ok=%u mtpl=%d cpu=%d gpu=%d ddr=%d nvme=%d wifi=%d skin=%d ntc=%d/%d bat=%d "
         "mv=%u ma=%d pct=%u ac=%u chg=%u lid=%u pbat=%u pd=%u/%u smc=%u/%u",
-        mtpl, cpuDc, gpuDc, ddrDc, nvmeDc, wifiDc, skinDc, ntcMed, ntcMax, batDc,
+        mtplOk, mtpl, cpuDc, gpuDc, ddrDc, nvmeDc, wifiDc, skinDc, ntcMed, ntcMax, batDc,
         s.batValid ? unsigned(s.batVoltageMv) : 0u,
         s.batValid ? int(s.batCurrentMa) : 0,
         s.batValid ? unsigned(s.batPercent) : 0u,

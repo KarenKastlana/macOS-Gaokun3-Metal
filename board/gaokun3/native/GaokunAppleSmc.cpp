@@ -27,7 +27,7 @@ __attribute__((weak)) unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
     (void)outDeciC;
     return 0u;
 }
-__attribute__((weak)) unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
+__attribute__((weak)) unsigned gaokun_gpuss_temperature_cached(int *peakDeciC, int *avgDeciC) {
     if (peakDeciC) *peakDeciC = 0;
     if (avgDeciC) *avgDeciC = 0;
     return 0u;
@@ -153,7 +153,7 @@ public:
         for (unsigned i = 0; i < 8u; ++i) snap.extDeciC[i] = extRaw[i];
 
         int gpuPeak = 0, gpuAvg = 0;
-        if (gaokun_gpuss_temperature_stats(&gpuPeak, &gpuAvg) != 0u) {
+        if (gaokun_gpuss_temperature_cached(&gpuPeak, &gpuAvg) != 0u) {
             snap.gpuValid = true;
             snap.gpuPeakDeciC = gpuPeak;
             snap.gpuAvgDeciC = gpuAvg;
