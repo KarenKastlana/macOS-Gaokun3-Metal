@@ -22,6 +22,10 @@ struct MediaRoutes {
             return rc;
         }
         unsigned capacity(unsigned freeSlots) const {return freeSlots+state.owned;}
+        void claimPersistent(unsigned count) {state.owned+=count;}
+        void releasePersistent(unsigned count) {
+            state.owned = state.owned>=count ? state.owned-count : 0;
+        }
         // Called only after verifying the exact bindings. The owner's
         // private lock and wired pages remain held for the entire action.
         template<class F> int streaming(unsigned count,F action) {

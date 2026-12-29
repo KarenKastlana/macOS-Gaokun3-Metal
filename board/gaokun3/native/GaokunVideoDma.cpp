@@ -14,6 +14,7 @@
 #include "GaokunVideoPower.h"
 #include "IrisStreams.h"
 #include "GaokunAdspDma.h"
+#include "GaokunSlpiDma.h"
 #include "QcomIrisMmu.h"
 #include "IrisQueues.h"
 
@@ -45,7 +46,8 @@ VideoDomain v{};
 // one verified free bank. Never map the other clients' context pages.
 template<unsigned Bank>
 struct DomainIo {
-    static_assert(Bank==kVideoBank || Bank==kVideoFwCandidate || Bank==adsp_board::AudioDma::bank);
+    static_assert(Bank==kVideoBank || Bank==kVideoFwCandidate ||
+                  Bank==adsp_board::AudioDma::bank || Bank==slpi::SlpiDma::bank);
     static constexpr unsigned context=kAperture/2+Bank*kPage;
     static constexpr unsigned attrOff=kPage+4*Bank;
     unsigned fwSlot=kSmmuGroups;
@@ -76,6 +78,9 @@ struct DomainIo {
                     if (!ownsDmaSlot(d.routes,d.reservedSlots,off)) return 1;
                 } else if constexpr (Bank==adsp_board::AudioDma::bank) {
                     if (d.reservedSlots!=1 || !adsp_board::AudioDma::allows(
+                            d.routes[0].slot,d.prior[0],off,val)) return 1;
+                } else if constexpr (Bank==slpi::SlpiDma::bank) {
+                    if (d.reservedSlots!=1 || !slpi::SlpiDma::allows(
                             d.routes[0].slot,d.prior[0],off,val)) return 1;
                 } else if (!firmwareRouteWrite(d.fwSlot,off,val)) return 1;
             }
@@ -437,3 +442,207 @@ int withPcmDma(const video::StreamSurvey &survey,AudioMapResult &r,MapProbe prob
     return 0;
 }
 } // namespace gaokun::adsp_board
+
+
+namespace gaokun::slpi {
+namespace {
+// Trivial global slot (zero __mod_init_func / __cxa_atexit) holding active
+// CB104 Stage-1 FastRPC DMA state across the long-lived SLPI reverse tunnel.
+struct SlpiDmaSlot {
+    bool active = false;
+    bool retained = false;
+    uint32_t slot = video::kSmmuGroups;
+    uint32_t saved = 0U;
+    uint32_t policy = 0U;
+    ArmSmmu4KConfig lower{};
+    ArmSmmu4KResult result{};
+    ArmSmmu4KContextConfig config{};
+    ArmSmmu4KStreamState streams{};
+    IOBufferMemoryDescriptor *dataMem = nullptr;
+    IOMemoryMap *dataMap = nullptr;
+    IOBufferMemoryDescriptor *tablesMem = nullptr;
+    IOMemoryMap *tablesMap = nullptr;
+    uint8_t *dataVa = nullptr;
+    uint64_t *tablesVa = nullptr;
+    uint64_t dataPa = 0ULL;
+    uint64_t tablesPa = 0ULL;
+};
+SlpiDmaSlot gSlpiDma{};
+
+void freeDetachedDma(IOBufferMemoryDescriptor *&mem, IOMemoryMap *&map) {
+    OSSafeReleaseNULL(map);
+    if (mem) {
+        mem->complete();
+        mem->release();
+        mem = nullptr;
+    }
+}
+} // namespace
+
+int acquireSlpiDma(uint8_t **outVa, uint64_t *outDspAddr, SlpiMapResult &r) {
+    using namespace gaokun::video;
+    if (!outVa || !outDspAddr) return -EINVAL;
+    *outVa = nullptr;
+    *outDspAddr = 0ULL;
+    r = {};
+
+    MediaLease routes(mediaRoutes);
+    if (gSlpiDma.active || gSlpiDma.retained) return -EBUSY;
+
+    gaokun::ReadBus bus;
+    SmmuAudit audit{};
+    StreamSurvey survey{SlpiDma::sid, SlpiDma::bank};
+    auditSmmu(bus, audit, &survey, {routes.first(), routes.second()});
+    const bool polOk = globalPolicy(audit.cr0);
+    const bool availOk = SlpiDma::available(survey);
+    r.diagFlags = (audit.ok ? 1U : 0U) | (polOk ? 2U : 0U) |
+                  (survey.complete ? 4U : 0U) | (availOk ? 8U : 0U);
+    r.diagMatches = survey.matches;
+    r.diagUsers = survey.users;
+    r.diagNested = survey.nested;
+    r.diagAttr = survey.attr;
+    r.diagAttr2 = survey.attr2;
+    r.diagMatchSmr = survey.match;
+    r.diagMatchS2cr = survey.route;
+    if (!audit.ok || !polOk || !availOk) return -EBUSY;
+
+    DomainIo<SlpiDma::bank> dev;
+    if (!dev.gr.open(kAppsSmmuBasePa, kAppsSmmuGrSize)) return -ENOMEM;
+    unsigned slot = kSmmuGroups;
+    for (unsigned i = kSmmuGroups; i > 0U; --i) {
+        if (dev.gr.read(0x800U + 4U * (i - 1U))) continue;
+        const uint32_t old = dev.gr.read(0xc00U + 4U * (i - 1U));
+        if (old && old != kFault) continue;
+        slot = i - 1U;
+        dev.prior[0] = old;
+        break;
+    }
+    if (slot >= kSmmuGroups) return -EBUSY;
+    if (!dev.cb.open(kAppsSmmuBasePa + SlpiDma::context, kPage)) return -ENOMEM;
+
+    PinnedDma data, tables;
+    struct Span { void *cpu; uint64_t pa; size_t bytes; } dma{}, pt{};
+    if (!data.take(dma, SlpiDma::bytes, true) || !data.verify(dma, true) ||
+        !tables.take(pt, SlpiDma::pool, true) || !tables.verify(pt, true)) {
+        return -ENOMEM;
+    }
+    bzero(dma.cpu, dma.bytes);
+    bzero(pt.cpu, pt.bytes);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    dev.routes[0] = {slot, SlpiDma::sid};
+    if (dev.gr.read(0x800U + 4U * slot) || dev.gr.read(0xc00U + 4U * slot) != dev.prior[0]) {
+        return -EBUSY;
+    }
+    dev.reservedSlots = 1U;
+
+    SlpiDma binding{dev.kit, r, static_cast<uint64_t *>(pt.cpu), pt.pa, dma.pa};
+    const int rc = binding.open(survey, audit.cr0, slot, dev.prior[0]);
+    if (rc != 0) {
+        if (r.retained) {
+            data.retainForReboot();
+            tables.retainForReboot();
+            gSlpiDma.retained = true;
+            if ((dev.gr.read(0x800U + 4U * slot) >> 31) != 0U) {
+                routes.claimPersistent(1U);
+            }
+        }
+        return rc;
+    }
+
+    gSlpiDma = {};
+    gSlpiDma.active = true;
+    gSlpiDma.slot = slot;
+    gSlpiDma.saved = binding.saved;
+    gSlpiDma.policy = binding.policy;
+    gSlpiDma.lower = binding.lower;
+    gSlpiDma.result = binding.result;
+    gSlpiDma.config = binding.config;
+    gSlpiDma.config.lower = &gSlpiDma.lower;
+    gSlpiDma.config.lower_tables = &gSlpiDma.result;
+    gSlpiDma.streams = binding.streams;
+    gSlpiDma.dataVa = static_cast<uint8_t *>(dma.cpu);
+    gSlpiDma.tablesVa = static_cast<uint64_t *>(pt.cpu);
+    gSlpiDma.dataPa = dma.pa;
+    gSlpiDma.tablesPa = pt.pa;
+    data.detach(gSlpiDma.dataMem, gSlpiDma.dataMap);
+    tables.detach(gSlpiDma.tablesMem, gSlpiDma.tablesMap);
+    routes.claimPersistent(1U);
+
+    *outVa = gSlpiDma.dataVa;
+    *outDspAddr = SlpiDma::address;
+    return 0;
+}
+
+bool releaseSlpiDma(SlpiMapResult &r) {
+    using namespace gaokun::video;
+    MediaLease routes(mediaRoutes);
+    if (!gSlpiDma.active) return !gSlpiDma.retained;
+
+    if (gSlpiDma.dataVa) {
+        bzero(gSlpiDma.dataVa, SlpiDma::bytes);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+
+    DomainIo<SlpiDma::bank> dev;
+    bool ok = false;
+    if (dev.gr.open(kAppsSmmuBasePa, kAppsSmmuGrSize) &&
+        dev.cb.open(kAppsSmmuBasePa + SlpiDma::context, kPage)) {
+        dev.routes[0] = {gSlpiDma.slot, SlpiDma::sid};
+        dev.prior[0] = gSlpiDma.saved;
+        dev.reservedSlots = 1U;
+        SlpiDma binding{dev.kit, r, gSlpiDma.tablesVa, gSlpiDma.tablesPa, gSlpiDma.dataPa};
+        binding.lower = gSlpiDma.lower;
+        binding.result = gSlpiDma.result;
+        binding.config = gSlpiDma.config;
+        binding.config.lower = &binding.lower;
+        binding.config.lower_tables = &binding.result;
+        binding.streams = gSlpiDma.streams;
+        binding.saved = gSlpiDma.saved;
+        binding.policy = gSlpiDma.policy;
+        binding.armed = true;
+        binding.programmed = true;
+        r.slot = gSlpiDma.slot;
+        ok = binding.close();
+    } else {
+        r.restored = false;
+        r.retained = true;
+    }
+
+    if (!ok || r.retained) {
+        // Retain DMA & table memory for reboot; keep persistent SMR accounting
+        // ONLY if the hardware SMR entry still has Valid (bit 31) set so
+        // MediaRoutes::capacity(freeSmrs) stays exact for Iris and ADSP.
+        if (dev.gr.ptr && (dev.gr.read(0x800U + 4U * gSlpiDma.slot) >> 31) == 0U) {
+            routes.releasePersistent(1U);
+        }
+        gSlpiDma.active = false;
+        gSlpiDma.retained = true;
+        gSlpiDma.dataMem = nullptr;
+        gSlpiDma.dataMap = nullptr;
+        gSlpiDma.tablesMem = nullptr;
+        gSlpiDma.tablesMap = nullptr;
+        gSlpiDma.dataVa = nullptr;
+        gSlpiDma.tablesVa = nullptr;
+        return false;
+    }
+
+    routes.releasePersistent(1U);
+    gaokun::ReadBus bus;
+    SmmuAudit after{};
+    StreamSurvey check{SlpiDma::sid, SlpiDma::bank};
+    auditSmmu(bus, after, &check, {routes.first(), routes.second()});
+    if (!after.ok || after.cr0 != gSlpiDma.policy || !SlpiDma::available(check)) {
+        r.restored = false;
+        r.retained = true;
+        gSlpiDma.active = false;
+        gSlpiDma.retained = true;
+        return false;
+    }
+
+    freeDetachedDma(gSlpiDma.dataMem, gSlpiDma.dataMap);
+    freeDetachedDma(gSlpiDma.tablesMem, gSlpiDma.tablesMap);
+    gSlpiDma = {};
+    return true;
+}
+} // namespace gaokun::slpi
