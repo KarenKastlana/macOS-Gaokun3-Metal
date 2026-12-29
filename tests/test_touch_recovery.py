@@ -3,11 +3,43 @@
 """ASan/UBSan tests for GaokunTouch SPI starvation-priority & offline recovery."""
 
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _find_touchref() -> Path | None:
+    candidates = [ROOT / ".build/touchref/package/PianoTouch"]
+    upstream = os.environ.get("GK3_UPSTREAM_DIR")
+    if upstream:
+        candidates.append(Path(upstream).parent / "touchref/package/PianoTouch")
+    for cand in candidates:
+        if (cand / "TouchNative.h").is_file() and (cand / "TouchScreenHid.h").is_file():
+            return cand
+    return None
+
+
+def _stage_touch_native(touchref: Path, out: Path) -> None:
+    screen = (touchref / "TouchScreenHid.h").read_text()
+    (out / "TouchScreenHid.h").write_text(
+        screen.replace(
+            "kScreenPhysW = 2368, kScreenPhysH = 1581",
+            "kScreenPhysW = 2660, kScreenPhysH = 1663",
+        )
+    )
+    src = (touchref / "TouchNative.h").read_text()
+    src = src.replace('#include "TouchTrack.h"', "").replace(
+        '#include "../PianoAuto/TouchRotation.h"', ""
+    )
+    src = (
+        src[: src.index("inline void nativeTrackFrame")]
+        + "inline uint16_t le16(const uint8_t *p) {return uint16_t(p[0]|(unsigned(p[1])<<8));}\n"
+        + src[src.index("// If a submission fails") :]
+    )
+    (out / "TouchNative.h").write_text(src)
 
 
 class TestTouchRecovery(unittest.TestCase):
@@ -29,6 +61,20 @@ class TestTouchRecovery(unittest.TestCase):
         self.assertIn("GK3Touch: SPI fallback to I2C", touch_cpp)
         self.assertIn("GaokunTouchOfflineRecoveries", touch_cpp)
         self.assertIn("GaokunTouchPrio", touch_cpp)
+        self.assertIn("if(active && GaokunTouchStats::get(gTouch.ready))\n                touch->frame(0,nullptr,nullptr,nullptr,true);", touch_cpp)
+        self.assertIn("if(geni==1 && GaokunTouchStats::get(gTouch.ready)) {\n                GaokunTouchStats::set(gTouch.bus,0);\n                touch->reportSpi();", touch_cpp)
+        self.assertIn("if(geni==1 && GaokunTouchStats::get(gTouch.ready))touch->reportSpi();", touch_cpp)
+
+        # Contract: no touch->frame() or touch->direct() between the inner
+        # while(ready) exit and gaokun::closeSpi(); online faults already
+        # cancel active contacts while ready!=0, and all other exits are !ready.
+        anchor = "        count=gaokun::sampleSpi(track);\n#endif\n    }\n"
+        self.assertIn(anchor, touch_cpp)
+        after_while = touch_cpp.split(anchor, 1)[1]
+        before_close = after_while.split("    gaokun::closeSpi();", 1)[0]
+        self.assertNotIn("touch->frame(", before_close)
+        self.assertNotIn("touch->direct(", before_close)
+        self.assertIn("active=false;", before_close)
 
     def test_spi_resync_storm_i2c_fail_and_bounded_offline_recovery_under_asan(self):
         harness = r"""
@@ -277,6 +323,545 @@ int main() {
                 "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                 "-I", ROOT / "board/gaokun3/native",
+                src, "-o", exe,
+            ], check=True)
+            subprocess.run([exe], check=True)
+
+    def test_real_gaokun_touch_runspi_stop_and_online_fault_under_asan(self):
+        """Compile real GaokunTouch.cpp (with real gaokun::Digitizer +
+        pianotouch::NativeDelivery) under ASan/UBSan and verify:
+          A) Stop-with-active-contact during pace(): 0 HID reports after stop(),
+             0 reportSpi() after stop(), 0 I2C fallback / offline probes, SPI closed once.
+          B) Online-fault control: active finger cancelled via online fault path
+             (cancel + lift delivered while ready==1), 0 duplicate post-loop reports,
+             I2C fallback + offline recovery + clean shutdown.
+          C) Mid-resync stop() race: stop() right before L503 emits 0 post-stop reports.
+        """
+        touchref = _find_touchref()
+        if touchref is None:
+            self.skipTest("touchref/package/PianoTouch headers not cached locally")
+
+        stubs = {
+            "OriginalHidDeviceABI.h": r"""#pragma once
+#include <stdint.h>
+#include <string.h>
+#include <new>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSMetaClass.h>
+
+enum { kIOHIDReportTypeInput = 0 };
+struct IONotifier { void remove() {} };
+using IOHIDReportType = int;
+using IOOptionBits = uint32_t;
+
+class IOService;
+using IOServiceMatchingNotificationHandler = bool (*)(void *, void *, IOService *, IONotifier *);
+inline void *gIOFirstPublishNotification = nullptr;
+
+class OSIterator {
+    IOService *item_;
+    bool yielded_ = false;
+public:
+    explicit OSIterator(IOService *s) : item_(s) {}
+    IOService *getNextObject() {
+        if (yielded_) return nullptr;
+        yielded_ = true;
+        return item_;
+    }
+    void release() { delete this; }
+};
+
+void gaokun_test_on_set_property(const char *key);
+
+class IOService {
+    int refs_ = 1;
+public:
+    virtual ~IOService() = default;
+    virtual bool init() { return true; }
+    virtual bool attach(IOService *) { return true; }
+    virtual void detach(IOService *) {}
+    virtual bool start(IOService *) { return true; }
+    virtual void stop(IOService *) {}
+    virtual IOService *getProvider() { return nullptr; }
+    virtual bool setProperty(const char *k, bool) { gaokun_test_on_set_property(k); return true; }
+    virtual bool setProperty(const char *k, const char *) { gaokun_test_on_set_property(k); return true; }
+    virtual bool setProperty(const char *k, uint64_t, unsigned) { gaokun_test_on_set_property(k); return true; }
+    virtual bool setProperty(const char *k, OSObject *) { gaokun_test_on_set_property(k); return true; }
+    virtual OSObject *getProperty(const char *) const { return nullptr; }
+    virtual OSObject *copyProperty(const char *) const { return nullptr; }
+    void retain() { ++refs_; }
+    void release() { if (--refs_ <= 0) delete this; }
+    static IOService *serviceMatching(const char *);
+    static OSIterator *getMatchingServices(IOService *);
+    static IOService *waitForMatchingService(IOService *, uint64_t);
+    static IONotifier *addMatchingNotification(void *, IOService *, IOServiceMatchingNotificationHandler, void *, void *) {
+        return nullptr;
+    }
+};
+
+class IOHIDDevice : public IOService {
+public:
+    virtual OSString *newTransportString() const { return nullptr; }
+    virtual OSString *newProductString() const { return nullptr; }
+    virtual OSNumber *newVendorIDNumber() const { return nullptr; }
+    virtual OSNumber *newProductIDNumber() const { return nullptr; }
+    virtual OSNumber *newLocationIDNumber() const { return nullptr; }
+    virtual OSNumber *newPrimaryUsagePageNumber() const { return nullptr; }
+    virtual OSNumber *newPrimaryUsageNumber() const { return nullptr; }
+    virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const { return kIOReturnSuccess; }
+    virtual IOReturn handleReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits);
+};
+
+#define OSDeclareDefaultStructors(cls)
+#define OSDefineMetaClassAndStructors(cls, super)
+#define OSTypeAlloc(cls) (new cls())
+#define OSDynamicCast(cls, ptr) dynamic_cast<cls *>(ptr)
+""",
+            "IOKit/IOBufferMemoryDescriptor.h": r"""#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <libkern/c++/OSObject.h>
+
+enum { kIODirectionNone = 0 };
+
+class IOMemoryDescriptor : public OSObject {
+public:
+    virtual ~IOMemoryDescriptor() = default;
+    virtual size_t getCapacity() const = 0;
+    virtual size_t getLength() const = 0;
+    virtual const void *getBytesNoCopy() const = 0;
+};
+
+class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
+    uint8_t *buf_ = nullptr;
+    size_t cap_ = 0;
+    size_t len_ = 0;
+public:
+    explicit IOBufferMemoryDescriptor(size_t cap) : buf_(new uint8_t[cap]()), cap_(cap), len_(cap) {}
+    ~IOBufferMemoryDescriptor() override { delete[] buf_; }
+    static IOBufferMemoryDescriptor *withCapacity(size_t cap, int) {
+        return new IOBufferMemoryDescriptor(cap);
+    }
+    static IOBufferMemoryDescriptor *withBytes(const void *src, size_t n, int) {
+        auto *d = new IOBufferMemoryDescriptor(n ? n : 1);
+        if (n) memcpy(d->buf_, src, n);
+        d->len_ = n;
+        return d;
+    }
+    size_t getCapacity() const override { return cap_; }
+    size_t getLength() const override { return len_; }
+    void setLength(size_t n) { len_ = n; }
+    void *getBytesNoCopy() { return buf_; }
+    const void *getBytesNoCopy() const override { return buf_; }
+};
+""",
+            "IOKit/IODeviceMemory.h": "#pragma once\n",
+            "IOKit/IOLib.h": r"""#pragma once
+#include <stdint.h>
+using IOReturn = int;
+enum {
+    kIOReturnSuccess = 0,
+    kIOReturnBadArgument = -536870206,
+    kIOReturnNoMemory = -536870211,
+};
+inline void IOLog(const char *, ...) {}
+void IOSleep(unsigned ms);
+""",
+            "kern/clock.h": r"""#pragma once
+#include <stdint.h>
+uint64_t mach_absolute_time(void);
+void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+""",
+            "kern/thread.h": r"""#pragma once
+#include <stdint.h>
+using thread_t = void *;
+using wait_result_t = int;
+using integer_t = int;
+using kern_return_t = int;
+using thread_continue_t = void (*)(void *, wait_result_t);
+enum { KERN_SUCCESS = 0 };
+extern "C" {
+inline thread_t current_thread(void) { return nullptr; }
+inline void thread_set_thread_name(thread_t, const char *) {}
+inline kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *) { return KERN_SUCCESS; }
+inline void thread_deallocate(thread_t) {}
+inline void thread_terminate(thread_t) {}
+}
+""",
+            "libkern/c++/OSObject.h": r"""#pragma once
+class OSObject {
+    int refs_ = 1;
+public:
+    virtual ~OSObject() = default;
+    void retain() { ++refs_; }
+    void release() { if (--refs_ <= 0) delete this; }
+};
+template <typename T>
+inline void OSSafeReleaseNULL(T *&p) {
+    if (p) { p->release(); p = nullptr; }
+}
+""",
+            "libkern/c++/OSKext.h": r"""#pragma once
+enum { kOSKextExcludeNone = 0 };
+struct OSKext {
+    static int loadKextWithIdentifier(const char *, bool, bool, int, int, void *) { return 0; }
+};
+""",
+            "libkern/c++/OSMetaClass.h": r"""#pragma once
+#include <stddef.h>
+#include <libkern/c++/OSObject.h>
+class OSSymbol;
+class OSMetaClass {
+    size_t sz_;
+public:
+    explicit OSMetaClass(size_t sz) : sz_(sz) {}
+    size_t getClassSize() const { return sz_; }
+    static const OSMetaClass *getMetaClassWithName(const OSSymbol *);
+    static void *preModLoad(const char *) { return reinterpret_cast<void *>(1); }
+    static int postModLoad(void *) { return 0; }
+};
+""",
+            "libkern/c++/OSNumber.h": r"""#pragma once
+#include <stdint.h>
+#include <libkern/c++/OSObject.h>
+class OSNumber : public OSObject {
+    uint64_t val_;
+public:
+    explicit OSNumber(uint64_t v) : val_(v) {}
+    static OSNumber *withNumber(uint64_t v, unsigned) { return new OSNumber(v); }
+    uint64_t unsigned64BitValue() const { return val_; }
+};
+""",
+            "libkern/c++/OSString.h": r"""#pragma once
+#include <string>
+#include <libkern/c++/OSObject.h>
+class OSString : public OSObject {
+    std::string s_;
+public:
+    explicit OSString(const char *s) : s_(s ? s : "") {}
+    static OSString *withCString(const char *s) { return new OSString(s); }
+    const char *getCStringNoCopy() const { return s_.c_str(); }
+};
+""",
+            "libkern/c++/OSSymbol.h": r"""#pragma once
+#include <libkern/c++/OSString.h>
+class OSSymbol : public OSString {
+public:
+    explicit OSSymbol(const char *s) : OSString(s) {}
+    static OSSymbol *withCString(const char *s) { return new OSSymbol(s); }
+};
+""",
+            "mach/kmod.h": r"""#pragma once
+struct kmod_info_t { const char *name; };
+""",
+            "mach/mach_time.h": "#pragma once\n#include <kern/clock.h>\n",
+            "pexpert/pexpert.h": r"""#pragma once
+#include <stdbool.h>
+extern "C" bool PE_parse_boot_argn(const char *arg, void *out, int len);
+""",
+            "sys/systm.h": "#pragma once\n#include <stdio.h>\n#include <string.h>\n",
+            "GaokunGeni.inc": r"""#pragma once
+#include <stdint.h>
+#include <stddef.h>
+struct BitField { bool valid = false; unsigned maxVal = 4096; };
+struct TouchLayout {
+    unsigned reportId = 1, reportBytes = 42, slotCount = 5;
+    struct { BitField tip, conf, id, x, y; } slots[5]{};
+    BitField contactCount{};
+};
+struct HidDesc {
+    uint16_t wHIDDescLength = 0, wVendorID = 0, wProductID = 0;
+    uint16_t wMaxInputLength = 0, wReportDescLength = 0, wCommandRegister = 0, wReportDescRegister = 0;
+};
+struct MockI2cBus {
+    unsigned initCalls = 0;
+    bool init(char *, size_t) { ++initCalls; return false; }
+    int writeRead(uint8_t, const uint8_t *, size_t, uint8_t *, size_t) { return -8; }
+    int xferWrite(uint8_t, const uint8_t *, size_t, bool) { return -8; }
+    int xferRead(uint8_t, uint8_t *, size_t) { return -8; }
+    bool intLow() { return false; }
+};
+static MockI2cBus g_i2c{};
+static char g_touch_diag[64]{};
+static HidDesc g_hidDesc{};
+static TouchLayout g_layout{};
+static constexpr uint8_t kTouchAddr = 0x48;
+static constexpr uint16_t kHidDescReg = 0x0001;
+static inline bool parseTouchReportDescriptor(const uint8_t *, size_t, TouchLayout &) { return false; }
+static inline unsigned extractBits(const uint8_t *, size_t, const BitField &) { return 0; }
+""",
+        }
+
+        harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <vector>
+
+#include "GaokunTouch.cpp"
+
+// Global kernel symbols referenced by GaokunTouch.cpp
+extern "C" {
+kmod_info_t g_kernel_kmod_info = {"gaokun3"};
+kern_return_t OSKextLoadKextWithIdentifier(const char *) { return KERN_SUCCESS; }
+void gaokun_touch_init_class(void) {}
+void gaokun_input_activity(void) {}
+uint32_t gaokun_ec_is_lid_closed(void) { return 0u; }
+}
+
+GaokunRuntimeRate gRuntimeRate{};
+GaokunPanelHandoff gPanelHandoff{};
+void gaokun_refresh_idle(bool (*)(void *), void *) {}
+bool gaokun_refresh_lost_touch() { return false; }
+
+namespace {
+
+enum class Scenario {
+    StopWithActiveContact,
+    OnlineFaultControl,
+    MidResyncStopRace,
+};
+
+struct HarnessState {
+    Scenario scenario = Scenario::StopWithActiveContact;
+    GaokunTouch *activeTouch = nullptr;
+    IOService *provider = nullptr;
+    bool stopped = false;
+    bool spiOpen = false;
+    unsigned openCalls = 0;
+    unsigned closeCalls = 0;
+    unsigned sampleCalls = 0;
+    unsigned sleepCalls = 0;
+    unsigned reportsBeforeStop = 0;
+    unsigned reportsAfterStop = 0;
+    unsigned reportSpiAfterStop = 0;
+    std::vector<std::vector<uint8_t>> sentReports;
+    bool failResyncOpen = false;
+    bool offlineRecoverNext = false;
+    bool didRecoverOffline = false;
+};
+
+static HarnessState gH{};
+
+struct DisplayService : public IOService {
+    OSObject *copyProperty(const char *key) const override {
+        if (!strcmp(key, "IOMFBUUID"))
+            return OSString::withCString("11111111-2222-3333-4444-555555555555");
+        return nullptr;
+    }
+};
+
+static DisplayService gDisplaySvc{};
+static IOService gMatchToken{};
+static OSMetaClass gHidMeta(sizeof(IOHIDDevice));
+
+static void triggerStop() {
+    if (!gH.stopped && gH.activeTouch) {
+        gH.stopped = true;
+        gH.activeTouch->stop(gH.provider);
+    }
+}
+
+} // namespace
+
+void gaokun_test_on_set_property(const char *key) {
+    if (gH.stopped && key && !strncmp(key, "GaokunTouch", 11))
+        ++gH.reportSpiAfterStop;
+}
+
+// Hook GaokunTouch::start() via IOHIDDevice::start() so we capture the live GaokunTouch*
+// created by publishHid() and can invoke real GaokunTouch::stop() mid-loop!
+IOService *IOService::serviceMatching(const char *) { gMatchToken.retain(); return &gMatchToken; }
+OSIterator *IOService::getMatchingServices(IOService *) { return new OSIterator(&gDisplaySvc); }
+IOService *IOService::waitForMatchingService(IOService *, uint64_t) {
+    auto *prov = new IOService();
+    gH.provider = prov;
+    return prov;
+}
+const OSMetaClass *OSMetaClass::getMetaClassWithName(const OSSymbol *) { return &gHidMeta; }
+
+IOReturn IOHIDDevice::handleReport(IOMemoryDescriptor *desc, IOHIDReportType, IOOptionBits) {
+    assert(desc != nullptr);
+    const auto *bytes = static_cast<const uint8_t *>(desc->getBytesNoCopy());
+    const size_t len = desc->getLength();
+    assert(bytes != nullptr && len > 0);
+    gH.sentReports.emplace_back(bytes, bytes + len);
+    if (gH.stopped) ++gH.reportsAfterStop;
+    else ++gH.reportsBeforeStop;
+    // Capture pointer to live GaokunTouch instance on first report.
+    if (!gH.activeTouch) gH.activeTouch = static_cast<GaokunTouch *>(this);
+    return kIOReturnSuccess;
+}
+
+extern "C" bool PE_parse_boot_argn(const char *arg, void *out, int len) {
+    if (!out || len < 4) return false;
+    if (!strcmp(arg, "gaokun-touch-geni") || !strcmp(arg, "gaokun-digitizer") ||
+        !strcmp(arg, "gaokun-touch-recover")) {
+        *static_cast<uint32_t *>(out) = 1u;
+        return true;
+    }
+    return false;
+}
+
+uint64_t mach_absolute_time(void) { return 1000000ULL; }
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *r) { *r = t; }
+
+void IOSleep(unsigned) {
+    ++gH.sleepCalls;
+    if (gH.scenario == Scenario::StopWithActiveContact && gH.reportsBeforeStop >= 1 && !gH.stopped) {
+        // Real GaokunTouch::stop() hits during pace() while finger is held down!
+        triggerStop();
+    } else if (gH.scenario == Scenario::OnlineFaultControl && gH.didRecoverOffline && !gH.stopped) {
+        // After offline recovery succeeds and enters live loop, trigger clean stop during pace().
+        triggerStop();
+    }
+}
+
+namespace gaokun {
+bool openSpi() {
+    assert(!gH.spiOpen);
+    ++gH.openCalls;
+    if (gH.failResyncOpen) {
+        gH.failResyncOpen = false;
+        return false;
+    }
+    gH.spiOpen = true;
+    GaokunTouchStats::set(gTouch.bus, 3u);
+    return true;
+}
+bool geniTrunks() { return true; }
+bool geniPending() { return false; }
+void geniAckPending() {}
+bool geniIrqLatched() { return false; }
+bool geniStartingContact() { return false; }
+bool requestScan120() { return false; }
+bool reprobeScan120() { return false; }
+bool armRawScan120() { return false; }
+bool restoreRawScan60() { return false; }
+int sampleScan120(GkContact[10], bool) { return 0; }
+
+int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
+    assert(gH.spiOpen);
+    hdr[0] = 0xa55a; hdr[1] = 0;
+    if (gH.offlineRecoverNext) {
+        gH.offlineRecoverNext = false;
+        gH.didRecoverOffline = true;
+        return 0; // clean recovered idle frame
+    }
+    // Initial frame: 1 live finger pressed down!
+    contacts[0] = {1200, 800, 1, false};
+    return 1;
+}
+
+int sampleSpi(GkContact[10], bool) {
+    assert(gH.spiOpen);
+    ++gH.sampleCalls;
+    if (gH.scenario == Scenario::OnlineFaultControl) {
+        // Sustained -1 triggers kSpiResync on failure #5 while ready==1!
+        gH.failResyncOpen = true; // resync openSpi fails -> exits inner while -> I2C fallback -> offline recovery
+        gH.offlineRecoverNext = true;
+        return -1;
+    }
+    if (gH.scenario == Scenario::MidResyncStopRace) {
+        // Failures 1..4 return -1 (kSpiContinue); on failure #5, stop() fires right before L503!
+        if (gH.sampleCalls >= 5u) triggerStop();
+        return -1;
+    }
+    return 0;
+}
+
+void closeSpi() {
+    if (gH.spiOpen) {
+        gH.spiOpen = false;
+        ++gH.closeCalls;
+    }
+}
+} // namespace gaokun
+
+static void resetAll(Scenario sc) {
+    gH = HarnessState{};
+    gH.scenario = sc;
+    gTouch = GaokunTouchStats{};
+    g_i2c = MockI2cBus{};
+    gRuntimeRate = GaokunRuntimeRate{};
+    gPanelHandoff = GaokunPanelHandoff{};
+}
+
+int main() {
+    // Scenario A: Stop-with-active-contact during pace().
+    resetAll(Scenario::StopWithActiveContact);
+    assert(runSpi());
+    assert(gH.stopped);
+    assert(gH.reportsBeforeStop == 1u); // initial finger down delivered while ready==1
+    assert(gH.reportsAfterStop == 0u);  // ZERO post-stop HID reports!
+    assert(gH.reportSpiAfterStop == 0u);
+    assert(g_i2c.initCalls == 0u);      // 0 I2C fallback attempts
+    assert(gH.openCalls == 1u && gH.closeCalls == 1u && !gH.spiOpen);
+    assert(GaokunTouchStats::get(gTouch.offlineRecoveries) == 0u);
+
+    // Scenario B: Online-fault control (1 finger down -> 5x -1 -> kSpiResync while ready==1).
+    resetAll(Scenario::OnlineFaultControl);
+    assert(runSpi());
+    assert(gH.stopped);
+    // Report 1 = initial down; Reports 2 & 3 = cancel + lift emitted online by Digitizer/NativeDelivery!
+    assert(gH.reportsBeforeStop == 3u);
+    assert(GaokunTouchStats::get(gTouch.cancel) == 1u);
+    assert(gH.reportsAfterStop == 0u);  // 0 duplicate post-loop or post-stop reports!
+    assert(gH.reportSpiAfterStop == 0u);
+    assert(g_i2c.initCalls == 3u);      // I2C fallback tried once (3 retry attempts in configurePanelWithRetry)
+    assert(GaokunTouchStats::get(gTouch.offlineRecoveries) == 1u);
+    assert(gH.didRecoverOffline);
+    assert(!gH.spiOpen && gH.closeCalls == 2u); // closed on resync + closed on final stop
+
+    // Scenario C: Mid-resync stop() race (stop() clears ready right before L503).
+    resetAll(Scenario::MidResyncStopRace);
+    assert(runSpi());
+    assert(gH.stopped);
+    assert(gH.reportsBeforeStop == 1u); // only initial finger down before stop()
+    assert(gH.reportsAfterStop == 0u);  // L503 ready guard blocks cancel after stop()!
+    assert(gH.reportSpiAfterStop == 0u);
+    assert(g_i2c.initCalls == 0u);
+    assert(gH.openCalls == 1u && gH.closeCalls == 1u && !gH.spiOpen);
+
+    puts("PASS real GaokunTouch.cpp runSpi() stop-with-active-contact, online-fault & mid-resync stop race (ASan/UBSan)");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            stubs_dir = work / "stubs"
+            for rel, text in stubs.items():
+                p = stubs_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+            _stage_touch_native(touchref, stubs_dir)
+            # Stage unmodified GaokunTouch.cpp into work/sub so its local
+            # #include "OriginalHidDeviceABI.h" resolves to stubs/ while
+            # ../display/GaokunPanelMode.h resolves cleanly to board/gaokun3/display.
+            sub_dir = work / "sub"
+            sub_dir.mkdir()
+            (work / "display").symlink_to(ROOT / "board/gaokun3/display")
+            (sub_dir / "GaokunTouch.cpp").write_text(
+                (ROOT / "board/gaokun3/native/GaokunTouch.cpp").read_text()
+            )
+            src = work / "real_touch_runspi_host.cpp"
+            exe = work / "real_touch_runspi_host"
+            src.write_text(harness)
+            subprocess.run([
+                "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter", "-Wno-unused-function",
+                "-DGK3_SPI=1", "-DGK3_MAIN=1", "-DGK3_NATIVE_TOUCH=1",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-I", stubs_dir,
+                "-I", sub_dir,
+                "-I", ROOT / "board/gaokun3/native",
+                "-I", ROOT / "board/gaokun3/native/Himax",
                 src, "-o", exe,
             ], check=True)
             subprocess.run([exe], check=True)

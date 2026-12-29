@@ -500,7 +500,8 @@ bool runSpi() {
                 if(rc>=0) {count=rc;continue;}
             }
 #endif
-            if(active)touch->frame(0,nullptr,nullptr,nullptr,true);
+            if(active && GaokunTouchStats::get(gTouch.ready))
+                touch->frame(0,nullptr,nullptr,nullptr,true);
             active=false;
             if(filterOn==1) for(auto &f:filters) f.reset();
 #if GK3_MAIN
@@ -519,13 +520,17 @@ bool runSpi() {
                             [&]{return gaokun::sampleSpi(track);},
                             [](unsigned ms){IOSleep(ms);},outcome);
                     }
-                    if(count>=0) {touch->reportSpi();continue;}
+                    if(count>=0) {
+                        if(GaokunTouchStats::get(gTouch.ready))touch->reportSpi();
+                        continue;
+                    }
                 }
                 gaokun::closeSpi();
                 IOSleep(100);
+                if(!GaokunTouchStats::get(gTouch.ready))break;
                 if(resyncPolicy.onResyncOpenResult(gaokun::openSpi())==gaokun::kSpiContinue) {
                     count=geni==1?gaokun::sampleSpiFirst(track,hdr):gaokun::sampleSpi(track);
-                    if(geni==1)touch->reportSpi();
+                    if(geni==1 && GaokunTouchStats::get(gTouch.ready))touch->reportSpi();
                     continue;
                 }
                 break;
@@ -645,10 +650,7 @@ bool runSpi() {
         count=gaokun::sampleSpi(track);
 #endif
     }
-    if(active) {
-        touch->frame(0,nullptr,nullptr,nullptr,true);
-        active=false;
-    }
+    active=false;
     if(filterOn==1) for(auto &f:filters) f.reset();
     gaokun::closeSpi();
 #if GK3_MAIN
@@ -661,6 +663,7 @@ bool runSpi() {
         i2cFallbackTried=true;
         const bool restored=configurePanelWithRetry(3);
         GaokunTouchStats::set(gTouch.bus,restored?1U:0U);
+        if(!GaokunTouchStats::get(gTouch.ready))break;
         if(geni==1)touch->reportSpi();
         IOLog("GK3Touch: SPI fallback to I2C ready=%u\n",unsigned(restored));
         if(restored) {
@@ -681,7 +684,7 @@ bool runSpi() {
         [&]{return geni==1?gaokun::sampleSpiFirst(track,hdr):gaokun::sampleSpi(track);},
         gaokun::closeSpi,
         [&](unsigned attempt,bool opened,int rc) {
-            if(geni==1) {
+            if(geni==1 && GaokunTouchStats::get(gTouch.ready)) {
                 GaokunTouchStats::set(gTouch.bus,0);
                 touch->reportSpi();
             }
@@ -696,7 +699,7 @@ bool runSpi() {
     offlineRecovery.reset();
     GaokunTouchStats::bump(gTouch.recoveries);
     GaokunTouchStats::bump(gTouch.offlineRecoveries);
-    if(geni==1)touch->reportSpi();
+    if(geni==1 && GaokunTouchStats::get(gTouch.ready))touch->reportSpi();
     IOLog("GK3Touch: SPI recovered after %u offline probe(s) bus=%u\n",
           took,GaokunTouchStats::get(gTouch.bus));
     count=recoveredCount;
