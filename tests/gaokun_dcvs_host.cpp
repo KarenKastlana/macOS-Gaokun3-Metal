@@ -261,5 +261,67 @@ int main() {
     assert(pollIntervalMs(false, floorLevel, 0) == 25);
     assert(pollIntervalMs(false, 4, 0) == 16);
 
+    // Interactive focus-switch regressions:
+    // 1. Explicit user input from floorLevel wakes to L4 at >=15% busy (L2 below 15%)
+    //    and still obeys thermal caps (warmMid -> L3).
+    {
+        Policy wake{};
+        auto lowIn = wake.step(floorLevel, 50000ULL, true, 14, 255, 410, true, true);
+        assert(lowIn.level == 2 && lowIn.reason == Demand);
+        Policy wakeHi{};
+        auto hiIn = wakeHi.step(floorLevel, 50000ULL, true, 15, 255, 410, true, true);
+        assert(hiIn.level == 4 && hiIn.reason == Demand);
+        Policy wakeWarm{};
+        auto warmIn = wakeWarm.step(floorLevel, 50000ULL, true, 15, 255, warmMid, true, true);
+        assert(warmIn.level == 3 && warmIn.reason == Warm);
+    }
+    // 2. Direct L2 -> L4 promotion at >=40% busy (L2 -> L3 at 28..39%, hold below 28%)
+    //    and monotonic 0..100% sweep across all levels and thermal caps (no 51/52 or 74/75 inversion).
+    {
+        Policy climb{};
+        assert(climb.step(2, 50000ULL, true, 27, 255, 410, true).level == 2);
+        assert(climb.step(2, 86000ULL, true, 28, 255, 410, true).level == 3);
+        assert(climb.step(2, 122000ULL, true, 40, 255, 410, true).level == 4);
+
+        const int temps[] = {410, warm, warmMid, hot};
+        const unsigned caps[] = {6u, 5u, 3u, floorLevel};
+        for (size_t t = 0; t < 4; ++t) {
+            for (unsigned lv = floorLevel; lv <= 6u; ++lv) {
+                unsigned prev = 0u;
+                for (unsigned busy = 0u; busy <= 100u; ++busy) {
+                    Policy fresh{};
+                    auto d = fresh.step(lv, 50000ULL, true, busy, 255, temps[t], true);
+                    assert(d.level <= caps[t]);
+                    assert(d.level >= prev);
+                    if (t == 0 && lv == 2u) {
+                        if (busy < 28u) assert(d.level == 2u);
+                        else if (busy < 40u) assert(d.level == 3u);
+                        else assert(d.level == 4u); // covers 40..51, 51/52, 52..74, 74/75, 75..100
+                    }
+                    prev = d.level;
+                }
+            }
+        }
+    }
+    // 3. Interleaved focus-switch L4 -> L5 promotion at >=44% busy (hold at 43%)
+    //    with zero 4 <-> 5 oscillation when equivalent work scales down to 39% at L5.
+    {
+        Policy focus{};
+        assert(focus.step(4, 50000ULL, true, 43, 255, 410, true).level == 4);
+        auto up = focus.step(4, 86000ULL, true, 44, 255, 410, true);
+        assert(up.level == 5 && up.reason == Load);
+        unsigned lv = up.level, changes = 0;
+        for (unsigned i = 1; i <= 100; ++i) {
+            auto d = focus.step(lv, 86000ULL + i * 36000ULL, true, 39, 255, 410, true);
+            changes += (d.level != lv);
+            lv = d.level;
+        }
+        assert(lv == 5 && changes == 0);
+        // 300 ms inter-click pause holds L5 (< idleUs = 350 ms), while 350 ms returns to floor.
+        assert(focus.step(lv, 86000ULL + 100 * 36000ULL + 300000ULL, false, 0, 255, 410, true).level == 5);
+        auto quiet = focus.step(lv, 86000ULL + 100 * 36000ULL + idleUs, false, 0, 255, 410, true);
+        assert(quiet.level == floorLevel && quiet.reason == Quiet);
+    }
+
     std::puts("PASS A690 DCVS counters, switch retirement and thermal limits");
 }
