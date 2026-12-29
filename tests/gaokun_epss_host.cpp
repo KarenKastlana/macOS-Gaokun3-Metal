@@ -429,14 +429,14 @@ void testClusterBusySamplerAndDecoupledDvfs() {
     // 1. ClusterBusySampler separates E (cpu0..3) and P (cpu4..7) accurately, even in 7-core mode.
     gkepss::ClusterBusySampler cs{};
     uint64_t b0[8] = {0}, i0[8] = {0};
-    auto r = cs.update(b0, i0, 0xfdu); // cpu1 offline (7-core)
-    assert(!r.valid);
+    auto r = cs.update(b0, i0, 0xfdu, 1000); // cpu1 offline (7-core)
+    assert(!r.valid && !r.fresh);
 
     // 1x P-core (cpu4) 100% busy (480k Mach ticks = 20ms), all other cores idle.
     uint64_t b1[8] = {0, 0, 0, 0, 480000, 0, 0, 0};
     uint64_t i1[8] = {480000, 0, 480000, 480000, 0, 480000, 480000, 480000};
-    r = cs.update(b1, i1, 0xfdu);
-    assert(r.valid && r.eAvgPermille == 0 && r.eMaxCorePermille == 0);
+    r = cs.update(b1, i1, 0xfdu, 1020);
+    assert(r.valid && r.fresh && r.eAvgPermille == 0 && r.eMaxCorePermille == 0);
     assert(r.pMaxCorePermille == 1000 && r.pAvgPermille == 250);
 
     // 2. Single P-core 100% busy + idle E-cluster lifts P to G4 -> G5 while E stays <= G1!
@@ -444,15 +444,21 @@ void testClusterBusySamplerAndDecoupledDvfs() {
     // Let boot hold settle to G0/G0.
     for (uint64_t t = 1000; t <= 6000; t += 100) {
         gkepss::Sample idle{};
-        idle.nowMs = t; idle.tempDeciC = 400; idle.splitClusters = true;
+        idle.nowMs = t; idle.tempDeciC = 400; idle.splitClusters = true; idle.splitFresh = true;
         gov.step(idle);
     }
     gkepss::Sample pSingle{};
-    pSingle.nowMs = 6100; pSingle.tempDeciC = 400; pSingle.splitClusters = true;
+    pSingle.nowMs = 6100; pSingle.tempDeciC = 400; pSingle.splitClusters = true; pSingle.splitFresh = true;
     pSingle.busyPermille = 125; pSingle.eAvgPermille = 20; pSingle.eMaxCorePermille = 40;
     pSingle.pAvgPermille = 250; pSingle.pMaxCorePermille = 1000;
     auto d = gov.step(pSingle);
     assert(d.pTier == gkepss::kForegroundGear && d.eTier == gkepss::kQuietGear && d.lTier == gkepss::kForegroundGear);
+    // A sub-window/cached poll (splitFresh == false) MUST NOT advance pHighStreak to G5!
+    gkepss::Sample pCached = pSingle;
+    pCached.nowMs = 6105; pCached.splitFresh = false;
+    d = gov.step(pCached);
+    assert(d.pTier == gkepss::kForegroundGear && d.eTier == gkepss::kQuietGear);
+    // Second fresh hot sample now enters G5 cleanly.
     pSingle.nowMs = 6120;
     d = gov.step(pSingle);
     assert(d.pTier == gkepss::kBurstGear && d.eTier == gkepss::kQuietGear && d.lTier == gkepss::kBurstGear);
@@ -460,7 +466,7 @@ void testClusterBusySamplerAndDecoupledDvfs() {
     // Decay back to G0/G0 on idle, including 1 E-core ~54% SPI touch polling floor (eAvg=140, eMax=540).
     for (uint64_t t = 6200; t <= 12000; t += 100) {
         gkepss::Sample idle{};
-        idle.nowMs = t; idle.tempDeciC = 400; idle.splitClusters = true;
+        idle.nowMs = t; idle.tempDeciC = 400; idle.splitClusters = true; idle.splitFresh = true;
         idle.busyPermille = 75; idle.eAvgPermille = 140; idle.eMaxCorePermille = 540;
         idle.pAvgPermille = 10; idle.pMaxCorePermille = 25;
         d = gov.step(idle);
@@ -469,7 +475,7 @@ void testClusterBusySamplerAndDecoupledDvfs() {
 
     // 3. 3x E-core background saturation (taskpolicy -b) lifts E to G4 while idle P stays at G0!
     gkepss::Sample eBg{};
-    eBg.nowMs = 12100; eBg.tempDeciC = 400; eBg.splitClusters = true;
+    eBg.nowMs = 12100; eBg.tempDeciC = 400; eBg.splitClusters = true; eBg.splitFresh = true;
     eBg.busyPermille = 375; eBg.eAvgPermille = 750; eBg.eMaxCorePermille = 1000;
     eBg.pAvgPermille = 15; eBg.pMaxCorePermille = 40;
     d = gov.step(eBg);
@@ -484,10 +490,132 @@ void testClusterBusySamplerAndDecoupledDvfs() {
 
     // 4. Standby with E-core background work wakes ONLY E to G3, keeping P at G0.
     gkepss::Sample offE{};
-    offE.nowMs = 13000; offE.tempDeciC = 400; offE.panelOff = true; offE.splitClusters = true;
+    offE.nowMs = 13000; offE.tempDeciC = 400; offE.panelOff = true; offE.splitClusters = true; offE.splitFresh = true;
     offE.eAvgPermille = 400; offE.eMaxCorePermille = 800; offE.pAvgPermille = 10; offE.pMaxCorePermille = 20;
     d = gov.step(offE);
     assert(d.eTier == gkepss::kNormalGear && d.pTier == gkepss::kQuietGear && d.lTier == gkepss::kNormalGear);
+}
+
+void testClusterStaleExpiryAndRollbackRejoin() {
+    // 1. Exact KawaiiHachimi PR #72 repro:
+    //    Settled governor at 40 C, validMask=0xff, 20 ms polling.
+    //    Seed counters -> one CPU4 busy sample (480,000 ticks, others idle) -> hold P
+    //    counters unchanged while E idle advances for 500 polls.
+    //    P MUST NOT jump G4 -> G5 on stale samples, MUST expire into fallback cleanly
+    //    within bounded polls/ms, and MUST decay back to G0 well before poll 500!
+    gkepss::Governor gov{};
+    gkepss::ClusterBusySampler sampler{};
+    uint64_t t = 1000;
+    for (; t <= 6000; t += 20) {
+        gkepss::Sample settle{};
+        settle.nowMs = t; settle.tempDeciC = 400;
+        gov.step(settle);
+    }
+    assert(gov.currentTier == gkepss::kQuietGear);
+
+    uint64_t busy[8] = {0}, idle[8] = {0};
+    auto s0 = sampler.update(busy, idle, 0xffu, t);
+    assert(!s0.valid && !s0.fresh);
+
+    // One CPU4 busy sample (480,000 ticks), all other CPUs idle (480,000 ticks).
+    t += 20;
+    busy[4] += 480000ULL;
+    for (unsigned c = 0; c < 8; ++c) {
+        if (c != 4) idle[c] += 480000ULL;
+    }
+    auto sHot = sampler.update(busy, idle, 0xffu, t);
+    assert(sHot.valid && sHot.fresh && sHot.pMaxCorePermille == 1000u && sHot.pAvgPermille == 250u);
+    gkepss::Sample stepHot{};
+    stepHot.nowMs = t; stepHot.tempDeciC = 400;
+    stepHot.splitClusters = sHot.valid; stepHot.splitFresh = sHot.fresh;
+    stepHot.busyPermille = sHot.totalAvgPermille;
+    stepHot.eAvgPermille = sHot.eAvgPermille; stepHot.eMaxCorePermille = sHot.eMaxCorePermille;
+    stepHot.pAvgPermille = sHot.pAvgPermille; stepHot.pMaxCorePermille = sHot.pMaxCorePermille;
+    auto dec = gov.step(stepHot);
+    assert(dec.pTier == gkepss::kForegroundGear);
+
+    // Hold P counters completely unchanged while E idle advances for 500 polls (20 ms each).
+    unsigned expiredAtPoll = 0;
+    for (unsigned poll = 1; poll <= 500u; ++poll) {
+        t += 20;
+        for (unsigned c = 0; c < 4; ++c) idle[c] += 480000ULL;
+        auto cs = sampler.update(busy, idle, 0xffu, t);
+        assert(!cs.fresh);
+        if (!cs.valid && expiredAtPoll == 0) expiredAtPoll = poll;
+        if (expiredAtPoll != 0) assert(!cs.valid);
+        gkepss::Sample step{};
+        step.nowMs = t; step.tempDeciC = 400;
+        step.splitClusters = cs.valid; step.splitFresh = cs.fresh;
+        step.busyPermille = cs.valid ? cs.totalAvgPermille : 0u; // idle fallback load
+        step.eAvgPermille = cs.eAvgPermille; step.eMaxCorePermille = cs.eMaxCorePermille;
+        step.pAvgPermille = cs.pAvgPermille; step.pMaxCorePermille = cs.pMaxCorePermille;
+        dec = gov.step(step);
+        // MUST NEVER enter G5 on stale P counters!
+        assert(dec.pTier < gkepss::kBurstGear);
+    }
+    assert(expiredAtPoll > 0u && expiredAtPoll <= gkepss::kClusterMaxStalePolls);
+    assert(dec.pTier == gkepss::kQuietGear && dec.eTier == gkepss::kQuietGear);
+
+    // 2. Time-based expiry: a single stale poll >= kClusterStaleExpireMs after last fresh expires immediately.
+    {
+        gkepss::ClusterBusySampler ts{};
+        uint64_t b[8] = {0}, i[8] = {0};
+        (void)ts.update(b, i, 0xffu, 1000);
+        for (unsigned c = 0; c < 8; ++c) i[c] += 480000ULL;
+        auto ok = ts.update(b, i, 0xffu, 1020);
+        assert(ok.valid && ok.fresh);
+        // 300 ms later with no P delta -> expires immediately even on 1st stale poll.
+        for (unsigned c = 0; c < 4; ++c) i[c] += 480000ULL;
+        auto exp = ts.update(b, i, 0xffu, 1320);
+        assert(!exp.valid && !exp.fresh);
+    }
+
+    // 3. Counter rollback rebases immediately so the next valid delta measures accurately.
+    {
+        gkepss::ClusterBusySampler rb{};
+        uint64_t b[8] = {10000000ULL, 10000000ULL, 10000000ULL, 10000000ULL,
+                         10000000ULL, 10000000ULL, 10000000ULL, 10000000ULL};
+        uint64_t i[8] = {10000000ULL, 10000000ULL, 10000000ULL, 10000000ULL,
+                         10000000ULL, 10000000ULL, 10000000ULL, 10000000ULL};
+        (void)rb.update(b, i, 0xffu, 1000);
+        for (unsigned c = 0; c < 8; ++c) i[c] += 480000ULL;
+        auto ok = rb.update(b, i, 0xffu, 1020);
+        assert(ok.valid && ok.fresh && ok.pMaxCorePermille == 0u);
+        // Roll back ALL P-core counters to 0 (e.g. counter reset): must rebase without false 100% busy.
+        for (unsigned c = 4; c < 8; ++c) { b[c] = 0; i[c] = 0; }
+        for (unsigned c = 0; c < 4; ++c) i[c] += 480000ULL;
+        auto r1 = rb.update(b, i, 0xffu, 1040);
+        assert(!r1.fresh);
+        // Next poll after rebase advances cleanly from 0 -> 480,000 idle -> fresh sample!
+        for (unsigned c = 0; c < 8; ++c) i[c] += 480000ULL;
+        auto r2 = rb.update(b, i, 0xffu, 1060);
+        assert(r2.valid && r2.fresh && r2.pMaxCorePermille == 0u);
+    }
+
+    // 4. Offline -> rejoin rebases cleanly without subtracting stale pre-offline counters.
+    {
+        gkepss::ClusterBusySampler rj{};
+        uint64_t b[8] = {0}, i[8] = {0};
+        (void)rj.update(b, i, 0xffu, 1000);
+        b[4] = 480000ULL;
+        for (unsigned c = 0; c < 8; ++c) if (c != 4) i[c] += 480000ULL;
+        auto ok = rj.update(b, i, 0xffu, 1020);
+        assert(ok.valid && ok.fresh && ok.pMaxCorePermille == 1000u);
+        // Entire P cluster drops offline (validMask = 0x0f) -> immediate fallback.
+        for (unsigned c = 0; c < 4; ++c) i[c] += 480000ULL;
+        auto off = rj.update(b, i, 0x0fu, 1040);
+        assert(!off.valid && !off.fresh);
+        // P cluster rejoins with huge pre-accumulated busy counter -> must rebase on join poll,
+        // NOT compute delta against pre-offline baseline!
+        b[4] = 999999999ULL;
+        for (unsigned c = 0; c < 4; ++c) i[c] += 480000ULL;
+        auto join = rj.update(b, i, 0xffu, 1060);
+        assert(!join.valid && !join.fresh);
+        // Subsequent idle poll on all cores -> fresh 0% P load (proving clean rebase).
+        for (unsigned c = 0; c < 8; ++c) i[c] += 480000ULL;
+        auto after = rj.update(b, i, 0xffu, 1080);
+        assert(after.valid && after.fresh && after.pMaxCorePermille == 0u);
+    }
 }
 
 } // namespace
@@ -502,6 +630,7 @@ int main() {
     testPostBurstDecayUnmeasuredAndMidBandFrames();
     testPanelOffStandbyMediaAndStaticPin();
     testClusterBusySamplerAndDecoupledDvfs();
-    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh backoff/release, unmeasured/mid-band decay, standby, staticPin, split E/P DVFS)");
+    testClusterStaleExpiryAndRollbackRejoin();
+    puts("PASS gaokun_epss_host (6-gear LUT, 120Hz deadline, joint thermal, GPU yield, LMh backoff/release, unmeasured/mid-band decay, standby, staticPin, split E/P DVFS, stale expiry & rollback/rejoin)");
     return 0;
 }

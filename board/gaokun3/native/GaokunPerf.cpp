@@ -242,6 +242,7 @@ void run(void *,wait_result_t) {
         unsigned gpuLevel=0u,gpuTemp=0u;
         gaokun_dcvs_thermal_state(&gpuLevel,&gpuTemp);
         bool splitActive=false;
+        bool splitFresh=false;
         gkepss::ClusterBusySample cSample{};
         if (splitWanted) {
             uint64_t busyArr[gkepss::kMaxLogicalCpus]{};
@@ -251,13 +252,15 @@ void run(void *,wait_result_t) {
                 if (gaokun_cpu_usage_mach(int(c),&busyArr[c],&idleArr[c]))
                     validMask|=uint8_t(1u<<c);
             }
-            if ((validMask&0x0fu) && (validMask&0xf0u)) {
-                cSample=clusterSampler.update(busyArr,idleArr,validMask);
-                splitActive=cSample.valid;
-            }
+            cSample=clusterSampler.update(busyArr,idleArr,validMask,tMs);
+            splitActive=cSample.valid;
+            splitFresh=cSample.fresh;
         }
         uint32_t curBusy=splitActive?cSample.totalAvgPermille:cpuSampler.lastBusyPermille;
-        if (!splitActive) {
+        if (splitActive) {
+            // Re-seed HOST_CPU_LOAD_INFO if we later fall back so it never diffs across stale boot ticks.
+            if (cpuSampler.initialized) cpuSampler={};
+        } else {
             host_cpu_load_info_data_t cpuInfo{};
             mach_msg_type_number_t cpuCnt=HOST_CPU_LOAD_INFO_COUNT;
             if (host_statistics(host_self(),HOST_CPU_LOAD_INFO,reinterpret_cast<host_info_t>(&cpuInfo),&cpuCnt)==KERN_SUCCESS) {
@@ -275,7 +278,7 @@ void run(void *,wait_result_t) {
             tMs,temp,curInput,frameDelta,curBusy,panelOff,staticPin,
             flushUs+copyUs,flushUs,gapUs,gpuTemp,gpuLevel,
             load(observed[1]),load(requested[1]),mediaBoost,
-            splitActive,cSample.eAvgPermille,cSample.eMaxCorePermille,
+            splitActive,splitFresh,cSample.eAvgPermille,cSample.eMaxCorePermille,
             cSample.pAvgPermille,cSample.pMaxCorePermille
         };
         const gkepss::Decision dec=gov.step(sample);

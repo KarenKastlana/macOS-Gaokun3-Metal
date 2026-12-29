@@ -77,6 +77,8 @@ constexpr uint32_t kMinTickWindow        = 16u;
 constexpr unsigned kMaxLogicalCpus       = 8u;
 constexpr unsigned kClusterSplitCpu      = 4u;
 constexpr uint64_t kMinClusterMachWindow = 100000ULL; // ~4.2 ms at 24 MHz
+constexpr uint32_t kClusterMaxStalePolls = 5u;        // expire after 5 stale polls
+constexpr uint64_t kClusterStaleExpireMs = 250u;      // or 250 ms without fresh deltas
 constexpr uint32_t kPMaxBurstPermille    = 880u;
 constexpr uint32_t kPAvgBurstPermille    = 550u;
 constexpr uint32_t kPMaxFgPermille       = 700u;
@@ -178,31 +180,54 @@ struct ClusterBusySample {
     uint32_t pMaxCorePermille = 0;
     uint32_t totalAvgPermille = 0;
     bool valid = false;
+    bool fresh = false;
 };
 
 struct ClusterBusySampler {
     uint8_t seenMask = 0;
     bool hasSample = false;
+    uint32_t stalePolls = 0;
+    uint64_t lastFreshMs = 0;
     uint64_t prevBusy[kMaxLogicalCpus]{};
     uint64_t prevIdle[kMaxLogicalCpus]{};
     ClusterBusySample last{};
 
+    void resetSample() {
+        hasSample = false;
+        stalePolls = 0;
+        last = {};
+    }
+
     ClusterBusySample update(const uint64_t busy[kMaxLogicalCpus],
                              const uint64_t idle[kMaxLogicalCpus],
-                             uint8_t validMask) {
+                             uint8_t validMask,
+                             uint64_t nowMs) {
         uint64_t eSum = 0, pSum = 0, tSum = 0;
         uint32_t eMax = 0, pMax = 0;
         unsigned eCnt = 0, pCnt = 0, tCnt = 0;
         for (unsigned c = 0; c < kMaxLogicalCpus; ++c) {
-            if (!(validMask & (1u << c))) continue;
-            if (!(seenMask & (1u << c))) {
-                seenMask |= uint8_t(1u << c);
+            const uint8_t bit = uint8_t(1u << c);
+            if (!(validMask & bit)) {
+                // CPU went offline/unavailable: clear baseline so rejoin rebases cleanly.
+                seenMask &= uint8_t(~bit);
+                prevBusy[c] = 0;
+                prevIdle[c] = 0;
+                continue;
+            }
+            if (!(seenMask & bit)) {
+                seenMask |= bit;
                 prevBusy[c] = busy[c];
                 prevIdle[c] = idle[c];
                 continue;
             }
-            const uint64_t dBusy = busy[c] >= prevBusy[c] ? (busy[c] - prevBusy[c]) : 0ULL;
-            const uint64_t dIdle = idle[c] >= prevIdle[c] ? (idle[c] - prevIdle[c]) : 0ULL;
+            // Counter rollback (e.g. reset/re-online): rebase immediately instead of pinning stale prev.
+            if (busy[c] < prevBusy[c] || idle[c] < prevIdle[c]) {
+                prevBusy[c] = busy[c];
+                prevIdle[c] = idle[c];
+                continue;
+            }
+            const uint64_t dBusy = busy[c] - prevBusy[c];
+            const uint64_t dIdle = idle[c] - prevIdle[c];
             const uint64_t dTotal = dBusy + dIdle;
             if (dTotal < kMinClusterMachWindow) continue;
             prevBusy[c] = busy[c];
@@ -220,7 +245,27 @@ struct ClusterBusySampler {
                 ++pCnt;
             }
         }
-        if (eCnt == 0u || pCnt == 0u) return last;
+        // If an entire cluster disappeared from validMask, expire into fallback immediately.
+        if (!(validMask & 0x0fu) || !(validMask & 0xf0u)) {
+            resetSample();
+            return last;
+        }
+        if (eCnt == 0u || pCnt == 0u) {
+            if (!hasSample) {
+                last = {};
+                return last;
+            }
+            ++stalePolls;
+            const bool timeExpired = (nowMs >= lastFreshMs &&
+                                      nowMs - lastFreshMs >= kClusterStaleExpireMs);
+            if (stalePolls >= kClusterMaxStalePolls || timeExpired) {
+                resetSample();
+                return last;
+            }
+            ClusterBusySample cached = last;
+            cached.fresh = false;
+            return cached;
+        }
         const uint32_t rawEAvg = uint32_t((eSum + eCnt / 2u) / eCnt);
         const uint32_t rawPAvg = uint32_t((pSum + pCnt / 2u) / pCnt);
         const uint32_t rawTAvg = uint32_t((tSum + tCnt / 2u) / tCnt);
@@ -233,7 +278,10 @@ struct ClusterBusySampler {
         last.pMaxCorePermille = ewma(last.pMaxCorePermille, pMax, hasSample);
         last.totalAvgPermille = ewma(last.totalAvgPermille, rawTAvg, hasSample);
         last.valid = true;
+        last.fresh = true;
         hasSample = true;
+        stalePolls = 0;
+        lastFreshMs = nowMs;
         return last;
     }
 };
@@ -255,6 +303,7 @@ struct Sample {
     uint32_t requestedBigKHz = 0;
     bool mediaBoost = false;
     bool splitClusters = false;
+    bool splitFresh = false;
     uint32_t eAvgPermille = 0;
     uint32_t eMaxCorePermille = 0;
     uint32_t pAvgPermille = 0;
@@ -429,17 +478,22 @@ struct Governor {
             lmhHoldUntilMs = 0;
             lmhHoldDurationMs = kLmhHoldMs;
             if (s.splitClusters) {
-                if (s.eAvgPermille >= kStandbyBusyPermille || s.eMaxCorePermille >= kEMaxNormalPermille) {
-                    eStandbyBoost = true;
-                    extend(eStandbyUntilMs, s.nowMs + kStandbyHoldMs);
-                } else if (eStandbyBoost && s.eAvgPermille < kStandbyExitPermille && s.nowMs >= eStandbyUntilMs) {
-                    eStandbyBoost = false;
-                }
-                if (s.pAvgPermille >= kStandbyBusyPermille || s.pMaxCorePermille >= kPMaxFgPermille) {
-                    pStandbyBoost = true;
-                    extend(pStandbyUntilMs, s.nowMs + kStandbyHoldMs);
-                } else if (pStandbyBoost && s.pAvgPermille < kStandbyExitPermille && s.nowMs >= pStandbyUntilMs) {
-                    pStandbyBoost = false;
+                if (s.splitFresh) {
+                    if (s.eAvgPermille >= kStandbyBusyPermille || s.eMaxCorePermille >= kEMaxNormalPermille) {
+                        eStandbyBoost = true;
+                        extend(eStandbyUntilMs, s.nowMs + kStandbyHoldMs);
+                    } else if (eStandbyBoost && s.eAvgPermille < kStandbyExitPermille && s.nowMs >= eStandbyUntilMs) {
+                        eStandbyBoost = false;
+                    }
+                    if (s.pAvgPermille >= kStandbyBusyPermille || s.pMaxCorePermille >= kPMaxFgPermille) {
+                        pStandbyBoost = true;
+                        extend(pStandbyUntilMs, s.nowMs + kStandbyHoldMs);
+                    } else if (pStandbyBoost && s.pAvgPermille < kStandbyExitPermille && s.nowMs >= pStandbyUntilMs) {
+                        pStandbyBoost = false;
+                    }
+                } else {
+                    if (eStandbyBoost && s.nowMs >= eStandbyUntilMs) eStandbyBoost = false;
+                    if (pStandbyBoost && s.nowMs >= pStandbyUntilMs) pStandbyBoost = false;
                 }
                 unsigned eWant = eStandbyBoost ? kNormalGear : kQuietGear;
                 unsigned pWant = pStandbyBoost ? kNormalGear : kQuietGear;
@@ -543,30 +597,35 @@ struct Governor {
 
         if (s.splitClusters) {
             // Decoupled per-cluster DVFS:
-            //   - Single P-core >=700 permille immediately lifts P to G4 (G5 after 2 ticks >=880)
+            //   - Single P-core >=700 permille immediately lifts P to G4 (G5 after 2 fresh ticks >=880)
             //     while idle E stays at G0/G1.
             //   - Background E-cluster saturation lifts E to G3/G4 while idle P stays at G0.
+            //   - Cached/sub-window reads (splitFresh == false) NEVER advance burst streaks or
+            //     extend hold timers; existing floors hold until either fresh data arrives or the
+            //     sampler expires into HOST_CPU_LOAD_INFO fallback.
             unsigned pBusyWant = kQuietGear;
-            if (s.pMaxCorePermille >= kPMaxBurstPermille) {
-                ++pHighStreak;
-            } else {
-                pHighStreak = 0;
-            }
-            if (s.pAvgPermille >= kPAvgBurstPermille || pHighStreak >= kSingleCoreBurstTicks) {
-                pBusyWant = kBurstGear;
-                extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
-                extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
-                calmFrames = 0;
-                burstSubTargetFrames = 0;
-            } else if (s.pMaxCorePermille >= kPMaxFgPermille || s.pAvgPermille >= kPAvgFgPermille) {
-                pBusyWant = kForegroundGear;
-                extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
-                extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
-                calmFrames = 0;
-            } else if (s.pMaxCorePermille >= kPMaxNormalPermille || s.pAvgPermille >= kPAvgNormalPermille) {
-                pBusyWant = kNormalGear;
-            } else if (s.pMaxCorePermille >= kPMaxBalPermille || s.pAvgPermille >= kPAvgBalPermille) {
-                pBusyWant = kBalancedGear;
+            if (s.splitFresh) {
+                if (s.pMaxCorePermille >= kPMaxBurstPermille) {
+                    ++pHighStreak;
+                } else {
+                    pHighStreak = 0;
+                }
+                if (s.pAvgPermille >= kPAvgBurstPermille || pHighStreak >= kSingleCoreBurstTicks) {
+                    pBusyWant = kBurstGear;
+                    extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
+                    extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+                    calmFrames = 0;
+                    burstSubTargetFrames = 0;
+                } else if (s.pMaxCorePermille >= kPMaxFgPermille || s.pAvgPermille >= kPAvgFgPermille) {
+                    pBusyWant = kForegroundGear;
+                    extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
+                    extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+                    calmFrames = 0;
+                } else if (s.pMaxCorePermille >= kPMaxNormalPermille || s.pAvgPermille >= kPAvgNormalPermille) {
+                    pBusyWant = kNormalGear;
+                } else if (s.pMaxCorePermille >= kPMaxBalPermille || s.pAvgPermille >= kPAvgBalPermille) {
+                    pBusyWant = kBalancedGear;
+                }
             }
 
             unsigned pFloor = kQuietGear;
@@ -606,22 +665,24 @@ struct Governor {
             if (pWant > effCap) pWant = effCap;
 
             unsigned eBusyWant = kQuietGear;
-            if (s.eMaxCorePermille >= kEMaxFgPermille) {
-                ++eHighStreak;
-            } else {
-                eHighStreak = 0;
-            }
-            if (s.eAvgPermille >= kEAvgFgPermille || eHighStreak >= kSingleCoreBurstTicks) {
-                eBusyWant = kForegroundGear;
-                extend(eBoostUntilMs, s.nowMs + kLoadBoostHoldMs);
-                extend(eNormalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
-            } else if (s.eAvgPermille >= kEAvgNormalPermille || s.eMaxCorePermille >= kEMaxNormalPermille) {
-                eBusyWant = kNormalGear;
-                extend(eNormalUntilMs, s.nowMs + kLoadBoostHoldMs);
-            } else if (s.eAvgPermille >= kEAvgBalPermille || s.eMaxCorePermille >= kEMaxBalPermille) {
-                eBusyWant = kBalancedGear;
-            } else if (s.eAvgPermille >= kEAvgLightPermille) {
-                eBusyWant = kLightGear;
+            if (s.splitFresh) {
+                if (s.eMaxCorePermille >= kEMaxFgPermille) {
+                    ++eHighStreak;
+                } else {
+                    eHighStreak = 0;
+                }
+                if (s.eAvgPermille >= kEAvgFgPermille || eHighStreak >= kSingleCoreBurstTicks) {
+                    eBusyWant = kForegroundGear;
+                    extend(eBoostUntilMs, s.nowMs + kLoadBoostHoldMs);
+                    extend(eNormalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+                } else if (s.eAvgPermille >= kEAvgNormalPermille || s.eMaxCorePermille >= kEMaxNormalPermille) {
+                    eBusyWant = kNormalGear;
+                    extend(eNormalUntilMs, s.nowMs + kLoadBoostHoldMs);
+                } else if (s.eAvgPermille >= kEAvgBalPermille || s.eMaxCorePermille >= kEMaxBalPermille) {
+                    eBusyWant = kBalancedGear;
+                } else if (s.eAvgPermille >= kEAvgLightPermille) {
+                    eBusyWant = kLightGear;
+                }
             }
 
             unsigned eFloor = kQuietGear;
@@ -650,6 +711,10 @@ struct Governor {
             return {lWant, outMode, thermalCap, hot, false, gpuYield, lmhLimited,
                     eWant, pWant, lWant};
         }
+
+        // Fallback or gkfq-split=0: clear split burst streaks so stale streaks cannot leak across modes.
+        pHighStreak = 0;
+        eHighStreak = 0;
 
         // Legacy coupled 8-core CPU busy demand with Schmitt hysteresis (gkfq-split=0).
         unsigned busyWant = kQuietGear;
