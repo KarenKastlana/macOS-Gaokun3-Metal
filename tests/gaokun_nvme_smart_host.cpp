@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ASan/UBSan regression suite for GaokunNvmeSmart.h + GaokunNvme.h
-// Queue::readSmartLog(): adminSeq continuity (logQueues=true/false), 16-slot
-// ring wrap & phase flip, pre/post DMA cache sync ordering, NSID/CDW10 format,
-// Kelvin bounds & Sensor 1/2 suppression, timeout/bad-cqe fault latching with
-// unaffected IO SQ1, CQE error backoff, seqlock contention & 35 s staleness.
+// split-phase non-blocking Queue::submitSmartLog() / reapSmartLog():
+// adminSeq continuity (logQueues=true/false), 16-slot ring wrap & phase flip,
+// pre/post DMA cache sync ordering on disjoint page 1 + 0x800 (zero page 2 touch),
+// zero spins / zero sleeps, delayed 250 ms CQE with concurrent SQ1 reads,
+// delayed reap after SQ1 burst, 300 ms monotonic timeout + late-DMA quarantine,
+// CQE error backoff, BadCqe fault latch, Kelvin bounds, and seqlock staleness.
 
 #include <cassert>
 #include <cstdint>
@@ -24,7 +26,7 @@ struct SmartMockBus {
     uint32_t pages[16 * 1024]{};
     uint8_t  smartPayload[512]{};
 
-    enum class Mode { Ok, CmdError, Timeout, BadCid, BadSqid } mode = Mode::Ok;
+    enum class Mode { Ok, DelayedOk, CmdError, Timeout, BadCid, BadSqid } mode = Mode::Ok;
 
     uint32_t ccWrites = 0u;
     uint32_t adminSqDoorbells = 0u;
@@ -35,7 +37,7 @@ struct SmartMockBus {
 
     // Cache-sync ordering proof: track syncs on disjoint SMART slot (page 1 + 0x800,
     // VA pages + 1536) before & after doorbell, and prove page 2 (APFS bounce buffer)
-    // is NEVER synced or touched by readSmartLog().
+    // is NEVER synced or touched by submitSmartLog() / reapSmartLog().
     uint32_t preSyncCount = 0u;
     uint32_t postSyncCount = 0u;
     uint32_t page2SyncCount = 0u;
@@ -52,6 +54,12 @@ struct SmartMockBus {
     uint32_t lastAdminCdw12 = 0u;
     uint32_t lastAdminCdw13 = 0u;
 
+    // Deferred CQE metadata for Mode::DelayedOk
+    bool     delayedPending = false;
+    unsigned delayedSlot = 0u;
+    uint32_t delayedPhase = 0u;
+    uint16_t delayedCid = 0u;
+
     uint32_t adminSeqSeen = 0u;
     uint32_t ioSeqSeen = 0u;
 
@@ -67,6 +75,19 @@ struct SmartMockBus {
         sawDoorbell = false;
         syncedDataBeforeDoorbell = false;
         injectedDmaPendingSync = false;
+        delayedPending = false;
+    }
+
+    void completeDelayedAdmin() {
+        assert(delayedPending);
+        uint32_t *cq = pages + 1024U + delayedSlot * 4U;
+        memset(pages + 1536U, 0xAA, 512U);
+        injectedDmaPendingSync = true;
+        cq[0] = 0U;
+        cq[1] = 0U;
+        cq[2] = 0U;
+        cq[3] = (delayedPhase << 16) | delayedCid;
+        delayedPending = false;
     }
 
     void sync(uint32_t *p, unsigned bytes) {
@@ -135,8 +156,16 @@ struct SmartMockBus {
             lastAdminCdw13 = sq[13];
 
             if (mode == Mode::Timeout) {
-                // Leave CQE phase inverted so poll times out; rewind adminSeqSeen for later checks.
+                // Leave CQE phase inverted so poll times out.
                 cq[3] = ((phase ^ 1U) << 16) | cid;
+                return;
+            }
+            if (mode == Mode::DelayedOk) {
+                cq[3] = ((phase ^ 1U) << 16) | cid;
+                delayedPending = true;
+                delayedSlot = slot;
+                delayedPhase = phase;
+                delayedCid = cid;
                 return;
             }
             if (mode == Mode::BadCid) {
@@ -155,7 +184,7 @@ struct SmartMockBus {
                 return;
             }
 
-            // Success: write poison to CPU cache of SMART slot (pages + 1536) until post-CQE sync.
+            // Immediate success: write poison to CPU cache of SMART slot until post-CQE sync.
             memset(pages + 1536U, 0xAA, 512U);
             injectedDmaPendingSync = true;
             cq[0] = 0U;
@@ -232,10 +261,10 @@ void testAdminSeqAndWrapAndSync() {
         assert(r.adminSeq == expectedStart);
 
         GaokunNvme::Queue<SmartMockBus> q{bus, r, bus.pages};
-        // Issue 20 consecutive SMART reads crossing the 16-slot ring wrap twice (phase 1 -> 0 -> 1).
+        // Issue 20 consecutive split-phase SMART reads crossing the 16-slot ring wrap twice.
         for (unsigned k = 0; k < 20U; ++k) {
             bus.resetStats();
-            // Fill APFS bounce page 2 with canary to prove readSmartLog() NEVER touches page 2.
+            // Fill APFS bounce page 2 with canary to prove SMART NEVER touches page 2.
             uint8_t page2Canary[4096];
             memset(page2Canary, 0xC3, sizeof(page2Canary));
             memcpy(bus.pages + 2048U, page2Canary, sizeof(page2Canary));
@@ -243,9 +272,20 @@ void testAdminSeqAndWrapAndSync() {
             const uint16_t tempK = static_cast<uint16_t>(305U + (k % 20U));
             buildSmartLog(bus.smartPayload, tempK, 312U, 0U, 0x01u, 98u, 10u, 3u,
                           123456ULL + k, 654321ULL + k, 42ULL, 100ULL + k, 1ULL, 0ULL);
+
+            SmartPending pending{};
+            const uint64_t tSub = 1000000ULL + k * kSmartPollIntervalUs;
+            assert(q.submitSmartLog(pending, tSub) == ReadStatus::Pending);
+            assert(pending.active && bus.spinCalls == 0u && bus.pauseCalls == 0u);
+            assert(bus.adminSqDoorbells == 1u && bus.adminCqDoorbells == 0u);
+            // Duplicate submit while already active is a safe no-op returning Pending.
+            assert(q.submitSmartLog(pending, tSub + 10ULL) == ReadStatus::Pending);
+            assert(bus.adminSqDoorbells == 1u);
+
             uint8_t out[kSmartBytes]{};
             uint32_t cqe = 0u;
-            assert(q.readSmartLog(out, &cqe) == ReadStatus::Ok);
+            assert(q.reapSmartLog(pending, tSub + 1000ULL, out, &cqe) == ReadStatus::Ok);
+            assert(bus.spinCalls == 0u && bus.pauseCalls == 0u);
             assert(r.adminSeq == expectedStart + k + 1U);
             assert(bus.ccWrites == 0u);
             assert(bus.adminSqDoorbells == 1u && bus.adminCqDoorbells == 1u);
@@ -262,7 +302,7 @@ void testAdminSeqAndWrapAndSync() {
             assert(memcmp(bus.pages + 2048U, page2Canary, sizeof(page2Canary)) == 0);
 
             SmartSample s{};
-            assert(parseSmartLog(out, 1000000ULL + k * kSmartPollIntervalUs, s));
+            assert(parseSmartLog(out, tSub + 1000ULL, s));
             assert(s.compositeDeciC == (int32_t(tempK) - 273) * 10);
             assert(s.sensor1DeciC == 390 && s.sensor2DeciC == -32768);
             assert(s.tempValidMask == 0x03u); // bit0 + bit1 only; sensor2==0 suppressed!
@@ -274,6 +314,72 @@ void testAdminSeqAndWrapAndSync() {
         }
         // Normal IO SQ1 block read still works cleanly right after SMART reads!
         assert(q.read(0, 1) == nullptr && bus.ioReads == 1U);
+    }
+}
+
+void testNonBlockingDelayedCqeAndBurstReap() {
+    using namespace GaokunNvmeSmart;
+
+    // 1. Delayed 250 ms Admin CQE: SQ1 reads complete with 0 spins / 0 sleeps while
+    //    SMART stays in-flight, and CQE is cleanly reaped once ready at t = +250 ms.
+    {
+        SmartMockBus bus{};
+        bus.adminSeqSeen = 3U;
+        GaokunNvme::Report r{};
+        initReport(r, true);
+        assert(GaokunNvme::createIoQueues(bus, r, bus.pages) == nullptr);
+        GaokunNvme::Queue<SmartMockBus> q{bus, r, bus.pages};
+        bus.resetStats();
+        bus.mode = SmartMockBus::Mode::DelayedOk;
+        buildSmartLog(bus.smartPayload, 314u, 315u, 312u, 0u, 100u, 10u, 0u,
+                      1ULL, 2ULL, 3ULL, 4ULL, 0ULL, 0ULL);
+
+        PollState ps{};
+        ps.enabled = true;
+        const uint64_t t0 = 5000000ULL;
+        assert(ps.due(t0));
+        assert(q.submitSmartLog(ps.pending, t0) == ReadStatus::Pending);
+        assert(ps.inFlight() && !ps.due(t0) && ps.sleepMs(t0) == kSmartInFlightSleepMs);
+
+        uint8_t out[kSmartBytes]{};
+        // Still pending at +1 ms & +150 ms; IO SQ1 reads run immediately with 0 SMART wait!
+        assert(q.reapSmartLog(ps.pending, t0 + 1000ULL, out) == ReadStatus::Pending);
+        assert(q.read(10, 1) == nullptr && bus.ioReads == 1U);
+        assert(q.reapSmartLog(ps.pending, t0 + 150000ULL, out) == ReadStatus::Pending);
+        assert(q.read(11, 1) == nullptr && bus.ioReads == 2U);
+        assert(bus.spinCalls == 0u && bus.pauseCalls == 0u && bus.adminCqDoorbells == 0u);
+
+        // At +250 ms, SSD finishes SMART DMA + CQE; reap succeeds cleanly!
+        bus.completeDelayedAdmin();
+        assert(q.reapSmartLog(ps.pending, t0 + 250000ULL, out) == ReadStatus::Ok);
+        assert(!ps.noteResult(ReadStatus::Ok, t0 + 250000ULL));
+        assert(!ps.inFlight() && ps.active() && !ps.faulted && r.adminSeq == 9U);
+        assert(bus.spinCalls == 0u && bus.pauseCalls == 0u && bus.adminCqDoorbells == 1u);
+        SmartSample s{};
+        assert(parseSmartLog(out, t0 + 250000ULL, s) && s.compositeDeciC == 410);
+    }
+
+    // 2. Late reap after SQ1 burst (> 300 ms): if CQE ALREADY completed, reapSmartLog()
+    //    must reap Ok rather than falsely declaring Timeout and permanently latching faulted.
+    {
+        SmartMockBus bus{};
+        bus.adminSeqSeen = 3U;
+        GaokunNvme::Report r{};
+        initReport(r, true);
+        assert(GaokunNvme::createIoQueues(bus, r, bus.pages) == nullptr);
+        GaokunNvme::Queue<SmartMockBus> q{bus, r, bus.pages};
+        bus.resetStats();
+        bus.mode = SmartMockBus::Mode::DelayedOk;
+        buildSmartLog(bus.smartPayload, 316u, 0u, 0u, 0u, 99u, 10u, 1u, 0, 0, 0, 0, 0, 0);
+
+        SmartPending p{};
+        const uint64_t t0 = 2000000ULL;
+        assert(q.submitSmartLog(p, t0) == ReadStatus::Pending);
+        bus.completeDelayedAdmin();
+        uint8_t out[kSmartBytes]{};
+        assert(q.reapSmartLog(p, t0 + 400000ULL, out) == ReadStatus::Ok);
+        SmartSample s{};
+        assert(parseSmartLog(out, t0 + 400000ULL, s) && s.compositeDeciC == 430);
     }
 }
 
@@ -331,23 +437,25 @@ void testErrorIsolationAndFaultLatch() {
 
         for (unsigned i = 1u; i <= 3u; ++i) {
             assert(ps.due(t));
-            const auto rc = q.readSmartLog(out, &cqe);
+            assert(q.submitSmartLog(ps.pending, t) == ReadStatus::Pending);
+            const auto rc = q.reapSmartLog(ps.pending, t + 1000ULL, out, &cqe);
             assert(rc == ReadStatus::CommandError && ((cqe >> 17) & 0x7ffU) == 2U);
             assert(r.adminSeq == 8U + i);
-            const bool halted = ps.noteResult(rc, t);
+            const bool halted = ps.noteResult(rc, t + 1000ULL);
             assert(halted == (i == 3u));
-            assert(ps.unsupported == (i == 3u) && !ps.faulted);
-            t += kSmartPollIntervalUs;
+            assert(!ps.inFlight() && ps.unsupported == (i == 3u) && !ps.faulted);
+            t += kSmartPollIntervalUs + 1000ULL;
         }
         assert(!ps.active() && !ps.due(t) && ps.sleepMs(t) == 0u);
-        assert(bus.ccWrites == 0u);
+        assert(bus.ccWrites == 0u && bus.spinCalls == 0u && bus.pauseCalls == 0u);
         // Boot block I/O on IO SQ1 remains 100% online!
         assert(q.read(10, 1) == nullptr && bus.ioReads == 1U);
     }
 
-    // 2. Timeout: bounded 32 spin + 300 pause tries, NO adminSeq advance, NO CC/CSTS touch,
-    //    permanent faulted latch, IO SQ1 stays 100% online, AND late SMART DMA arriving after
-    //    timeout writes ONLY to quarantined page 1 + 0x800 — NEVER corrupting APFS page 2!
+    // 2. Monotonic 300 ms timeout: ZERO spins/pauses, stays Pending up to 299.999 ms,
+    //    NO adminSeq advance, NO CC/CSTS touch, permanent faulted latch, IO SQ1 stays 100%
+    //    online, AND late SMART DMA arriving after timeout writes ONLY to quarantined
+    //    page 1 + 0x800 — NEVER corrupting APFS page 2!
     {
         SmartMockBus bus{};
         bus.adminSeqSeen = 3U;
@@ -361,20 +469,27 @@ void testErrorIsolationAndFaultLatch() {
         PollState ps{};
         ps.enabled = true;
         uint8_t out[kSmartBytes]{};
-        const auto rc = q.readSmartLog(out);
+        const uint64_t t0 = 2000000ULL;
+        assert(q.submitSmartLog(ps.pending, t0) == ReadStatus::Pending);
+        assert(ps.inFlight());
+        // Just before 300 ms: still Pending (0 spins/pauses).
+        assert(q.reapSmartLog(ps.pending, t0 + uint64_t(kSmartTimeoutMs) * 1000ULL - 1ULL, out) ==
+               ReadStatus::Pending);
+        // IO SQ1 keeps running unaffected while SMART is still in-flight!
+        assert(q.read(42, 1) == nullptr && bus.ioReads == 1U);
+        // At exact 300 ms boundary: Timeout!
+        const auto rc = q.reapSmartLog(ps.pending, t0 + uint64_t(kSmartTimeoutMs) * 1000ULL, out);
         assert(rc == ReadStatus::Timeout);
-        assert(bus.spinCalls == kSmartSpinTries && bus.pauseCalls == kSmartTimeoutMs);
+        assert(bus.spinCalls == 0u && bus.pauseCalls == 0u);
         assert(bus.adminCqDoorbells == 0u && bus.ccWrites == 0u);
         assert(r.adminSeq == 8U); // untouched!
         assert(bus.lastAdminPrp1 == r.dma[1] + kSmartDmaOffset);
-        assert(ps.noteResult(rc, 2000000ULL));
-        assert(ps.faulted && !ps.active() && !ps.due(999999999ULL));
+        assert(ps.noteResult(rc, t0 + uint64_t(kSmartTimeoutMs) * 1000ULL));
+        assert(ps.faulted && !ps.inFlight() && !ps.active() && !ps.due(999999999ULL));
 
-        // IO SQ1 keeps running unaffected on page 2!
-        assert(q.read(42, 1) == nullptr && bus.ioReads == 1U);
+        // Simulate late NVMe SMART DMA completing after timeout into captured PRP1:
         uint8_t apfsData[512];
         memcpy(apfsData, bus.pages + 2048U, sizeof(apfsData));
-        // Simulate late NVMe SMART DMA completing at t > 300 ms into captured PRP1:
         assert(bus.lastAdminPrp1 >= r.dma[1] && bus.lastAdminPrp1 + kSmartBytes <= r.dma[1] + 4096ULL);
         const uint64_t offInPage1 = bus.lastAdminPrp1 - r.dma[1];
         assert(offInPage1 == kSmartDmaOffset && offInPage1 >= 256ULL); // disjoint from 256 B Admin CQ
@@ -397,23 +512,31 @@ void testErrorIsolationAndFaultLatch() {
         PollState ps{};
         ps.enabled = true;
         uint8_t out[kSmartBytes]{};
-        const auto rc = q.readSmartLog(out);
+        assert(q.submitSmartLog(ps.pending, 2000000ULL) == ReadStatus::Pending);
+        const auto rc = q.reapSmartLog(ps.pending, 2001000ULL, out);
         assert(rc == ReadStatus::BadCqe);
         assert(bus.adminCqDoorbells == 0u && bus.ccWrites == 0u && r.adminSeq == 8U);
-        assert(ps.noteResult(rc, 2000000ULL) && ps.faulted && !ps.active());
+        assert(ps.noteResult(rc, 2001000ULL) && ps.faulted && !ps.inFlight() && !ps.active());
         assert(q.read(7, 1) == nullptr && bus.ioReads == 1U);
     }
 
-    // 4. NotReady guard when DMA/out invalid or r.dma[1] unaligned does not ring doorbell.
+    // 4. NotReady guard when DMA/out/pending invalid or r.dma[1] unaligned does not ring doorbell.
     {
         SmartMockBus bus{};
         GaokunNvme::Report r{};
         GaokunNvme::Queue<SmartMockBus> q{bus, r, bus.pages};
+        SmartPending p{};
         uint8_t out[kSmartBytes]{};
-        assert(q.readSmartLog(out) == ReadStatus::NotReady);
-        assert(q.readSmartLog(nullptr) == ReadStatus::NotReady);
+        assert(q.submitSmartLog(p, 1000ULL) == ReadStatus::NotReady && !p.active);
+        assert(q.reapSmartLog(p, 1000ULL, out) == ReadStatus::NotReady);
         r.dma[1] = 0x90001004ULL; // unaligned page 1 -> rejected!
-        assert(q.readSmartLog(out) == ReadStatus::NotReady);
+        assert(q.submitSmartLog(p, 1000ULL) == ReadStatus::NotReady && !p.active);
+        r.dma[1] = 0x90001000ULL;
+        p.active = true;
+        p.slot = 16U; // out-of-range slot rejected
+        assert(q.reapSmartLog(p, 1000ULL, out) == ReadStatus::NotReady);
+        p.slot = 0U;
+        assert(q.reapSmartLog(p, 1000ULL, nullptr) == ReadStatus::NotReady);
         assert(bus.adminSqDoorbells == 0u);
     }
 }
@@ -459,6 +582,7 @@ void testSeqlockCacheAndStaleness() {
 
 int main() {
     testAdminSeqAndWrapAndSync();
+    testNonBlockingDelayedCqeAndBurstReap();
     testKelvinBoundsAndParser();
     testErrorIsolationAndFaultLatch();
     testSeqlockCacheAndStaleness();

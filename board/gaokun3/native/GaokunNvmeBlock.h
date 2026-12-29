@@ -173,10 +173,13 @@ public:
     const GaokunNvme::Report &reportSnapshot() const;
 
     struct NoopSmartPoller {
+        static bool inFlight() { return false; }
         static bool dueNow() { return false; }
         static void sleep(IOLock *l, void *ev) { IOLockSleep(l, ev, THREAD_UNINT); }
         template <typename Q>
-        static void poll(Q &) {}
+        static void submit(Q &) {}
+        template <typename Q>
+        static void reap(Q &) {}
     };
 
     template <typename QueueT, typename SmartPoller = NoopSmartPoller>
@@ -185,11 +188,23 @@ public:
                       SmartPoller *smart = nullptr) {
         const char *failure = nullptr;
         for (;;) {
-            if (smart && !failure) smart->poll(q);
+            if (smart && !failure && smart->inFlight()) smart->reap(q);
             IOLockLock(lock);
             while (!head && online) {
                 if (smart && !failure) {
-                    if (smart->dueNow()) break;
+                    if (smart->inFlight()) {
+                        // Sleep at 1 ms cadence while Admin SMART CQE is in-flight;
+                        // enqueueNvmeRequest() wakes us instantaneously via IOLockWakeup.
+                        smart->sleep(lock, &head);
+                        break;
+                    }
+                    if (smart->dueNow()) {
+                        // Submit strictly when SQ1 queue is idle (O(1), zero sleeps).
+                        IOLockUnlock(lock);
+                        smart->submit(q);
+                        IOLockLock(lock);
+                        continue;
+                    }
                     smart->sleep(lock, &head);
                 } else {
                     IOLockSleep(lock, &head, THREAD_UNINT);

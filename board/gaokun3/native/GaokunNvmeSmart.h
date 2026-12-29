@@ -22,8 +22,8 @@ constexpr uint32_t kSmartDmaOffset       = 0x800u;
 constexpr uint32_t kSmartNsid            = 0xFFFFFFFFu;
 // NVMe 1.0..2.0 binary-identical CDW10: NUMDL = (512/4 - 1) = 127 (0x7F), LID = 0x02.
 constexpr uint32_t kSmartCdw10           = ((kSmartBytes / 4u - 1u) << 16) | kLogIdSmart;
-constexpr unsigned kSmartSpinTries       = 32u;
-constexpr unsigned kSmartTimeoutMs       = 300u;
+constexpr uint32_t kSmartInFlightSleepMs = 1u;          // 1 ms idle sleep cadence while in-flight
+constexpr unsigned kSmartTimeoutMs       = 300u;        // 300 ms monotonic in-flight timeout
 constexpr uint64_t kSmartPollIntervalUs  = 10000000ULL; // 10 s paced poll
 constexpr uint64_t kSmartStaleUs         = 35000000ULL; // 35 s staleness expiry
 constexpr uint16_t kMinKelvin            = 223u;        // -50 C
@@ -32,10 +32,23 @@ constexpr unsigned kMaxConsecutiveErrors = 3u;
 
 enum class ReadStatus : uint8_t {
     Ok = 0,          // CQE succeeded, 512 B payload valid, Admin SQ/CQ advanced
+    Pending,         // Admin command submitted / still in-flight (non-blocking)
     CommandError,    // Clean CQE status error, Admin CQ head advanced cleanly
-    Timeout,         // No CQE within 50 ms -> Admin SQ/CQ uncertain -> permanent latch
+    Timeout,         // No CQE within kSmartTimeoutMs (300 ms) -> Admin SQ/CQ uncertain -> permanent latch
     BadCqe,          // CID/SQID mismatch -> Admin SQ/CQ uncertain -> permanent latch
     NotReady,        // Invalid pages/DMA state before ringing hardware
+};
+
+// Tracks one in-flight non-blocking Admin Get Log Page (LID=0x02) command on
+// Admin SQ0/CQ0. Owned exclusively by the single gaokun-nvme worker thread.
+struct SmartPending {
+    bool     active      = false;
+    unsigned index       = 0u;
+    unsigned slot        = 0u;
+    unsigned next        = 0u;
+    uint16_t cid         = 0u;
+    uint32_t wantPhase   = 0u;
+    uint64_t submittedUs = 0ULL;
 };
 
 inline uint16_t loadLe16(const uint8_t *p) {
@@ -204,21 +217,25 @@ struct SmartCache {
 
 // Bounded fault-latch polling state machine owned exclusively by the gaokun-nvme worker.
 struct PollState {
-    bool     enabled     = false;
-    bool     faulted     = false;
-    bool     unsupported = false;
-    bool     loggedBoot  = false;
-    unsigned errStreak   = 0u;
-    uint32_t polls       = 0u;
-    uint32_t errors      = 0u;
-    uint64_t nextPollUs  = 0ULL;
+    bool         enabled     = false;
+    bool         faulted     = false;
+    bool         unsupported = false;
+    bool         loggedBoot  = false;
+    unsigned     errStreak   = 0u;
+    uint32_t     polls       = 0u;
+    uint32_t     errors      = 0u;
+    uint64_t     nextPollUs  = 0ULL;
+    SmartPending pending{};
 
     bool active() const { return enabled && !faulted && !unsupported; }
 
-    bool due(uint64_t nowUs) const { return active() && nowUs >= nextPollUs; }
+    bool inFlight() const { return active() && pending.active; }
+
+    bool due(uint64_t nowUs) const { return active() && !pending.active && nowUs >= nextPollUs; }
 
     uint32_t sleepMs(uint64_t nowUs) const {
         if (!active()) return 0u;
+        if (pending.active) return kSmartInFlightSleepMs;
         if (nowUs >= nextPollUs) return 1u;
         const uint64_t remUs = nextPollUs - nowUs;
         const uint64_t ms = (remUs + 999ULL) / 1000ULL;
@@ -226,8 +243,10 @@ struct PollState {
         return ms > maxMs ? static_cast<uint32_t>(maxMs) : static_cast<uint32_t>(ms);
     }
 
-    // Returns true iff this outcome newly latched faulted or unsupported.
+    // Returns true iff this terminal outcome newly latched faulted or unsupported.
     bool noteResult(ReadStatus st, uint64_t nowUs) {
+        if (st == ReadStatus::Pending) return false;
+        pending = {};
         ++polls;
         const uint64_t nextUs = nowUs <= UINT64_MAX - kSmartPollIntervalUs
                                     ? nowUs + kSmartPollIntervalUs

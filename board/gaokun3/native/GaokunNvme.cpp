@@ -504,8 +504,16 @@ struct NvmeSmartPoller {
         state.nextPollUs = 0ULL;
     }
 
+    static bool quiesced() {
+        return __atomic_load_n(&nvmeSmartQuiesce, __ATOMIC_ACQUIRE) != 0u;
+    }
+
     bool active() const {
-        return state.active() && !__atomic_load_n(&nvmeSmartQuiesce, __ATOMIC_ACQUIRE);
+        return state.active() && !quiesced();
+    }
+
+    bool inFlight() const {
+        return state.inFlight() && !quiesced();
     }
 
     bool dueNow() const {
@@ -527,16 +535,10 @@ struct NvmeSmartPoller {
         (void)IOLockSleepDeadline(l, ev, deadline, THREAD_UNINT);
     }
 
-    __attribute__((noinline)) void poll(GaokunNvme::Queue<Bus> &q) {
-        if (!active()) return;
-        const uint64_t now = nvmeNowUs();
-        if (!state.due(now)) return;
-        uint8_t raw[GaokunNvmeSmart::kSmartBytes]{};
-        uint32_t cqe = 0u;
-        const auto rc = q.readSmartLog(raw, &cqe);
-        const uint64_t doneUs = nvmeNowUs();
+    void finishTerminal(GaokunNvmeSmart::ReadStatus rc, uint32_t cqe,
+                        const uint8_t *raw, uint64_t doneUs) {
         const bool newlyHalted = state.noteResult(rc, doneUs);
-        if (rc == GaokunNvmeSmart::ReadStatus::Ok) {
+        if (rc == GaokunNvmeSmart::ReadStatus::Ok && raw) {
             GaokunNvmeSmart::SmartSample sample{};
             GaokunNvmeSmart::parseSmartLog(raw, doneUs, sample);
             gNvmeSmartCache.publish(sample);
@@ -555,6 +557,26 @@ struct NvmeSmartPoller {
                               rc == GaokunNvmeSmart::ReadStatus::CommandError ? "unsupported" : "not-ready";
             printf("[GAOKUN-NVME] smart halted (%s, cqe=0x%x); block I/O unaffected\n", why, cqe);
         }
+    }
+
+    __attribute__((noinline)) void submit(GaokunNvme::Queue<Bus> &q) {
+        if (!active() || state.inFlight()) return;
+        const uint64_t now = nvmeNowUs();
+        if (!state.due(now)) return;
+        const auto rc = q.submitSmartLog(state.pending, now);
+        if (rc != GaokunNvmeSmart::ReadStatus::Pending) {
+            finishTerminal(rc, 0u, nullptr, nvmeNowUs());
+        }
+    }
+
+    __attribute__((noinline)) void reap(GaokunNvme::Queue<Bus> &q) {
+        if (!inFlight()) return;
+        uint8_t raw[GaokunNvmeSmart::kSmartBytes]{};
+        uint32_t cqe = 0u;
+        const uint64_t now = nvmeNowUs();
+        const auto rc = q.reapSmartLog(state.pending, now, raw, &cqe);
+        if (rc == GaokunNvmeSmart::ReadStatus::Pending) return;
+        finishTerminal(rc, cqe, raw, nvmeNowUs());
     }
 };
 } // namespace
