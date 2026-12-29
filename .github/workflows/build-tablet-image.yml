@@ -379,10 +379,21 @@ jobs:
           python-version: '3.12'
 
       - name: Install lightweight APFS tools (zero compiler stack)
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
         run: |
+          set -euo pipefail
           brew install zstd blacktop/tap/ipsw
           if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
             brew install rclone
+            mkdir -p ~/.config/rclone
+            printf '%s' "$RCLONE_CONFIG_B64" | base64 --decode > ~/.config/rclone/rclone.conf
+            chmod 600 ~/.config/rclone/rclone.conf
+            dest="${RCLONE_DEST%/}"
+            rclone mkdir "$dest" --retries 3 --low-level-retries 5
+            rm -f ~/.config/rclone/rclone.conf
+            echo "Verified rclone destination access before APFS build."
           fi
           python3 -m pip install --quiet cryptography
 
@@ -456,24 +467,101 @@ jobs:
           zstd -T0 -3 .build/26C91/Shared.raw -o .build/image-out/Shared.raw.zst
           rm -f .build/26C91/Shared.raw
           (cd .build/image-out && shasum -a 256 Shared.raw.zst > Shared.raw.zst.sha256)
-          if [ "$CFG_OUTPUT_MODE" = "private-artifact" ]; then
-            split -b 3072m .build/image-out/Shared.raw.zst .build/image-out/Shared.raw.zst.part-
-            rm -f .build/image-out/Shared.raw.zst
-            (cd .build/image-out && shasum -a 256 Shared.raw.zst.part-* >> Shared.raw.zst.sha256)
-          else
+          # Split into 2 GiB chunks for reliable OneDrive/cloud download resume and per-part artifacts.
+          # flash-gaokun3.sh natively verifies Shared.raw.zst.sha256 and streams Shared.raw.zst.part-*.
+          split -b 2048m .build/image-out/Shared.raw.zst .build/image-out/Shared.raw.zst.part-
+          rm -f .build/image-out/Shared.raw.zst
+          (cd .build/image-out && shasum -a 256 Shared.raw.zst.part-* >> Shared.raw.zst.sha256)
+          ls -lh .build/image-out
+          if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
             mkdir -p ~/.config/rclone
             printf '%s' "$RCLONE_CONFIG_B64" | base64 --decode > ~/.config/rclone/rclone.conf
             chmod 600 ~/.config/rclone/rclone.conf
-            rclone copy .build/image-out "$RCLONE_DEST/gaokun3-26C91-${{ github.run_id }}" --progress
+            dest="${RCLONE_DEST%/}"
+            rclone copy .build/image-out "$dest/gaokun3-26C91-${{ github.run_id }}" \
+              --retries 5 --low-level-retries 10 --transfers 2 --stats 30s --stats-one-line
             rm -f ~/.config/rclone/rclone.conf
           fi
 
-      - name: Upload split Shared.raw.zst parts (private repo only)
+      - name: Upload Shared.raw.zst checksum manifest (private repo only)
         if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: gaokun3-26C91-shared-apfs-${{ github.run_id }}
-          path: .build/image-out/*
+          name: gaokun3-26C91-shared-apfs-sha256-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.sha256
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-aa (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-aa') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-aa-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-aa
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-ab (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-ab') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-ab-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-ab
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-ac (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-ac') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-ac-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-ac
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-ad (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-ad') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-ad-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-ad
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-ae (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-ae') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-ae-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-ae
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-af (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-af') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-af-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-af
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-ag (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-ag') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-ag-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-ag
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Shared.raw.zst.part-ah (private repo only)
+        if: needs.config.outputs.output_mode == 'private-artifact' && github.event.repository.private == true && hashFiles('.build/image-out/Shared.raw.zst.part-ah') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaokun3-26C91-shared-apfs-part-ah-${{ github.run_id }}
+          path: .build/image-out/Shared.raw.zst.part-ah
+          compression-level: 0
           retention-days: 3
 
   # ============================================================================
@@ -600,6 +688,26 @@ jobs:
           cp tools/flash-gaokun3.sh .build/release-out/flash-gaokun3.sh
           cp tools/identity.py .build/release-out/identity.py
           chmod +x .build/release-out/flash-gaokun3.sh .build/release-out/identity.py
+          cat > .build/release-out/README-FLASH.txt <<'EOF'
+          Gaokun3 macOS 27.3.1 (26C91) Ready-to-Flash Image Pack
+          ======================================================
+
+          1. Put ALL downloaded files from this folder into one directory on Linux:
+               MAC27EFI.img.zst, layout.json, manifest.json, SHA256SUMS,
+               flash-gaokun3.sh, identity.py,
+               Shared.raw.zst.sha256 + Shared.raw.zst.part-* (for full install).
+
+          2. Dry-run preflight (read-only, checks GPT, sizes, checksums, APFS NXSB):
+               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY
+
+          3. First-time full flash (writes ESP + APFS and generates unique per-device IDENTITY.BIN):
+               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY --relabel-gpt --yes
+
+          4. Subsequent ESP-only upgrade (keeps macOS Data & automatically inherits IDENTITY.BIN):
+               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --esp-only --yes
+
+          Default login account (unless customized): username=gaokun, password=0000 (change after first login).
+          EOF
           (cd .build/release-out && sha256sum * > SHA256SUMS)
           ls -lh .build/release-out
 
@@ -607,7 +715,9 @@ jobs:
             mkdir -p ~/.config/rclone
             printf '%s' "$RCLONE_CONFIG_B64" | base64 --decode > ~/.config/rclone/rclone.conf
             chmod 600 ~/.config/rclone/rclone.conf
-            rclone copy .build/release-out "$RCLONE_DEST/gaokun3-26C91-${{ github.run_id }}" --progress
+            dest="${RCLONE_DEST%/}"
+            rclone copy .build/release-out "$dest/gaokun3-26C91-${{ github.run_id }}" \
+              --retries 5 --low-level-retries 10 --transfers 2 --stats 30s --stats-one-line
             rm -f ~/.config/rclone/rclone.conf
           fi
 
