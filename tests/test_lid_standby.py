@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline contract and generated-driver ASan/UBSan recovery tests for display/lid standby."""
 
+import json
+import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/_lib"))
@@ -807,6 +812,8 @@ extern "C" uint32_t gaokun_ec_is_lid_closed(void);
 extern "C" void gaokun_ec_stats(char *s, size_t n);
 extern "C" bool gaokun_ec_battery_telemetry(int *, bool *, unsigned *, int *, unsigned *, bool *, bool *);
 extern "C" uint32_t gaokun_ec_ntc_telemetry(int16_t outDeciC[20], int16_t *outMaxDeciC, int16_t *outMedianDeciC);
+extern "C" int gaokun_ec_set_charge_limit(uint8_t endPct);
+extern "C" bool gaokun_ec_smart_charge_state(bool *enabled, uint8_t *startPct, uint8_t *endPct, bool *verified);
 extern "C" void gaokun_ec_bus_stats(uint32_t *txCount, uint32_t *txErrs, uint32_t *paceWaits, uint32_t *paceTopups);
 extern "C" void gaokun_ec_static_init(void) __asm__("__GLOBAL__sub_I_GaokunEcBattery.cpp");
 void gaokun_ec_static_init(void) {}
@@ -815,10 +822,14 @@ static std::atomic<uint64_t> gNowNs{10000000ULL};
 uint64_t mach_absolute_time(void) { return gNowNs.load(std::memory_order_relaxed); }
 
 static uint32_t gBootLidArg = 1U;
+static uint32_t gBootSmartChgArg = 0U;
 bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     if (!strcmp(arg, "gaokun-ec") && len >= 4) { *(uint32_t *)out = 1U; return true; }
     if (!strcmp(arg, "gaokun-ec-info") && len >= 4) { *(uint32_t *)out = 1U; return true; }
     if (!strcmp(arg, "gaokun-lid") && len >= 4) { *(uint32_t *)out = gBootLidArg; return true; }
+    if (!strcmp(arg, "gk-smart-chg") && len >= 4 && gBootSmartChgArg != 0U) {
+        *(uint32_t *)out = gBootSmartChgArg; return true;
+    }
     return false;
 }
 
@@ -844,6 +855,27 @@ static bool gSawInvalidClearedAll = false;
 static bool gConcurrentMode = false;
 static bool gIdentityNtcMode = false;
 static bool gNtcInvalidStatusMode = false;
+static bool gSmartChargeMode = false;
+static const char *gSmartChargeSubMode = nullptr;
+static uint8_t gSmartChgE4[4] = {0x01U, 0x48U, 0x5FU, 0x64U};
+static uint8_t gPendingE3Mode = 0x01U;
+static bool gSawForbiddenE5E6 = false;
+static uint32_t gSmartChgE3Writes = 0U;
+static uint32_t gSmartChgE4Reads = 0U;
+static uint64_t gFailE4ReadMask = 0ULL;
+static uint64_t gFailE3WriteMask = 0ULL;
+static bool gFailAllE3Writes = false;
+static bool gFailAllE4Reads = false;
+static uint32_t gMutateE4DelayOnReadIdx = UINT32_MAX;
+static uint32_t gSupersedeOnE3WriteIdx = UINT32_MAX;
+static uint8_t gSupersedeTargetPct = 70U;
+static uint32_t gTxWordIdx = 0U;
+static uint32_t gRxWordIdx = 0U;
+static uint32_t gRespWords[2] = {};
+static uint32_t gRespWordCount = 1U;
+static bool gSmartChgSaw80 = false;
+static bool gSmartChgSaw100 = false;
+static bool gSmartChgSawMidCheck = false;
 static bool gSawNtcFaultCleared = false;
 static bool gSawHotNtcSweep = false;
 static bool gSawNtcClearedOnInvalidStatus = false;
@@ -904,6 +936,75 @@ void IODelay(unsigned us) { gNowNs.fetch_add(uint64_t(us) * 1000ULL, std::memory
 void IOSleep(unsigned ms) {
     gNowNs.fetch_add(uint64_t(ms) * 1000000ULL, std::memory_order_relaxed);
     if (ms <= 3U) return; // ignore 3ms EC pacing sleep
+    if (gSmartChargeMode) {
+        bool en = false, ver = false;
+        uint8_t sp = 0U, ep = 0U;
+        auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+        if (!gSmartChargeSubMode) {
+            if (gLidConsumed == 1U) {
+                assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+                assert(ver && en && sp == 75U && ep == 80U);
+                assert(gSmartChgE4[0] == 0x01U && gSmartChgE4[1] == 0x48U &&
+                       gSmartChgE4[2] == 75U && gSmartChgE4[3] == 80U);
+                gSmartChgSaw80 = true;
+                assert(gaokun_ec_set_charge_limit(49U) == -22);
+                assert(gaokun_ec_set_charge_limit(100U) == 0);
+            } else if (gLidConsumed == 2U) {
+                assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+                assert(ver && !en && sp == 95U && ep == 100U);
+                assert(gSmartChgE4[0] == 0x01U && gSmartChgE4[1] == 0x48U &&
+                       gSmartChgE4[2] == 95U && gSmartChgE4[3] == 100U);
+                gSmartChgSaw100 = true;
+            }
+        } else if (!strcmp(gSmartChargeSubMode, "repro-a")) {
+            if (gLidConsumed == 1U) {
+                assert(!gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver) && !ver);
+                assert(bat != nullptr);
+                auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+                assert(p && strstr(p->getCStringNoCopy(), "ver=0 lim=0") != nullptr &&
+                       strstr(p->getCStringNoCopy(), "rc=-5") != nullptr);
+                assert(gSmartChgE4[2] == 75U && gSmartChgE4[3] == 80U);
+                gSmartChgSawMidCheck = true;
+            } else if (gLidConsumed == 20U) {
+                assert(gSmartChgE3Writes == 2U); // waiting for 20-tick recovery backoff
+            }
+        } else if (!strcmp(gSmartChargeSubMode, "repro-b")) {
+            if (gLidConsumed == 1U) {
+                assert(!gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver) && !ver);
+                assert(bat != nullptr);
+                auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+                assert(p && strstr(p->getCStringNoCopy(), "ver=0 lim=0") != nullptr &&
+                       strstr(p->getCStringNoCopy(), "rc=-5") != nullptr);
+                assert(gSmartChgE4[2] == 75U && gSmartChgE4[3] == 80U);
+                gSmartChgSawMidCheck = true;
+            }
+        } else if (!strcmp(gSmartChargeSubMode, "corrupt-preread")) {
+            if (gLidConsumed == 1U) {
+                assert(gSmartChgE3Writes == 0U); // zero writes on invalid pre-read for 80%
+                assert(!gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver) && !ver);
+                assert(bat != nullptr);
+                auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+                assert(p && strstr(p->getCStringNoCopy(), "rc=-71") != nullptr &&
+                       strstr(p->getCStringNoCopy(), "rb=(1:ff,a5,00,00)") != nullptr);
+                gSmartChgSawMidCheck = true;
+                // Now request 100% recovery while EC still holds corrupt ff a5 00 00:
+                // must fall back to 0x48 default delay rather than copying corrupt 0xA5.
+                assert(gaokun_ec_set_charge_limit(100U) == 0);
+            }
+        } else if (!strcmp(gSmartChargeSubMode, "delay-mismatch")) {
+            if (gLidConsumed == 1U) {
+                assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+                assert(ver && !en && sp == 95U && ep == 100U);
+                assert(bat != nullptr);
+                auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+                assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=0 range=95..100 rc=-71 apply=0") != nullptr);
+                assert(gSmartChgE3Writes == 2U && gSmartChgE4Reads == 3U);
+                gSmartChgSawMidCheck = true;
+            }
+        }
+        if (gLidConsumed >= gLidFeed.size()) throw StopLoop{};
+        return;
+    }
     if (gNtcInvalidStatusMode) {
         int16_t ch[20]{}, mx = 0, med = 0;
         const uint32_t mask = gaokun_ec_ntc_telemetry(ch, &mx, &med);
@@ -1074,8 +1175,8 @@ extern "C" uint32_t mock_ec_rd32(volatile uint32_t *b, uint32_t o) {
             if (gFailCurrentXfer) return (1U << 6);        // M_GP_IRQ_1 (NACK)
             return gWriteDone ? 1U : 0U;                   // M_CMD_DONE
         }
-        if (o == 0x0804U) return gFailCurrentXfer ? 0U : 1U; // RX FIFO 1 word ready
-        if (o == 0x0780U) return uint32_t(gRespWord) << 16;  // {0x00, 0x00, lo, hi}
+        if (o == 0x0804U) return gFailCurrentXfer ? 0U : (gRxWordIdx < gRespWordCount ? (gRespWordCount - gRxWordIdx) : 0U);
+        if (o == 0x0780U) return gRxWordIdx < gRespWordCount ? gRespWords[gRxWordIdx++] : 0U;
         return 0;
     }
     return 0;
@@ -1086,21 +1187,65 @@ extern "C" void mock_ec_wr32(volatile uint32_t *b, uint32_t o, uint32_t v) {
     if (o == 0x0600U) { // SE_GENI_M_CMD0
         gCancelDone = false;
         const uint32_t op = v >> 27;
-        if (op == 1U) gFailCurrentXfer = false; // new WRITE clears prior transfer error
+        if (op == 1U) {
+            gFailCurrentXfer = false; // new WRITE clears prior transfer error
+            gTxWordIdx = 0U;
+        } else if (op == 2U) {
+            gRxWordIdx = 0U;
+        }
         gWriteDone = (op == 2U); // I2C_OP_READ completes immediately; WRITE waits for TX FIFO
     } else if (o == 0x0604U) { // SE_GENI_M_CMD_CTRL_REG (cancel/abort)
         gCancelDone = true;
-    } else if (o == 0x0700U) { // SE_GENI_TX_FIFOn: {0x02, cmd, 0x01, reg}
-        gLastReqCmd = static_cast<uint8_t>((v >> 8) & 0xFFU);
-        gPrevReqReg = gLastReqReg;
-        gLastReqReg = static_cast<uint8_t>((v >> 24) & 0xFFU);
-        gFailCurrentXfer = false;
-        if (gLastReqCmd == 0x61U) {
-            gRespWord = ecNtcValue(gLastReqReg);
-        } else {
-            gRespWord = ecRegValue(gLastReqReg);
+    } else if (o == 0x0700U) { // SE_GENI_TX_FIFOn
+        if (gTxWordIdx == 0U) {
+            gLastReqCmd = static_cast<uint8_t>((v >> 8) & 0xFFU);
+            gPrevReqReg = gLastReqReg;
+            gLastReqReg = static_cast<uint8_t>((v >> 24) & 0xFFU);
+            gFailCurrentXfer = false;
+            gRespWordCount = 1U;
+            if (gLastReqCmd == 0xE5U || gLastReqCmd == 0xE6U) {
+                gSawForbiddenE5E6 = true;
+            }
+            if (gLastReqCmd == 0x61U) {
+                gRespWord = ecNtcValue(gLastReqReg);
+                gRespWords[0] = uint32_t(gRespWord) << 16;
+            } else if (gLastReqCmd == 0xE4U) {
+                const uint32_t rIdx = gSmartChgE4Reads++;
+                if (gFailAllE4Reads || (rIdx < 64U && ((gFailE4ReadMask >> rIdx) & 1ULL))) {
+                    gFailCurrentXfer = true;
+                    gRespWordCount = 0U;
+                } else {
+                    uint8_t d1 = gSmartChgE4[1];
+                    if (rIdx == gMutateE4DelayOnReadIdx) d1 = static_cast<uint8_t>(d1 + 1U);
+                    gRespWords[0] = (uint32_t(gSmartChgE4[0]) << 16) | (uint32_t(d1) << 24);
+                    gRespWords[1] = uint32_t(gSmartChgE4[2]) | (uint32_t(gSmartChgE4[3]) << 8);
+                    gRespWordCount = 2U;
+                }
+            } else if (gLastReqCmd == 0xE3U) {
+                gPendingE3Mode = gLastReqReg; // byte 3 of word 0 is mode
+                gRespWords[0] = 0U;
+            } else {
+                gRespWord = ecRegValue(gLastReqReg);
+                gRespWords[0] = uint32_t(gRespWord) << 16;
+            }
+            gWriteDone = (gLastReqCmd != 0xE3U);
+        } else if (gTxWordIdx == 1U && gLastReqCmd == 0xE3U) {
+            const uint32_t wIdx = gSmartChgE3Writes++;
+            if (gFailAllE3Writes || (wIdx < 64U && ((gFailE3WriteMask >> wIdx) & 1ULL))) {
+                gFailCurrentXfer = true;
+            } else {
+                gSmartChgE4[0] = gPendingE3Mode;
+                gSmartChgE4[1] = static_cast<uint8_t>(v & 0xFFU);
+                gSmartChgE4[2] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+                gSmartChgE4[3] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+                if (wIdx == gSupersedeOnE3WriteIdx) {
+                    assert(gaokun_ec_set_charge_limit(gSupersedeTargetPct) == 0);
+                }
+            }
+            gRespWords[0] = 0U;
+            gWriteDone = true;
         }
-        gWriteDone = true;
+        ++gTxWordIdx;
     }
 }
 
@@ -1109,6 +1254,150 @@ int main(int argc, char **argv) {
     gConcurrentMode = (argc > 1 && !strcmp(argv[1], "--concurrent"));
     gIdentityNtcMode = (argc > 1 && !strcmp(argv[1], "--ntc-and-identity"));
     gNtcInvalidStatusMode = (argc > 1 && !strcmp(argv[1], "--ntc-invalid-status"));
+    gSmartChargeMode = (argc > 1 && !strncmp(argv[1], "--smart-charge", 14));
+    if (gSmartChargeMode && argv[1][14] == '-') gSmartChargeSubMode = argv[1] + 15;
+
+    if (gSmartChargeMode) {
+        if (!gSmartChargeSubMode) {
+            gBootSmartChgArg = 80U;
+            for (int i = 0; i < 4; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+            gaokun_ec_battery_probe();
+            assert(gThreadFn != nullptr);
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(gSmartChgSaw80 && gSmartChgSaw100);
+            assert(!gSawForbiddenE5E6);
+            assert(gSmartChgE3Writes == 2U && gSmartChgE4Reads == 4U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            assert(bat != nullptr);
+            auto *scProp = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(scProp != nullptr && strstr(scProp->getCStringNoCopy(), "lim=0 range=95..100 rc=0") != nullptr);
+            puts("PASS generated GaokunEcBattery 0xE3/0xE4-only smart-charge 80%->100% (zero 0xE5/0xE6)");
+            return 0;
+        }
+        bool en = false, ver = false;
+        uint8_t sp = 0U, ep = 0U;
+        if (!strcmp(gSmartChargeSubMode, "repro-a")) {
+            gBootSmartChgArg = 80U;
+            gFailE4ReadMask = (1ULL << 1);  // post-write verify fails after 80% write
+            gFailE3WriteMask = (1ULL << 1); // rollback write fails -> leaves EC at 75..80 until tick 20
+            for (int i = 0; i < 26; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+            gaokun_ec_battery_probe();
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(gSmartChgSawMidCheck && !gSawForbiddenE5E6);
+            assert(gSmartChgE3Writes == 3U && gSmartChgE4Reads == 4U);
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && !en && sp == 95U && ep == 100U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=0 range=95..100 rc=-5 apply=0") != nullptr);
+            puts("PASS generated GaokunEcBattery smart-charge Repro A verified retry recovery");
+            return 0;
+        }
+        if (!strcmp(gSmartChargeSubMode, "repro-a-exhaust")) {
+            gBootSmartChgArg = 80U;
+            gFailE4ReadMask = (1ULL << 1);
+            gFailE3WriteMask = (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5);
+            for (int i = 0; i < 171; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+            gaokun_ec_battery_probe();
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(!gSawForbiddenE5E6 && gSmartChgE3Writes == 6U);
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && en && sp == 75U && ep == 80U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=1 range=75..80 rc=-5 apply=0") != nullptr);
+            puts("PASS generated GaokunEcBattery smart-charge Repro A exhaustion truthful probe + rc preserved");
+            return 0;
+        }
+        if (!strcmp(gSmartChargeSubMode, "repro-b")) {
+            gBootSmartChgArg = 100U;
+            gSmartChgE4[2] = 75U; gSmartChgE4[3] = 80U;
+            gFailE3WriteMask = (1ULL << 0); // initial 100% apply fails -> retries at tick 20
+            for (int i = 0; i < 26; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+            gaokun_ec_battery_probe();
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(gSmartChgSawMidCheck && !gSawForbiddenE5E6 && gSmartChgE3Writes == 2U);
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && !en && sp == 95U && ep == 100U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=0 range=95..100 rc=0 apply=1") != nullptr);
+            puts("PASS generated GaokunEcBattery smart-charge Repro B explicit 100% retry recovery");
+            return 0;
+        }
+        if (!strcmp(gSmartChargeSubMode, "repro-b-exhaust")) {
+            gBootSmartChgArg = 100U;
+            gSmartChgE4[2] = 75U; gSmartChgE4[3] = 80U;
+            gFailAllE3Writes = true;
+            for (int i = 0; i < 171; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+            gaokun_ec_battery_probe();
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(!gSawForbiddenE5E6 && gSmartChgE3Writes == 5U);
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && en && sp == 75U && ep == 80U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=1 range=75..80 rc=-5 apply=0") != nullptr);
+            puts("PASS generated GaokunEcBattery smart-charge Repro B exhaustion truthful probe + rc preserved");
+            return 0;
+        }
+        if (!strcmp(gSmartChargeSubMode, "supersede")) {
+            gBootSmartChgArg = 80U;
+            gSupersedeOnE3WriteIdx = 0U; // enqueue 70% mid-in-flight 80% write (proves no lock inversion & no clobber)
+            gSupersedeTargetPct = 70U;
+            for (int i = 0; i < 5; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+            gaokun_ec_battery_probe();
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(!gSawForbiddenE5E6 && gSmartChgE3Writes == 2U);
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && en && sp == 65U && ep == 70U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=1 range=65..70 rc=0 apply=2") != nullptr);
+            puts("PASS generated GaokunEcBattery smart-charge mid-flight supersede");
+            return 0;
+        }
+        if (!strcmp(gSmartChargeSubMode, "corrupt-preread")) {
+            gBootSmartChgArg = 80U;
+            gSmartChgE4[0] = 0xFFU; gSmartChgE4[1] = 0xA5U; gSmartChgE4[2] = 0x00U; gSmartChgE4[3] = 0x00U;
+            for (int i = 0; i < 4; ++i) gLidFeed.push_back({false, 0x02, BatMode::ProfileA});
+            gaokun_ec_battery_probe();
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(gSmartChgSawMidCheck && !gSawForbiddenE5E6 && gSmartChgE3Writes == 1U);
+            assert(gSmartChgE4[0] == 0x01U && gSmartChgE4[1] == 0x48U &&
+                   gSmartChgE4[2] == 95U && gSmartChgE4[3] == 100U);
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && !en && sp == 95U && ep == 100U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=0 range=95..100 rc=0 apply=1 fail=1 rb=(1:01,48,5f,64)") != nullptr);
+            puts("PASS generated GaokunEcBattery smart-charge corrupt pre-read rejection + 100% 0x48 fallback");
+            return 0;
+        }
+        if (!strcmp(gSmartChargeSubMode, "delay-mismatch")) {
+            gBootSmartChgArg = 80U;
+            gMutateE4DelayOnReadIdx = 1U; // verify readback returns 0x49 instead of 0x48 -> verified rollback
+            gLidFeed.push_back({false, 0x02, BatMode::ProfileA}); // tick 0: mismatch + verified rollback
+            gLidFeed.push_back({true,  0x02, BatMode::ProfileA}); // tick 1..3: 3 lid faults -> !busHealthy
+            gLidFeed.push_back({true,  0x02, BatMode::ProfileA});
+            gLidFeed.push_back({true,  0x02, BatMode::ProfileA});
+            gLidFeed.push_back({false, 0x02, BatMode::ProfileA}); // tick 4: recovered -> doProbe (NO replay write)
+            gLidFeed.push_back({false, 0x02, BatMode::ProfileA}); // tick 5: steady
+            gaokun_ec_battery_probe();
+            try { gThreadFn(gThreadArg, 0); } catch (const StopLoop &) {}
+            assert(gSmartChgSawMidCheck && !gSawForbiddenE5E6);
+            assert(gSmartChgE3Writes == 2U && gSmartChgE4Reads == 4U);
+            assert(gaokun_ec_smart_charge_state(&en, &sp, &ep, &ver));
+            assert(ver && !en && sp == 95U && ep == 100U);
+            auto *bat = dynamic_cast<IOPMPowerSource *>(IOService::gLastRegistered);
+            auto *p = dynamic_cast<OSString *>(bat->props->getObject("GaokunSmartCharge"));
+            assert(p && strstr(p->getCStringNoCopy(), "ver=1 lim=0 range=95..100 rc=-71 apply=0") != nullptr);
+            puts("PASS generated GaokunEcBattery smart-charge delay-byte mismatch verified rollback + bus recovery");
+            return 0;
+        }
+        assert(false && "unknown --smart-charge submode");
+        return 1;
+    }
 
     if (gNtcInvalidStatusMode) {
         // PR #92 follow-up regression: 0..100 sweep all 20 NTC channels @ 70.0 C, then
@@ -1341,6 +1630,59 @@ int main(int argc, char **argv) {
             subprocess.run([exe, "--concurrent"], check=True)
             subprocess.run([exe, "--ntc-and-identity"], check=True)
             subprocess.run([exe, "--ntc-invalid-status"], check=True)
+            subprocess.run([exe, "--smart-charge"], check=True)
+            for mode in (
+                "--smart-charge-repro-a",
+                "--smart-charge-repro-a-exhaust",
+                "--smart-charge-repro-b",
+                "--smart-charge-repro-b-exhaust",
+                "--smart-charge-supersede",
+                "--smart-charge-corrupt-preread",
+                "--smart-charge-delay-mismatch",
+            ):
+                subprocess.run([exe, mode], check=True)
+
+    def test_device_package_smart_charge_options_whitelist(self):
+        with tempfile.TemporaryDirectory() as work:
+            layout = Path(work) / "layout.json"
+            volumes = {k: str(uuid.uuid4()) for k in ("os", "data", "app", "systemos", "container")}
+            layout.write_text(json.dumps(dict(volumes, bytes=4096)))
+            env = {"GK3_OS": "26C62", "GK3_APFS_LAYOUT": str(layout)}
+            with mock.patch.dict(os.environ, env):
+                import device_package as package
+
+                daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+                base_menu = tomllib.loads(package.menu(single=True, flags=daily).decode())["entry"][0]["args"]
+                self.assertNotIn("gk-smart-chg=", base_menu)
+
+                for val in ("0", "1", "50", "80", "100"):
+                    with self.subTest(valid=val):
+                        flags = f"{daily} gk-smart-chg={val}"
+                        eff = package.effective(flags)
+                        self.assertEqual(eff[package.SMART_CHG], val)
+                        self.assertEqual(package.effective(package.compact(package.expand(flags))), eff)
+                        menu_args = tomllib.loads(package.menu(single=True, flags=flags).decode())["entry"][0]["args"]
+                        self.assertLess(len(menu_args.encode()), 1024)
+                        tokens = dict(t.partition("=")[::2] for t in menu_args.split())
+                        self.assertEqual(tokens[package.SMART_CHG], val)
+
+                # Dependency guard: non-zero gk-smart-chg requires gaokun-ec=1; 0 is allowed without it.
+                self.assertEqual(package.options("gk-smart-chg=0")[package.SMART_CHG], "0")
+                for missing_ec in ("gk-smart-chg=1", "gk-smart-chg=80", "gk-smart-chg=100",
+                                   "gaokun-ec=0 gk-smart-chg=80"):
+                    with self.subTest(missing_ec=missing_ec), self.assertRaises(ValueError):
+                        package.options(missing_ec)
+
+                # Reject out-of-range, leading-zero, non-ASCII, malformed, and duplicate values.
+                for bad in ("2", "49", "101", "080", "050", "00", "01", "abc", "-80", "+80",
+                            "", "80.0", "\u0668\u0660"):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        package.options(f"gaokun-ec=1 gk-smart-chg={bad}")
+                for dup in ("gaokun-ec=1 gk-smart-chg=80 gk-smart-chg=100",
+                            "gaokun-ec=1 gk-smart-chg=1 gk-smart-chg=0",
+                            "gaokun-ec=1 gk-smart-chg"):
+                    with self.subTest(dup=dup), self.assertRaises(ValueError):
+                        package.options(dup)
 
 
 if __name__ == "__main__":
