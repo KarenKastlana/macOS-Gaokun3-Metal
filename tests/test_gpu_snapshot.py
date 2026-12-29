@@ -4,6 +4,8 @@
 import ast
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +46,24 @@ class SnapshotTest(unittest.TestCase):
         self.assertIn("__ZN21IOGPUDeviceUserClient10gMetaClassE", abi)
         self.assertIn("__ZN21IOGPUDeviceUserClientC2EPK11OSMetaClass", abi)
         self.assertIn("__ZN21IOGPUDeviceUserClientD2Ev", abi)
+
+    def test_gpu_perf_stats_window_averaging_under_asan(self):
+        """Verify GaokunGpuPerfStats.h integrates all valid hardware XOCLK_0 readings
+        across each 500 ms publish window (burst-then-idle [40,35,30,0] -> 26%,
+        non-zero floor [0,0,0,1] -> 1%, idle [0,0,0,0] -> 0%, invalid expiry)."""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "gaokun_gpu_perf_stats_host"
+            subprocess.run(
+                [
+                    "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    str(ROOT / "tests/gaokun_gpu_perf_stats_host.cpp"),
+                    "-o", str(exe),
+                ],
+                check=True,
+            )
+            out = subprocess.check_output([str(exe)], text=True)
+            self.assertIn("PASS gaokun_gpu_perf_stats_host", out)
 
 
 if __name__ == "__main__":

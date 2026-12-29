@@ -22,20 +22,39 @@ struct Snapshot {
 struct Tracker {
     uint64_t lastPublishUs  = 0ULL;
     uint64_t lastValidUs    = 0ULL;
+    uint64_t windowSum      = 0ULL;
+    uint32_t windowCount    = 0u;
     uint32_t lastUtilPct    = 0u;
     uint32_t invalidStreak  = 0u;
     bool     hasValidUtil   = false;
     bool     initialized    = false;
 
-    // Advance utilization state on every DCVS sample so invalid-sample streaks
-    // and expiry age are tracked accurately independent of IORegistry throttling.
+    // Exact integer mean over all valid hardware XOCLK_0 readings collected
+    // during a publish window. Preserves small non-zero hardware busy windows
+    // (>= 1%) so Activity Monitor's per-process % GPU scaling never aliases a
+    // bursty 500 ms window to 0%.
+    static uint32_t computeWindowAvg(uint64_t sum, uint32_t count) {
+        if (count == 0u || sum == 0ULL) return 0u;
+        uint64_t avg = (sum + (uint64_t(count) / 2ULL)) / uint64_t(count);
+        if (avg == 0ULL) avg = 1ULL;
+        if (avg > 100ULL) avg = 100ULL;
+        return static_cast<uint32_t>(avg);
+    }
+
+    // Advance utilization state on every DCVS sample so hardware XOCLK_0
+    // readings, invalid-sample streaks, and expiry age are integrated across
+    // the full 500 ms IORegistry publish window instead of point-sampled.
     // Returns true if the caller should publish a new PerformanceStatistics dict.
     bool observe(unsigned busyPct, bool busyValid, uint64_t nowUs,
                  uint32_t poolUsedMiB, uint64_t poolBytes, uint32_t recoveries,
                  Snapshot &out, bool force = false) {
         const bool wasValid = hasValidUtil;
         if (busyValid) {
-            lastUtilPct = busyPct > 100u ? 100u : uint32_t(busyPct);
+            const uint32_t clamped = busyPct > 100u ? 100u : uint32_t(busyPct);
+            if (windowCount < UINT32_MAX) {
+                windowSum += clamped;
+                ++windowCount;
+            }
             hasValidUtil = true;
             invalidStreak = 0u;
             lastValidUs = nowUs;
@@ -45,6 +64,8 @@ struct Tracker {
             if (invalidStreak >= kMaxInvalidHold || aged) {
                 hasValidUtil = false;
                 lastUtilPct = 0u;
+                windowSum = 0ULL;
+                windowCount = 0u;
             }
         }
 
@@ -52,6 +73,12 @@ struct Tracker {
         const bool due = force || !initialized || expiredNow ||
                          (nowUs >= lastPublishUs && (nowUs - lastPublishUs) >= kPublishIntervalUs);
         if (!due) return false;
+
+        if (hasValidUtil && windowCount > 0u) {
+            lastUtilPct = computeWindowAvg(windowSum, windowCount);
+            windowSum = 0ULL;
+            windowCount = 0u;
+        }
 
         initialized = true;
         lastPublishUs = nowUs;
