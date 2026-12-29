@@ -367,6 +367,33 @@ def extract_from_adt(adt_bytes: bytes) -> bytes | None:
     return pack(ecid, rom, serial, mlb)
 
 
+def has_partial_identity(adt_bytes: bytes) -> bool:
+    """Return True if an ADT carries non-generic identity fields (e.g. real ECID, serial/MLB, or ROM/MLB NVRAM)
+    that cannot be recovered as a complete 64-byte IDENTITY.BIN v2."""
+    if extract_from_adt(adt_bytes) is not None:
+        return False
+    tree = parse_adt(adt_bytes)
+    chosen = _find_child(tree, "chosen")
+    if (tree.get_prop("serial-number") or b"").rstrip(b"\0"):
+        return True
+    if (tree.get_prop("mlb-serial-number") or b"").rstrip(b"\0"):
+        return True
+    nvram = chosen.get_prop("nvram-proxy-data") or b""
+    if any(nvram):
+        try:
+            vars_map = parse_v3_nvram_vars(nvram)
+            if "ROM" in vars_map or "MLB" in vars_map:
+                return True
+        except ValueError:
+            return True
+    ecid = chosen.get_prop("unique-chip-id")
+    if ecid and len(ecid) == 8:
+        val = struct.unpack("<Q", ecid)[0]
+        if val not in (0, 1):
+            return True
+    return False
+
+
 def write_private_file(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
@@ -380,6 +407,11 @@ def write_private_file(path: Path, data: bytes) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def fingerprint(profile_bytes: bytes) -> str:
+    unpack(profile_bytes)
+    return hashlib.sha256(profile_bytes).hexdigest()[:12]
 
 
 def describe(profile_bytes: bytes) -> str:
@@ -397,19 +429,23 @@ def main(argv: list[str] | None = None) -> None:
     g = sub.add_parser("generate", help="generate a new 64-byte IDENTITY.BIN v2 file")
     g.add_argument("--out", required=True, type=Path, help="output IDENTITY.BIN path (refuses overwrite unless --force)")
     g.add_argument("--force", action="store_true", help="overwrite existing file")
+    g.add_argument("--fingerprint-only", action="store_true", help="print only the 12-hex fingerprint")
 
     ins = sub.add_parser("inspect", help="validate and summarize an IDENTITY.BIN v2 file")
     ins.add_argument("path", type=Path)
+    ins.add_argument("--fingerprint-only", action="store_true", help="print only the 12-hex fingerprint")
 
     pa = sub.add_parser("patch-adt", help="inject IDENTITY.BIN into an ADT file")
     pa.add_argument("--identity", required=True, type=Path, help="64-byte IDENTITY.BIN v2 file")
     pa.add_argument("--adt-in", required=True, type=Path, help="input generic or existing ADT")
     pa.add_argument("--adt-out", required=True, type=Path, help="output personalized ADT")
     pa.add_argument("--keep-ecid", action="store_true", help="keep existing /chosen/unique-chip-id in ADT")
+    pa.add_argument("--fingerprint-only", action="store_true", help="print only the 12-hex fingerprint")
 
     ex = sub.add_parser("extract-adt", help="extract IDENTITY.BIN v2 from an already-personalized ADT")
     ex.add_argument("--adt", required=True, type=Path)
     ex.add_argument("--out", required=True, type=Path)
+    ex.add_argument("--fingerprint-only", action="store_true", help="print only the 12-hex fingerprint")
 
     args = ap.parse_args(argv)
     try:
@@ -418,22 +454,25 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit(f"[identity] refusing to overwrite existing {args.out} (pass --force)")
             data = generate()
             write_private_file(args.out, data)
-            print(f"[identity] generated {args.out}: {describe(data)}")
+            summary = f"fp={fingerprint(data)}" if args.fingerprint_only else describe(data)
+            print(f"[identity] generated {args.out}: {summary}")
         elif args.cmd == "inspect":
             data = args.path.read_bytes()
-            print(describe(data))
+            print(f"fp={fingerprint(data)}" if args.fingerprint_only else describe(data))
         elif args.cmd == "patch-adt":
             prof = args.identity.read_bytes()
             adt_in = args.adt_in.read_bytes()
             adt_out = personalize_adt(adt_in, prof, keep_ecid=args.keep_ecid)
             write_private_file(args.adt_out, adt_out)
-            print(f"[identity] patched {args.adt_out} ({len(adt_in)} -> {len(adt_out)} B): {describe(prof)}")
+            summary = f"fp={fingerprint(prof)}" if args.fingerprint_only else describe(prof)
+            print(f"[identity] patched {args.adt_out} ({len(adt_in)} -> {len(adt_out)} B): {summary}")
         elif args.cmd == "extract-adt":
             extracted = extract_from_adt(args.adt.read_bytes())
             if extracted is None:
                 raise SystemExit(f"[identity] no personalized identity found in {args.adt}")
             write_private_file(args.out, extracted)
-            print(f"[identity] extracted {args.out}: {describe(extracted)}")
+            summary = f"fp={fingerprint(extracted)}" if args.fingerprint_only else describe(extracted)
+            print(f"[identity] extracted {args.out}: {summary}")
     except (OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(f"[identity] {exc}") from exc
 

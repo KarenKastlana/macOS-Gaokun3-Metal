@@ -45,17 +45,17 @@ Verified in iDroid guest (`Darwin 27.2.0 / Xcode 27.3 / MacOSX27.3.sdk + iPhoneO
 | OSK + BootShim | `gaokun-osk`, `apfs_boot_util` (`arm64e-apple-macos27.0`) | **GREEN (iDroid)** | Verified in `idroid-poc.yml` |
 | Audio + Mic HAL | `GaokunAudio.driver`, `GaokunMic.driver` | **GREEN (iDroid)** | Wired into `build-tablet-image.yml` (`audio-hal-idroid`) |
 | Wi-Fi Core + Services | `libAth11kCore.a` (110 `ios27.0` objs), `unixnu-wpa_supplicant`, `unixnu-absentd` | **GREEN (iDroid + Linux)** | Verified (`52269586345`): 1.7M `libAth11kCore.a` (110 objs, 0 unresolved/collisions) + 729K `unixnu-wpa_supplicant` + 35K `unixnu-absentd` |
-| APFS Smoke | `hdiutil` + `diskutil` + `fsck_apfs` inside iDroid | **BLOCKED (VM limit)** | Verified (`52263383786`): `hdiutil create` returns `Device not configured` (no `diskimages2` kext in iDroid). Keep lightweight APFS assembly (`make images REMOTE=1` + `make_shared_apfs.py`) on `macos-26`, and run ALL Xcode 27.3 compilation on `ubuntu-24.04-arm` + iDroid! |
+| APFS Smoke | `hdiutil` + `diskutil` + `fsck_apfs` inside iDroid | **BLOCKED (VM limit)** | Verified (`52263383786`): `hdiutil create` returns `Device not configured` (no `diskimages2` kext in iDroid). Keep lightweight APFS assembly (`make images REMOTE=1` + `make_shared_apfs.py`) on `macos-15-intel` (avoids Apple Silicon runner queue congestion), and run ALL Xcode 27.3 compilation on `ubuntu-24.04-arm` + iDroid! |
 | Mesa + GPU Plugin (M9) | 14 `arm64e` Mesa archives + M9 `NativeAdrenoMetal.bundle` + `bundle-receipt.json` | **GREEN (Linux + iDroid)** | Verified (`52284291395`): LLVM 20 cross-compile on `ubuntu-24.04-arm` (3m22s) + reused iDroid link/PAC/codesign (38s, 15 MiB, `613 blr / 55 br / 51 jt`, `cdhash=6627c3f7...`) |
 | Kernel Rotation Shaders | All 5 IR3 rotation/UBWC4 headers (`GaokunRotate*`, `GaokunUbwc4*`) | **GREEN (native Linux)** | Verified (`52291560393`, 5m17s): compiled + 4,096,000-px ASan/UBSan differential tests + bit-exact SHA-256 match on `ubuntu-24.04-arm` |
 | Kernel Aux Toolchain | Python 3.12 + `tomllib`, CMake 4.5.2, Ninja, DTC 1.7.2, `unifdef`, LLVM binutils + `brew --prefix llvm` shim | **GREEN (iDroid)** | Verified (`52274948860`): staged in 22s via `tools/_lib/idroid_darwin_tools.py` (~136 MiB, zero Homebrew) |
 | XNU Kernel + Boot Package | Full `26C91` XNU kernel (Iris VT built-in), prelink, ADT, trustcaches, ABI/PAC checks, ESP packaging | **GREEN (iDroid)** | Verified (`52312576816`, 28m12s): full `26C91` XNU kernel + validated boot package on `ubuntu-24.04-arm` |
 
-### Target Cloud Image Pipeline (Zero Xcode 27.3 Needed on `macos-26`)
+### Target Cloud Image Pipeline (Zero Xcode 27.3 Needed on `macos-15-intel`)
 1. **Stage A (ARM64 Linux + iDroid)**:
    - `efi-linux` (`ubuntu-24.04-arm`): `UniXNU.efi`, `DarwinBoot.efi`, `Gaokun3SlBounce.efi`, `AdspTrial.efi`
    - `darwin-userspace-idroid` (`ubuntu-24.04-arm` + iDroid Xcode 27.3): `GaokunAudio.driver`, `GaokunMic.driver`, `gaokun-osk`, `apfs_boot_util`, `libAth11kCore.a`, `unixnu-wpa_supplicant`, `unixnu-absentd`, M9 `NativeAdrenoMetal.bundle`, and all 5 IR3 shaders
-2. **Stage B (`apfs-macos` on `macos-26`, no compilation)**:
+2. **Stage B (`apfs-macos` on `macos-15-intel`, no compilation)**:
    - Consumes `GaokunAudio.driver` + `GaokunMic.driver` from Stage A, runs `make images REMOTE=1` + `make_shared_apfs.py` (pre-installing `qcvss8280.mbn` and both audio HAL bundles into `Data` rootlessly) -> `Shared.raw` + `layout.json` + `System.vroot` + `Release.trustcache`
 3. **Stage C (`kernel-idroid` on `ubuntu-24.04-arm` + iDroid Xcode 27.3)**:
    - Consumes Stage A + B artifacts, builds `26C91` XNU kernel (Iris VT always built-in), runs `esp_export.py` (defaulting to `daily.flags` + `AdspTrial.efi` with `gk-spk=1 gk-mic=1`) + `esp_fat.build_image()` (`mtools` on Linux), bundles `MAC27EFI.img.zst` + `gaokun3-esp.tar.zst` + `GaokunAudio/Mic.driver.tar.zst` + `flash-gaokun3.sh` + `SHA256SUMS`.

@@ -136,10 +136,9 @@ def minimum_version(tool, minimum):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--bootstrap-rust", action="store_true",
-                      help="install missing Rust inputs after all other build requirements pass")
-    mode.add_argument("--tools-only", action="store_true", help="skip Apple images and firmware")
+    parser.add_argument("--bootstrap-rust", action="store_true",
+                        help="install missing Rust inputs after all other checked requirements pass")
+    parser.add_argument("--tools-only", action="store_true", help="skip Apple images and firmware")
     args = parser.parse_args(argv)
     os.environ.update(HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1")
     errors = []

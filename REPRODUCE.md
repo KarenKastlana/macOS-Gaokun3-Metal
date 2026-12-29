@@ -16,7 +16,7 @@
 
 - **`efi-linux`（`ubuntu-24.04-arm`）**：编译 `UniXNU.efi`、`DarwinBoot.efi`、`Gaokun3SlBounce.efi`、`AdspTrial.efi`（读取仓库内置 `firmware/qcadsp8280.mbn`）。
 - **`darwin-userspace-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译并签名 `GaokunAudio.driver`、`GaokunMic.driver`、`libAth11kCore.a`、M9 `NativeAdrenoMetal.bundle`，并在原生 Linux 上编译校验全部 5 份内核旋转 IR3 着色器。
-- **`apfs-macos`（`macos-26`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作四卷共享 APFS 镜像 `Shared.raw`，自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
+- **`apfs-macos`（`macos-15-intel`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作四卷共享 APFS 镜像 `Shared.raw`，自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
 - **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：先在 Linux 宿主机校验 `tcblaunch.exe` SHA-256，然后在 iDroid 内编译 `26C91` XNU 内核并直接运行 `esp_export.py`（保留完整 `codesign` 与 `xcrun dyld_info` 签名校验），退出 iDroid 后在 Linux 校验导出清单和内核 `GK3LAY01` 布局绑定并用 `mtools` 生成 1 GiB FAT32 `MAC27EFI.img.zst` 打包发布。
 
 ### 1. 配置 `build.env` 并触发云端构建

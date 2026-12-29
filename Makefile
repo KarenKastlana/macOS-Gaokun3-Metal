@@ -52,7 +52,7 @@ build:
 	$(MAKE) kernel
 
 image-all:
-	$(PY) tools/doctor.py --bootstrap-rust
+	$(PY) tools/doctor.py --tools-only --bootstrap-rust
 	$(MAKE) check
 	$(MAKE) fetch
 	$(MAKE) efi
@@ -60,6 +60,7 @@ image-all:
 	$(MAKE) audio
 	$(MAKE) images REMOTE=1
 	$(MAKE) shared-apfs
+	$(PY) tools/doctor.py
 	$(MAKE) mesa
 	$(MAKE) rotate
 	$(MAKE) plugin

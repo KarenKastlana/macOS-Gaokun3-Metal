@@ -644,6 +644,50 @@ def remove_volume_logs(mount: Path) -> None:
             subprocess.run(["sleep", "1"])
 
 
+_EXPECTED_HALS = {
+    "GaokunAudio.driver": ("GaokunAudio", "org.gaokun3.audio"),
+    "GaokunMic.driver": ("GaokunMic", "org.gaokun3.microphone"),
+}
+
+
+def _validate_hal_bundle(bundle: Path) -> None:
+    """Reject empty, unsigned, or non-arm64e CoreAudio HAL .driver bundles."""
+    expected = _EXPECTED_HALS.get(bundle.name)
+    if expected is None:
+        raise ValueError(f"unexpected audio HAL bundle name: {bundle.name}")
+    exp_exe, exp_bid = expected
+    plist_path = bundle / "Contents/Info.plist"
+    if not plist_path.is_file():
+        raise ValueError(f"invalid audio HAL bundle {bundle}: missing Contents/Info.plist")
+    try:
+        meta = plistlib.loads(plist_path.read_bytes())
+    except Exception as exc:
+        raise ValueError(f"invalid Info.plist in {bundle}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"invalid Info.plist root in {bundle}")
+    if meta.get("CFBundleExecutable") != exp_exe or meta.get("CFBundleIdentifier") != exp_bid:
+        raise ValueError(
+            f"HAL bundle {bundle} metadata mismatch: got executable={meta.get('CFBundleExecutable')!r} "
+            f"id={meta.get('CFBundleIdentifier')!r}, expected ({exp_exe!r}, {exp_bid!r})"
+        )
+    exe_path = bundle / "Contents/MacOS" / exp_exe
+    if not exe_path.is_file():
+        raise ValueError(f"invalid audio HAL bundle {bundle}: missing Contents/MacOS/{exp_exe}")
+    hdr = exe_path.read_bytes()[:16]
+    if len(hdr) < 12:
+        raise ValueError(f"truncated Mach-O executable in {exe_path}")
+    magic, cputype, cpusubtype = struct.unpack_from("<III", hdr, 0)
+    # MH_MAGIC_64 (0xFEEDFACF), CPU_TYPE_ARM64 (0x0100000C), CPU_SUBTYPE_ARM64E (low byte == 2)
+    if magic != 0xFEEDFACF or cputype != 0x0100000C or (cpusubtype & 0xFF) != 2:
+        raise ValueError(
+            f"audio HAL executable {exe_path} is not a thin arm64e Mach-O "
+            f"(magic={magic:#x}, cputype={cputype:#x}, cpusubtype={cpusubtype:#x})"
+        )
+    sig_path = bundle / "Contents/_CodeSignature/CodeResources"
+    if not sig_path.is_file() or sig_path.stat().st_size == 0:
+        raise ValueError(f"audio HAL bundle {bundle} is missing Contents/_CodeSignature/CodeResources")
+
+
 def _discover_hal_bundles(audio_hal_dir: Path | None) -> list[Path]:
     """Find built GaokunAudio.driver and GaokunMic.driver bundles to pre-install on Data."""
     bundles: list[Path] = []
@@ -670,6 +714,7 @@ def _discover_hal_bundles(audio_hal_dir: Path | None) -> list[Path]:
                 found = matches[0]
                 break
         if found is not None:
+            _validate_hal_bundle(found)
             bundles.append(found)
     return bundles
 

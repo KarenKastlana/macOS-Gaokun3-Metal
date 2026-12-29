@@ -25,10 +25,7 @@ ESP_BYTES = 1 << 30
 APFS_BYTES = 4 << 20  # 4 MiB mock container for fast unit testing
 
 
-def _make_nxsb(size_bytes: int, container_uuid: str) -> bytes:
-    block = bytearray(4096)
-    struct.pack_into("<I4x4sIQ", block, 24, 1, b"NXSB", 4096, size_bytes // 4096)
-    block[72:88] = uuid.UUID(container_uuid).bytes
+def _fletcher64(block: bytearray) -> bytes:
     a = b = 0
     for word in struct.unpack_from("<1022I", block, 8):
         a += word
@@ -38,6 +35,63 @@ def _make_nxsb(size_bytes: int, container_uuid: str) -> bytes:
     hi = mask - (a + lo) % mask
     struct.pack_into("<II", block, 0, lo, hi)
     return bytes(block)
+
+
+def _make_nxsb(size_bytes: int, container_uuid: str, volumes: dict[str, str] | None = None) -> bytes:
+    """Build a valid minimal 7-block APFS container (NXSB + OMAP + OMAP B-tree + 4 APSB volumes)
+    so strict APFS container & volume UUID verification exercises the real checkpoint/OMAP path."""
+    if volumes is None:
+        volumes = {
+            "os": str(uuid.UUID(int=1)),
+            "data": str(uuid.UUID(int=2)),
+            "app": str(uuid.UUID(int=3)),
+            "systemos": str(uuid.UUID(int=4)),
+        }
+    total_blocks = size_bytes // 4096
+    # Block 0: NXSB (checkpoint descriptor at block 7, OMAP at block 1, fs_oids 1025..1028)
+    sb = bytearray(4096)
+    struct.pack_into("<QQI4x4sIQ", sb, 8, 1, 1, 1, b"NXSB", 4096, total_blocks)
+    sb[72:88] = uuid.UUID(container_uuid).bytes
+    struct.pack_into("<I", sb, 104, 1)    # NX_DESC_BLOCKS = 1
+    struct.pack_into("<Q", sb, 112, 7)    # NX_DESC_BASE = 7
+    struct.pack_into("<Q", sb, 160, 1)    # NX_OMAP = block 1
+    struct.pack_into("<I", sb, 180, 4)    # NX_MAX_FS = 4
+    fs_oids = [1025, 1026, 1027, 1028]
+    for i, oid in enumerate(fs_oids):
+        struct.pack_into("<Q", sb, 184 + i * 8, oid)
+    sb_bytes = _fletcher64(sb)
+
+    # Block 1: OMAP physical object pointing to B-tree root at block 2
+    omap = bytearray(4096)
+    struct.pack_into("<QQI", omap, 8, 1, 1, 0x0B)
+    struct.pack_into("<Q", omap, 48, 2)   # omap_tree_oid = block 2
+    omap_bytes = _fletcher64(omap)
+
+    # Block 2: OMAP B-tree root leaf (BTNODE_ROOT | BTNODE_FIXED_KV_SIZE = 5), 4 entries
+    tree = bytearray(4096)
+    struct.pack_into("<QQI", tree, 8, 2, 1, 2)
+    struct.pack_into("<HHI", tree, 32, 5, 0, 4)  # flags=ROOT|FIXED, level=0, nkeys=4
+    struct.pack_into("<HH", tree, 40, 0, 16)     # toc_off=0, toc_len=4*4=16
+    key_base = 56 + 16
+    val_base = 4096 - 40
+    for idx, oid in enumerate(fs_oids):
+        k_off = idx * 16
+        v_off = (idx + 1) * 16
+        struct.pack_into("<HH", tree, 56 + idx * 4, k_off, v_off)
+        struct.pack_into("<QQ", tree, key_base + k_off, oid, 1)
+        struct.pack_into("<IIQ", tree, val_base - v_off, 0, 4096, 3 + idx)
+    tree_bytes = _fletcher64(tree)
+
+    # Blocks 3..6: 4 APSB volume superblocks (os, data, app, systemos)
+    apsb_blocks = []
+    for idx, role in enumerate(("os", "data", "app", "systemos")):
+        ap = bytearray(4096)
+        struct.pack_into("<QQI4x4sI", ap, 8, fs_oids[idx], 1, 0x0D, b"APSB", idx)
+        ap[240:256] = uuid.UUID(volumes[role]).bytes
+        apsb_blocks.append(_fletcher64(ap))
+
+    # Block 7: Checkpoint NXSB copy (same xid=1)
+    return sb_bytes + omap_bytes + tree_bytes + b"".join(apsb_blocks) + sb_bytes
 
 
 def _make_bpb(serial_hex: str) -> bytes:
@@ -167,7 +221,7 @@ class TestFlashScript(unittest.TestCase):
         esp_raw.unlink()
 
         # Create sparse 4 MiB Shared.raw -> Shared.raw.zst
-        self.nxsb = _make_nxsb(APFS_BYTES, self.layout["container"])
+        self.nxsb = _make_nxsb(APFS_BYTES, self.layout["container"], self.layout)
         mac_raw = self.root / "shared.raw"
         with mac_raw.open("wb") as f:
             f.truncate(APFS_BYTES)
@@ -368,7 +422,7 @@ exec "{real_dd}" "${{args[@]}}"
         self.assertIn("non-contiguous", res.stderr)
 
     def test_esp_only_rejects_mismatched_existing_apfs_container(self) -> None:
-        bad_nxsb = _make_nxsb(APFS_BYTES, str(uuid.uuid4()))
+        bad_nxsb = _make_nxsb(APFS_BYTES, str(uuid.uuid4()), self.layout)
         _build_mock_gpt_disk(self.disk, apfs_nxsb=bad_nxsb)
         res = self._run(
             "--esp-dev", str(self.esp_part),
@@ -510,9 +564,183 @@ exec "{real_dd}" "${{args[@]}}"
         )
         self.assertEqual(res3.returncode, 0, res3.stderr + res3.stdout)
         self.assertIn("inherit existing tablet identity", res3.stdout)
+        for leaked in ("serial=", "mlb=", "rom=", "ecid="):
+            self.assertNotIn(leaked, res1.stdout + res2.stdout + res3.stdout)
         id3_path = self.root / "id3.bin"
         subprocess.run(["mcopy", "-n", "-i", str(self.esp_part), "::/EFI/UniXNU/IDENTITY.BIN", str(id3_path)], check=True)
         self.assertEqual(id3_path.read_bytes(), id1)
+
+    def test_cleanup_preserves_work_tmp_when_umount_fails(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        fn = text[text.index("cleanup() {") : text.index("trap cleanup EXIT")]
+        tmp = self.root / "umount_guard"
+        (tmp / "mnt").mkdir(parents=True)
+        harness = (
+            'set -eu\nWORK_TMP="$1"\n'
+            'findmnt() { return 0; }\n'
+            'umount() { echo "umount-failed" >> "$WORK_TMP/trace"; return 1; }\n'
+            'rm() { echo "rm-called" >> "$WORK_TMP/trace"; return 0; }\n'
+            + fn
+            + "\ncleanup\n"
+        )
+        res = subprocess.run(["bash", "-c", harness, "probe", str(tmp)], capture_output=True, text=True, check=True)
+        trace = (tmp / "trace").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(trace, ["umount-failed"])
+        self.assertIn("preserving", res.stderr)
+
+    def test_strict_gpt_and_esp_only_volume_checks(self) -> None:
+        # 1. Missing protective MBR
+        _build_mock_gpt_disk(self.disk, apfs_nxsb=self.nxsb)
+        with self.disk.open("r+b") as f:
+            f.seek(0)
+            f.write(bytes(512))
+        r = self._run("--esp-dev", str(self.esp_part), "--macos-dev", str(self.mac_part), "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("protective MBR", r.stderr)
+
+        # 2. Missing backup GPT header
+        _build_mock_gpt_disk(self.disk, apfs_nxsb=self.nxsb)
+        with self.disk.open("r+b") as f:
+            f.seek(self.disk.stat().st_size - 512)
+            f.write(bytes(512))
+        r = self._run("--esp-dev", str(self.esp_part), "--macos-dev", str(self.mac_part), "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("backup GPT", r.stderr)
+
+        # 3. --esp-only rejects mismatched Data volume UUID even when container NXSB UUID matches
+        _build_mock_gpt_disk(self.disk, apfs_nxsb=self.nxsb)
+        bad_layout = dict(self.layout, data=str(uuid.uuid4()).upper())
+        (self.img_dir / "layout.json").write_text(json.dumps(bad_layout, indent=2) + "\n", encoding="utf-8")
+        (self.img_dir / "SHA256SUMS").write_text(
+            f"{_sha256(self.img_dir / 'MAC27EFI.img.zst')}  MAC27EFI.img.zst\n"
+            f"{_sha256(self.img_dir / 'layout.json')}  layout.json\n",
+            encoding="utf-8",
+        )
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("volume 'data' UUID", r.stderr)
+
+        # 4. --esp-only rejects incompatible OS build
+        bad_build = dict(self.layout, build="26C62")
+        (self.img_dir / "layout.json").write_text(json.dumps(bad_build, indent=2) + "\n", encoding="utf-8")
+        (self.img_dir / "SHA256SUMS").write_text(
+            f"{_sha256(self.img_dir / 'MAC27EFI.img.zst')}  MAC27EFI.img.zst\n"
+            f"{_sha256(self.img_dir / 'layout.json')}  layout.json\n",
+            encoding="utf-8",
+        )
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("26C62", r.stderr)
+
+    @unittest.skipUnless(shutil.which("mformat") and shutil.which("mcopy"), "mtools required for FAT32 identity guards")
+    def test_identity_conflict_partial_missing_adt_and_prepersonalized(self) -> None:
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import identity as id_mod
+
+        def mk_adt(ecid_u64: int = 1) -> bytes:
+            chosen = id_mod.AdtNode(
+                props=[
+                    id_mod.AdtProp("name", b"chosen\0"),
+                    id_mod.AdtProp("unique-chip-id", struct.pack("<Q", ecid_u64)),
+                    id_mod.AdtProp("nvram-bank-size", struct.pack("<I", 8192)),
+                    id_mod.AdtProp("nvram-bank-count", struct.pack("<I", 1)),
+                    id_mod.AdtProp("nvram-current-bank", struct.pack("<I", 0)),
+                    id_mod.AdtProp("nvram-proxy-data", b"\x00" * 8192),
+                ],
+                children=[],
+            )
+            return id_mod.serialize_adt(
+                id_mod.AdtNode(
+                    props=[id_mod.AdtProp("name", b"device-tree\0"), id_mod.AdtProp("model", b"Mac17,11\0")],
+                    children=[chosen],
+                )
+            )
+
+        def fmt_esp(path: Path) -> None:
+            path.unlink(missing_ok=True)
+            subprocess.run(
+                [
+                    "mformat", "-i", str(path), "-C", "-F", "-T", str(ESP_BYTES // 512),
+                    "-c", "8", "-R", "32", "-L", "2048", "-H", "2048",
+                    "-N", f"0x{self.layout['esp_serial']}", "-v", "MAC27EFI", "::",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for d in ("::/EFI", "::/EFI/UniXNU", "::/EFI/UniXNU/Payloads"):
+                subprocess.run(["mmd", "-i", str(path), d], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def put_fat(path: Path, rel: str, data: bytes) -> None:
+            tmp = self.root / "blob.tmp"
+            tmp.write_bytes(data)
+            subprocess.run(["mcopy", "-o", "-i", str(path), str(tmp), "::/" + rel], check=True)
+
+        # 1. Existing ESP with non-placeholder ECID only -> must refuse silent regeneration
+        fmt_esp(self.esp_part)
+        put_fat(self.esp_part, "EFI/UniXNU/Payloads/kernel-rw2.macho.adt", mk_adt(41))
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--dir", str(self.img_dir))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("partial identity", r.stderr)
+
+        # 2. Existing ESP with corrupt IDENTITY.BIN -> must refuse
+        put_fat(self.esp_part, "EFI/UniXNU/IDENTITY.BIN", bytes(64))
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--dir", str(self.img_dir))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("corrupt", r.stderr)
+
+        # 3. Existing ESP with conflicting IDENTITY.BIN vs personalized ADT -> must refuse
+        prof_a = id_mod.generate(ecid=struct.pack("<Q", 41))
+        prof_b = id_mod.generate(ecid=struct.pack("<Q", 42))
+        put_fat(self.esp_part, "EFI/UniXNU/Payloads/kernel-rw2.macho.adt", id_mod.personalize_adt(mk_adt(1), prof_a))
+        put_fat(self.esp_part, "EFI/UniXNU/IDENTITY.BIN", prof_b)
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--dir", str(self.img_dir))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("conflicts", r.stderr)
+
+        # 4. Existing ESP with personalized kernel-d32.macho.adt only (no IDENTITY.BIN) -> inherits cleanly
+        fmt_esp(self.esp_part)
+        put_fat(self.esp_part, "EFI/UniXNU/Payloads/kernel-d32.macho.adt", id_mod.personalize_adt(mk_adt(1), prof_a))
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--dir", str(self.img_dir))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("inherit existing tablet identity", r.stdout)
+        self.assertIn(f"fp={id_mod.fingerprint(prof_a)}", r.stdout)
+
+        # 5. Missing ADT inside input MAC27EFI.img -> must refuse BEFORE writing disk
+        fmt_esp(self.esp_part)
+        in_fat = self.root / "in_noadt.fat"
+        fmt_esp(in_fat)
+        put_fat(in_fat, "EFI/UniXNU/Payloads/kernel-rw2.macho", b"dummy")
+        subprocess.run(["zstd", "-q", "-f", "-1", str(in_fat), "-o", str(self.img_dir / "MAC27EFI.img.zst")], check=True)
+        (self.img_dir / "SHA256SUMS").write_text(
+            f"{_sha256(self.img_dir / 'MAC27EFI.img.zst')}  MAC27EFI.img.zst\n"
+            f"{_sha256(self.img_dir / 'layout.json')}  layout.json\n",
+            encoding="utf-8",
+        )
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--no-backup", "--dir", str(self.img_dir), "--yes")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no kernel ADT found", r.stderr)
+        self.assertFalse(self.log_file.exists(), "must not write ESP when input image has no ADT")
+
+        # 6. Pre-personalized input image preserves template identity & internal SHA256SUMS
+        in_pre = self.root / "in_pre.fat"
+        fmt_esp(in_pre)
+        adt_pre = id_mod.personalize_adt(mk_adt(1), prof_a)
+        put_fat(in_pre, "EFI/UniXNU/Payloads/kernel-rw2.macho.adt", adt_pre)
+        put_fat(in_pre, "EFI/UniXNU/IDENTITY.BIN", prof_a)
+        put_fat(in_pre, "SHA256SUMS", f"{hashlib.sha256(adt_pre).hexdigest()}  EFI/UniXNU/Payloads/kernel-rw2.macho.adt\n".encode())
+        subprocess.run(["zstd", "-q", "-f", "-1", str(in_pre), "-o", str(self.img_dir / "MAC27EFI.img.zst")], check=True)
+        (self.img_dir / "SHA256SUMS").write_text(
+            f"{_sha256(self.img_dir / 'MAC27EFI.img.zst')}  MAC27EFI.img.zst\n"
+            f"{_sha256(self.img_dir / 'layout.json')}  layout.json\n",
+            encoding="utf-8",
+        )
+        r = self._run("--esp-dev", str(self.esp_part), "--esp-only", "--no-backup", "--dir", str(self.img_dir), "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("preserve pre-personalized input ESP identity", r.stdout)
+        got_id = subprocess.check_output(["mcopy", "-i", str(self.esp_part), "::/EFI/UniXNU/IDENTITY.BIN", "-"])
+        self.assertEqual(got_id, prof_a)
 
 
 if __name__ == "__main__":

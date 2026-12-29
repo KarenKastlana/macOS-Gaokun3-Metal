@@ -1,7 +1,7 @@
 name: Build ready-to-flash tablet image (EFI + APFS)
 
 # 2-Stage ARM64 Linux + iDroid Xcode 27.3 image builder.
-# Zero Xcode 27.3 compilation runs on macos-26 (macOS runner is used ONLY for
+# Zero Xcode 27.3 compilation runs on macos-15-intel (macOS runner is used ONLY for
 # lightweight APFS Shared.raw assembly via hdiutil/fsck_apfs).
 #
 # Configuration precedence (highest wins):
@@ -116,9 +116,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build/upstream
-          key: upstream-cargo-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py') }}
+          key: upstream-cargo-v2-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py', 'patches/mesa-*.patch') }}
           restore-keys: |
-            upstream-cargo-v1-
+            upstream-cargo-v2-
 
       - name: Build paired UniXNU + DarwinBoot + Gaokun3SlBounce EFI
         run: make efi
@@ -164,7 +164,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .build/idroid-audio-cache
-          key: audio-hal-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/build_audio_hal.py', 'tools/_lib/mic_hal.py', 'tools/_lib/board_drivers.py', 'board/gaokun3/patches/pipa/audio-hal.patch') }}
+          key: audio-hal-v2-${{ hashFiles('pins/sources.lock.toml', 'tools/build_audio_hal.py', 'tools/_lib/mic_hal.py', 'tools/_lib/board_drivers.py', 'tools/_lib/adsp.py', 'board/gaokun3/patches/pipa/audio-hal.patch', 'board/gaokun3/native/GaokunMicInput.h', 'board/gaokun3/native/GaokunAdsp*.h') }}
 
       - name: Install zstd and stage Audio/Mic HAL sources
         if: steps.audio-cache.outputs.cache-hit != 'true'
@@ -234,6 +234,38 @@ jobs:
           tar -C .build/idroid-audio-out -cf - GaokunMic.driver | zstd -T0 -9 -o .build/idroid-audio-cache/GaokunMic.driver.tar.zst
           ls -lh .build/idroid-audio-cache
 
+      - name: Verify Audio & Mic HAL archives (both fresh and cached)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1 || true
+          command -v zstd >/dev/null || sudo apt-get install -y --no-install-recommends zstd
+          python3 -B - <<'PY'
+          import pathlib, plistlib, struct, subprocess, tempfile
+          expected = {
+              "GaokunAudio.driver": ("GaokunAudio", "org.gaokun3.audio"),
+              "GaokunMic.driver": ("GaokunMic", "org.gaokun3.microphone"),
+          }
+          with tempfile.TemporaryDirectory() as td:
+              root = pathlib.Path(td)
+              for bundle_name, (exe, bid) in expected.items():
+                  arc = pathlib.Path(".build/idroid-audio-cache") / f"{bundle_name}.tar.zst"
+                  assert arc.is_file() and arc.stat().st_size > 1024, f"missing or truncated {arc}"
+                  p1 = subprocess.Popen(["zstd", "-dc", str(arc)], stdout=subprocess.PIPE)
+                  p2 = subprocess.Popen(["tar", "-C", str(root), "-xf", "-"], stdin=p1.stdout)
+                  assert p1.stdout is not None
+                  p1.stdout.close()
+                  assert p2.wait() == 0 and p1.wait() == 0, f"failed to extract {arc}"
+                  b = root / bundle_name
+                  meta = plistlib.loads((b / "Contents/Info.plist").read_bytes())
+                  assert meta.get("CFBundleExecutable") == exe and meta.get("CFBundleIdentifier") == bid, meta
+                  hdr = (b / "Contents/MacOS" / exe).read_bytes()[:12]
+                  magic, cputype, subtype = struct.unpack_from("<III", hdr, 0)
+                  assert magic == 0xFEEDFACF and cputype == 0x0100000C and (subtype & 0xFF) == 2
+                  sig = b / "Contents/_CodeSignature/CodeResources"
+                  assert sig.is_file() and sig.stat().st_size > 0
+          print("Verified both Audio & Mic HAL archives (Info.plist, arm64e Mach-O, CodeResources).")
+          PY
+
       - name: Upload Stage A Audio & Mic HAL bundles
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -265,9 +297,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build/upstream
-          key: upstream-cargo-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py') }}
+          key: upstream-cargo-v2-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py', 'patches/mesa-*.patch') }}
           restore-keys: |
-            upstream-cargo-v1-
+            upstream-cargo-v2-
 
       - name: Restore cached ath11k Wi-Fi core (libAth11kCore.a)
         id: ath11k-cache
@@ -322,11 +354,22 @@ jobs:
           sys.path.insert(0, "tools")
           sys.path.insert(0, "tools/_lib")
           import fetch
-          # Stage pinned & patched Mesa source tree
+          # Stage pinned & patched Mesa source tree (verify commit + patch digests via stamp)
+          import hashlib, shutil
           up = fetch.upstream_root() / "UniXNU-latest"
           pins = json.loads((up / "scripts/data/adreno-compiler-inputs.json").read_text())
           mesa_src = up / ".cache/mesa-work"
-          if not (mesa_src / ".git").is_dir():
+          spill = pathlib.Path("patches/mesa-ir3-spill-oom.patch")
+          stamp_h = hashlib.sha256()
+          stamp_h.update(pins["mesa"]["commit"].encode("ascii"))
+          for patch in pins["patches"]:
+              stamp_h.update(b"\0" + patch.encode("utf-8") + b"\0" + (up / patch).read_bytes())
+          if spill.is_file():
+              stamp_h.update(b"\0local-spill\0" + spill.read_bytes())
+          want_stamp = stamp_h.hexdigest()
+          stamp_file = mesa_src / ".gk3-mesa-stamp"
+          if not (mesa_src / ".git").is_dir() or not stamp_file.is_file() or stamp_file.read_text().strip() != want_stamp:
+              shutil.rmtree(mesa_src, ignore_errors=True)
               mesa_src.mkdir(parents=True, exist_ok=True)
               subprocess.run(["git", "init", "-q", mesa_src], check=True)
               subprocess.run(["git", "-C", mesa_src, "fetch", "--depth=1",
@@ -335,9 +378,12 @@ jobs:
               subprocess.run(["git", "-C", mesa_src, "checkout", "--detach", "FETCH_HEAD"], check=True)
               for patch in pins["patches"]:
                   subprocess.run(["git", "-C", mesa_src, "apply", str(up / patch)], check=True)
-              spill = pathlib.Path("patches/mesa-ir3-spill-oom.patch")
               if spill.is_file():
                   subprocess.run(["git", "-C", mesa_src, "apply", str(spill.resolve())], check=True)
+              stamp_file.write_text(want_stamp + "\n", encoding="utf-8")
+              print(f"Staged fresh Mesa source tree (stamp={want_stamp[:12]})")
+          else:
+              print(f"Reusing verified Mesa source tree (stamp={want_stamp[:12]})")
           PY
           if [ "$ATH11K_CACHE_HIT" != "true" ]; then
             PYTHONPATH=tools/_lib python3 -B tools/_lib/wifi/ath11k.py \
@@ -476,12 +522,12 @@ jobs:
           retention-days: 1
 
   # ============================================================================
-  # Stage A.3 — Portable 4-volume APFS Shared.raw assembly (macos-26, ZERO compile)
+  # Stage A.3 — Portable 4-volume APFS Shared.raw assembly (macos-15-intel, ZERO compile)
   # ============================================================================
   apfs-macos:
-    name: Assemble 26C91 APFS Shared.raw & policy (macos-26, no compilation)
+    name: Assemble 26C91 APFS Shared.raw & policy (macos-15-intel, no compilation)
     needs: [config, audio-hal-idroid]
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -507,7 +553,7 @@ jobs:
             exit 1
           fi
 
-      - name: Free disk space on macos-26 runner
+      - name: Free disk space on macos-15-intel runner
         run: |
           df -h /
           xcrun simctl delete all 2>/dev/null || true
@@ -622,6 +668,13 @@ jobs:
           rm -f .build/image-out/Shared.raw.zst
           (cd .build/image-out && shasum -a 256 Shared.raw.zst.part-* >> Shared.raw.zst.sha256)
           ls -lh .build/image-out
+          if [ "$CFG_OUTPUT_MODE" = "private-artifact" ]; then
+            part_count=$(ls -1 .build/image-out/Shared.raw.zst.part-* | wc -l | tr -d ' ')
+            if [ "$part_count" -gt 8 ]; then
+              echo "::error::Compressed Shared.raw.zst produced $part_count x 2 GiB parts (> 16 GiB limit for private-artifact upload steps part-aa..part-ah). Use output_mode=rclone-remote."
+              exit 1
+            fi
+          fi
           if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
             mkdir -p ~/.config/rclone
             printf '%s' "$RCLONE_CONFIG_B64" | tr -d ' \t\r\n' | base64 --decode > ~/.config/rclone/rclone.conf
@@ -734,9 +787,9 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .build/upstream
-          key: upstream-cargo-v1-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py') }}
+          key: upstream-cargo-v2-${{ hashFiles('pins/sources.lock.toml', 'tools/fetch.py', 'patches/mesa-*.patch') }}
           restore-keys: |
-            upstream-cargo-v1-
+            upstream-cargo-v2-
 
       - name: Restore cached iDroid Darwin auxiliary tools
         id: darwin-tools-cache

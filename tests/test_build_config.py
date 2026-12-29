@@ -109,6 +109,23 @@ class TestBuildConfig(unittest.TestCase):
         )
         self.assertEqual(res.stdout.strip(), "80")
 
+    def _make_valid_hal(self, hal_dir: Path, name: str) -> None:
+        import plistlib
+        import struct
+
+        exe_name = name.removesuffix(".driver")
+        bid = "org.gaokun3.audio" if exe_name == "GaokunAudio" else "org.gaokun3.microphone"
+        (hal_dir / name / "Contents/MacOS").mkdir(parents=True)
+        (hal_dir / name / "Contents/_CodeSignature").mkdir(parents=True)
+        (hal_dir / name / "Contents/Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleExecutable": exe_name, "CFBundleIdentifier": bid})
+        )
+        # Valid thin arm64e 64-bit Mach-O header (MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E)
+        (hal_dir / name / "Contents/MacOS" / exe_name).write_bytes(
+            struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0x80000002, 8)
+        )
+        (hal_dir / name / "Contents/_CodeSignature/CodeResources").write_text("<plist/>", encoding="utf-8")
+
     def test_stage_gaokun_data_overlays(self) -> None:
         sys.path.insert(0, str(ROOT / "tools"))
         import make_shared_apfs
@@ -119,10 +136,7 @@ class TestBuildConfig(unittest.TestCase):
             data_mnt.mkdir()
             hal_dir = td_path / "hals"
             for name in ("GaokunAudio.driver", "GaokunMic.driver"):
-                exe_name = name.removesuffix(".driver")
-                (hal_dir / name / "Contents/MacOS").mkdir(parents=True)
-                (hal_dir / name / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
-                (hal_dir / name / "Contents/MacOS" / exe_name).write_bytes(b"\xcf\xfa\xed\xfe")
+                self._make_valid_hal(hal_dir, name)
 
             desired: dict[str, tuple[int, int, int, int]] = {}
             installed = make_shared_apfs.stage_gaokun_data_overlays(
@@ -150,7 +164,7 @@ class TestBuildConfig(unittest.TestCase):
             self.assertTrue((data_mnt / "private/var/db/gaokun-video/qcvss8280.mbn").is_file())
             self.assertTrue((data_mnt / "Library/Audio/Plug-Ins/HAL/GaokunMic.driver/Contents/MacOS/GaokunMic").is_file())
 
-    def test_stage_gaokun_data_overlays_fails_when_hals_missing(self) -> None:
+    def test_stage_gaokun_data_overlays_rejects_missing_or_empty_hals(self) -> None:
         sys.path.insert(0, str(ROOT / "tools"))
         import make_shared_apfs
 
@@ -165,11 +179,21 @@ class TestBuildConfig(unittest.TestCase):
                     data_mnt, {}, audio_hal_dir=empty_dir, require_overlays=True
                 )
 
-    def test_native_volumes_verify_prestaged_rejects_layout_mismatch(self) -> None:
+            # Empty .driver directories must be rejected as invalid bundles
+            empty_hals = td_path / "empty_hals"
+            (empty_hals / "GaokunAudio.driver").mkdir(parents=True)
+            (empty_hals / "GaokunMic.driver").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "missing Contents/Info.plist"):
+                make_shared_apfs.stage_gaokun_data_overlays(
+                    data_mnt, {}, audio_hal_dir=empty_hals, require_overlays=True
+                )
+
+    def test_native_volumes_verify_prestaged_rejects_tampering(self) -> None:
         import json
         import struct
         import uuid
         import native_volumes
+        import release_apfs
         import shared_apfs
 
         def make_layout(gib: int, *, container: str | None = None, base: dict | None = None) -> dict:
@@ -192,47 +216,89 @@ class TestBuildConfig(unittest.TestCase):
                 out["container"] = container.upper()
             return out
 
-        layout64 = make_layout(64)
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            payload = b"\x01" * (3 * 40)
+        def write_policy(d: Path, layout: dict, *, pages=(10, 20, 30), counts=(2, 2, 2),
+                         bad_sha=False, bad_blocks=False, bad_stamp=False) -> None:
+            pins = release_apfs.PINS["volumes"]
+            roles = (("os", 6, "os"), ("systemos", 7, "systemos"), ("app", 8, "appos"))
+            payload = bytearray()
+            roots = []
+            vol_lines = []
+            for idx, (role, slot, pin_key) in enumerate(roles):
+                start = len(payload)
+                rec = struct.pack("<II", pages[idx], counts[idx]) + bytes([idx + 1]) * 32
+                payload.extend(rec)
+                sha = ("f" * 64) if (bad_sha and idx == 0) else pins[pin_key]["plaintext_sha256"]
+                blks = (counts[idx] + 1) if (bad_blocks and idx == 0) else counts[idx]
+                stamp = hashlib.sha384(
+                    f"Gaokun3/{release_apfs.BUILD}/APFS".encode("ascii")
+                    + uuid.UUID(layout[role]).bytes
+                    + bytes.fromhex(sha)
+                    + bytes(payload[start:])
+                ).digest()
+                if bad_stamp and idx == 0:
+                    stamp = bytes([stamp[0] ^ 1]) + stamp[1:]
+                vol_lines.append(f'{{{slot},{start},1,"{layout[role]}",{shared_apfs.fields(stamp)}}},')
+                roots.append({
+                    "role": role,
+                    "slot": slot,
+                    "volume": layout[role],
+                    "records": 1,
+                    "sha256": sha,
+                    "apfs_blocks": blks,
+                })
             vroot = bytearray(struct.pack("<8sQQQ", b"VROOTB01", 1, 3, 80 + len(payload)))
             vroot.extend(struct.pack("<QQ", 80, 40))
             vroot.extend(struct.pack("<QQ", 120, 40))
             vroot.extend(struct.pack("<QQ", 160, 40))
             vroot.extend(payload)
             (d / "System.vroot").write_bytes(vroot)
-            roots = [
-                {"role": role, "slot": slot, "volume": layout64[role], "records": 1, "sha256": "a" * 64, "apfs_blocks": 1}
-                for role, slot in (("os", 6), ("systemos", 7), ("app", 8))
-            ]
             (d / "roots.json").write_text(json.dumps(roots), encoding="utf-8")
-            hdr_lines = shared_apfs.target_header(layout64) + [
+            hdr_lines = shared_apfs.target_header(layout) + [
                 "namespace GkImages {",
                 "constexpr Image volumes[]={",
-                f'{{6,0,1,"{layout64["os"]}",{{0}}}},',
-                f'{{7,40,1,"{layout64["systemos"]}",{{0}}}},',
-                f'{{8,80,1,"{layout64["app"]}",{{0}}}},',
+                *vol_lines,
                 "};",
                 f"constexpr unsigned hashBytes={len(payload)}, prefix=80;",
-                "constexpr uint8_t policyDigest[]={" + ",".join(map(str, hashlib.sha256(vroot).digest())) + "};",
+                "constexpr uint8_t policyDigest[]=" + shared_apfs.fields(hashlib.sha256(vroot).digest()) + ";",
                 "}",
             ]
             (d / "GaokunImages.h").write_text("\n".join(hdr_lines) + "\n", encoding="utf-8")
 
-            # Matching layout passes
+        layout64 = make_layout(64)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            write_policy(d, layout64)
+            # Matching policy passes
             native_volumes._verify_prestaged(dir_path=d, layout=layout64)
 
-            # Mismatched container size (96 GiB) or container UUID with identical 3 read-only UUIDs MUST fail
+            # Mismatched container size (96 GiB) or container UUID MUST fail
             layout96 = make_layout(96, container=str(uuid.uuid4()), base=layout64)
             with self.assertRaisesRegex(ValueError, "GaokunImages.h mismatch"):
                 native_volumes._verify_prestaged(dir_path=d, layout=layout96)
 
-            # Corrupted roots.json record count MUST fail
-            bad_roots = [dict(r) for r in roots]
-            bad_roots[0]["records"] = 2
-            (d / "roots.json").write_text(json.dumps(bad_roots), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "System.vroot range mismatch"):
+            # Wrong source DMG digest MUST fail
+            write_policy(d, layout64, bad_sha=True)
+            with self.assertRaisesRegex(ValueError, "source sha256"):
+                native_volumes._verify_prestaged(dir_path=d, layout=layout64)
+
+            # Wrong apfs_blocks count MUST fail
+            write_policy(d, layout64, bad_blocks=True)
+            with self.assertRaisesRegex(ValueError, "block count"):
+                native_volumes._verify_prestaged(dir_path=d, layout=layout64)
+
+            # Out-of-range extent MUST fail
+            write_policy(d, layout64, pages=((64 << 30) // 4096, 20, 30))
+            with self.assertRaisesRegex(ValueError, "out of store range"):
+                native_volumes._verify_prestaged(dir_path=d, layout=layout64)
+
+            # Overlapping extents across volumes MUST fail
+            write_policy(d, layout64, pages=(10, 11, 30), counts=(2, 2, 2))
+            with self.assertRaisesRegex(ValueError, "overlapping extents"):
+                native_volumes._verify_prestaged(dir_path=d, layout=layout64)
+
+            # Wrong volume SHA-384 stamp MUST fail
+            write_policy(d, layout64, bad_stamp=True)
+            with self.assertRaisesRegex(ValueError, "volume descriptor/stamp mismatch"):
                 native_volumes._verify_prestaged(dir_path=d, layout=layout64)
 
 
