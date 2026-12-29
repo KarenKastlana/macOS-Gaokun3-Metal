@@ -258,6 +258,8 @@ struct MockGccBus {
     bool dfsActiveNeverUpdates = false;
     bool ignoreCfgWrites = false;
     bool stickCmdUpdateUntilRestore = false;
+    bool stickCmdUpdateForever = false;
+    bool stickCfgAtTargetOnRestore = false;
     uint32_t *gpll0VoteRef = nullptr;
     uint32_t *appsVoteRef = nullptr;
     uint32_t *seSerMClkRef = nullptr;
@@ -270,6 +272,8 @@ struct MockGccBus {
     uint32_t gpll0UserCtl = (1U << 8);
     uint32_t rcgCmd = 0U;
     uint32_t rcgCfg = 0U;
+    uint32_t rcgM = 0U;
+    uint32_t rcgN = 0U;
     uint32_t rcgCfgOrigSnapshot = 0U;
     uint32_t rcgDfsr = 0U;
     uint32_t dfsCfg[GaokunGeniSpi::kGccDfsLevels] = {};
@@ -307,9 +311,11 @@ struct MockGccBus {
         }
         if (off == GaokunGeniSpi::kGccSe6RcgCmdOff) return rcgCmd;
         if (off == GaokunGeniSpi::kGccSe6RcgCfgOff) return rcgCfg;
+        if (off == GaokunGeniSpi::kGccSe6RcgMOff) return rcgM;
+        if (off == GaokunGeniSpi::kGccSe6RcgNOff) return rcgN;
         if (off == GaokunGeniSpi::kGccSe6RcgDfsrOff) {
             uint32_t v = rcgDfsr;
-            if ((v & GaokunGeniSpi::kGccDfsEnableBit) != 0U &&
+            if (v != UINT32_MAX && (v & GaokunGeniSpi::kGccDfsEnableBit) != 0U &&
                 !dfsActiveNeverUpdates && seClkSelRef && seSerMClkRef &&
                 (*seSerMClkRef & 1U) != 0U) {
                 v = (v & ~(GaokunGeniSpi::kGccDfsActiveMask << GaokunGeniSpi::kGccDfsActiveShift)) |
@@ -342,15 +348,19 @@ struct MockGccBus {
         ++writes;
         if (off == GaokunGeniSpi::kGccSe6RcgCfgOff) {
             if (!ignoreCfgWrites) {
+                if (stickCfgAtTargetOnRestore && val == rcgCfgOrigSnapshot && rcgCmdUpdates > 0U) {
+                    return; // simulate restore write ignored -> CFG_RCGR remains stuck at target
+                }
                 rcgCfg = val;
-                if (stickCmdUpdateUntilRestore && val == rcgCfgOrigSnapshot) {
+                if (stickCmdUpdateUntilRestore && !stickCmdUpdateForever && val == rcgCfgOrigSnapshot) {
                     rcgCmd &= ~GaokunGeniSpi::kGccRcgCmdUpdate;
                 }
             }
         } else if (off == GaokunGeniSpi::kGccSe6RcgCmdOff) {
             if (val & GaokunGeniSpi::kGccRcgCmdUpdate) {
                 ++rcgCmdUpdates;
-                if (stickCmdUpdateUntilRestore && rcgCfg != rcgCfgOrigSnapshot) {
+                if (stickCmdUpdateForever ||
+                    (stickCmdUpdateUntilRestore && rcgCfg != rcgCfgOrigSnapshot)) {
                     rcgCmd |= GaokunGeniSpi::kGccRcgCmdUpdate;
                 } else {
                     rcgCmd = val & ~GaokunGeniSpi::kGccRcgCmdUpdate;
@@ -478,6 +488,8 @@ void testDfsDecodeAndSelection() {
     using namespace GaokunGeniSpi;
     static_assert(kGccSe6RcgCmdOff == 0x17868U);
     static_assert(kGccSe6RcgCfgOff == 0x1786cU);
+    static_assert(kGccSe6RcgMOff == 0x17870U);
+    static_assert(kGccSe6RcgNOff == 0x17874U);
     static_assert(kGccSe6RcgDfsrOff == 0x1787cU);
     static_assert(kGccSe6DfsPerfCfgBase == 0x17884U);
     static_assert(kGccSe6DfsPerfMBase == 0x178c4U);
@@ -808,6 +820,220 @@ void testAcquireSessionDualModeAndFailClosed() {
         assert(sess.actualSpeedHz == kSpiFallbackHz9M6);
         releaseFifoSession(gcc, vote, se, sess);
         assert(vote.gpll0Writes == 0U && gcc.writes == 0U);
+    }
+
+    // 8b. Case 4 + Case 8 combined: DFS=0, firmware left CFG_RCGR=0x109 (120 MHz) with GPLL0 locked,
+    //     gk-touch-12m=0 (target 9.6 MHz) -> 0 GCC writes, 0 GPLL0 writes, real parent 120 MHz / 13 = 9.23 MHz!
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.gpll0Locked  = true;
+        gcc.rcgDfsr      = 0U;
+        gcc.rcgCfg       = kGccSe6Cfg120MHz; // 0x109 = GPLL0_MAIN / 5 = 120 MHz
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiFallbackHz9M6, kSpiTcxoHz) == nullptr);
+        assert(vote.gpll0Writes == 0U && gcc.writes == 0U && !sess.rcgModified);
+        assert(sess.clockMode == kClkModeTcxo && sess.clkSel == 0U);
+        assert(sess.sclkHz == 120000000U && sess.clkDiv == 13U);
+        assert(sess.actualSpeedHz == 9230769U && sess.actualSpeedHz <= kSpiFallbackHz9M6);
+        assert(se.serMClkCfg == ((13U << 4) | 1U));
+        releaseFifoSession(gcc, vote, se, sess);
+        assert(se.serMClkCfg == 0U && vote.gpll0Writes == 0U && gcc.writes == 0U);
+    }
+
+    // 8c. DFS=0 MND parent (48 MHz) & DFS=1 non-TCXO level 0 (48 MHz) with gk-touch-12m=0 -> real div=5 (9.6 MHz), 0 writes.
+    for (uint32_t dfsr : {0U, kGccDfsEnableBit}) {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
+        gcc.gpll0Locked  = true;
+        gcc.rcgDfsr      = dfsr;
+        gcc.rcgCfg       = (2U << 12) | (6U << 8) | 1U; // GPLL0_EVEN 300M * 4/25 = 48 MHz
+        gcc.rcgM         = 4U;
+        gcc.rcgN         = (~(25U - 4U)) & 0xffffU;
+        populateSc8280xpDfsTable(gcc);
+        gcc.dfsCfg[0]    = gcc.rcgCfg;
+        gcc.dfsM[0]      = gcc.rcgM;
+        gcc.dfsN[0]      = gcc.rcgN;
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiFallbackHz9M6, kSpiTcxoHz) == nullptr);
+        assert(vote.gpll0Writes == 0U && gcc.writes == 0U);
+        assert(sess.sclkHz == 48000000U && sess.clkDiv == 5U && sess.actualSpeedHz == 9600000U);
+        releaseFifoSession(gcc, vote, se, sess);
+        assert(se.serMClkCfg == 0U && vote.gpll0Writes == 0U && gcc.writes == 0U);
+    }
+
+    // 9. Unconfirmed parent clock (unlocked GPLL0, unknown srcSel, unreadable CFG_RCGR/DFSR) ->
+    //    fail closed ("clk-src-unknown"), gate SER_M_CLK_CFG=0, 0 GCC/GPLL0 writes, sess.active==false!
+    {
+        struct BadParentCase {
+            uint32_t dfsr, cfg, dfs0;
+            bool gpll0Locked;
+        } cases[] = {
+            {0U,               kGccSe6Cfg120MHz, 0U,               false}, // DFS=0, 120 MHz, GPLL0 unlocked
+            {0U,               (3U << 8) | 1U,   0U,               true},  // DFS=0, unknown srcSel=3
+            {0U,               UINT32_MAX,       0U,               true},  // DFS=0, unreadable CFG_RCGR
+            {UINT32_MAX,       0U,               0U,               true},  // unreadable SE_CMD_DFSR
+            {kGccDfsEnableBit, 0U,               kGccSe6Cfg120MHz, false}, // DFS=1, lvl0=GPLL0 unlocked
+        };
+        for (const auto &tc : cases) {
+            MockVoteBus vote{};
+            MockSessionBus wrapper{kQup0WrapperBase, false, true};
+            MockSessionBus se{kQup0Se6Base, false, false};
+            MockGccBus gcc{};
+            gcc.gpll0VoteRef = &vote.gpll0Vote;
+            gcc.appsVoteRef  = &vote.appsVote;
+            gcc.seSerMClkRef = &se.serMClkCfg;
+            gcc.seClkSelRef  = &se.clkSel;
+            gcc.gpll0Locked  = tc.gpll0Locked;
+            gcc.rcgDfsr      = tc.dfsr;
+            gcc.rcgCfg       = tc.cfg;
+            populateSc8280xpDfsTable(gcc);
+            gcc.dfsCfg[0]    = tc.dfs0;
+
+            Session sess{};
+            const char *err = acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiFallbackHz9M6, kSpiTcxoHz);
+            assert(err != nullptr && strcmp(err, "clk-src-unknown") == 0);
+            assert(!sess.active);
+            assert(se.serMClkCfg == 0U);
+            assert(gcc.writes == 0U && vote.gpll0Writes == 0U);
+        }
+    }
+
+    // 10. DFS=1 unlatched fallback stuck at level 4 (120 MHz) -> fail closed ("dfs-unlatched"),
+    //     gate SER_M_CLK_CFG=0, sess.active==false! Positive control: level 4 -> 0 succeeds cleanly.
+    for (uint32_t targetHz : {kSpiTargetHz12M, kSpiFallbackHz9M6}) {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef          = &vote.gpll0Vote;
+        gcc.appsVoteRef           = &vote.appsVote;
+        gcc.seSerMClkRef          = &se.serMClkCfg;
+        gcc.seClkSelRef           = &se.clkSel;
+        gcc.rcgDfsr               = kGccDfsEnableBit | (4U << kGccDfsActiveShift); // stuck at 120 MHz!
+        gcc.dfsActiveNeverUpdates = true;
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        const char *err = acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, targetHz, kSpiTcxoHz);
+        assert(err != nullptr && strcmp(err, "dfs-unlatched") == 0);
+        assert(!sess.active && se.serMClkCfg == 0U && gcc.writes == 0U);
+    }
+    // 10b. DFS=1 SE_GENI_CLK_SEL stuck at 4 (readback != 0) -> fail closed ("dfs-unlatched").
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        se.clkSel = 4U;
+        se.ignoreClkSelWrite = true;
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
+        gcc.rcgDfsr      = kGccDfsEnableBit | (4U << kGccDfsActiveShift);
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        const char *err = acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz);
+        assert(err != nullptr && strcmp(err, "dfs-unlatched") == 0);
+        assert(!sess.active && se.serMClkCfg == 0U && gcc.writes == 0U);
+    }
+    // 10c. DFS=1 positive control: starts at level 4 (120 MHz), hardware actually switches to level 0
+    //      on gk-touch-12m=0 -> succeeds cleanly at 9.6 MHz with dfsActiveLevel == 0!
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef = &vote.gpll0Vote;
+        gcc.appsVoteRef  = &vote.appsVote;
+        gcc.seSerMClkRef = &se.serMClkCfg;
+        gcc.seClkSelRef  = &se.clkSel;
+        gcc.rcgDfsr      = kGccDfsEnableBit | (4U << kGccDfsActiveShift);
+        populateSc8280xpDfsTable(gcc);
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiFallbackHz9M6, kSpiTcxoHz) == nullptr);
+        assert(sess.active && sess.clockMode == kClkModeTcxo && sess.dfsActiveLevel == 0U);
+        assert(sess.sclkHz == kSpiTcxoHz && sess.clkDiv == 2U && sess.actualSpeedHz == kSpiFallbackHz9M6);
+        assert(gcc.writes == 0U && vote.gpll0Writes == 0U);
+        releaseFifoSession(gcc, vote, se, sess);
+    }
+
+    // 11. DFS=0 RCG restore failures -> fail closed ("rcg-restore-failed"), SER_M_CLK_CFG=0, !sess.active!
+    // 11a: CMD_UPDATE stays permanently stuck after restore attempt.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef        = &vote.gpll0Vote;
+        gcc.appsVoteRef         = &vote.appsVote;
+        gcc.seSerMClkRef        = &se.serMClkCfg;
+        gcc.rcgDfsr             = 0U;
+        gcc.rcgCfg              = 0x00000001U;
+        gcc.rcgCfgOrigSnapshot  = gcc.rcgCfg;
+        gcc.stickCmdUpdateForever = true;
+
+        Session sess{};
+        const char *err = acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz);
+        assert(err != nullptr && strcmp(err, "rcg-restore-failed") == 0);
+        assert(!sess.active && se.serMClkCfg == 0U);
+    }
+    // 11b: CFG_RCGR stays stuck at 0x109 after restore attempt.
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef              = &vote.gpll0Vote;
+        gcc.appsVoteRef               = &vote.appsVote;
+        gcc.seSerMClkRef              = &se.serMClkCfg;
+        gcc.rcgDfsr                   = 0U;
+        gcc.rcgCfg                    = 0x00000001U;
+        gcc.rcgCfgOrigSnapshot        = gcc.rcgCfg;
+        gcc.stickCmdUpdateUntilRestore = true;
+        gcc.stickCfgAtTargetOnRestore = true;
+
+        Session sess{};
+        const char *err = acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz);
+        assert(err != nullptr && strcmp(err, "rcg-restore-failed") == 0);
+        assert(!sess.active && se.serMClkCfg == 0U);
+    }
+    // 11c: Restored original parent was 48 MHz (non-TCXO) -> fallback divides from 48 MHz (div=5 = 9.6 MHz),
+    //      NEVER hardcoded 19.2 MHz (which would compute div=2 = 24 MHz overclock!).
+    {
+        MockVoteBus vote{};
+        MockSessionBus wrapper{kQup0WrapperBase, false, true};
+        MockSessionBus se{kQup0Se6Base, false, false};
+        MockGccBus gcc{};
+        gcc.gpll0VoteRef    = &vote.gpll0Vote;
+        gcc.appsVoteRef     = &vote.appsVote;
+        gcc.seSerMClkRef    = &se.serMClkCfg;
+        gcc.rcgDfsr         = 0U;
+        gcc.rcgCfg          = (2U << 12) | (6U << 8) | 1U; // 48 MHz GPLL0_EVEN MND
+        gcc.rcgM            = 4U;
+        gcc.rcgN            = (~(25U - 4U)) & 0xffffU;
+        gcc.ignoreCfgWrites = true; // switch to 120 MHz rejected, stays cleanly at 48 MHz
+
+        Session sess{};
+        assert(acquireFifoSession(gcc, vote, wrapper, se, sess, 0U, 0U, kSpiTargetHz12M, kSpiTcxoHz) == nullptr);
+        assert(sess.active && sess.clockMode == kClkModeTcxo && !sess.rcgModified);
+        assert(sess.sclkHz == 48000000U && sess.clkDiv == 5U && sess.actualSpeedHz == 9600000U);
+        releaseFifoSession(gcc, vote, se, sess);
     }
 }
 
