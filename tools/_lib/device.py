@@ -245,12 +245,13 @@ def modules(tree, out, cc):
 
 
 def xnu_base_patches(*, assertions=False):
-    patches = ["user-va47.patch"]
+    patches = ["user-va47.patch", "fast-timebase-traps.patch"]
     if not assertions:
         patches.append("dev-no-assertions.patch")
     patches.extend(
         (
             "edge-scheduler.patch",
+            "batched-refmod-tlbi.patch",
             "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "fg-pcore-guard.patch",
