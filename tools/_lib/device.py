@@ -120,6 +120,7 @@ def modules(tree, out, cc):
     extra = []
     cover_links = {}
     board_hid = None
+    hid_sensors = None
     if kind == "stable":
         extra.extend(port.objects(tree, out, cc, includes))
         # FrameTrace bridge: only the unified stable kernel has GK3_MAIN and
@@ -200,6 +201,8 @@ def modules(tree, out, cc):
         extra.append(adsp_driver_obj)
         extra.append(compile_obj(audio_service,True))
         board_hid = compile_obj(SOURCE / "GaokunBoardHid.cpp", True)
+        hid_sensors = compile_obj(SOURCE / "GaokunHidSensors.cpp", True)
+        extra.append(hid_sensors)
         probe = (out / "GaokunWifiProbe.o").read_bytes()
         # W2 (gaokun-wifi=2) permits strictly reversible temporary ATU0 programming;
         # require the restore path whenever ATU0 verification is compiled in.
@@ -246,6 +249,7 @@ def modules(tree, out, cc):
         board_hid=board_hid,
         cover=cover_links,
         gpu_client=gpu_client,
+        hid_sensors=hid_sensors,
     )
     return [
         driver,

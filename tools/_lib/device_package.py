@@ -170,7 +170,8 @@ USB_SS_MASK = "gk-ssmask"
 GPU_TTBR = "gpu-ttbr"
 LIVE_COVER = "gk-live-cover"
 SMART_CHG = "gk-smart-chg"
-EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+HID_SENSORS = "gaokun-hid-sensors"
+EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -927,6 +928,8 @@ def abi(folder):
             or "IOAccelerator" in name
             or "IOGPUDeviceUserClient" in name
             or "IOHIDDevice" in name
+            or "IOHIDEventService" in name
+            or "IOHIDEvent" in name
             or "AppleUSBXHCI" in name
             or "IOUSBHost" in name
         ):
@@ -963,6 +966,21 @@ def abi(folder):
             )
         else:
             require(not hub_device_defs, "unexpected hub device ABI")
+        has_hid_sensors = "_gaokun_hid_sensors_start" in nm
+        hid_sensor_defs = sorted(
+            n for n, _ in defs if "17IOHIDEventService" in n or "10IOHIDEvent" in n
+        )
+        if has_hid_sensors:
+            require(
+                len(hid_sensor_defs) == len(set(hid_sensor_defs)) == 60
+                and hashlib.sha256("\n".join(hid_sensor_defs).encode()).hexdigest()
+                == "49054b556cdb8fef71580a49145e5ec6a2c67ba79b7860e9b297db5b029af9d1"
+                and "__ZTV15GaokunHidSensor" in nm
+                and "__ZTV18GaokunHidSensorBus" in nm,
+                "HID event service ABI list",
+            )
+        else:
+            require(not hid_sensor_defs, "unexpected HID event service ABI")
         count = (
             307
             + 3 * async_pipe
@@ -971,6 +989,7 @@ def abi(folder):
             - int(DMA_OVERRIDE in nm)
             - int(has_hub_device)
             + (len(hub_device_defs) if has_hub_device else 0)
+            + (len(hid_sensor_defs) if has_hid_sensors else 0)
             - sum(
                 "__ZN15GaokunCoverHost" + method[0] in nm for method in MMIO32.values()
             )
