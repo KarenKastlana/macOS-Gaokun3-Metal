@@ -481,7 +481,12 @@ const char *startIo(Bus &bus, Report &r, uint32_t *pages) {
 
 // The DMA pages remain pinned until the controller is quiescent.
 template <typename Bus>
-const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepareDma)(Report &)) {
+const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepareDma)(Report &),
+                     GaokunNvmeSmart::IdentifyPages *idPages = nullptr) {
+    if (idPages) {
+        __atomic_store_n(&idPages->ready, 0u, __ATOMIC_RELEASE);
+        idPages->nsid = 0u;
+    }
     auto waitStatus = [&](uint32_t mask, uint32_t value, unsigned timeout) {
         for (unsigned ms = 0; ms < timeout; ++ms) {
             r.finalStatus=bus.read(0x1c);
@@ -557,6 +562,7 @@ const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepare
                 trimIdentifyAscii(bytes + 24, 40, r.model);
                 trimIdentifyAscii(bytes + 64, 8, r.firmware);
                 r.namespaces = data[129];
+                if (idPages) memcpy(idPages->controller, bytes, GaokunNvmeSmart::kIdentifyBytes);
             } else if (n == 1) {
                 r.nsid = data[0];
                 if (!r.nsid || r.nsid == UINT32_MAX) { result = "no-ns"; break; }
@@ -574,6 +580,11 @@ const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepare
                 if (shift < 9 || shift > 31 || !r.blocks ||
                     r.blocks > (UINT64_MAX >> shift)) { result = "bad-ns"; break; }
                 r.sector = 1U << shift;
+                if (idPages) {
+                    memcpy(idPages->ns, bytes, GaokunNvmeSmart::kIdentifyBytes);
+                    idPages->nsid = r.nsid;
+                    __atomic_store_n(&idPages->ready, 1u, __ATOMIC_RELEASE);
+                }
                 result = "identified";
                 if (r.enableIo) {
                     if (bytes[128 + format * 4] || bytes[129 + format * 4] || (bytes[29] & 7U))
