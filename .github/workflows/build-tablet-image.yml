@@ -555,14 +555,31 @@ jobs:
 
       - name: Free disk space on macos-15-intel runner
         run: |
+          set -euo pipefail
           df -h /
-          xcrun simctl delete all 2>/dev/null || true
-          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* \
-                      /Library/Developer/CoreSimulator/Images/* \
-                      /Users/runner/Library/Developer/CoreSimulator/Caches/* 2>/dev/null || true
-          for app in /Applications/Xcode*.app; do
-            if [ -d "$app" ]; then sudo rm -rf "$app" || true; fi
-          done
+          avail_gib() { df -g / | awk 'NR==2 {print $4}'; }
+          # Delete large preinstalled simulator images & Xcode bundles in parallel only until >= 55 GiB free.
+          if [ "$(avail_gib)" -lt 55 ]; then
+            sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* \
+                        /Library/Developer/CoreSimulator/Images/* \
+                        /Users/runner/Library/Developer/CoreSimulator/Caches/* 2>/dev/null || true
+          fi
+          if [ "$(avail_gib)" -lt 55 ]; then
+            pids=()
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app" ] || continue
+              sudo rm -rf "$app" &
+              pids+=($!)
+              if [ "${#pids[@]}" -ge 3 ]; then
+                wait "${pids[@]}" || true
+                pids=()
+                [ "$(avail_gib)" -ge 55 ] && break
+              fi
+            done
+            if [ "${#pids[@]}" -gt 0 ]; then
+              wait "${pids[@]}" || true
+            fi
+          fi
           df -h /
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -573,20 +590,43 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install lightweight APFS tools (zero compiler stack)
+      - name: Install lightweight APFS tools (prebuilt binaries, zero Homebrew compile)
         env:
           RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
           RCLONE_DEST: ${{ secrets.RCLONE_DEST }}
         run: |
           set -euo pipefail
-          brew install zstd blacktop/tap/ipsw
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+
+          # 1. ipsw (official prebuilt universal macOS binary — avoids Homebrew building from source on macos-15-intel)
+          curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_universal.tar.gz" \
+            | tar -C "$HOME/.local/bin" -xz ipsw
+          chmod +x "$HOME/.local/bin/ipsw"
+          ipsw --version
+
+          # 2. zstd (already preinstalled on macOS runners; fallback to Homebrew only if absent)
+          if ! command -v zstd >/dev/null 2>&1; then
+            brew install zstd
+          fi
+          zstd --version
+
+          # 3. rclone (official prebuilt macOS binary)
           if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
-            brew install rclone
+            rclone_arch="amd64"
+            [ "$(uname -m)" = "arm64" ] && rclone_arch="arm64"
+            tmp_rc="$(mktemp -d)"
+            curl -fsSL "https://downloads.rclone.org/rclone-current-osx-${rclone_arch}.zip" -o "$tmp_rc/rclone.zip"
+            unzip -q "$tmp_rc/rclone.zip" -d "$tmp_rc"
+            install -m 0755 "$tmp_rc"/rclone-*/rclone "$HOME/.local/bin/rclone"
+            rm -rf "$tmp_rc"
+            rclone --version
             mkdir -p ~/.config/rclone
             printf '%s' "$RCLONE_CONFIG_B64" | tr -d ' \t\r\n' | base64 --decode > ~/.config/rclone/rclone.conf
             chmod 600 ~/.config/rclone/rclone.conf
             dest="${RCLONE_DEST%/}"
-            rclone mkdir "$dest" --retries 3 --low-level-retries 5
+            rclone mkdir "$dest" --retries 3 --low-level-retries 5 --contimeout 15s --timeout 30s </dev/null
             rm -f ~/.config/rclone/rclone.conf
             echo "Verified rclone destination access before APFS build."
           fi
