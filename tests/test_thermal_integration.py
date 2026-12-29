@@ -546,7 +546,38 @@ int main() {
     uint32_t eK = 0, pK = 0, lK = 0, eB = 0, pB = 0;
     assert(gaokun_perf_power_telemetry(&eK, &pK, &lK, &eB, &pB));
     assert(eK > 0 && pK > 0 && lK > 0);
-    puts("PASS GaokunPerf.cpp 46-ch TSENS read-only + power telemetry (ASan/UBSan)");
+
+    // PR #92 regression 1a: 105.0 C GPUSS followed by all 8 GPU channels losing VALID bit
+    // MUST immediately invalidate gpussMask so stats() returns 0 (never sticks at 105.0 C!).
+    for (unsigned i = 1u; i <= 4u; ++i) {
+        gTsens23[(0x1000u + 0xa0u + 4u * i) / 4u] = mkTsens(1050);
+        gTsens23[(0x2000u + 0xa0u + 4u * i) / 4u] = mkTsens(1050);
+    }
+    gaokun_tsens_poll_all();
+    assert(gaokun_gpuss_temperature_stats(&gPeak, &gAvg) == 0xffu && gPeak == 1050);
+
+    // Clear VALID bit (bit 21) on all 8 GPU channels; poll MUST drop gpussMask to 0.
+    for (unsigned i = 1u; i <= 4u; ++i) {
+        gTsens23[(0x1000u + 0xa0u + 4u * i) / 4u] = 1050u; // VALID=0!
+        gTsens23[(0x2000u + 0xa0u + 4u * i) / 4u] = 1050u; // VALID=0!
+    }
+    gaokun_tsens_poll_all();
+    gPeak = -1; gAvg = -1;
+    assert(gaokun_gpuss_temperature_stats(&gPeak, &gAvg) == 0u);
+
+    // PR #92 regression 1b: invalidating cached skin immediately drops kExtSkin bit.
+    gaokun_tsens_set_skin(700, true);
+    assert((gaokun_tsens_ext_temperatures(ext) & (1u << gaokun::thermal::kExtSkin)) != 0u);
+    assert(ext[gaokun::thermal::kExtSkin] == 700);
+    gaokun_tsens_set_skin(gaokun::thermal::kInvalidDeciC, false);
+    assert((gaokun_tsens_ext_temperatures(ext) & (1u << gaokun::thermal::kExtSkin)) == 0u);
+
+    // PR #92 regression 1c: freshness TTL expires stale TSENS0/1 and skin samples after >10 s.
+    gaokun_tsens_set_skin(690, true);
+    gNowNs += 11000ULL * 1000000ULL;
+    assert(gaokun_cpu_temperatures(cpu10) == 0u);
+    assert((gaokun_tsens_ext_temperatures(ext) & (1u << gaokun::thermal::kExtSkin)) == 0u);
+    puts("PASS GaokunPerf.cpp 46-ch TSENS read-only + invalidation + staleness + power telemetry (ASan/UBSan)");
     return 0;
 }
 """)
@@ -601,7 +632,12 @@ uint32_t gaokun_thermal_pressure_level(void);
 
 static uint64_t gNowMs = 1000ULL;
 static int gMockCpuTemp = 450;
+static int gMockGpuTemp = 450;
+static bool gMockGpuValid = true;
 static int gMockSkinTemp = 340;
+static bool gMockNtcValid = true;
+static int gCachedSkinTemp = gaokun::thermal::kInvalidDeciC;
+static bool gCachedSkinValid = false;
 static int gMockBatTemp = 300;
 static unsigned gBootTherm = 1u;
 
@@ -610,16 +646,27 @@ extern "C" unsigned gaokun_cpu_temperatures(int outDeciC[10]) {
     return 0x3ffu;
 }
 extern "C" unsigned gaokun_gpuss_temperature_stats(int *pk, int *av) {
-    if (pk) *pk = gMockCpuTemp;
-    if (av) *av = gMockCpuTemp;
+    if (!gMockGpuValid) return 0u;
+    if (pk) *pk = gMockGpuTemp;
+    if (av) *av = gMockGpuTemp;
     return 0xffu;
 }
 extern "C" unsigned gaokun_tsens_ext_temperatures(int out[8]) {
-    for (int i = 0; i < 8; ++i) out[i] = gMockCpuTemp;
-    return 0x7fu;
+    unsigned mask = 0x7fu;
+    for (int i = 0; i < 7; ++i) out[i] = gMockCpuTemp;
+    if (gCachedSkinValid) {
+        out[gaokun::thermal::kExtSkin] = gCachedSkinTemp;
+        mask |= (1u << gaokun::thermal::kExtSkin);
+    } else {
+        out[gaokun::thermal::kExtSkin] = gaokun::thermal::kInvalidDeciC;
+    }
+    return mask;
 }
 extern "C" void gaokun_tsens_poll_all(void) {}
-extern "C" void gaokun_tsens_set_skin(int, bool) {}
+extern "C" void gaokun_tsens_set_skin(int dC, bool valid) {
+    gCachedSkinTemp = dC;
+    gCachedSkinValid = valid;
+}
 extern "C" bool gaokun_ec_battery_telemetry(
     int *t, bool *tOk, unsigned *, int *, unsigned *, bool *, bool *) {
     if (t) *t = gMockBatTemp;
@@ -627,6 +674,11 @@ extern "C" bool gaokun_ec_battery_telemetry(
     return true;
 }
 extern "C" uint32_t gaokun_ec_ntc_telemetry(int16_t *, int16_t *mx, int16_t *med) {
+    if (!gMockNtcValid) {
+        if (mx) *mx = gaokun::thermal::kInvalidDeciC;
+        if (med) *med = gaokun::thermal::kInvalidDeciC;
+        return 0u;
+    }
     if (mx) *mx = int16_t(gMockSkinTemp);
     if (med) *med = int16_t(gMockSkinTemp);
     return 1u;
@@ -703,22 +755,47 @@ int main() {
 
     assert(uc->externalMethod(4, &a0, nullptr, nullptr, nullptr) == kIOReturnUnsupported);
 
-    // 5. Thermal escalation -> IOPMrootDomain silence on Heavy(2), 100 on Trapping(3), 110 + OverTemp on Sleeping(4).
+    // 5a. PR #92 regression: hot EC NTC (69 C) followed by invalid EC NTC (mask=0)
+    //     MUST clear cached skin snapshot so evaluateThermal() does NOT reconsume 69 C -> OverTemp!
     assert(IOService::gRoot.warnings.size() == 1u && IOService::gRoot.warnings[0] == 0u);
-    gMockCpuTemp = 880; // Heavy (2)
+    gMockSkinTemp = 690; gMockNtcValid = true;
+    gNowMs += 1000ULL; gaokun_thermal_tick();
+    assert(gCachedSkinValid && gCachedSkinTemp == 690);
+    gMockNtcValid = false; // EC NTC becomes invalid before 3 s dwell completes!
+    gNowMs += 1000ULL; gaokun_thermal_tick();
+    assert(!gCachedSkinValid);
+    gNowMs += 2500ULL; gaokun_thermal_tick();
+    assert(gaokun_thermal_pressure_level() == 0u);
+    assert(IOService::gRoot.overTempCount == 0u);
+    gMockSkinTemp = 340; gMockNtcValid = true;
+
+    // 5b. PR #92 regression: 76 C at t=0,1,2s + single 105 C spike at t=3s -> level 1 ONLY (NO OverTemp!).
+    gMockCpuTemp = 760; gMockGpuTemp = 760; gMockGpuValid = true;
+    gNowMs += 1000ULL; gaokun_thermal_tick(); // t0
+    gNowMs += 1000ULL; gaokun_thermal_tick(); // t0 + 1s
+    gNowMs += 1000ULL; gaokun_thermal_tick(); // t0 + 2s
+    assert(gaokun_thermal_pressure_level() == 0u);
+    gMockCpuTemp = 1050; gMockGpuTemp = 1050;
+    gNowMs += 1000ULL; gaokun_thermal_tick(); // t0 + 3s: single 105 C sample!
+    assert(gaokun_thermal_pressure_level() == 1u);
+    assert(IOService::gRoot.overTempCount == 0u);
+    assert(IOService::gRoot.warnings.size() == 1u); // silent at level 1!
+
+    // 5c. Sustained thermal escalation -> IOPMrootDomain silence on Heavy(2), 100 on Trapping(3), 110 + OverTemp on Sleeping(4).
+    gMockCpuTemp = 880; gMockGpuTemp = 880; // Heavy (2)
     gNowMs += 2000ULL; gaokun_thermal_tick();
     gNowMs += 3100ULL; gaokun_thermal_tick();
     assert(gaokun_thermal_pressure_level() == 2u);
     assert(IOService::gRoot.warnings.size() == 1u); // silent!
 
-    gMockCpuTemp = 980; // Trapping (3)
+    gMockCpuTemp = 980; gMockGpuTemp = 980; // Trapping (3)
     gNowMs += 2000ULL; gaokun_thermal_tick();
     gNowMs += 3100ULL; gaokun_thermal_tick();
     assert(gaokun_thermal_pressure_level() == 3u);
     assert(IOService::gRoot.warnings.back() == 100u);
     assert(IOService::gRoot.overTempCount == 0u);
 
-    gMockCpuTemp = 1050; // Sleeping (4)
+    gMockCpuTemp = 1050; gMockGpuTemp = 1050; // Sleeping (4)
     gNowMs += 2000ULL; gaokun_thermal_tick();
     gNowMs += 3100ULL; gaokun_thermal_tick();
     assert(gaokun_thermal_pressure_level() == 4u);

@@ -127,6 +127,51 @@ int main() {
         assert(g.highest == kLevelSleeping);
     }
 
+    // 3b. Per-threshold dwell isolation regressions (PR #92 review):
+    {
+        // (a) Holding 76.0 C (level 1) at t=0,1,2s followed by a SINGLE 105.0 C spike at t=3s
+        //     must escalate only to level 1 (genuinely sustained 3 s >= 75 C) and NEVER jump
+        //     straight to level 4 / OverTemp!
+        PressureGovernor g{};
+        IopmThermalNotifier iopm{};
+        assert(g.step({760, true, 350, true, 300, true,    0}) == kLevelNominal);
+        assert(g.step({760, true, 350, true, 300, true, 1000}) == kLevelNominal);
+        assert(g.step({760, true, 350, true, 300, true, 2000}) == kLevelNominal);
+        const uint32_t lvlAtSpike = g.step({1050, true, 350, true, 300, true, 3000});
+        assert(lvlAtSpike == kLevelModerate);
+        auto dSpike = iopm.step(lvlAtSpike, 3000);
+        assert(!dSpike.sendOverTemp && dSpike.warningValue == 0u);
+
+        // If 105.0 C drops back to 76.0 C at t=4s, L2..L4 timers reset cleanly.
+        assert(g.step({760, true, 350, true, 300, true, 4000}) == kLevelModerate);
+        assert(g.step({1050, true, 350, true, 300, true, 6500}) == kLevelModerate);
+
+        // Sustained 105.0 C for 3 full seconds (6500 -> 9500) DOES reach Sleeping (4) + OverTemp.
+        assert(g.step({1050, true, 350, true, 300, true, 9499}) == kLevelModerate);
+        const uint32_t lvlSustained = g.step({1050, true, 350, true, 300, true, 9500});
+        assert(lvlSustained == kLevelSleeping);
+        auto dOver = iopm.step(lvlSustained, 9500);
+        assert(dOver.notifyWarning && dOver.warningValue == 110u && dOver.sendOverTemp);
+
+        // (b) Oscillating 105 C <-> 98 C every 1 s must NOT starve Trapping (3), while still
+        //     preventing spurious Sleeping (4)!
+        PressureGovernor gOsc{};
+        assert(gOsc.step({1050, true, 350, true, 300, true,    0}) == kLevelNominal);
+        assert(gOsc.step({ 980, true, 350, true, 300, true, 1000}) == kLevelNominal);
+        assert(gOsc.step({1050, true, 350, true, 300, true, 2000}) == kLevelNominal);
+        assert(gOsc.step({ 980, true, 350, true, 300, true, 3000}) == kLevelTrapping);
+        assert(gOsc.step({1050, true, 350, true, 300, true, 4000}) == kLevelTrapping);
+
+        // (c) Symmetric de-escalation guard: holding 85 C (floor=2) from level 3 for 4 s followed
+        //     by a single 60 C cool glitch at t=5s drops only to level 2, NOT straight to Nominal!
+        assert(gOsc.step({850, true, 350, true, 300, true, 10000}) == kLevelTrapping);
+        assert(gOsc.step({850, true, 350, true, 300, true, 14000}) == kLevelTrapping);
+        assert(gOsc.step({600, true, 350, true, 300, true, 15000}) == kLevelHeavy);
+        // Sustained 60 C for 5 full seconds from t=15s -> t=20s then drops to Nominal.
+        assert(gOsc.step({600, true, 350, true, 300, true, 19999}) == kLevelHeavy);
+        assert(gOsc.step({600, true, 350, true, 300, true, 20000}) == kLevelNominal);
+    }
+
     // 4. IOPMrootDomain ThermalTrap.app silence rule & 10 s clear-hold debounce.
     {
         assert(iopmWarningForLevel(kLevelNominal)  == 0u);

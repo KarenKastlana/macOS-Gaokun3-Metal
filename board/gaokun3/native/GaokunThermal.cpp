@@ -177,12 +177,16 @@ LiveSample evaluateThermal(bool forcePoll) {
     gaokun_tsens_poll_all();
 
     // Optional EC NTC median for skin/board thermal (O(1) lock-guarded snapshot, zero I2C).
+    // Always invalidate the cached skin snapshot when EC NTC is invalid/out-of-range so
+    // stale hot values are never reconsumed by evaluateThermal() or AppleSMC.
     int16_t ntcMax = kInvalidDeciC, ntcMed = kInvalidDeciC;
     const uint32_t ntcMask = gaokun_ec_ntc_telemetry(nullptr, &ntcMax, &ntcMed);
     if (ntcMask != 0u && ntcMed >= -200 && ntcMed <= 1000) {
         out.skinDeciC = ntcMed;
         out.skinValid = true;
         gaokun_tsens_set_skin(ntcMed, true);
+    } else {
+        gaokun_tsens_set_skin(kInvalidDeciC, false);
     }
 
     int cpuRaw[10]{};

@@ -272,13 +272,13 @@ struct PressureGovernor {
     static constexpr int32_t kSkinRel[4] = { 450, 505, 550,  600 };
     static constexpr int32_t kBatRel[4]  = { 410, 440, 460,  480 };
 
-    uint32_t level        = kLevelNominal;
-    uint32_t highest      = kLevelNominal;
-    uint32_t changes      = 0u;
-    bool     escPending   = false;
-    uint64_t escSinceMs   = 0ULL;
-    bool     deescPending = false;
-    uint64_t deescSinceMs = 0ULL;
+    uint32_t level           = kLevelNominal;
+    uint32_t highest         = kLevelNominal;
+    uint32_t changes         = 0u;
+    uint8_t  escActiveMask   = 0u; // bit (lvl-1): wantHigh >= lvl continuously since escSinceMs[lvl-1]
+    uint64_t escSinceMs[4]{};
+    uint8_t  deescActiveMask = 0u; // bit target: floorLow <= target < level continuously since deescSinceMs[target]
+    uint64_t deescSinceMs[4]{};
 
     static uint32_t rawEscalateLevel(const PressureInput &in) {
         uint32_t want = kLevelNominal;
@@ -313,29 +313,75 @@ struct PressureGovernor {
     uint32_t step(const PressureInput &in) {
         const uint32_t prev = level;
         const uint32_t wantHigh = rawEscalateLevel(in);
-        const uint32_t floorLow = hysteresisFloor(in, level);
+
+        // Per-threshold escalation dwell timers (lvl = 1..4): prevents a single
+        // transient high spike from inheriting dwell accumulated at a lower level,
+        // while still allowing oscillating high inputs to reach the sustained floor.
+        for (uint32_t lvl = 1u; lvl <= kLevelSleeping; ++lvl) {
+            const unsigned idx = lvl - 1u;
+            const uint8_t bit = static_cast<uint8_t>(1u << idx);
+            if (lvl <= level || wantHigh < lvl) {
+                escActiveMask = static_cast<uint8_t>(escActiveMask & ~bit);
+                escSinceMs[idx] = 0ULL;
+            } else if ((escActiveMask & bit) == 0u || in.nowMs < escSinceMs[idx]) {
+                escActiveMask = static_cast<uint8_t>(escActiveMask | bit);
+                escSinceMs[idx] = in.nowMs;
+            }
+        }
 
         if (wantHigh > level) {
-            deescPending = false;
-            if (!escPending) {
-                escPending = true;
-                escSinceMs = in.nowMs;
-            } else if (in.nowMs >= escSinceMs && (in.nowMs - escSinceMs) >= kEscalateHoldMs) {
-                level = wantHigh;
-                escPending = false;
+            deescActiveMask = 0u;
+            for (unsigned i = 0; i < 4u; ++i) deescSinceMs[i] = 0ULL;
+
+            uint32_t promoted = level;
+            for (uint32_t lvl = level + 1u; lvl <= kLevelSleeping; ++lvl) {
+                const unsigned idx = lvl - 1u;
+                const uint8_t bit = static_cast<uint8_t>(1u << idx);
+                if ((escActiveMask & bit) != 0u &&
+                    in.nowMs >= escSinceMs[idx] &&
+                    (in.nowMs - escSinceMs[idx]) >= kEscalateHoldMs) {
+                    promoted = lvl;
+                }
+            }
+            if (promoted > level) {
+                level = promoted;
+                for (uint32_t lvl = 1u; lvl <= level; ++lvl) {
+                    const unsigned idx = lvl - 1u;
+                    escActiveMask = static_cast<uint8_t>(escActiveMask & ~(1u << idx));
+                    escSinceMs[idx] = 0ULL;
+                }
             }
         } else {
-            escPending = false;
-            if (floorLow < level) {
-                if (!deescPending) {
-                    deescPending = true;
-                    deescSinceMs = in.nowMs;
-                } else if (in.nowMs >= deescSinceMs && (in.nowMs - deescSinceMs) >= kDeescalateHoldMs) {
-                    level = floorLow;
-                    deescPending = false;
+            // Symmetric per-threshold de-escalation dwell timers (target = 0..level-1):
+            // prevents a single cool glitch from inheriting dwell accumulated at a higher floor.
+            const uint32_t floorLow = hysteresisFloor(in, level);
+            for (uint32_t target = 0u; target < kLevelSleeping; ++target) {
+                const uint8_t bit = static_cast<uint8_t>(1u << target);
+                if (target >= level || floorLow > target) {
+                    deescActiveMask = static_cast<uint8_t>(deescActiveMask & ~bit);
+                    deescSinceMs[target] = 0ULL;
+                } else if ((deescActiveMask & bit) == 0u || in.nowMs < deescSinceMs[target]) {
+                    deescActiveMask = static_cast<uint8_t>(deescActiveMask | bit);
+                    deescSinceMs[target] = in.nowMs;
                 }
-            } else {
-                deescPending = false;
+            }
+
+            uint32_t demoted = level;
+            for (uint32_t target = 0u; target < level; ++target) {
+                const uint8_t bit = static_cast<uint8_t>(1u << target);
+                if ((deescActiveMask & bit) != 0u &&
+                    in.nowMs >= deescSinceMs[target] &&
+                    (in.nowMs - deescSinceMs[target]) >= kDeescalateHoldMs) {
+                    demoted = target;
+                    break;
+                }
+            }
+            if (demoted < level) {
+                level = demoted;
+                for (uint32_t target = level; target < kLevelSleeping; ++target) {
+                    deescActiveMask = static_cast<uint8_t>(deescActiveMask & ~(1u << target));
+                    deescSinceMs[target] = 0ULL;
+                }
             }
         }
 

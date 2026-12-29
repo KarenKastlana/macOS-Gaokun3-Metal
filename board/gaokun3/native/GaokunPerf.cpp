@@ -63,16 +63,20 @@ uint64_t lastInput,pendingInput,frameCount,flushSum,copySum,lastFrame;
 uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows,mediaBoostUntilMs;
 uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
 uint32_t perfPowerReady,clusterBusyPermille[2];
+constexpr uint64_t kMaxThermalSampleAgeMs=10000ULL;
 int32_t tsensSkinDeciC;
 uint32_t tsensSkinValid;
+uint64_t tsensSkinUpdatedMs;
 int16_t rawT0[gaokun::thermal::kTsens0Channels];
 int16_t rawT1[gaokun::thermal::kTsens1Channels];
 int16_t rawT2[gaokun::thermal::kTsens2Channels];
 int16_t rawT3[gaokun::thermal::kTsens3Channels];
 uint32_t rawM0,rawM1,rawM2,rawM3;
+uint64_t raw01UpdatedMs,raw23UpdatedMs;
 #if GK3_MAIN
 int32_t gpussPeakDeciC,gpussAvgDeciC;
 uint32_t gpussMask;
+uint64_t gpussUpdatedMs;
 #endif
 uint32_t inputSeq,epssWakeArmed,epssWakePending,epssWakes,epssSwitches,epssPolicyMode,panelOffState,activeGear;
 uint64_t nowMs() {
@@ -159,16 +163,22 @@ Region epss{},sensors{},sensors1{};
 // and never overwrites valid slots with invalid sentinels — eliminating cross-thread
 // clobbering and torn -32768 reads between gaokun-epss, gaokun-dcvs, and gaokun-session.
 gaokun::thermal::ThermalZones readAggregatedZones() {
+    const uint64_t curMs=nowMs();
+    auto isFresh=[curMs](uint64_t updMs) -> bool {
+        return !updMs || curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
+    };
     gaokun::thermal::TsensRaw46 raw{};
-    raw.m0=load(rawM0);
-    raw.m1=load(rawM1);
-    raw.m2=load(rawM2);
-    raw.m3=load(rawM3);
+    const bool f01=isFresh(load(raw01UpdatedMs));
+    const bool f23=isFresh(load(raw23UpdatedMs));
+    raw.m0=f01?load(rawM0):0u;
+    raw.m1=f01?load(rawM1):0u;
+    raw.m2=f23?load(rawM2):0u;
+    raw.m3=f23?load(rawM3):0u;
     for (unsigned i=0;i<gaokun::thermal::kTsens0Channels;++i) raw.t0[i]=load(rawT0[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens1Channels;++i) raw.t1[i]=load(rawT1[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens2Channels;++i) raw.t2[i]=load(rawT2[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens3Channels;++i) raw.t3[i]=load(rawT3[i]);
-    const bool skinOk=load(tsensSkinValid)!=0u;
+    const bool skinOk=(load(tsensSkinValid)!=0u) && isFresh(load(tsensSkinUpdatedMs));
     const int32_t skinVal=load(tsensSkinDeciC);
     return gaokun::thermal::aggregateZones(raw,skinVal,skinOk);
 }
@@ -287,6 +297,7 @@ void run(void *,wait_result_t) {
                 store(rawT0[i],dC);
                 m0|=1u<<i;
             }
+            store(raw01UpdatedMs,tMs);
             store(rawM0,m0);
             if (mapped1) {
                 uint32_t m1=0u;
@@ -476,6 +487,8 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
             mask|=1u<<(4u+id-1u);
         }
     }
+    const uint64_t pollMs=nowMs();
+    store(raw23UpdatedMs,pollMs);
     store(rawM2,m2);
     store(rawM3,m3);
     if (mask && count) {
@@ -489,13 +502,20 @@ extern "C" unsigned gaokun_gpuss_temperature(int *peak) {
         }
         store(gpussPeakDeciC,int32_t(pk));
         store(gpussAvgDeciC,int32_t(sum/int64_t(count)));
+        store(gpussUpdatedMs,pollMs);
         store(gpussMask,mask);
+    } else {
+        store(gpussMask,0u);
+        store(gpussUpdatedMs,0ULL);
+        if (peak) *peak=0;
     }
     return mask;
 }
 extern "C" unsigned gaokun_gpuss_temperature_stats(int *peakDeciC, int *avgDeciC) {
     unsigned mask=load(gpussMask);
-    if (!mask) {
+    const uint64_t tMs=nowMs();
+    const uint64_t upd=load(gpussUpdatedMs);
+    if (!mask || (upd && tMs>=upd && (tMs-upd)>kMaxThermalSampleAgeMs)) {
         int pk=0;
         mask=gaokun_gpuss_temperature(&pk);
     }
@@ -526,8 +546,14 @@ extern "C" unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]) {
     return z.extMask;
 }
 extern "C" void gaokun_tsens_set_skin(int deciC,bool valid) {
-    store(tsensSkinDeciC,int32_t(deciC));
-    store(tsensSkinValid,valid?1u:0u);
+    if (valid) {
+        store(tsensSkinDeciC,int32_t(deciC));
+        store(tsensSkinUpdatedMs,nowMs());
+        store(tsensSkinValid,1u);
+    } else {
+        store(tsensSkinValid,0u);
+        store(tsensSkinUpdatedMs,0ULL);
+    }
 }
 extern "C" bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,
                                             uint32_t *eBusyPermille,uint32_t *pBusyPermille) {
