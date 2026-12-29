@@ -144,7 +144,7 @@
    uint16_t percent = 0;
    uint16_t voltageMv = 0;
    uint16_t capMah = 0;
-@@ -355,12 +420,57 @@ struct EcSnapshot {
+@@ -355,12 +420,61 @@ struct EcSnapshot {
    int16_t currentMa = 0;
    uint16_t designMah = 0;
    uint16_t designMv = 0;
@@ -171,6 +171,10 @@
 +  uint8_t requestedEndPct = 100U;
 +  bool hasDesiredReplay = false;
 +  uint8_t desiredEndPct = 100U;
++  bool recoveryPending = false;
++  bool recoveryForExplicit100 = false;
++  int preservedApplyError = 0;
++  gaokun_ec::SmartChargeProbeScheduler recoverySched{};
 +  gaokun_ec::SmartChargeProbeScheduler probeSched{};
 +  gaokun_ec::SmartChargeState state{};
 +};
@@ -202,7 +206,7 @@
  static volatile uint32_t g_ecReads = 0;
  static volatile uint32_t g_ecErrs = 0;
  static volatile int g_ecLastErr = 0;
-@@ -368,9 +478,8 @@ static volatile uint32_t g_lidOpen = 1U;
+@@ -368,9 +482,8 @@ static volatile uint32_t g_lidOpen = 1U;
  static volatile uint32_t g_lidEvents = 0U;
  static volatile uint8_t  g_lidRaw = 0U;
  static uint32_t g_lidActionEnabled = 1U;
@@ -213,7 +217,7 @@
  }
  
  } // namespace
-@@ -378,6 +487,7 @@ static inline uint16_t rdLe16(const uint8_t *p) {
+@@ -378,6 +491,7 @@ static inline uint16_t rdLe16(const uint8_t *p) {
  class GaokunBattery : public IOPMPowerSource {
    OSDeclareDefaultStructors(GaokunBattery)
    bool published = false;
@@ -221,7 +225,7 @@
  
    void setNum(const char *key, int64_t val) {
      const OSSymbol *sym = OSSymbol::withCString(key);
-@@ -391,48 +501,185 @@ class GaokunBattery : public IOPMPowerSource {
+@@ -391,48 +505,185 @@ class GaokunBattery : public IOPMPowerSource {
      if (sym) setPSProperty(sym, val ? kOSBooleanTrue : kOSBooleanFalse);
      OSSafeReleaseNULL(sym);
    }
@@ -436,7 +440,7 @@
      if (!published) {
        published = true;
        registerService();
-@@ -460,7 +707,16 @@ static bool readEcInfo(EcSnapshot &s) {
+@@ -460,7 +711,16 @@ static bool readEcInfo(EcSnapshot &s) {
    }
    s.designMah = rdLe16(info + 2);
    s.designMv  = rdLe16(info + 4);
@@ -453,7 +457,7 @@
    return true;
  }
  
-@@ -498,6 +754,7 @@ static bool readEcStatus(EcSnapshot &s) {
+@@ -498,6 +758,7 @@ static bool readEcStatus(EcSnapshot &s) {
    s.capMah    = rdLe16(st + 4);
    s.fullMah   = rdLe16(st + 6);
    s.currentMa = (int16_t)rdLe16(st + 10);
@@ -461,7 +465,7 @@
  
    // Bitwise decode matching huawei-gaokun-battery.c (discharging overrides stale charging bit)
    s.discharging = (bst & 1U) != 0;
-@@ -509,11 +766,153 @@ static bool readEcStatus(EcSnapshot &s) {
+@@ -509,11 +770,250 @@ static bool readEcStatus(EcSnapshot &s) {
    return true;
  }
  
@@ -528,7 +532,8 @@
 +    IOLockLock(lock);
 +    g_smartChg.state.hwVerified = false;
 +    g_smartChg.probeSched.reset();
-+    if (!g_smartChg.pending && g_smartChg.hasDesiredReplay) {
++    g_smartChg.recoverySched.reset();
++    if (!g_smartChg.pending && !g_smartChg.recoveryPending && g_smartChg.hasDesiredReplay) {
 +      g_smartChg.pending = true;
 +      g_smartChg.requestedEndPct = g_smartChg.desiredEndPct;
 +    }
@@ -539,54 +544,145 @@
 +  }
 +  bool doApply = false;
 +  uint8_t targetPct = 100U;
++  bool doRecovery = false;
++  bool recoveryExplicit100 = false;
 +  bool doProbe = false;
 +  IOLockLock(lock);
-+  if (recovered) g_smartChg.probeSched.reset();
++  if (recovered) {
++    g_smartChg.probeSched.reset();
++    g_smartChg.recoverySched.reset();
++  }
 +  if (g_smartChg.pending) {
 +    doApply = true;
 +    targetPct = g_smartChg.requestedEndPct;
 +    g_smartChg.pending = false;
-+  } else if (g_smartChg.probeSched.shouldProbe(tick, g_smartChg.state.hwVerified)) {
++    g_smartChg.recoveryPending = false;
++    g_smartChg.recoveryForExplicit100 = false;
++  } else if (g_smartChg.recoveryPending &&
++             g_smartChg.recoverySched.shouldProbe(tick, false)) {
++    doRecovery = true;
++    recoveryExplicit100 = g_smartChg.recoveryForExplicit100;
++  } else if (!g_smartChg.recoveryPending &&
++             g_smartChg.probeSched.shouldProbe(tick, g_smartChg.state.hwVerified)) {
 +    doProbe = true;
 +  }
 +  IOLockUnlock(lock);
 +  if (doApply) {
-+    gaokun_ec::SmartChargeConfig verified{};
-+    gaokun_ec::SmartChargeReadback rawRb{};
++    gaokun_ec::SmartChargeApplyOutcome outcome{};
 +    const auto rc = gaokun_ec::applyChargeLimitSafe(
 +        targetPct,
 +        [](uint8_t out[4]) { return g_ec.ecSmartChargeReadData(out); },
 +        [](const uint8_t in[4]) { return g_ec.ecSmartChargeWriteData(in); },
-+        verified, &rawRb);
++        outcome);
 +    IOLockLock(lock);
-+    g_smartChg.state.lastError = static_cast<int>(rc);
-+    g_smartChg.state.lastReadback = rawRb;
++    const bool superseded = g_smartChg.pending;
++    if (outcome.lastReadback.valid) g_smartChg.state.lastReadback = outcome.lastReadback;
 +    if (rc == gaokun_ec::SmartChargeResult::Ok) {
++      g_smartChg.state.lastError = 0;
++      g_smartChg.preservedApplyError = 0;
 +      g_smartChg.state.hwVerified = true;
-+      g_smartChg.state.limitActive = verified.limitActive;
-+      g_smartChg.state.startPct = verified.startPct;
-+      g_smartChg.state.endPct = verified.endPct;
++      g_smartChg.state.limitActive = outcome.verified.limitActive;
++      g_smartChg.state.startPct = outcome.verified.startPct;
++      g_smartChg.state.endPct = outcome.verified.endPct;
 +      ++g_smartChg.state.applyCount;
-+      g_smartChg.hasDesiredReplay = true;
-+      g_smartChg.desiredEndPct = targetPct;
++      if (!superseded) {
++        g_smartChg.hasDesiredReplay = true;
++        g_smartChg.desiredEndPct = targetPct;
++      }
 +      g_smartChg.probeSched.recordResult(tick, true);
++      g_smartChg.recoverySched.reset();
 +    } else {
-+      g_smartChg.state.hwVerified = false;
-+      g_smartChg.state.limitActive = false;
-+      g_smartChg.hasDesiredReplay = false;
++      const int err = static_cast<int>(rc);
++      g_smartChg.state.lastError = err;
++      g_smartChg.preservedApplyError = err;
 +      ++g_smartChg.state.verifyFailures;
-+      g_smartChg.probeSched.recordResult(tick, false);
++      g_smartChg.hasDesiredReplay = false;
++      if (outcome.rollbackVerified) {
++        g_smartChg.state.hwVerified = true;
++        g_smartChg.state.limitActive = outcome.verified.limitActive;
++        g_smartChg.state.startPct = outcome.verified.startPct;
++        g_smartChg.state.endPct = outcome.verified.endPct;
++        g_smartChg.probeSched.recordResult(tick, true);
++      } else {
++        g_smartChg.state.hwVerified = false;
++        g_smartChg.state.limitActive = false;
++        if (!superseded && (targetPct == gaokun_ec::kSmartChargeMaxEndPct || outcome.wroteEc)) {
++          g_smartChg.recoveryPending = true;
++          g_smartChg.recoveryForExplicit100 = (targetPct == gaokun_ec::kSmartChargeMaxEndPct);
++          g_smartChg.recoverySched.scheduleAfter(tick, 20U);
++        }
++        g_smartChg.probeSched.reset();
++        g_smartChg.probeSched.recordResult(tick, false);
++      }
 +    }
 +    const gaokun_ec::SmartChargeState snap = g_smartChg.state;
 +    IOLockUnlock(lock);
 +    publishSmartChargeProp(snap);
-+    IOLog("GaokunEC: smart-charge target=%u%% rc=%d lim=%u range=%u..%u "
++    IOLog("GaokunEC: smart-charge target=%u%% rc=%d rbok=%u lim=%u range=%u..%u "
 +          "rb=(v=%u data=%02x,%02x,%02x,%02x)\n",
-+          unsigned(targetPct), static_cast<int>(rc),
-+          unsigned(verified.limitActive), unsigned(verified.startPct), unsigned(verified.endPct),
-+          unsigned(rawRb.valid),
-+          unsigned(rawRb.data[0]), unsigned(rawRb.data[1]),
-+          unsigned(rawRb.data[2]), unsigned(rawRb.data[3]));
++          unsigned(targetPct), static_cast<int>(rc), unsigned(outcome.rollbackVerified),
++          unsigned(snap.limitActive), unsigned(snap.startPct), unsigned(snap.endPct),
++          unsigned(outcome.lastReadback.valid),
++          unsigned(outcome.lastReadback.data[0]), unsigned(outcome.lastReadback.data[1]),
++          unsigned(outcome.lastReadback.data[2]), unsigned(outcome.lastReadback.data[3]));
++  } else if (doRecovery) {
++    gaokun_ec::SmartChargeApplyOutcome outcome{};
++    const auto rc = gaokun_ec::applyChargeLimitSafe(
++        gaokun_ec::kSmartChargeMaxEndPct,
++        [](uint8_t out[4]) { return g_ec.ecSmartChargeReadData(out); },
++        [](const uint8_t in[4]) { return g_ec.ecSmartChargeWriteData(in); },
++        outcome);
++    IOLockLock(lock);
++    const bool superseded = g_smartChg.pending;
++    if (outcome.lastReadback.valid) g_smartChg.state.lastReadback = outcome.lastReadback;
++    if (rc == gaokun_ec::SmartChargeResult::Ok) {
++      g_smartChg.recoveryPending = false;
++      g_smartChg.recoveryForExplicit100 = false;
++      g_smartChg.recoverySched.reset();
++      g_smartChg.state.hwVerified = true;
++      g_smartChg.state.limitActive = outcome.verified.limitActive;
++      g_smartChg.state.startPct = outcome.verified.startPct;
++      g_smartChg.state.endPct = outcome.verified.endPct;
++      g_smartChg.probeSched.recordResult(tick, true);
++      if (recoveryExplicit100) {
++        if (!superseded) {
++          g_smartChg.hasDesiredReplay = true;
++          g_smartChg.desiredEndPct = gaokun_ec::kSmartChargeMaxEndPct;
++        }
++        g_smartChg.preservedApplyError = 0;
++        g_smartChg.state.lastError = 0;
++        ++g_smartChg.state.applyCount;
++      } else {
++        g_smartChg.state.lastError = g_smartChg.preservedApplyError;
++      }
++    } else {
++      const int err = static_cast<int>(rc);
++      g_smartChg.state.hwVerified = false;
++      g_smartChg.state.limitActive = false;
++      ++g_smartChg.state.verifyFailures;
++      if (recoveryExplicit100 || g_smartChg.preservedApplyError == 0) {
++        g_smartChg.preservedApplyError = err;
++      }
++      g_smartChg.state.lastError = g_smartChg.preservedApplyError;
++      if (superseded) {
++        g_smartChg.recoveryPending = false;
++        g_smartChg.recoveryForExplicit100 = false;
++        g_smartChg.recoverySched.reset();
++      } else {
++        g_smartChg.recoverySched.recordResult(tick, false);
++        if (g_smartChg.recoverySched.attempts >= gaokun_ec::kSmartChargeMaxProbeRetries) {
++          g_smartChg.recoveryPending = false;
++          g_smartChg.recoveryForExplicit100 = false;
++          g_smartChg.probeSched.reset();
++        }
++      }
++    }
++    const gaokun_ec::SmartChargeState snap = g_smartChg.state;
++    IOLockUnlock(lock);
++    publishSmartChargeProp(snap);
++    IOLog("GaokunEC: smart-charge recovery100 exp=%u rc=%d stateRc=%d lim=%u range=%u..%u\n",
++          unsigned(recoveryExplicit100), static_cast<int>(rc), snap.lastError,
++          unsigned(snap.limitActive), unsigned(snap.startPct), unsigned(snap.endPct));
 +  } else if (doProbe) {
 +    gaokun_ec::SmartChargeConfig probed{};
 +    gaokun_ec::SmartChargeReadback rawRb{};
@@ -594,14 +690,19 @@
 +        [](uint8_t out[4]) { return g_ec.ecSmartChargeReadData(out); },
 +        probed, &rawRb);
 +    IOLockLock(lock);
-+    g_smartChg.state.lastError = static_cast<int>(rc);
-+    g_smartChg.state.lastReadback = rawRb;
++    if (rawRb.valid) g_smartChg.state.lastReadback = rawRb;
 +    const bool ok = (rc == gaokun_ec::SmartChargeResult::Ok);
 +    if (ok) {
 +      g_smartChg.state.hwVerified = true;
 +      g_smartChg.state.limitActive = probed.limitActive;
 +      g_smartChg.state.startPct = probed.startPct;
 +      g_smartChg.state.endPct = probed.endPct;
++      // Never mask a preserved target/recovery failure with read-only probe rc=0.
++      g_smartChg.state.lastError = (g_smartChg.preservedApplyError == 0)
++                                       ? 0
++                                       : g_smartChg.preservedApplyError;
++    } else if (g_smartChg.preservedApplyError == 0) {
++      g_smartChg.state.lastError = static_cast<int>(rc);
 +    }
 +    g_smartChg.probeSched.recordResult(tick, ok);
 +    const gaokun_ec::SmartChargeState snap = g_smartChg.state;
@@ -618,7 +719,7 @@
    if (!g_ec.init()) {
      g_ecStage = -1;
      thread_terminate(current_thread());
-@@ -521,17 +920,6 @@ static void ecBatteryThread(void *, wait_result_t) {
+@@ -521,17 +1021,6 @@ static void ecBatteryThread(void *, wait_result_t) {
    }
    g_ecStage = 2;
  
@@ -636,7 +737,7 @@
    // Register GaokunBattery metaclass late & attach to IOPlatformExpert
    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
    if (!handle) {
-@@ -553,143 +941,226 @@ static void ecBatteryThread(void *, wait_result_t) {
+@@ -553,143 +1042,229 @@ static void ecBatteryThread(void *, wait_result_t) {
      thread_terminate(current_thread());
      return;
    }
@@ -948,6 +1049,9 @@
 +  IOLockLock(lock);
 +  g_smartChg.requestedEndPct = endPct;
 +  g_smartChg.pending = true;
++  g_smartChg.recoveryPending = false;
++  g_smartChg.recoveryForExplicit100 = false;
++  g_smartChg.recoverySched.reset();
 +  g_smartChg.probeSched.reset();
 +  IOLockUnlock(lock);
 +  return 0;

@@ -166,7 +166,8 @@ USB_STORE = "gaokun-usb-store"
 USB_SS_MASK = "gk-ssmask"
 GPU_TTBR = "gpu-ttbr"
 LIVE_COVER = "gk-live-cover"
-EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, USB_SS_MASK, LIVE_COVER, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+SMART_CHG = "gk-smart-chg"
+EXPERIMENTS = (VIDEO_VT, VIDEO_FW, USB_STORE, USB_SS_MASK, LIVE_COVER, SMART_CHG, UBWC_SCAN, DPU_ROTATE, GPU_TTBR, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -226,6 +227,7 @@ def options(raw):
                 or token in (NM_PROBE + "=2", NM_PROBE + "=3", NM_PROBE + "=4", NM_PROBE + "=5", NM_PROBE + "=6")
                 or token in (DPU_PAIR + "=2", DPU_PAIR + "=3", DPU_PAIR + "=4", DPU_PAIR + "=5", DPU_PAIR + "=6", DPU_PAIR + "=7", DPU_PAIR + "=8", DPU_PAIR + "=9")
                 or token == DPU_HZ + "=120"
+                or (key == SMART_CHG and v.isascii() and v.isdigit() and not v.startswith("0") and 50 <= int(v) <= 100)
                 or token == D30_MASKED_BSD
                 or token == PROFILE_KEY + "=1"
                 or token == PRESENT_KEEP + "=1"
@@ -426,6 +428,8 @@ def options(raw):
                 "SPI requires the digitizer and a separate SE6 survey run")
     if values.get(EC_INFO) == "1":
         require(values.get("gaokun-ec") == "1", "EC estimates require the EC battery driver")
+    if values.get(SMART_CHG, "0") != "0":
+        require(values.get("gaokun-ec") == "1", "EC smart charge requires the EC battery driver")
     if values.get(TOUCH_GENI) == "1":
         require(values.get(TOUCH_SPI) == "1", "GENI FIFO requires SPI touch")
     if values.get(TOUCH_SYNC) == "1":

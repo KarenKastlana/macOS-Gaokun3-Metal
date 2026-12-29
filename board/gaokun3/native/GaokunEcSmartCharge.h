@@ -2,11 +2,16 @@
 // Pure C++17 host-testable Huawei MateBook E Go (gaokun3) EC charge threshold
 // (0x02/0xE3 SBCM write & 0x02/0xE4 GBCM read) validator, readback verifier,
 // and fail-safe state machine.
-// Protocol verified against mainline Linux & real Huawei EC fw=0x303 (Batches 17 & 23):
+// Protocol verified against mainline Linux & real Huawei EC fw=0x303 (Batches 17, 23 & 34):
 //   - drivers/power/supply/huawei-gaokun-battery.c:361-403 (charge_control_*_threshold
 //     uses ONLY 0xE3/0xE4 RMW preserving delay=e4[1], mode=1 NO_DELAY_MODE, 0<start<end<=100;
 //     factory full-charge tuple is {0x01, 0x48, 0x5F, 0x64} = 95..100%).
 //   - 0xE5/0xE6 (SBAC/GBAC adaptive charge) is orthogonal and NEVER touched here.
+//   - Disable semantics: omitting `gk-smart-chg` or passing `gk-smart-chg=0` ONLY disables
+//     driver access to 0xE3/0xE4 (leaving whatever threshold is currently stored in EC RAM
+//     untouched). To restore full charging after applying a <100% limit, apply
+//     `gk-smart-chg=100` (or call `gaokun_ec_set_charge_limit(100)`) and confirm
+//     `rc=0 lim=0 range=95..100` before disabling or omitting `gk-smart-chg`.
 // Strictly integer-only (-mgeneral-regs-only safe for XNU kernel builds).
 #pragma once
 
@@ -36,7 +41,7 @@ constexpr uint8_t kSmartChargeMaxEndPct     = 100U;
 constexpr uint8_t kSmartChargeHysteresis    = 5U;
 constexpr uint8_t kSmartChargeMinStartPct   = kSmartChargeMinEndPct - kSmartChargeHysteresis;
 
-// Bounded read-only probe retries so persistent 0xE4 errors never spam EC at 4 Hz.
+// Bounded retries for read-only 0xE4 probes and failed 100% recovery attempts.
 constexpr uint32_t kSmartChargeMaxProbeRetries = 4U;
 
 enum class SmartChargeResult : int {
@@ -60,6 +65,15 @@ struct SmartChargeReadback {
     uint8_t data[kSmartChargeDataBytes] = {};
 };
 
+struct SmartChargeApplyOutcome {
+    SmartChargeResult   result            = SmartChargeResult::Ok;
+    bool                wroteEc           = false; // primary 0xE3 write was attempted
+    bool                rollbackAttempted = false; // <100% failure triggered rollback 0xE3
+    bool                rollbackVerified  = false; // rollback 0xE3 + 0xE4 decode/match(95..100) passed
+    SmartChargeConfig   verified{};                // valid when result==Ok or rollbackVerified
+    SmartChargeReadback lastReadback{};
+};
+
 struct SmartChargeState {
     bool                featureEnabled = false;
     bool                hwVerified     = false;
@@ -73,10 +87,10 @@ struct SmartChargeState {
 };
 
 // Parse `gk-smart-chg` boot-arg fail-closed:
-//   0        -> feature disabled (zero 0xE3/0xE4 bus traffic)
-//   1        -> feature enabled (read-only boot probe + runtime set_charge_limit)
-//   50..100  -> feature enabled + apply initial threshold target at boot
-//   other    -> rejected fail-closed (feature disabled, never risk bricking charging)
+//   0        -> driver disabled (zero 0xE3/0xE4 bus traffic; does NOT alter EC RAM)
+//   1        -> driver enabled (read-only boot probe + runtime set_charge_limit)
+//   50..100  -> driver enabled + apply initial threshold target at boot (100 restores full charge)
+//   other    -> rejected fail-closed (driver disabled, never risk bricking charging)
 inline void parseSmartChargeBootArg(uint32_t rawArg, bool &outEnabled, uint8_t &outBootTargetPct) {
     outEnabled = false;
     outBootTargetPct = 0U;
@@ -146,9 +160,12 @@ inline bool decodeSmartChargeData(const uint8_t raw[kSmartChargeDataBytes], Smar
     return true;
 }
 
+// Strict readback match across all 4 tuple bytes (mode, delay, start, end).
+// Live fw=0x303 Batch 34 confirmed delay byte (0x48) reads back verbatim.
 constexpr bool matchesDesiredReadback(const SmartChargeConfig &want,
                                       const SmartChargeConfig &actual) {
     return actual.mode == want.mode &&
+           actual.delayHours == want.delayHours &&
            actual.startPct == want.startPct &&
            actual.endPct == want.endPct &&
            actual.limitActive == want.limitActive;
@@ -169,34 +186,46 @@ inline SmartChargeResult probeCurrentSmartCharge(ReadDataFn &&readData,
     return SmartChargeResult::Ok;
 }
 
-// Strict Linux-aligned 0xE4 -> 0xE3 -> 0xE4 RMW charge limit write with fail-safe rollback:
+// Strict Linux-aligned 0xE4 -> 0xE3 -> 0xE4 RMW charge limit write with verified rollback:
 //   - Never touches 0xE5/0xE6 (SBAC/GBAC adaptive charge is orthogonal on fw=0x303).
-//   - Preserves firmware delay byte e4[1] (defaulting to 0x48 if zero).
-//   - For targetEndPct == 100: writes factory full-charge tuple {0x01, delay, 95, 100}
-//     (proceeding even if the initial pre-read fails so recovery to 100% is never blocked)
-//     and verifies 0xE4 readback matches {0x01, *, 95, 100}.
-//   - For targetEndPct in 50..99: requires clean pre-read of 0xE4, writes {0x01, delay, L-5, L},
-//     and verifies 0xE4 readback; on ANY write/readback/verify failure, issues fail-safe
-//     0xE3 rollback to {0x01, delay, 95, 100} so charging can never lock at a corrupt threshold.
+//   - Validates pre-read via decodeSmartChargeData():
+//       * For narrowing (50..99%): rejects bus failure (BusError) OR corrupt pre-read
+//         (VerifyMismatch, e.g. ff a5 00 00) with ZERO 0xE3 writes (outcome.wroteEc=false).
+//       * For 100% recovery: preserves delay ONLY if pre-read decodes validly and non-zero;
+//         otherwise falls back cleanly to kSmartChargeDefaultDelay (0x48) so recovery is
+//         never blocked or poisoned by corrupt pre-read bytes.
+//   - Verifies all 4 readback bytes (mode, delay, start, end) against want.
+//   - On ANY write/readback/verify failure while narrowing (<100%), issues rollback 0xE3
+//     {0x01, delay, 95, 100}, checks writeData() return code, reads back 0xE4, and sets
+//     outcome.rollbackVerified=true ONLY when 0xE4 decodes and matches {0x01, delay, 95, 100}.
 template <class ReadDataFn, class WriteDataFn>
 inline SmartChargeResult applyChargeLimitSafe(uint8_t targetEndPct,
                                               ReadDataFn &&readData,
                                               WriteDataFn &&writeData,
-                                              SmartChargeConfig &verifiedOut,
-                                              SmartChargeReadback *rawOut = nullptr) {
+                                              SmartChargeApplyOutcome &outcome) {
+    outcome = {};
     SmartChargeConfig want{};
     if (!planChargeLimit(targetEndPct, want)) {
-        return SmartChargeResult::InvalidArg;
+        outcome.result = SmartChargeResult::InvalidArg;
+        return outcome.result;
     }
 
     uint8_t delay = kSmartChargeDefaultDelay;
     uint8_t curE4[kSmartChargeDataBytes] = {};
     const int preRc = readData(curE4);
     if (preRc == 0) {
-        if (curE4[1] != 0U) delay = curE4[1];
+        outcome.lastReadback.valid = true;
+        for (size_t i = 0U; i < kSmartChargeDataBytes; ++i) outcome.lastReadback.data[i] = curE4[i];
+        SmartChargeConfig preCfg{};
+        if (decodeSmartChargeData(curE4, preCfg)) {
+            if (preCfg.delayHours != 0U) delay = preCfg.delayHours;
+        } else if (want.limitActive) {
+            outcome.result = SmartChargeResult::VerifyMismatch;
+            return outcome.result;
+        }
     } else if (want.limitActive) {
-        // Require a healthy bus pre-read before narrowing charging below 100%.
-        return SmartChargeResult::BusError;
+        outcome.result = SmartChargeResult::BusError;
+        return outcome.result;
     }
 
     (void)planChargeLimit(targetEndPct, want, delay);
@@ -205,35 +234,50 @@ inline SmartChargeResult applyChargeLimitSafe(uint8_t targetEndPct,
 
     auto rollbackFullCharge = [&]() {
         if (!want.limitActive) return;
-        const uint8_t fullTuple[kSmartChargeDataBytes] = {
-            kSmartChargeModeNoDelay, delay, 95U, 100U,
-        };
-        (void)writeData(fullTuple);
+        outcome.rollbackAttempted = true;
+        SmartChargeConfig fullWant{};
+        (void)planChargeLimit(kSmartChargeMaxEndPct, fullWant, delay);
+        uint8_t fullTuple[kSmartChargeDataBytes] = {};
+        encodeSmartChargeData(fullWant, fullTuple);
+        if (writeData(fullTuple) != 0) return;
+        uint8_t rbFull[kSmartChargeDataBytes] = {};
+        if (readData(rbFull) != 0) return;
+        outcome.lastReadback.valid = true;
+        for (size_t i = 0U; i < kSmartChargeDataBytes; ++i) outcome.lastReadback.data[i] = rbFull[i];
+        SmartChargeConfig rbActual{};
+        if (decodeSmartChargeData(rbFull, rbActual) &&
+            matchesDesiredReadback(fullWant, rbActual)) {
+            outcome.rollbackVerified = true;
+            outcome.verified = rbActual;
+        }
     };
 
+    outcome.wroteEc = true;
     if (writeData(payload) != 0) {
         rollbackFullCharge();
-        return SmartChargeResult::BusError;
+        outcome.result = SmartChargeResult::BusError;
+        return outcome.result;
     }
 
     uint8_t rbData[kSmartChargeDataBytes] = {};
     if (readData(rbData) != 0) {
         rollbackFullCharge();
-        return SmartChargeResult::BusError;
+        outcome.result = SmartChargeResult::BusError;
+        return outcome.result;
     }
-    if (rawOut) {
-        rawOut->valid = true;
-        for (size_t i = 0U; i < kSmartChargeDataBytes; ++i) rawOut->data[i] = rbData[i];
-    }
+    outcome.lastReadback.valid = true;
+    for (size_t i = 0U; i < kSmartChargeDataBytes; ++i) outcome.lastReadback.data[i] = rbData[i];
 
     SmartChargeConfig actual{};
     if (!decodeSmartChargeData(rbData, actual) || !matchesDesiredReadback(want, actual)) {
         rollbackFullCharge();
-        return SmartChargeResult::VerifyMismatch;
+        outcome.result = SmartChargeResult::VerifyMismatch;
+        return outcome.result;
     }
 
-    verifiedOut = actual;
-    return SmartChargeResult::Ok;
+    outcome.verified = actual;
+    outcome.result = SmartChargeResult::Ok;
+    return outcome.result;
 }
 
 inline size_t formatSmartChargeStatus(const SmartChargeState &st, char *buf, size_t cap) {
@@ -250,7 +294,8 @@ inline size_t formatSmartChargeStatus(const SmartChargeState &st, char *buf, siz
     return (n > 0 && static_cast<size_t>(n) < cap) ? static_cast<size_t>(n) : 0U;
 }
 
-// Bounded retry/backoff scheduler for read-only 0xE4 probes on ecBatteryThread (250 ms/tick).
+// Bounded retry/backoff scheduler for read-only 0xE4 probes and failed 100% recovery retries
+// on ecBatteryThread (250 ms/tick).
 struct SmartChargeProbeScheduler {
     uint32_t attempts = 0U;
     uint32_t nextAllowedTick = 0U;
@@ -260,8 +305,13 @@ struct SmartChargeProbeScheduler {
         nextAllowedTick = 0U;
     }
 
-    constexpr bool shouldProbe(uint32_t tick, bool hwVerified) const {
-        return !hwVerified && attempts < kSmartChargeMaxProbeRetries && tick >= nextAllowedTick;
+    void scheduleAfter(uint32_t tick, uint32_t delayTicks = 20U) {
+        attempts = 0U;
+        nextAllowedTick = tick + delayTicks;
+    }
+
+    constexpr bool shouldProbe(uint32_t tick, bool alreadyDone) const {
+        return !alreadyDone && attempts < kSmartChargeMaxProbeRetries && tick >= nextAllowedTick;
     }
 
     void recordResult(uint32_t tick, bool ok) {
