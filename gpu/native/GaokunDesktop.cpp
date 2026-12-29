@@ -107,16 +107,16 @@ struct Desktop {
 Desktop *desktop;
 Desktop *published;
 IOService *publishedAcc;
-perfstats::Throttle perfThrottle{};
+perfstats::Tracker perfTracker{};
 void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uint64_t nowUs, bool force) {
     auto *acc = __atomic_load_n(&publishedAcc, __ATOMIC_ACQUIRE);
     if (!acc) return;
-    if (!perfThrottle.shouldPublish(nowUs, force)) return;
     const uint32_t usedMiB = __atomic_load_n(&native_adreno_pool_stats[3], __ATOMIC_RELAXED);
     const uint64_t pool = NativeAdrenoMemory::poolBytes();
-    const auto snap = perfstats::compute(busyPct, busyValid, usedMiB, pool, recoveries, perfThrottle.lastUtilPct);
-    perfThrottle.lastUtilPct = snap.deviceUtilPct;
-    auto *dict = OSDictionary::withCapacity(6);
+    perfstats::Snapshot snap{};
+    if (!perfTracker.observe(busyPct, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
+        return;
+    auto *dict = OSDictionary::withCapacity(4);
     if (!dict) return;
     auto putNum = [&](const char *key, uint64_t val, unsigned bits) {
         if (auto *num = OSNumber::withNumber(val, bits)) {
@@ -124,9 +124,8 @@ void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uin
             num->release();
         }
     };
-    putNum("Device Utilization %", snap.deviceUtilPct, 32);
-    putNum("Renderer Utilization %", snap.rendererUtilPct, 32);
-    putNum("Tiler Utilization %", snap.tilerUtilPct, 32);
+    if (snap.utilValid)
+        putNum("Device Utilization %", snap.deviceUtilPct, 32);
     putNum("In use system memory", snap.inUseBytes, 64);
     putNum("Alloc system memory", snap.allocBytes, 64);
     putNum("recoveryCount", snap.recoveryCount, 32);
@@ -578,10 +577,9 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
     if(!acc->setProperty("MetalPluginName","NativeAdrenoMetal") ||
        !acc->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice") ||
        !acc->setProperty("model","Qualcomm Adreno 690") ||
-       !acc->setProperty("gpu-core-count",uint64_t(perfstats::kGpuCoreCount),32) ||
        !acc->start(parent) || !acc->metaCast(base) || !acc->getRegistryEntryID())return -217;
     __atomic_store_n(&publishedAcc,acc,__ATOMIC_RELEASE);
-    publishPerfStats(0u,true,0u,0ULL,true);
+    publishPerfStats(0u,false,0u,0ULL,true);
     acc->registerService(kIOServiceAsynchronous);
     __atomic_store_n(&published,&s,__ATOMIC_RELEASE);
 #if GK3_MAIN
