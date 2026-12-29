@@ -661,6 +661,12 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     # Disable UBWC by default on A690 (linear SYSMEM-first for M2/M3).
     mm_txt = must_replace(
         mm_txt,
+        "    return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;\n",
+        "    return (chipId == NM_ADRENO750_CHIP_ID || chipId == 0x06090000u) ? NO : YES;\n",
+        "NativeAdrenoMetalV2.mm enable native 2x/4x MSAA on A690",
+    )
+    mm_txt = must_replace(
+        mm_txt,
         "    static BOOL sDisableUbwc = NO;\n"
         "    static dispatch_once_t sDisableUbwcOnce;\n"
         "    dispatch_once(&sDisableUbwcOnce, ^{\n"
@@ -703,6 +709,13 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
         "    const char *e = getenv(\"NATIVE_METAL_DISABLE_UBWC\");\n"
         "    return (e && e[0] == '0' && e[1] == '\\0') ? YES : NO;\n"
         "}\n"
+        "static inline BOOL nm_v2_a690_allow_ds_ubwc(void) {\n"
+        "    static const BOOL sAllow = []() {\n"
+        "        const char *e = getenv(\"NATIVE_METAL_A690_ALLOW_DS_UBWC\");\n"
+        "        return (e && e[0] == '1' && e[1] == '\\0') ? YES : NO;\n"
+        "    }();\n"
+        "    return sAllow;\n"
+        "}\n"
     )
     ws_proc = "static inline BOOL nm_v2_is_window_server_proc(void) {"
     mm_txt = must_replace(mm_txt, ws_proc, "static std::atomic<uint32_t> gGkM9Flags{0u};\n" + ws_proc, "A690 M9 flags decl")
@@ -721,7 +734,7 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     mm_txt = must_replace(
         mm_txt,
         "!sDisableHeapDepthUbwc && !is3D && mips == 1 &&",
-        "(chipId != 0x06090000u) && nm_v2_heap_batch_ubwc(chipId) && !sDisableHeapDepthUbwc && !is3D && mips == 1 &&",
+        "(chipId != 0x06090000u || nm_v2_a690_allow_ds_ubwc()) && (nm_v2_heap_batch_ubwc(chipId) || nm_v2_a690_allow_ds_ubwc()) && !sDisableHeapDepthUbwc && !is3D && mips == 1 &&",
         "A690 heap depth layout (broken_ds_ubwc_quirk)",
     )
     mm_txt = must_replace(
@@ -777,7 +790,7 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
         "        const char *gen = getenv(\"NATIVE_METAL_FORCE_GMEM\");\n"
         "        sForceGmem = (gen != nullptr && gen[0] == '1');\n"
         "    });\n"
-        "    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem);\n"
+        "    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem && rp.sample_count <= 1u);\n"
         "    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n",
         "NativeAdrenoMetalV2.mm A690 default SYSMEM render_mode",
     )
@@ -1398,9 +1411,10 @@ def stage_ws_gmem(src: Path) -> None:
     mm_txt = must_replace(
         mm_txt,
         '    const BOOL ubwcEligible =\n        !sDisableUbwc &&\n        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&\n        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&\n        desc.width >= NM_A740_UBWC_MIN_WIDTH &&\n        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||\n         is3dUbwc ||\n         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&\n          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&\n          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));\n',
-        """    const BOOL a690DsBlocked = (chipId == 0x06090000u) && isDepthStencil;
+        """    const BOOL a690DsBlocked = (chipId == 0x06090000u) && isDepthStencil && !nm_v2_a690_allow_ds_ubwc();
     if (a690DsBlocked && !sDisableUbwc) gGkM9Counters[3].fetch_add(1u, std::memory_order_relaxed);
     const BOOL a690ColorUbwcOk = (chipId != 0x06090000u) ||
+        (isDepthStencil && nm_v2_a690_allow_ds_ubwc()) ||
         gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc()) ||
         ((desc.pixelFormat == MTLPixelFormatBGRA8Unorm || desc.pixelFormat == MTLPixelFormatRGBA8Unorm) &&
          !isDepthStencil && !is3D && isPrivOrMem && sampleCount == 1 && mips == 1 && layers == 1 &&
@@ -1429,8 +1443,8 @@ def stage_ws_gmem(src: Path) -> None:
     )
     mm_txt = must_replace(
         mm_txt,
-        '    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem);\n    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n',
-        '    const BOOL gkM9Gmem = ((gGkM9Flags.load(std::memory_order_acquire) & 1u) != 0u);\n    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem && !gkM9Gmem);\n    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n    if (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u) {\n        gGkM9Counters[rp.render_mode == NM_RENDER_MODE_GMEM ? 1u : 2u].fetch_add(1u, std::memory_order_relaxed);\n    }\n',
+        '    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem && rp.sample_count <= 1u);\n    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n',
+        '    const BOOL gkM9Gmem = ((gGkM9Flags.load(std::memory_order_acquire) & 1u) != 0u);\n    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem && !gkM9Gmem && rp.sample_count <= 1u);\n    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n    if (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u) {\n        gGkM9Counters[rp.render_mode == NM_RENDER_MODE_GMEM ? 1u : 2u].fetch_add(1u, std::memory_order_relaxed);\n    }\n',
         'M9 NativeAdrenoMetalV2.mm request NM_RENDER_MODE_GMEM on A690',
     )
     mm_path.write_text(mm_txt, encoding="utf-8")

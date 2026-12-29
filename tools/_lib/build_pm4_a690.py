@@ -1395,7 +1395,12 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
                         (rp.colors[0].pixel_format == NM_FMT_BGRA8_UNORM ||
                          rp.colors[0].pixel_format == NM_FMT_RGBA8_UNORM);
                     const bool a690_gmem_fb = a690_linear_fb || a690_ubwc_fb;
-                    if ((!preferGmem1x || (feedback && !a690_gmem_fb)) &&
+                    const bool a690_msaa_gmem =
+                        limits.chip_id == nm::pm4::a690::kChipIdA690 &&
+                        (rp.sample_count == 2u || rp.sample_count == 4u) &&
+                        !feedback && !facts.general_barrier && !pass_has_uav_writes &&
+                        rp.color_count <= 4u;
+                    if (((!preferGmem1x && !a690_msaa_gmem) || (feedback && !a690_gmem_fb)) &&
                         rp.render_mode == NM_RENDER_MODE_GMEM &&
 """
         "                        can_fallback_to_sysmem(rp)) {\n"
@@ -1604,20 +1609,23 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "                                    return false;\n"
         "#endif\n"
         "                                }();\n"
+        "                                const bool a690_indirect_ok = !has_indirect_draw ||\n"
+        "                                    (plan.total_tiles >= 1u && plan.total_tiles <= (sA690StrictGmem ? 1u : 16u));\n"
         "                                const bool a690_base_gmem = is_a690_chip && preferGmem1x &&\n"
-        "                                    !has_indirect_draw && !any_color_uses_cp_blit_store &&\n"
+        "                                    a690_indirect_ok && !any_color_uses_cp_blit_store &&\n"
         "                                    ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&\n"
         "                                    (rp.color_count <= 4u);\n"
+        "                                const uint32_t a690_min_draws = has_indirect_draw ? 1u : 2u;\n"
         "                                const bool a690_2d_gmem = a690_base_gmem && !rp.has_depth_stencil &&\n"
         "                                    (plan.total_tiles >= 1u && plan.total_tiles <= (sA690StrictGmem ? 16u : 24u)) &&\n"
-        "                                    (((early_draw_count >= 2u && early_draw_count <= (sA690StrictGmem ? 48u : 128u) &&\n"
+        "                                    (((early_draw_count >= a690_min_draws && early_draw_count <= (sA690StrictGmem ? 48u : 128u) &&\n"
         "                                       early_rp_pixels >= 262144ULL)) ||\n"
         "                                     (early_rp_pixels >= 1000000ULL && any_clear && !any_load &&\n"
         "                                      early_draw_count >= 1u && early_draw_count <= (sA690StrictGmem ? 48u : 128u)));\n"
-        "                                // 3D Color+Depth/MRT passes on A690 4 MiB GMEM (with PR #56 HW LRZ).\n"
+        "                                // 3D Color+Depth/MRT passes on A690 4 MiB GMEM (with PR #56 HW LRZ & Indirect Draw).\n"
         "                                const bool a690_3d_gmem = !sA690StrictGmem && a690_base_gmem && rp.has_depth_stencil &&\n"
         "                                    (plan.total_tiles >= 1u && plan.total_tiles <= 24u) &&\n"
-        "                                    (early_draw_count >= 2u && early_draw_count <= 256u) &&\n"
+        "                                    (early_draw_count >= a690_min_draws && early_draw_count <= 256u) &&\n"
         "                                    (early_rp_pixels >= 65536ULL) && (any_clear || !any_load);\n"
         "                                const bool a690_keep_gmem = a690_2d_gmem || a690_3d_gmem;\n"
         "                                if (is_a690_chip) {\n"
