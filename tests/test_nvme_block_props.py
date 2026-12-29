@@ -147,6 +147,8 @@ typedef uint64_t UInt64;
 typedef uint32_t IOOptionBits;
 typedef int IOReturn;
 typedef void *thread_t;
+typedef void *task_t;
+class IOUserClient {};
 #define THREAD_NULL nullptr
 inline thread_t current_thread() { return nullptr; }
 enum {
@@ -157,6 +159,8 @@ enum {
     kIOReturnIOError = -4,
     kIOReturnBadArgument = -5,
     kIOReturnNoMemory = -6,
+    kIOReturnNotPermitted = -7,
+    kIOReturnVMError = -8,
 };
 enum IODirection { kIODirectionIn = 1, kIODirectionOut = 2 };
 struct IOMemoryDescriptor {
@@ -211,6 +215,20 @@ public:
     virtual IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) { return kIOReturnUnsupported; }
     virtual IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64,
                                       IOStorageAttributes *, IOStorageCompletion *) { return kIOReturnUnsupported; }
+    unsigned superNewUserClientCalls = 0u;
+    UInt32 lastSuperUcType = 0u;
+    virtual IOReturn newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **h) {
+        ++superNewUserClientCalls;
+        lastSuperUcType = type;
+        if (h) *h = nullptr;
+        return kIOReturnUnsupported;
+    }
+    virtual IOReturn newUserClient(task_t, void *, UInt32 type, IOUserClient **h) {
+        ++superNewUserClientCalls;
+        lastSuperUcType = type;
+        if (h) *h = nullptr;
+        return kIOReturnUnsupported;
+    }
 };
 """,
 }
@@ -233,6 +251,18 @@ const GaokunNvme::Report &GaokunNvmeBlock::reportSnapshot() const {
     return dummy;
 }
 
+static unsigned gSmartUcOpens = 0u;
+static UInt32 gLastSmartUcType = 0u;
+static IOUserClient gFakeSmartUc{};
+IOReturn GaokunNvmeBlock::openSmartUserClient(GaokunNvmeBlock *provider, task_t, void *,
+                                              UInt32 type, OSDictionary *, IOUserClient **handler) {
+    assert(provider && provider->isSmartExposed() && type == GaokunNvmeSmart::kSmartUserClientType);
+    ++gSmartUcOpens;
+    gLastSmartUcType = type;
+    if (handler) *handler = &gFakeSmartUc;
+    return kIOReturnSuccess;
+}
+
 static std::string strOf(OSDictionary *d, const char *k) {
     auto *obj = d ? d->getObject(k) : nullptr;
     auto *s = dynamic_cast<OSString *>(obj);
@@ -253,7 +283,8 @@ int main() {
         strlcpy(r.firmware, "HPS0200", sizeof(r.firmware));
 
         GaokunNvmeBlock dev;
-        assert(dev.configure(r, true));
+        assert(dev.configure(r, true, true));
+        assert(dev.isSmartExposed());
         assert(strcmp(dev.getVendorString(), "Gaokun3") == 0);
         assert(strcmp(dev.getProductString(), "YMTC PC300-512GB-B") == 0);
         assert(strcmp(dev.getRevisionString(), "HPS0200") == 0);
@@ -270,7 +301,43 @@ int main() {
         assert(strOf(dc, kIOPropertyProductNameKey) == "YMTC PC300-512GB-B");
         assert(strOf(dc, kIOPropertyProductRevisionLevelKey) == "HPS0200");
         assert(strOf(dc, kIOPropertyProductSerialNumberKey) == "YM202600012345");
-        assert(dev.props.find("NVMe SMART Capable") == dev.props.end());
+        // Phase 2: NVMe SMART Capable + IOCFPlugInTypes advertised ONLY on internal NVMe with SMART enabled.
+        assert(dev.props[GaokunNvmeSmart::kPropNvmeSmartCapable] == kOSBooleanTrue);
+        auto *plugs = dynamic_cast<OSDictionary *>(dev.props[GaokunNvmeSmart::kPropCfPlugInTypes]);
+        assert(plugs != nullptr);
+        assert(strOf(plugs, GaokunNvmeSmart::kSmartPlugInTypeUuid) == GaokunNvmeSmart::kSmartPlugInName);
+        // newUserClient routes type=0xc to SMART UC and forwards non-0xc to super::newUserClient!
+        gSmartUcOpens = 0u;
+        IOUserClient *uc = nullptr;
+        assert(dev.newUserClient(reinterpret_cast<task_t>(0x1), nullptr, 0x0Cu, nullptr, &uc) == kIOReturnSuccess);
+        assert(uc == &gFakeSmartUc && gSmartUcOpens == 1u && gLastSmartUcType == 0x0Cu && dev.superNewUserClientCalls == 0u);
+        uc = nullptr;
+        assert(dev.newUserClient(reinterpret_cast<task_t>(0x1), nullptr, 0x0Cu, &uc) == kIOReturnSuccess);
+        assert(uc == &gFakeSmartUc && gSmartUcOpens == 2u && gLastSmartUcType == 0x0Cu && dev.superNewUserClientCalls == 0u);
+        assert(dev.newUserClient(reinterpret_cast<task_t>(0x1), nullptr, 0u, nullptr, &uc) == kIOReturnUnsupported);
+        assert(dev.superNewUserClientCalls == 1u && dev.lastSuperUcType == 0u && gSmartUcOpens == 2u);
+        assert(dev.newUserClient(reinterpret_cast<task_t>(0x1), nullptr, 1u, &uc) == kIOReturnUnsupported);
+        assert(dev.superNewUserClientCalls == 2u && dev.lastSuperUcType == 1u && gSmartUcOpens == 2u);
+        dev.free();
+    }
+    assert(gLiveObjects == baseLive);
+
+    // 1b. Internal NVMe with gaokun-nvme-smart=0 rollback (smartEnabled=false):
+    //     MUST omit NVMe SMART Capable + IOCFPlugInTypes and forward type=0xc to super (refused)!
+    {
+        GaokunNvme::Report r{};
+        r.blocks = 1048576ULL;
+        r.sector = 512U;
+        r.writeEnable = true;
+        GaokunNvmeBlock dev;
+        assert(dev.configure(r, true, false));
+        assert(!dev.isSmartExposed());
+        assert(dev.props.find(GaokunNvmeSmart::kPropNvmeSmartCapable) == dev.props.end());
+        assert(dev.props.find(GaokunNvmeSmart::kPropCfPlugInTypes) == dev.props.end());
+        gSmartUcOpens = 0u;
+        IOUserClient *uc = nullptr;
+        assert(dev.newUserClient(reinterpret_cast<task_t>(0x1), nullptr, 0x0Cu, nullptr, &uc) == kIOReturnUnsupported);
+        assert(gSmartUcOpens == 0u && dev.superNewUserClientCalls == 1u && dev.lastSuperUcType == 0x0Cu);
         dev.free();
     }
     assert(gLiveObjects == baseLive);
@@ -314,7 +381,9 @@ int main() {
         strlcpy(r.firmware, "IGN9999", sizeof(r.firmware));
 
         GaokunNvmeBlock dev;
-        assert(dev.configure(r, false));
+        // Even if smartEnabled=true were passed for USB, isInternalNvme=false MUST block SMART exposure!
+        assert(dev.configure(r, false, true));
+        assert(!dev.isSmartExposed());
         assert(strcmp(dev.getProductString(), "Gaokun3 USB ExFAT (usb0-c0)") == 0);
         assert(strcmp(dev.getRevisionString(), "1.0") == 0);
 
@@ -323,7 +392,12 @@ int main() {
         assert(strOf(proto, kIOPropertyPhysicalInterconnectLocationKey) == "Internal");
         assert(proto->getObject(kIOPropertyPhysicalInterconnectTypeKey) == nullptr);
         assert(dev.props.find(kIOPropertyDeviceCharacteristicsKey) == dev.props.end());
-        assert(dev.props.find("NVMe SMART Capable") == dev.props.end());
+        assert(dev.props.find(GaokunNvmeSmart::kPropNvmeSmartCapable) == dev.props.end());
+        assert(dev.props.find(GaokunNvmeSmart::kPropCfPlugInTypes) == dev.props.end());
+        gSmartUcOpens = 0u;
+        IOUserClient *uc = nullptr;
+        assert(dev.newUserClient(reinterpret_cast<task_t>(0x1), nullptr, 0x0Cu, nullptr, &uc) == kIOReturnUnsupported);
+        assert(gSmartUcOpens == 0u && dev.superNewUserClientCalls == 1u);
         dev.free();
     }
     assert(gLiveObjects == baseLive);

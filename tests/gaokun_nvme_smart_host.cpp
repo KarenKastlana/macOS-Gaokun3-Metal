@@ -566,16 +566,350 @@ void testSeqlockCacheAndStaleness() {
     assert(!cache.readFresh(10000000ULL + kSmartStaleUs + 1ULL, out));
     assert(!cache.readFresh(9999999ULL, out));
 
+    // Full 512-byte raw SMART payload round-trip through seqlock + 35 s staleness.
+    uint8_t rawIn[kSmartBytes]{};
+    buildSmartLog(rawIn, 314u, 318u, 311u, 0x04u, 97u, 10u, 5u,
+                  0x1122334455ULL, 0x66778899AAULL, 77ULL, 888ULL, 2ULL, 1ULL);
+    rawIn[511] = 0x5Au;
+    SmartSample parsed{};
+    assert(parseSmartLog(rawIn, 20000000ULL, parsed));
+    cache.publish(parsed, rawIn);
+
+    uint8_t rawOut[kSmartBytes]{};
+    uint8_t cwOut = 0u;
+    assert(cache.readFreshRaw(20000000ULL, rawOut, &cwOut));
+    assert(cwOut == 0x04u && memcmp(rawOut, rawIn, kSmartBytes) == 0);
+    assert(cache.readFreshRaw(20000000ULL + kSmartStaleUs, rawOut));
+    assert(!cache.readFreshRaw(20000000ULL + kSmartStaleUs + 1ULL, rawOut));
+    assert(!cache.readFreshRaw(19999999ULL, rawOut));
+
     // Odd-seq contention returns false cleanly without reading torn fields.
     cache.seq |= 1u;
     assert(!cache.snapshot(out));
-    assert(!cache.readFresh(10000000ULL, out));
+    assert(!cache.readFresh(20000000ULL, out));
+    assert(!cache.readFreshRaw(20000000ULL, rawOut));
     cache.seq &= ~1u;
-    assert(cache.readFresh(10000000ULL, out));
+    assert(cache.readFresh(20000000ULL, out));
+    assert(cache.readFreshRaw(20000000ULL, rawOut));
 
-    // Immediate invalidation clears cache immediately.
+    // Immediate invalidation clears both scalar and 512 B raw cache immediately.
     cache.invalidate();
-    assert(!cache.readFresh(10000000ULL, out));
+    assert(!cache.readFresh(20000000ULL, out));
+    assert(!cache.readFreshRaw(20000000ULL, rawOut));
+    uint64_t tsCheck = 99ULL;
+    assert(cache.snapshotRaw(tsCheck, rawOut) && tsCheck == 0ULL);
+    for (uint8_t b : rawOut) assert(b == 0u);
+}
+
+void testUserClientSelectorPlannerAndIdentifyCapture() {
+    using namespace GaokunNvmeSmart;
+
+    // 1. Selector 0 (SMARTReadData): 1 scalar input (userVA), 512 B copy.
+    {
+        uint64_t va = 0x100004000ULL;
+        auto p = planSmartUserClientCall(kSelSmartReadData, &va, 1u, nullptr, 0u, 0u, 0u, false, 1u);
+        assert(p.action == UcAction::CopySmartRaw && p.userVA == va && p.copyBytes == kSmartBytes);
+        // Reject null VA, overflow VA, wrong scalar count, non-zero struct/output, or OOL.
+        uint64_t zero = 0ULL, ovf = UINT64_MAX - 100ULL;
+        assert(planSmartUserClientCall(kSelSmartReadData, &zero, 1u, nullptr, 0u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, &ovf, 1u, nullptr, 0u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, nullptr, 1u, nullptr, 0u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, &va, 0u, nullptr, 0u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, &va, 2u, nullptr, 0u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, &va, 1u, nullptr, 4u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, &va, 1u, nullptr, 0u, 1u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, &va, 1u, nullptr, 0u, 0u, 8u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelSmartReadData, &va, 1u, nullptr, 0u, 0u, 0u, true, 1u).action == UcAction::RejectBadArg);
+    }
+
+    // 2. Selector 1 (GetIdentifyData): 12 B packed { userVA, nsid }.
+    {
+        uint8_t in[12]{};
+        const uint64_t va = 0x100008000ULL;
+        uint32_t nsid = 0u;
+        memcpy(in, &va, 8u);
+        memcpy(in + 8u, &nsid, 4u);
+        auto p = planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, in, 12u, 0u, 0u, false, 1u);
+        assert(p.action == UcAction::CopyIdentifyCtrl && p.userVA == va && p.copyBytes == kIdentifyBytes);
+
+        nsid = 1u;
+        memcpy(in + 8u, &nsid, 4u);
+        p = planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, in, 12u, 0u, 0u, false, 1u);
+        assert(p.action == UcAction::CopyIdentifyNs && p.userVA == va && p.copyBytes == kIdentifyBytes);
+
+        // Wrong NSID or inactive activeNsid==0 rejected cleanly.
+        nsid = 2u;
+        memcpy(in + 8u, &nsid, 4u);
+        assert(planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, in, 12u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        nsid = 1u;
+        memcpy(in + 8u, &nsid, 4u);
+        assert(planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, in, 12u, 0u, 0u, false, 0u).action == UcAction::RejectBadArg);
+
+        // Bad struct sizes, null/overflow VA, extra scalar inputs rejected.
+        assert(planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, in, 8u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, in, 16u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, nullptr, 12u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        const uint64_t ovf = UINT64_MAX - 2048ULL;
+        memcpy(in, &ovf, 8u);
+        assert(planSmartUserClientCall(kSelGetIdentifyData, nullptr, 0u, in, 12u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+    }
+
+    // 3. Selector 5 (GetLogPage): 16 B packed { userVA, lid, numDwords }.
+    {
+        uint8_t in[16]{};
+        const uint64_t va = 0x10000C000ULL;
+        uint32_t lid = kLogIdSmart, numd = 127u;
+        memcpy(in, &va, 8u);
+        memcpy(in + 8u, &lid, 4u);
+        memcpy(in + 12u, &numd, 4u);
+        auto p = planSmartUserClientCall(kSelGetLogPage, nullptr, 0u, in, 16u, 0u, 0u, false, 1u);
+        assert(p.action == UcAction::CopySmartRaw && p.userVA == va && p.copyBytes == 512u);
+
+        numd = 0u; // 1 dword = 4 bytes
+        memcpy(in + 12u, &numd, 4u);
+        p = planSmartUserClientCall(kSelGetLogPage, nullptr, 0u, in, 16u, 0u, 0u, false, 1u);
+        assert(p.action == UcAction::CopySmartRaw && p.copyBytes == 4u);
+
+        // Size > 512 B (numd=128) or non-SMART LID (e.g. LID=1 Error Info) -> RejectUnsupported.
+        numd = 128u;
+        memcpy(in + 12u, &numd, 4u);
+        assert(planSmartUserClientCall(kSelGetLogPage, nullptr, 0u, in, 16u, 0u, 0u, false, 1u).action == UcAction::RejectUnsupported);
+        lid = 1u; numd = 15u;
+        memcpy(in + 8u, &lid, 4u);
+        memcpy(in + 12u, &numd, 4u);
+        assert(planSmartUserClientCall(kSelGetLogPage, nullptr, 0u, in, 16u, 0u, 0u, false, 1u).action == UcAction::RejectUnsupported);
+
+        // numDwords >= 65536 (Apple 26C62 limit) or overflow VA or wrong struct size -> RejectBadArg.
+        lid = kLogIdSmart; numd = kMaxLogPageNumDwords;
+        memcpy(in + 8u, &lid, 4u);
+        memcpy(in + 12u, &numd, 4u);
+        assert(planSmartUserClientCall(kSelGetLogPage, nullptr, 0u, in, 16u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        numd = 0u;
+        const uint64_t ovf = UINT64_MAX - 2ULL;
+        memcpy(in, &ovf, 8u);
+        memcpy(in + 12u, &numd, 4u);
+        assert(planSmartUserClientCall(kSelGetLogPage, nullptr, 0u, in, 16u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+        assert(planSmartUserClientCall(kSelGetLogPage, nullptr, 0u, in, 12u, 0u, 0u, false, 1u).action == UcAction::RejectBadArg);
+    }
+
+    // 4. Selector 18 (GetCriticalWarning): 0 inputs, >= 1 scalar output.
+    {
+        assert(planSmartUserClientCall(kSelGetCriticalWarn, nullptr, 0u, nullptr, 0u, 1u, 0u, false, 1u).action ==
+               UcAction::ReturnCriticalWarning);
+        assert(planSmartUserClientCall(kSelGetCriticalWarn, nullptr, 0u, nullptr, 0u, 0u, 0u, false, 1u).action ==
+               UcAction::RejectBadArg);
+        uint64_t extra = 0ULL;
+        assert(planSmartUserClientCall(kSelGetCriticalWarn, &extra, 1u, nullptr, 0u, 1u, 0u, false, 1u).action ==
+               UcAction::RejectBadArg);
+    }
+
+    // 5. Exhaustive allowlist check: ALL selectors in [0..255] \ {0, 1, 5, 18} -> RejectUnsupported.
+    for (uint32_t sel = 0u; sel <= 255u; ++sel) {
+        if (sel == kSelSmartReadData || sel == kSelGetIdentifyData ||
+            sel == kSelGetLogPage || sel == kSelGetCriticalWarn) {
+            continue;
+        }
+        assert(planSmartUserClientCall(sel, nullptr, 0u, nullptr, 0u, 0u, 0u, false, 1u).action ==
+               UcAction::RejectUnsupported);
+    }
+
+    // 6. Boot IdentifyPages capture inside GaokunNvme::identify() (n==0 ctrl & n==2 ns).
+    {
+        struct IdentifyMockBus {
+            uint32_t pages[16 * 1024]{};
+            uint8_t  ctrlPage[4096]{};
+            uint8_t  nsPage[4096]{};
+            uint32_t cc = 0u;
+            uint32_t csts = 0u;
+            uint32_t aqa = 0u;
+            uint64_t asq = 0ULL;
+            uint64_t acq = 0ULL;
+            bool     badId = false;
+
+            void sync(uint32_t *, unsigned) {}
+            void spin() {}
+            void pause() {}
+            uint32_t read(unsigned off) const {
+                if (off == 0x14u) return cc;
+                if (off == 0x1cu) return csts;
+                if (off == 0x24u) return aqa;
+                if (off == 0x28u) return uint32_t(asq);
+                if (off == 0x2cu) return uint32_t(asq >> 32);
+                if (off == 0x30u) return uint32_t(acq);
+                if (off == 0x34u) return uint32_t(acq >> 32);
+                return 0u;
+            }
+            void write(unsigned off, uint32_t val) {
+                if (off == 0x14u) {
+                    cc = val;
+                    csts = (val & 1u) ? 1u : 0u;
+                    if (val & (1u << 14)) csts |= 8u;
+                } else if (off == 0x24u) aqa = val;
+                else if (off == 0x28u) asq = (asq & 0xffffffff00000000ULL) | val;
+                else if (off == 0x2cu) asq = (asq & 0x00000000ffffffffULL) | (uint64_t(val) << 32);
+                else if (off == 0x30u) acq = (acq & 0xffffffff00000000ULL) | val;
+                else if (off == 0x34u) acq = (acq & 0x00000000ffffffffULL) | (uint64_t(val) << 32);
+                else if (off == 0x1000u) {
+                    const unsigned n = val - 1u;
+                    const uint32_t *sq = pages + 16u * n;
+                    uint32_t *cq = pages + 1024u + 4u * n;
+                    uint32_t *data = pages + 2048u;
+                    const uint16_t cid = static_cast<uint16_t>(sq[0] >> 16);
+                    if (n == 0u) {
+                        memcpy(data, ctrlPage, 4096u);
+                        if (badId) data[0] ^= 0xFFFFu;
+                    } else if (n == 1u) {
+                        memset(data, 0, 4096u);
+                        data[0] = 1u; // active NSID = 1
+                    } else if (n == 2u) {
+                        memcpy(data, nsPage, 4096u);
+                    }
+                    cq[0] = cq[1] = cq[2] = 0u;
+                    cq[3] = (1u << 16) | cid;
+                }
+            }
+        };
+
+        IdentifyMockBus bus{};
+        // Populate realistic Identify Controller & Namespace pages.
+        bus.ctrlPage[0] = 0x4Du; bus.ctrlPage[1] = 0x1Eu; // PCI VID = 0x1E4D
+        memcpy(bus.ctrlPage + 4, "SN00012345          ", 20);
+        memcpy(bus.ctrlPage + 24, "PCIe-8 SSD 512GB                        ", 40);
+        memcpy(bus.ctrlPage + 64, "FW1.0   ", 8);
+        bus.ctrlPage[4095] = 0x7Eu;
+        const uint64_t nsBlocks = 1000215216ULL;
+        memcpy(bus.nsPage + 0, &nsBlocks, 8);
+        bus.nsPage[25] = 0u; // NLBAF = 0 (1 format)
+        bus.nsPage[26] = 0u; // FLBAS = 0
+        bus.nsPage[130] = 9u; // LBADS = 9 (512 B)
+        bus.nsPage[4095] = 0xA5u;
+
+        GaokunNvme::Report r{};
+        r.id = 0x12341E4Du;
+        r.capLo = 0x00010000u;
+        r.enableIo = false;
+        for (unsigned i = 0; i < 16u; ++i) r.dma[i] = 0x90000000ULL + uint64_t(i) * 4096ULL;
+
+        IdentifyPages idPages{};
+        const char *res = GaokunNvme::identify(bus, r, bus.pages, nullptr, &idPages);
+        assert(res && strcmp(res, "identified") == 0);
+        assert(idPages.ready == 1u && idPages.nsid == 1u);
+        assert(memcmp(idPages.controller, bus.ctrlPage, kIdentifyBytes) == 0);
+        assert(memcmp(idPages.ns, bus.nsPage, kIdentifyBytes) == 0);
+
+        // Failed identify (bad VID) must leave ready == 0!
+        bus.badId = true;
+        res = GaokunNvme::identify(bus, r, bus.pages, nullptr, &idPages);
+        assert(res && strcmp(res, "bad-id") == 0);
+        assert(idPages.ready == 0u && idPages.nsid == 0u);
+    }
+
+    // 7. Production writeUserDescriptor() fault-injection & security bounds proof:
+    //    verifies exact prepare(dirIn) -> writeBytes -> complete(dirIn) -> release()
+    //    balance, zero leaks, cross-task / kernel_task rejection, and bad VA handling.
+    {
+        constexpr int kOk = 0, kNoPerm = -1, kBadArg = -2, kNoMem = -3, kVmErr = -4, kPrepErr = -5, kCompErr = -6;
+        constexpr uint32_t kDirIn = 1u;
+        void *const kKernelTask = reinterpret_cast<void *>(0x1000);
+        void *const kUserTaskA  = reinterpret_cast<void *>(0x2000);
+        void *const kUserTaskB  = reinterpret_cast<void *>(0x3000);
+
+        struct MockMd {
+            int      prepRc = 0;
+            int      compRc = 0;
+            uint64_t forceShortWrite = 0ULL;
+            unsigned prepCalls = 0u;
+            unsigned writeCalls = 0u;
+            unsigned compCalls = 0u;
+            unsigned releaseCalls = 0u;
+            uint32_t prepDir = 0u;
+            uint32_t compDir = 0u;
+            uint8_t  dst[512]{};
+
+            int prepare(uint32_t d) { ++prepCalls; prepDir = d; return prepRc; }
+            uint64_t writeBytes(uint64_t off, const void *src, uint32_t n) {
+                ++writeCalls;
+                assert(prepCalls == 1u && compCalls == 0u && off == 0ULL && n <= sizeof(dst));
+                if (forceShortWrite) return forceShortWrite;
+                memcpy(dst, src, n);
+                return n;
+            }
+            int complete(uint32_t d) { ++compCalls; compDir = d; return compRc; }
+            void release() { ++releaseCalls; }
+        };
+
+        uint8_t payload[512];
+        for (unsigned i = 0; i < 512u; ++i) payload[i] = static_cast<uint8_t>((i * 7u) & 0xFFu);
+
+        // 7a. Normal write succeeds with balanced prepare/writeBytes/complete/release.
+        {
+            MockMd md{};
+            int rc = writeUserDescriptor(0x100004000ULL, payload, 512u,
+                                         kUserTaskA, kUserTaskA, kKernelTask,
+                                         kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr,
+                                         [&](uint64_t va, uint32_t len, uint32_t d, void *t) {
+                                             assert(va == 0x100004000ULL && len == 512u && d == kDirIn && t == kUserTaskA);
+                                             return &md;
+                                         });
+            assert(rc == kOk && md.prepCalls == 1u && md.writeCalls == 1u &&
+                   md.compCalls == 1u && md.releaseCalls == 1u &&
+                   md.prepDir == kDirIn && md.compDir == kDirIn &&
+                   memcmp(md.dst, payload, 512u) == 0);
+        }
+        // 7b. Cross-task Mach port confused deputy & kernel_task rejected before allocating MD.
+        {
+            unsigned creates = 0u;
+            auto noopCreate = [&](uint64_t, uint32_t, uint32_t, void *) -> MockMd * { ++creates; return nullptr; };
+            assert(writeUserDescriptor(0x100004000ULL, payload, 512u, kUserTaskA, kUserTaskB, kKernelTask,
+                                       kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr, noopCreate) == kNoPerm);
+            assert(writeUserDescriptor(0x100004000ULL, payload, 512u, kKernelTask, kKernelTask, kKernelTask,
+                                       kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr, noopCreate) == kNoPerm);
+            assert(writeUserDescriptor(0x100004000ULL, payload, 512u, static_cast<void *>(nullptr), kUserTaskA, kKernelTask,
+                                       kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr, noopCreate) == kNoPerm);
+            assert(writeUserDescriptor(0ULL, payload, 512u, kUserTaskA, kUserTaskA, kKernelTask,
+                                       kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr, noopCreate) == kBadArg);
+            assert(writeUserDescriptor(UINT64_MAX - 10ULL, payload, 512u, kUserTaskA, kUserTaskA, kKernelTask,
+                                       kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr, noopCreate) == kBadArg);
+            assert(creates == 0u);
+            // withAddressRange returning nullptr -> kNoMem cleanly.
+            assert(writeUserDescriptor(0x100004000ULL, payload, 512u, kUserTaskA, kUserTaskA, kKernelTask,
+                                       kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr, noopCreate) == kNoMem);
+            assert(creates == 1u);
+        }
+        // 7c. prepare() fails -> writeBytes & complete NOT called, MD still released!
+        {
+            MockMd md{};
+            md.prepRc = kPrepErr;
+            int rc = writeUserDescriptor(0x100004000ULL, payload, 512u,
+                                         kUserTaskA, kUserTaskA, kKernelTask,
+                                         kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr,
+                                         [&](uint64_t, uint32_t, uint32_t, void *) { return &md; });
+            assert(rc == kPrepErr && md.prepCalls == 1u && md.writeCalls == 0u &&
+                   md.compCalls == 0u && md.releaseCalls == 1u);
+        }
+        // 7d. Short writeBytes -> complete() STILL called & MD released, returns kVmErr!
+        {
+            MockMd md{};
+            md.forceShortWrite = 128ULL;
+            int rc = writeUserDescriptor(0x100004000ULL, payload, 512u,
+                                         kUserTaskA, kUserTaskA, kKernelTask,
+                                         kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr,
+                                         [&](uint64_t, uint32_t, uint32_t, void *) { return &md; });
+            assert(rc == kVmErr && md.prepCalls == 1u && md.writeCalls == 1u &&
+                   md.compCalls == 1u && md.releaseCalls == 1u);
+        }
+        // 7e. complete() fails -> MD released, returns complete() error!
+        {
+            MockMd md{};
+            md.compRc = kCompErr;
+            int rc = writeUserDescriptor(0x100004000ULL, payload, 512u,
+                                         kUserTaskA, kUserTaskA, kKernelTask,
+                                         kDirIn, kOk, kNoPerm, kBadArg, kNoMem, kVmErr,
+                                         [&](uint64_t, uint32_t, uint32_t, void *) { return &md; });
+            assert(rc == kCompErr && md.prepCalls == 1u && md.writeCalls == 1u &&
+                   md.compCalls == 1u && md.releaseCalls == 1u);
+        }
+    }
 }
 
 } // namespace
@@ -586,6 +920,7 @@ int main() {
     testKelvinBoundsAndParser();
     testErrorIsolationAndFaultLatch();
     testSeqlockCacheAndStaleness();
+    testUserClientSelectorPlannerAndIdentifyCapture();
     std::puts("PASS gaokun_nvme_smart_host");
     return 0;
 }
