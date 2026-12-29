@@ -67,6 +67,8 @@ def bindings(
         imports.update(iogpu)
     if hid is not None:
         verify_hid(hid, prior)
+        if any(n == "__ZTV9GaokunPen" for n, _, _ in object_symbols(hid.read_bytes())):
+            verify_hid(hid, prior, "__ZTV9GaokunPen")
         imports.update(
             x for x in read(nm, "-u", "-j", hid).split() if "IOHIDDevice" in x
         )
