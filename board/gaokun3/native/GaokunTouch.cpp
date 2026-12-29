@@ -2,6 +2,7 @@
 // Gaokun3 HX83121A. Transport comes from the pinned GaokunR3Support driver.
 // One kernel thread owns the I2C transfers, contact accumulator and HID sink.
 #include "GaokunBootArgs.h"
+#include "GaokunThreadPrio.h"
 #include "OriginalHidDeviceABI.h"
 #include "GaokunTouchPointer.h"
 #include "GaokunTouchReset.h"
@@ -35,7 +36,6 @@
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
-kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 void gaokun_touch_init_class(void) __asm__("__GLOBAL__sub_I_GaokunTouch.cpp");
 void gaokun_touch_start(void);
 void gaokun_input_activity(void);
@@ -130,6 +130,8 @@ public:
             setProperty("GaokunTouchTimedScans",get(gTouch.timedScans),32);
         }
         setProperty("GaokunTouchRecoveries",get(gTouch.recoveries),32);
+        setProperty("GaokunTouchOfflineRecoveries",get(gTouch.offlineRecoveries),32);
+        setProperty("GaokunTouchPrio",get(gTouch.prio),32);
         setProperty("GaokunTouchIOErrors",get(gTouch.ioErrors),32);
         setProperty("GaokunTouchHIDErrors",get(gTouch.hidErrors),32);
         setProperty("GaokunTouchPeak",get(gTouch.peak),32);
@@ -445,7 +447,16 @@ bool runSpi() {
         } else IOSleep(active?1:24);
     };
     PE_parse_boot_argn("gaokun-touch-filter",&filterOn,sizeof(filterOn));
+    unsigned recoverOn=1U;
+    PE_parse_boot_argn("gaokun-touch-recover",&recoverOn,sizeof(recoverOn));
+    const bool recoverEnabled=(recoverOn!=0U);
+    bool i2cFallbackTried=false;
+    gaokun::SpiOfflineRecovery offlineRecovery{};
 #endif
+    // Invariant: SPI is open on every entry to this outer loop and closed
+    // unconditionally before breaking out, even if gTouch.ready clears right
+    // after publishHid() or right after recoverSpiOffline() returns >= 0.
+    for (;;) {
     while(GaokunTouchStats::get(gTouch.ready)) {
         GaokunTouchStats::bump(gTouch.polls);
 #if GK3_MAIN
@@ -634,20 +645,66 @@ bool runSpi() {
         count=gaokun::sampleSpi(track);
 #endif
     }
+    if(active) {
+        touch->frame(0,nullptr,nullptr,nullptr,true);
+        active=false;
+    }
+    if(filterOn==1) for(auto &f:filters) f.reset();
     gaokun::closeSpi();
 #if GK3_MAIN
-    if(GaokunTouchStats::get(gTouch.ready)) {
-        if(geni==1) {
-            GaokunTouchStats::set(gTouch.bus,0);
-            touch->reportSpi();
-        }
+    if(!GaokunTouchStats::get(gTouch.ready))break;
+    if(geni==1) {
+        GaokunTouchStats::set(gTouch.bus,0);
+        touch->reportSpi();
+    }
+    if(!i2cFallbackTried) {
+        i2cFallbackTried=true;
         const bool restored=configurePanelWithRetry(3);
-        if(restored || geni!=1)GaokunTouchStats::set(gTouch.bus,1);
+        GaokunTouchStats::set(gTouch.bus,restored?1U:0U);
         if(geni==1)touch->reportSpi();
         IOLog("GK3Touch: SPI fallback to I2C ready=%u\n",unsigned(restored));
-        if(restored)poll(touch);
+        if(restored) {
+            poll(touch);
+            break;
+        }
     }
+    if(!recoverEnabled)break;
+    IOLog("GK3Touch: entering bounded SPI recovery backoff (offline)\n");
+    resyncPolicy.reset();
+    cadence={};
+    recovery.arm(false);
+    const int recoveredCount=gaokun::recoverSpiOffline(
+        offlineRecovery,
+        []{return GaokunTouchStats::get(gTouch.ready)!=0U;},
+        []{return gaokun_ec_is_lid_closed()!=0U;},
+        gaokun::openSpi,
+        [&]{return geni==1?gaokun::sampleSpiFirst(track,hdr):gaokun::sampleSpi(track);},
+        gaokun::closeSpi,
+        [&](unsigned attempt,bool opened,int rc) {
+            if(geni==1) {
+                GaokunTouchStats::set(gTouch.bus,0);
+                touch->reportSpi();
+            }
+            if(gaokun::SpiOfflineRecovery::shouldLog(attempt)) {
+                IOLog("GK3Touch: SPI offline probe #%u failed open=%u rc=%d\n",
+                      attempt,unsigned(opened),rc);
+            }
+        },
+        [](unsigned ms){IOSleep(ms);});
+    if(recoveredCount<0)break;
+    const unsigned took=offlineRecovery.attempts;
+    offlineRecovery.reset();
+    GaokunTouchStats::bump(gTouch.recoveries);
+    GaokunTouchStats::bump(gTouch.offlineRecoveries);
+    if(geni==1)touch->reportSpi();
+    IOLog("GK3Touch: SPI recovered after %u offline probe(s) bus=%u\n",
+          took,GaokunTouchStats::get(gTouch.bus));
+    count=recoveredCount;
+    continue;
+#else
+    break;
 #endif
+    }
     touch->release();
     return true;
 }
@@ -657,11 +714,13 @@ void start(void *,wait_result_t) {
     unsigned i2cAttempts=1;
 #if GK3_SPI
 #if GK3_MAIN
-    unsigned spi=0, digitizer=0, survey=0;
+    unsigned spi=0, digitizer=0, survey=0, recoverOn=1U;
     GK_BOOT_ARG("gaokun-touch-spi",&spi,sizeof(spi));
     PE_parse_boot_argn("gaokun-se6-probe",&survey,sizeof(survey));
     GK_BOOT_ARG("gaokun-digitizer",&digitizer,sizeof(digitizer));
-    if(spi==1 && survey==0 && digitizer==1) {
+    PE_parse_boot_argn("gaokun-touch-recover",&recoverOn,sizeof(recoverOn));
+    const bool wantSpi=(spi==1 && survey==0 && digitizer==1);
+    if(wantSpi) {
         if(runSpi()) {thread_terminate(current_thread());return;}
         i2cAttempts=3;
     }
@@ -685,20 +744,42 @@ void start(void *,wait_result_t) {
             poll(device);
             device->release();
         } else IOLog("GK3Touch: HID registration failed\n");
-    } else IOLog("GK3Touch: controller unavailable\n");
+    } else {
+        IOLog("GK3Touch: controller unavailable\n");
+#if GK3_SPI && GK3_MAIN
+        if (wantSpi && recoverOn != 0U) {
+            GaokunTouchStats::set(gTouch.bus,0);
+            gaokun::SpiOfflineRecovery coldRecovery{};
+            for (;;) {
+                IOSleep(coldRecovery.nextBackoffMs());
+                while (gaokun_ec_is_lid_closed() != 0U) IOSleep(100);
+                if (runSpi()) break;
+                if (gaokun::SpiOfflineRecovery::shouldLog(coldRecovery.attempts))
+                    IOLog("GK3Touch: cold SPI retry #%u failed\n", coldRecovery.attempts);
+            }
+        }
+#endif
+    }
     thread_terminate(current_thread());
 }
 }
 extern "C" void gaokun_touch_start(void) {
     unsigned enabled=0;
     if (!PE_parse_boot_argn("gaokun-touch",&enabled,sizeof(enabled)) || enabled!=1) return;
-    // GENI SPI PIO at 9.6 MHz is wire-time bound (~4.3 ms/scan) rather than CPU-IPC bound.
-    // Running gaokun-touch at BASEPRI_UTILITY (20 -> TH_BUCKET_SHARE_UT) places it on the
-    // A78C E-cluster instead of burning ~54% of an X1C P-core at idle, while remaining
-    // 16 priority levels above BASEPRI_BACKGROUND (4). Override with gaokun-touch-prio=81.
-    unsigned prio=20;
+    // GENI SPI PIO transfers a 5,135-byte HX83121A frame in one CS window (~4.3 ms).
+    // Running at BASEPRI_UTILITY (20 -> TH_BUCKET_SHARE_UT) sits 11 levels below
+    // sched-daemon-ecore=1 launchd daemons (DF=31) on the E-cluster with E->P mig=0,
+    // causing 141 ms - 2.55 s boot-storm preemption stalls and mid-transfer SRAM tears.
+    // kGaokunPriHidPoll (47 = BASEPRI_FOREGROUND) is the lowest TH_BUCKET_FIXPRI
+    // priority: strictly above all user timeshare buckets (FG/IN/DF/UT/BG) with
+    // symmetric P<->E spill, while remaining below WindowServer (55..63) and kernel (81).
+    // Override with gaokun-touch-prio=<4..95>.
+    unsigned prio=static_cast<unsigned>(kGaokunPriHidPoll);
     PE_parse_boot_argn("gaokun-touch-prio",&prio,sizeof(prio));
-    if (prio < 4 || prio > 95) prio = 20;
+    if (prio < 4u || prio > 95u) prio = static_cast<unsigned>(kGaokunPriHidPoll);
+#if GK3_NATIVE_TOUCH
+    GaokunTouchStats::set(gTouch.prio,prio);
+#endif
     thread_t thread=nullptr;
     if (kernel_thread_start_priority(start,nullptr,static_cast<integer_t>(prio),&thread)==KERN_SUCCESS)
         thread_deallocate(thread);

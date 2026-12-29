@@ -192,6 +192,25 @@ void testPaceWarmAndIdlePolicy() {
     assert(pace.isIdle(false, 0));
 }
 
+void testOfflineRecoveryBackoff() {
+    gaokun::SpiOfflineRecovery r{};
+    assert(r.nextBackoffMs() == 500U && r.attempts == 1U);
+    assert(r.nextBackoffMs() == 1000U && r.attempts == 2U);
+    assert(r.nextBackoffMs() == 2000U && r.attempts == 3U);
+    assert(r.nextBackoffMs() == 4000U && r.attempts == 4U);
+    assert(r.nextBackoffMs() == 5000U && r.attempts == 5U);
+    assert(r.nextBackoffMs() == 5000U && r.attempts == 6U);
+    r.reset();
+    assert(r.attempts == 0U && r.nextBackoffMs() == 500U);
+
+    gaokun::SpiResyncPolicy pol{};
+    pol.useLinuxFrameLimit();
+    for (unsigned i = 0; i < 5U; ++i) (void)pol.onSample(-1);
+    assert(pol.resyncs == 1U);
+    pol.reset();
+    assert(pol.resyncs == 0U && pol.consecutiveFailures == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -200,6 +219,7 @@ int main() {
     testSingleFrameNoiseRejected();
     testPalmDoesNotWakeStarting();
     testPaceWarmAndIdlePolicy();
-    puts("PASS gaokun_touch_latency_host (debouncing wake, aged start, noise guard, 120/60Hz idle pace)");
+    testOfflineRecoveryBackoff();
+    puts("PASS gaokun_touch_latency_host (debouncing wake, aged start, noise guard, 120/60Hz idle pace, offline backoff)");
     return 0;
 }
