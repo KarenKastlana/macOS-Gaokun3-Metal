@@ -1996,13 +1996,11 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         '        const char *v = getenv("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D");\n'
         "        return v && v[0] && v[0] != '0';\n"
         '    }();\n',
-        '    static const bool sDisableB2tUnalignedA2d = []() {\n'
-        '        // A690 (A6XX) lacks A7XX_TPL1_A2D_BLT_CNTL (0xB2D2) TEX_IMG_BUFFER / start_offset_texels.\n'
-        '        const char *v = getenv("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D");\n'
-        "        return !(v && v[0] == '0' && v[1] == '\\0');\n"
-        '    }();\n',
+        '    // No A7XX TEX_IMG_BUFFER / start_offset_texels on FD690, even with overrides.\n'
+        '    constexpr bool sDisableB2tUnalignedA2d = true;\n',
         "emitter.cpp disable A7XX unaligned B2T A2D on A690",
     )
+    em = stage_buffer_a2d(em)
     em_path.write_text(em, encoding="utf-8")
 
     print(
@@ -2061,6 +2059,50 @@ def build_library(stage_dir: Path, out_dir: Path, arm64e: bool = False) -> Path:
     subprocess.run(["ar", "rcs", str(lib_path)] + [str(o) for o in objs], check=True)
     print(f"[build] Built {lib_path} ({lib_path.stat().st_size} bytes)")
     return lib_path
+
+
+def stage_buffer_a2d(em: str) -> str:
+    # Both CP run classifiers use this predicate. Avoid partial RM6_BLIT2DSCALE
+    # copies with a CP head/tail if the two addresses can never align together.
+    em = must_replace(
+        em,
+        "        if ((s & 63u) != (d & 63u)) return false;\n"
+        "        return (d >= s + sz) || (s >= d + sz);",
+        """        if (s > UINT64_MAX - sz || d > UINT64_MAX - sz) return false;
+        if (((s ^ d) & 63u) && a690_linear_rows_a2d_disabled()) return false;
+        return (d >= s + sz) || (s >= d + sz);""", "CopyBuf A2D classifier")
+    anchor = "                    const uint64_t head_misalign = (64u - (cur_dst & 63u)) & 63u;"
+    em = must_replace(em, anchor, """                    if ((cur_src ^ cur_dst) & 63u) {
+                        // Interleaved R32_UINT rows handle independent src/dst X.
+                        // Bound each slice to the existing 14-bit height limit.
+                        constexpr uint32_t pitch = 16384u;
+                        while (rem) {
+                            const uint32_t rows = static_cast<uint32_t>(
+                                std::clamp<uint64_t>(rem / pitch, 1u, 0x3fffu));
+                            const uint64_t width = std::min<uint64_t>(rem, pitch);
+                            st = emit_a690_linear_rows_a2d(writer, cur_src, pitch, cur_dst, pitch,
+                                width, rows, n_bos + 2, n_relocs, attach_cmd_refs);
+                            if (st != NM_EMIT_OK) return st;
+                            cur_src += width * rows;
+                            cur_dst += width * rows;
+                            rem -= width * rows;
+                        }
+                        st = writer.ensure_budget(80, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                        if (st != NM_EMIT_OK) return st;
+                        st = writer.emit_a740_barrier(true, true, true);
+                        if (st != NM_EMIT_OK) return st;
+                        break;
+                    }
+""" + anchor, "CopyBuf mismatched offsets")
+    # The interleaved B2T/T2B dispatch previously exited before the upstream
+    # A2D completion barrier. A subsequent CP copy or shader can consume it.
+    anchor = "                            row_bytes, cp.copy_height, n_bos + 2, n_relocs, attach_cmd_refs);"
+    return must_replace(em, anchor, anchor + """
+                        if (st != NM_EMIT_OK) return st;
+                        st = writer.ensure_budget(80, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                        if (st != NM_EMIT_OK) return st;
+                        st = writer.emit_a740_barrier(true, true, true);""", "close linear A2D writes")
+
 
 
 def run_host_tests(stage_dir: Path, out_dir: Path) -> Path:
