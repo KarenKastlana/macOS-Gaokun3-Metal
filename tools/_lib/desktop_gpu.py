@@ -1081,6 +1081,90 @@ static bool appTask() {
 
         pub.write_text(pc)
         run("git", "apply", "--no-index", GPU / "ro-cache-skip.patch", cwd=ring)
+    # PR #99: Attach lock-free atomic NativeAdrenoStatus to AGXDeviceUserClient for GET_STATUS
+    # and wire real fatal fault producers (Ring/Submit poison, VM fail, primary IRQ fail).
+    # Suspend/resume is not yet implemented, so suspends remains 0.
+    st_h = ring / "NativeAdrenoStatus.h"
+    sh = st_h.read_text()
+    old_st = (
+        "    void noteFault() {if(faults_!=UINT64_MAX)++faults_;}\n"
+        "    void noteSuspend() {if(suspends_!=UINT64_MAX)++suspends_;}\n"
+        "    uint64_t faults() const {return faults_;}\n"
+        "    uint64_t suspends() const {return suspends_;}\n"
+        "    NativeAdrenoStatusCounts counts() const {return {faults_,suspends_};}"
+    )
+    new_st = (
+        "    static void bump(uint64_t &v) {\n"
+        "        uint64_t cur=__atomic_load_n(&v,__ATOMIC_RELAXED);\n"
+        "        while(cur!=UINT64_MAX && !__atomic_compare_exchange_n(&v,&cur,cur+1,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}\n"
+        "    }\n"
+        "    void noteFault() {bump(faults_);}\n"
+        "    void noteSuspend() {bump(suspends_);}\n"
+        "    uint64_t faults() const {return __atomic_load_n(&faults_,__ATOMIC_ACQUIRE);}\n"
+        "    uint64_t suspends() const {return __atomic_load_n(&suspends_,__ATOMIC_ACQUIRE);}\n"
+        "    NativeAdrenoStatusCounts counts() const {return {faults(),suspends()};}"
+    )
+    require(sh.count(old_st) == 1, "NativeAdrenoStatus.h layout changed")
+    st_h.write_text(sh.replace(old_st, new_st, 1))
+
+    ps = pub.read_text()
+    st_inc = '#include "NativeAdrenoStatus.h"\n'
+    st_def = (
+        'static NativeAdrenoStatus gGaokunGpuStatus;\n'
+        'extern "C" void gaokun_gpu_note_fault(void) { gGaokunGpuStatus.noteFault(); }\n'
+    )
+    if st_inc not in ps:
+        ps = st_inc + ps
+    timer_attach = "        if(g.timer)core->attachTimer(g.timer);"
+    require(ps.count(timer_attach) == 1, "attachTimer anchor changed")
+    ps = ps.replace(
+        "bool AGXDeviceUserClient::mount(bool kernel)",
+        st_def + "bool AGXDeviceUserClient::mount(bool kernel)",
+        1,
+    )
+    ps = ps.replace(
+        timer_attach,
+        timer_attach + "\n        core->attachStatus(&gGaokunGpuStatus);",
+        1,
+    )
+    pub.write_text(ps)
+
+    ring_cpp = ring / "NativeAdrenoRing.cpp"
+    rc = ring_cpp.read_text()
+    old_rp = "IOReturn NativeAdrenoRing::poison()\n{\n    poisoned_=true;return kIOReturnIOError;\n}"
+    new_rp = (
+        'extern "C" void gaokun_gpu_note_fault(void);\n'
+        "IOReturn NativeAdrenoRing::poison()\n{\n"
+        "    if(!poisoned_) {poisoned_=true;gaokun_gpu_note_fault();}\n"
+        "    return kIOReturnIOError;\n}"
+    )
+    require(rc.count(old_rp) == 1, "NativeAdrenoRing::poison changed")
+    ring_cpp.write_text(rc.replace(old_rp, new_rp, 1))
+
+    sub_cpp = ring / "NativeAdrenoSubmit.cpp"
+    sc = sub_cpp.read_text()
+    old_sp = "IOReturn NativeAdrenoSubmit::poison()\n{\n    poisoned_=true;return kIOReturnIOError;\n}"
+    new_sp = (
+        'extern "C" void gaokun_gpu_note_fault(void);\n'
+        "IOReturn NativeAdrenoSubmit::poison()\n{\n"
+        "    if(!poisoned_) {\n"
+        "        poisoned_=true;\n"
+        "        if(!(ring_ && ring_->poisoned()) && !(vm_ && vm_->poisoned()))gaokun_gpu_note_fault();\n"
+        "    }\n"
+        "    return kIOReturnIOError;\n}"
+    )
+    require(sc.count(old_sp) == 1, "NativeAdrenoSubmit::poison changed")
+    sub_cpp.write_text(sc.replace(old_sp, new_sp, 1))
+
+    vm_cpp = ring / "NativeAdrenoVm.cpp"
+    vc = vm_cpp.read_text()
+    vm_sig = "IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status)"
+    old_vp = "poisoned_=true;result_.operation=status;"
+    require(vc.count(vm_sig) == 1 and vc.count(old_vp) == 1, "NativeAdrenoVm::fail changed")
+    vc = vc.replace(vm_sig, 'extern "C" void gaokun_gpu_note_fault(void);\n' + vm_sig, 1)
+    vc = vc.replace(old_vp, "if(!poisoned_){poisoned_=true;gaokun_gpu_note_fault();}result_.operation=status;", 1)
+    vm_cpp.write_text(vc)
+
     if os.environ.get("A740_PORT_VM") == "1":
         # Base port experiment: Adreno740 VM/Memory/ABI group replaces the A650-derived copies; callers adapt below.
         # Keep the A650 fixed HandleIndex for the A650-derived UserClient; the A740 VM gets its dynamic index under a new name.
