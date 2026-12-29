@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "GaokunBootArgs.h"
+#include "GaokunThreadPrio.h"
 #if GK3_NATIVE_TOUCH
 #include "GaokunTouchStats.h"
 #endif
@@ -1127,6 +1128,7 @@ extern "C" void gaokun_session_start(void) {
 #endif
     unsigned enabled=0;
     if (!GK_BOOT_ARG("gaokun-log",&enabled,sizeof(enabled)) || enabled!=1) return;
+    // Periodic telemetry/journal housekeeping: BASEPRI_UTILITY (20 -> TH_BUCKET_SHARE_UT -> E-core).
     thread_t t=nullptr;
-    if (kernel_thread_start(run,nullptr,&t)==KERN_SUCCESS) thread_deallocate(t);
+    if (kernel_thread_start_priority(run,nullptr,kGaokunPriUtility,&t)==KERN_SUCCESS) thread_deallocate(t);
 }

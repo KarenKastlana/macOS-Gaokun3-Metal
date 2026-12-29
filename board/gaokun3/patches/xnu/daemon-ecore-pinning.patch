@@ -5,7 +5,8 @@ reclassification. On SC8280XP with Edge enabled (4x A78C E-cores + 4x X1C P-core
 ordinary launchd daemon threads in TH_BUCKET_SHARE_DF default to the P cluster alongside
 interactive apps and keep waking all four Cortex-X1C cores at desktop idle.
 
-Adds opt-in boot-arg `sched-daemon-ecore=0|1|2` (default 0, stock behavior):
+Adds boot-arg `sched-daemon-ecore=0|1|2` (default 1; pass `0` for stock behavior):
+- 0: disabled (stock behavior, launchd daemons stay on P cluster)
 - 1: steer TH_BUCKET_SHARE_DF of interactive/standard/background launchd daemons
   to PSET_AMP_E, spilling to PSET_AMP_P once E-cluster runnable depth fills up.
 - 2: also include adaptive daemons.
@@ -61,7 +62,7 @@ buckets' steal silos when scbg_preferred_pset transitions.
   */
 +#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
 +/*
-+ * Opt-in daemon E-core placement (boot-arg sched-daemon-ecore=0|1|2, default 0).
++ * Daemon E-core placement (boot-arg sched-daemon-ecore=0|1|2, default 1).
 + *   0  disabled (stock behavior)
 + *   1  move TH_BUCKET_SHARE_DF of interactive/standard/background launchd daemons to E
 + *   2  also include adaptive daemons
@@ -84,7 +85,7 @@ buckets' steal silos when scbg_preferred_pset transitions.
 +{
 +	uint32_t state = os_atomic_load(&sched_daemon_ecore_cached, relaxed);
 +	if (state == 0) {
-+		uint32_t level = 0;
++		uint32_t level = 1;
 +		(void)PE_parse_boot_argn("sched-daemon-ecore", &level, sizeof(level));
 +		if (level > 2) {
 +			level = 2;

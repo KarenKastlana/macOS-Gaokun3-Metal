@@ -8,6 +8,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / "board/gaokun3/patches/xnu/edge-scheduler.patch"
 DAEMON_PATCH = ROOT / "board/gaokun3/patches/xnu/daemon-ecore-pinning.patch"
+FG_PATCH = ROOT / "board/gaokun3/patches/xnu/fg-pcore-guard.patch"
+VM_PATCH = ROOT / "board/gaokun3/patches/xnu/vm-bind-group-unbind.patch"
 DEVICE = ROOT / "tools/_lib/device.py"
 
 # Mirror XNU's 6 scheduling buckets (TH_BUCKET_FIXPRI .. TH_BUCKET_SHARE_BG).
@@ -310,6 +312,173 @@ int main(void) {
         src = harness.replace("@DAEMON_BLOCK@", daemon_block).replace("@SILO_BLOCK@", silo_block)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "test_daemon_ecore"
+            subprocess.run([
+                "clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-x", "c", "-", "-o", exe,
+            ], input=src, text=True, check=True)
+            subprocess.run([exe], check=True)
+
+    def test_fg_pstay_and_vm_unbind_patches_and_kthread_priorities_under_asan(self):
+        edge_text = PATCH.read_text()
+        self.assertIn("pset->pset_type == PSET_AMP_P", edge_text)
+
+        daemon_text = DAEMON_PATCH.read_text()
+        self.assertIn("uint32_t level = 1;", daemon_text)
+
+        fg_text = FG_PATCH.read_text()
+        vm_text = VM_PATCH.read_text()
+        dev = DEVICE.read_text()
+        self.assertIn('"fg-pcore-guard.patch"', dev)
+        self.assertIn('"vm-bind-group-unbind.patch"', dev)
+        self.assertLess(dev.index('"daemon-ecore-pinning.patch"'), dev.index('"fg-pcore-guard.patch"'))
+        self.assertLess(dev.index('"fg-pcore-guard.patch"'), dev.index('"vm-bind-group-unbind.patch"'))
+
+        # Verify board kthread priority hygiene (helpers below FG, pure pollers at Utility/E-core;
+        # HID secondary event scanner stays at default kernel priority).
+        prio_hdr = (ROOT / "board/gaokun3/native/GaokunThreadPrio.h").read_text()
+        self.assertIn("kGaokunPriFrameWorker = 37", prio_hdr)
+        self.assertIn("kGaokunPriUtility = 20", prio_hdr)
+        self.assertIn("kernel_thread_start_priority(worker,nullptr,kGaokunPriFrameWorker,&t)",
+                      (ROOT / "board/gaokun3/native/GaokunParallel.cpp").read_text())
+        self.assertIn("kernel_thread_start_priority(run,nullptr,kGaokunPriUtility,&t)",
+                      (ROOT / "board/gaokun3/native/GaokunSession.cpp").read_text())
+        cover_text = (ROOT / "board/gaokun3/native/GaokunCover.cpp").read_text()
+        self.assertIn("kernel_thread_start_priority(worker,nullptr,kGaokunPriUtility,&thread)", cover_text)
+        self.assertIn("kernel_thread_start(scanSecondaries,this,&thread)", cover_text)
+        hid_text = (ROOT / "board/gaokun3/native/GaokunBoardHid.cpp").read_text()
+        self.assertIn("kernel_thread_start_priority(ledWorker,self,kGaokunPriUtility,&t)", hid_text)
+        self.assertIn("kernel_thread_start_priority(delayedWake,this,kGaokunPriUtility,&waker)", hid_text)
+        self.assertIn("kernel_thread_start_priority(gkusb::worker,nullptr,kGaokunPriUtility,&task)",
+                      (ROOT / "board/gaokun3/native/GaokunUsb.cpp").read_text())
+
+        fg_added = "\n".join(
+            line[1:] for line in fg_text.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        fg_start = fg_added.index("static uint32_t sched_fg_pstay_cached;")
+        fg_end = fg_added.index("if (sched_fg_pstay(")
+        fg_block = fg_added[fg_start:fg_end]
+
+        vm_added = "\n".join(
+            line[1:] for line in vm_text.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        vm_start = vm_added.index("static bool\nsched_vm_unbind_bootcpu")
+        vm_end = vm_added.index("if (support_bootcpu_shutdown")
+        vm_block = vm_added[vm_start:vm_end]
+
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef enum { PSET_AMP_E = 0, PSET_AMP_P = 1 } pset_type_t;
+typedef enum {
+    TH_BUCKET_FIXPRI = 0, TH_BUCKET_SHARE_FG = 1, TH_BUCKET_SHARE_IN = 2,
+    TH_BUCKET_SHARE_DF = 3, TH_BUCKET_SHARE_UT = 4, TH_BUCKET_SHARE_BG = 5,
+    TH_BUCKET_SCHED_MAX = 6
+} sched_bucket_t;
+
+#define relaxed __ATOMIC_RELAXED
+#define os_atomic_load(p, ord) __atomic_load_n((p), (ord))
+#define os_atomic_store(p, v, ord) __atomic_store_n((p), (v), (ord))
+
+struct processor_set {
+    pset_type_t pset_type;
+    bool recommended;
+    int avail_cpus;
+    uint32_t pset_runnable_depth[TH_BUCKET_SCHED_MAX];
+};
+typedef struct processor_set *processor_set_t;
+
+static bool pset_is_recommended(processor_set_t p) { return p->recommended; }
+static int pset_available_cpu_count(processor_set_t p) { return p->avail_cpus; }
+
+static bool g_has_fg_arg = false;
+static uint32_t g_fg_arg = 0;
+static bool g_has_vm_arg = false;
+static uint32_t g_vm_arg = 0;
+
+static bool PE_parse_boot_argn(const char *arg, void *out, size_t len) {
+    if (!strcmp(arg, "sched-fg-pstay") && g_has_fg_arg && len >= 4) {
+        *(uint32_t *)out = g_fg_arg;
+        return true;
+    }
+    if (!strcmp(arg, "sched-vm-unbind") && g_has_vm_arg && len >= 4) {
+        *(uint32_t *)out = g_vm_arg;
+        return true;
+    }
+    return false;
+}
+
+@FG_BLOCK@
+@VM_BLOCK@
+
+int main(void) {
+    struct processor_set p = { .pset_type = PSET_AMP_P, .recommended = true, .avail_cpus = 4 };
+    struct processor_set e = { .pset_type = PSET_AMP_E, .recommended = true, .avail_cpus = 4 };
+
+    // 1. Default (boot-arg omitted): enabled.
+    g_has_fg_arg = false;
+    g_has_vm_arg = false;
+    os_atomic_store(&sched_fg_pstay_cached, 0u, relaxed);
+    assert(sched_fg_pstay_enabled());
+    assert(sched_vm_unbind_bootcpu());
+
+    // 2. 4 DF threads running on P (cumulative depth[FIXPRI]=0, [FG]=0, [IN]=0, [DF]=4):
+    //    Waking FIXPRI or FG stays on P to preempt DF; waking IN/DF still spills to idle E.
+    p.pset_runnable_depth[TH_BUCKET_FIXPRI] = 0;
+    p.pset_runnable_depth[TH_BUCKET_SHARE_FG] = 0;
+    p.pset_runnable_depth[TH_BUCKET_SHARE_IN] = 0;
+    p.pset_runnable_depth[TH_BUCKET_SHARE_DF] = 4;
+    assert(sched_fg_pstay(&p, &e, TH_BUCKET_FIXPRI));
+    assert(sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_FG));
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_IN));
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_DF));
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_UT));
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_BG));
+    // Wrong direction (E -> P) never blocked by fg_pstay.
+    assert(!sched_fg_pstay(&e, &p, TH_BUCKET_SHARE_FG));
+
+    // 3. 2 FIXPRI + 2 FG already occupying all 4 P-cores (cumulative depth[FIXPRI]=2, [FG]=4):
+    //    5th FG overflows to 2.11 GHz E-cluster, while a waking FIXPRI stays on P to preempt FG.
+    p.pset_runnable_depth[TH_BUCKET_FIXPRI] = 2;
+    p.pset_runnable_depth[TH_BUCKET_SHARE_FG] = 4;
+    assert(sched_fg_pstay(&p, &e, TH_BUCKET_FIXPRI));
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_FG));
+
+    // 4. 4 FIXPRI already occupying P -> 5th FIXPRI also overflows to E.
+    p.pset_runnable_depth[TH_BUCKET_FIXPRI] = 4;
+    p.pset_runnable_depth[TH_BUCKET_SHARE_FG] = 4;
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_FIXPRI));
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_FG));
+
+    // 5. P-cluster de-recommended (e.g. sleep/thermal): never trap threads on offline P.
+    p.pset_runnable_depth[TH_BUCKET_FIXPRI] = 0;
+    p.pset_runnable_depth[TH_BUCKET_SHARE_FG] = 0;
+    p.recommended = false;
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_FIXPRI));
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_FG));
+    p.recommended = true;
+
+    // 6. Explicit boot-arg =0 rollback disables both features cleanly.
+    g_has_fg_arg = true; g_fg_arg = 0;
+    g_has_vm_arg = true; g_vm_arg = 0;
+    os_atomic_store(&sched_fg_pstay_cached, 0u, relaxed);
+    assert(!sched_fg_pstay_enabled());
+    assert(!sched_fg_pstay(&p, &e, TH_BUCKET_SHARE_FG));
+    assert(!sched_vm_unbind_bootcpu());
+
+    puts("PASS fg-pstay & vm-unbind under ASan/UBSan");
+    return 0;
+}
+"""
+        src = harness.replace("@FG_BLOCK@", fg_block).replace("@VM_BLOCK@", vm_block)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_fg_pstay_vm_unbind"
             subprocess.run([
                 "clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
