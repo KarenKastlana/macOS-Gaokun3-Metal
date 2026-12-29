@@ -748,6 +748,7 @@ static bool appTask() {
         )
         require(sh.count(sh_sub) == 1, "Submit.h per-proc submit sig changed")
         sh = sh.replace(sh_sub, (
+            "    IOReturn retireUpTo(uint32_t completedFence);\n"
             "    void detachAccounting(const gaokun::appusage::ClientSlot *acct,uint64_t gen) {\n"
             "        for(auto &j:jobs_)if(j.accounting==acct && j.accounting_gen==gen){j.accounting=nullptr;j.accounting_gen=0;}\n"
             "    }\n"
@@ -763,19 +764,7 @@ static bool appTask() {
         sc = sc.replace(sc_inc, (
             sc_inc
             + "#include <kern/clock.h>\n"
-            + 'extern "C" uint64_t gaokun_flush_last_ticks(void);\n'
-        ), 1)
-        sc_rel_end = "    job={};return kIOReturnSuccess;\n}"
-        require(sc.count(sc_rel_end) == 1, "Submit.cpp release end changed")
-        sc = sc.replace(sc_rel_end, (
-            "    if(job.accounting && job.submit_ns) {\n"
-            "        uint64_t nowNs=0,irqNs=0;\n"
-            "        absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);\n"
-            "        const uint64_t irqTicks=gaokun_flush_last_ticks();\n"
-            "        if(irqTicks)absolutetime_to_nanoseconds(irqTicks,&irqNs);\n"
-            "        timeline_.retireSlot(job.accounting,job.accounting_gen,job.submit_ns,nowNs,irqNs);\n"
-            "    }\n"
-            "    job={};return kIOReturnSuccess;\n}"
+            + 'extern "C" bool gaokun_flush_lookup_fence(uint32_t,uint32_t *,uint64_t *);\n'
         ), 1)
         sc_sub_hdr = (
             "IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,\n"
@@ -787,13 +776,54 @@ static bool appTask() {
             "    uint32_t queue,uint32_t *fence,const gkcache::Plan *plan,NativeAdrenoVm *jobVm,const NativeAdrenoRingClock *clock,\n"
             "    gaokun::appusage::ClientSlot *acct,uint64_t acctGen)\n{"
         ), 1)
+        sc_kick = "    if(!status)status=ring_->submitFramed(words,word_count,&value);"
+        require(sc.count(sc_kick) == 1, "Submit.cpp submitFramed kick anchor changed")
+        sc = sc.replace(sc_kick, (
+            "    uint64_t submitNs=0;\n"
+            "    if(!status) {\n"
+            "        absolutetime_to_nanoseconds(mach_absolute_time(),&submitNs);\n"
+            "        status=ring_->submitFramed(words,word_count,&value);\n"
+            "    }"
+        ), 1)
         sc_job_ok = "    job->count=handle_count;job->fence=value;job->queue=queue;job->active=true;job->vm=avm;job->vm_next=avm->nextHandle();"
         require(sc.count(sc_job_ok) == 1, "Submit.cpp job record anchor changed")
         sc = sc.replace(sc_job_ok, (
             sc_job_ok + "\n"
-            "    if(acct) { uint64_t submitNs=0; absolutetime_to_nanoseconds(mach_absolute_time(),&submitNs);"
-            " job->submit_ns=submitNs; job->accounting=acct; job->accounting_gen=acctGen; }"
+            "    job->submit_ns=submitNs;job->accounting=acct;job->accounting_gen=acctGen;"
         ), 1)
+        sc_wait_nojob_old = (
+            "        if(passed==NativeAdrenoRingFenceTimeout) {\n"
+            "            ++stats_.timeouts;\n"
+            "            native_adreno_fence_wait[1]=native_adreno_fence_wait[1]+1;native_adreno_fence_wait[2]=fence;native_adreno_fence_wait[3]=observed;\n"
+            "            native_adreno_fence_wait[4]=ring_->lastSubmitted();native_adreno_fence_wait[5]=ring_->completedFence();\n"
+            "            noteStall(observed,clock);\n"
+            "            return kIOReturnTimeout;\n"
+            "        }\n"
+            "        return kIOReturnSuccess;\n"
+            "    }"
+        )
+        sc_wait_nojob_new = (
+            "        if(passed==NativeAdrenoRingFenceTimeout) {\n"
+            "            ++stats_.timeouts;\n"
+            "            native_adreno_fence_wait[1]=native_adreno_fence_wait[1]+1;native_adreno_fence_wait[2]=fence;native_adreno_fence_wait[3]=observed;\n"
+            "            native_adreno_fence_wait[4]=ring_->lastSubmitted();native_adreno_fence_wait[5]=ring_->completedFence();\n"
+            "            noteStall(observed,clock);\n"
+            "            return kIOReturnTimeout;\n"
+            "        }\n"
+            "        return retireUpTo(observed?observed:fence);\n"
+            "    }"
+        )
+        require(sc.count(sc_wait_nojob_old) == 1, "Submit.cpp wait(!job) anchor changed")
+        sc = sc.replace(sc_wait_nojob_old, sc_wait_nojob_new, 1)
+        sc_wait_job_old = (
+            "    IOReturn status=release(*job);\n"
+            "    if(status)return status;\n"
+            "    ++stats_.completed;\n"
+            "    return kIOReturnSuccess;\n}"
+        )
+        sc_wait_job_new = "    return retireUpTo(observed?observed:fence);\n}"
+        require(sc.count(sc_wait_job_old) == 1, "Submit.cpp wait(job) anchor changed")
+        sc = sc.replace(sc_wait_job_old, sc_wait_job_new, 1)
         sc_retire_old = (
             "IOReturn NativeAdrenoSubmit::retireCompleted()\n{\n"
             "    if(!attached_ || poisoned_)return kIOReturnNotReady;\n"
@@ -809,19 +839,54 @@ static bool appTask() {
             "    return kIOReturnSuccess;\n}"
         )
         sc_retire_new = (
+            "IOReturn NativeAdrenoSubmit::retireUpTo(uint32_t completedFence)\n{\n"
+            "    constexpr size_t kCap=sizeof(jobs_)/sizeof(jobs_[0]);\n"
+            "    Job *ready[kCap]{};\n"
+            "    size_t n=0;\n"
+            "    for(auto &j:jobs_) {\n"
+            "        if(j.active && gaokun::appusage::fenceAtOrBefore(j.fence,completedFence))ready[n++]=&j;\n"
+            "    }\n"
+            "    if(!n)return kIOReturnSuccess;\n"
+            "    for(size_t i=1;i<n;++i) {\n"
+            "        Job *key=ready[i]; size_t k=i;\n"
+            "        while(k>0 && gaokun::appusage::fenceBefore(key->fence,ready[k-1]->fence)){ready[k]=ready[k-1];--k;}\n"
+            "        ready[k]=key;\n"
+            "    }\n"
+            "    gaokun::appusage::RetireEntry batch[kCap]{};\n"
+            "    for(size_t i=0;i<n;++i) {\n"
+            "        Job *j=ready[i];\n"
+            "        gaokun::appusage::RetireEntry &e=batch[i];\n"
+            "        e.slot=j->accounting; e.gen=j->accounting_gen;\n"
+            "        e.fence=j->fence; e.submitNs=j->submit_ns;\n"
+            "        uint32_t recFence=0u; uint64_t recTicks=0ULL;\n"
+            "        if(gaokun_flush_lookup_fence(j->fence,&recFence,&recTicks) && recTicks) {\n"
+            "            uint64_t recNs=0; absolutetime_to_nanoseconds(recTicks,&recNs);\n"
+            "            e.stampFence=recFence; e.stampNs=recNs; e.hasStamp=true;\n"
+            "        }\n"
+            "    }\n"
+            "    uint64_t nowNs=0;\n"
+            "    absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);\n"
+            "    size_t released=0;\n"
+            "    IOReturn err=kIOReturnSuccess;\n"
+            "    for(size_t i=0;i<n;++i) {\n"
+            "        const IOReturn status=release(*ready[i]);\n"
+            "        if(status){err=status;break;}\n"
+            "        ++stats_.completed;\n"
+            "        ++released;\n"
+            "    }\n"
+            "    if(released)timeline_.retireBatch(batch,released,nowNs);\n"
+            "    return err;\n"
+            "}\n"
             "IOReturn NativeAdrenoSubmit::retireCompleted()\n{\n"
             "    if(!attached_ || poisoned_)return kIOReturnNotReady;\n"
-            "    for(;;) {\n"
-            "        Job *oldest=nullptr;\n"
-            "        for(auto &job:jobs_)if(job.active && (!oldest || job.fence-oldest->fence>0x80000000u))oldest=&job;\n"
-            "        if(!oldest)return kIOReturnSuccess;\n"
-            "        const NativeAdrenoRingFence state=ring_->observeFence(oldest->fence,nullptr,0,nullptr);\n"
-            "        if(state==NativeAdrenoRingFencePoisoned)return poison();\n"
-            "        if(state!=NativeAdrenoRingFenceComplete)return kIOReturnSuccess;\n"
-            "        const IOReturn status=release(*oldest);\n"
-            "        if(status)return status;\n"
-            "        ++stats_.completed;\n"
-            "    }\n}"
+            "    Job *oldest=nullptr;\n"
+            "    for(auto &job:jobs_)if(job.active && (!oldest || gaokun::appusage::fenceBefore(job.fence,oldest->fence)))oldest=&job;\n"
+            "    if(!oldest)return kIOReturnSuccess;\n"
+            "    uint32_t observed=0;\n"
+            "    const NativeAdrenoRingFence state=ring_->observeFence(oldest->fence,nullptr,0,&observed);\n"
+            "    if(state==NativeAdrenoRingFencePoisoned)return poison();\n"
+            "    if(state!=NativeAdrenoRingFenceComplete)return kIOReturnSuccess;\n"
+            "    return retireUpTo(observed?observed:oldest->fence);\n}"
         )
         require(sc.count(sc_retire_old) == 1, "Submit.cpp retireCompleted changed")
         sc = sc.replace(sc_retire_old, sc_retire_new, 1)

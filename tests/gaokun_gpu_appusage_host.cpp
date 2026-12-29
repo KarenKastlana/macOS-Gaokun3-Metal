@@ -146,6 +146,195 @@ int main() {
         pool.release(s2, g2);
     }
 
+    // 7. PR #90 reviewer regressions: software retirement timing & order invariance.
+    //    Client A submitted @ 1 ms (fence 1 completes @ 3 ms), Client B submitted @ 2 ms (fence 2 completes @ 5 ms).
+    //    All 3 retirement modes must produce identical per-client & coalition attribution: A=2 ms, B=2 ms, Total=4 ms.
+    {
+        constexpr uint64_t kMs = 1000000ULL;
+        auto makeEntry = [](ClientSlot *slot, uint64_t gen, uint32_t fence, uint64_t subNs,
+                            const CompletionLog &log) -> RetireEntry {
+            RetireEntry e{};
+            e.slot = slot; e.gen = gen; e.fence = fence; e.submitNs = subNs;
+            uint32_t recF = 0u; uint64_t recNs = 0ULL;
+            if (log.lookupUpperBound(fence, recF, recNs)) {
+                e.stampFence = recF; e.stampNs = recNs; e.hasStamp = true;
+            }
+            return e;
+        };
+
+        // 7a. Mode 1: Retire after each IRQ (A @ 3 ms, B @ 5 ms).
+        {
+            static LedgerPool pool{};
+            uint64_t gA = 0, gB = 0;
+            ClientSlot *sA = pool.acquire(100, "ClientA", gA);
+            ClientSlot *sB = pool.acquire(200, "ClientB", gB);
+            CompletionLog log{};
+            RingTimeline tl{};
+
+            log.record(1u, 3u * kMs);
+            RetireEntry eA = makeEntry(sA, gA, 1u, 1u * kMs, log);
+            assert(tl.retireBatch(&eA, 1u, 3u * kMs) == 2u * kMs);
+
+            log.record(2u, 5u * kMs);
+            RetireEntry eB = makeEntry(sB, gB, 2u, 2u * kMs, log);
+            assert(tl.retireBatch(&eB, 1u, 5u * kMs) == 2u * kMs);
+
+            assert(sA->ledger.readAccumulatedGpuNs() == 2u * kMs);
+            assert(sB->ledger.readAccumulatedGpuNs() == 2u * kMs);
+            assert(sA->ledger.drainPendingCoalitionNs() == 2u * kMs);
+            assert(sB->ledger.drainPendingCoalitionNs() == 2u * kMs);
+            pool.release(sA, gA); pool.release(sB, gB);
+        }
+
+        // 7b. Mode 2: Both retired together at 6 ms FIFO (separate IRQs @ 3 ms & 5 ms recorded in CompletionLog).
+        {
+            static LedgerPool pool{};
+            uint64_t gA = 0, gB = 0;
+            ClientSlot *sA = pool.acquire(100, "ClientA", gA);
+            ClientSlot *sB = pool.acquire(200, "ClientB", gB);
+            CompletionLog log{};
+            RingTimeline tl{};
+
+            log.record(1u, 3u * kMs);
+            log.record(2u, 5u * kMs);
+            // Duplicate IRQ for fence 2 at 6 ms must NOT overwrite earliest 5 ms stamp!
+            log.record(2u, 6u * kMs);
+
+            RetireEntry batch[2] = {
+                makeEntry(sA, gA, 1u, 1u * kMs, log),
+                makeEntry(sB, gB, 2u, 2u * kMs, log),
+            };
+            assert(tl.retireBatch(batch, 2u, 6u * kMs) == 4u * kMs);
+            assert(sA->ledger.readAccumulatedGpuNs() == 2u * kMs);
+            assert(sB->ledger.readAccumulatedGpuNs() == 2u * kMs);
+            assert(sA->ledger.drainPendingCoalitionNs() == 2u * kMs);
+            assert(sB->ledger.drainPendingCoalitionNs() == 2u * kMs);
+            pool.release(sA, gA); pool.release(sB, gB);
+        }
+
+        // 7c. Mode 3: Asymmetric per-fence IRQs (A @ 4.5 ms, B @ 5.0 ms), retired via wait(B) at 6 ms
+        //     (unified ascending retireUpTo(2) produces exact A=3.5 ms, B=0.5 ms, never A=0/B=3 ms!).
+        {
+            static LedgerPool pool{};
+            uint64_t gA = 0, gB = 0;
+            ClientSlot *sA = pool.acquire(100, "ClientA", gA);
+            ClientSlot *sB = pool.acquire(200, "ClientB", gB);
+            CompletionLog log{};
+            RingTimeline tl{};
+
+            log.record(1u, 4500000ULL);
+            log.record(2u, 5000000ULL);
+
+            RetireEntry batch[2] = {
+                makeEntry(sA, gA, 1u, 1u * kMs, log),
+                makeEntry(sB, gB, 2u, 2u * kMs, log),
+            };
+            assert(tl.retireBatch(batch, 2u, 6u * kMs) == 4u * kMs);
+            assert(sA->ledger.readAccumulatedGpuNs() == 3500000ULL);
+            assert(sB->ledger.readAccumulatedGpuNs() == 500000ULL);
+            pool.release(sA, gA); pool.release(sB, gB);
+        }
+
+        // 7d. Hardware-coalesced completion (single IRQ sees fence 2 @ 5 ms, no intermediate IRQ for fence 1):
+        //     splits [1 ms..5 ms] fairly (A=2 ms, B=2 ms) instead of crediting A=4 ms, B=0 ms!
+        {
+            static LedgerPool pool{};
+            uint64_t gA = 0, gB = 0;
+            ClientSlot *sA = pool.acquire(100, "ClientA", gA);
+            ClientSlot *sB = pool.acquire(200, "ClientB", gB);
+            CompletionLog log{};
+            RingTimeline tl{};
+
+            log.record(2u, 5u * kMs); // single coalesced IRQ for both fence 1 and fence 2!
+            RetireEntry batch[2] = {
+                makeEntry(sA, gA, 1u, 1u * kMs, log),
+                makeEntry(sB, gB, 2u, 2u * kMs, log),
+            };
+            assert(batch[0].hasStamp && batch[0].stampFence == 2u && batch[0].stampNs == 5u * kMs);
+            assert(batch[1].hasStamp && batch[1].stampFence == 2u && batch[1].stampNs == 5u * kMs);
+            assert(tl.retireBatch(batch, 2u, 6u * kMs) == 4u * kMs);
+            assert(sA->ledger.readAccumulatedGpuNs() == 2u * kMs);
+            assert(sB->ledger.readAccumulatedGpuNs() == 2u * kMs);
+            pool.release(sA, gA); pool.release(sB, gB);
+        }
+
+        // 7e. 3-job coalesced water-filling respecting causal submit caps:
+        //     A @ 1 ms, B @ 2 ms, C @ 4 ms all coalesced @ 5 ms -> C capped at 1 ms, A & B split remaining 3 ms -> 1.5/1.5/1.0 ms!
+        {
+            static LedgerPool pool{};
+            uint64_t gA = 0, gB = 0, gC = 0;
+            ClientSlot *sA = pool.acquire(100, "ClientA", gA);
+            ClientSlot *sB = pool.acquire(200, "ClientB", gB);
+            ClientSlot *sC = pool.acquire(300, "ClientC", gC);
+            CompletionLog log{};
+            RingTimeline tl{};
+
+            log.record(3u, 5u * kMs);
+            RetireEntry batch[3] = {
+                makeEntry(sA, gA, 1u, 1u * kMs, log),
+                makeEntry(sB, gB, 2u, 2u * kMs, log),
+                makeEntry(sC, gC, 3u, 4u * kMs, log),
+            };
+            assert(tl.retireBatch(batch, 3u, 6u * kMs) == 4u * kMs);
+            assert(sA->ledger.readAccumulatedGpuNs() == 1500000ULL);
+            assert(sB->ledger.readAccumulatedGpuNs() == 1500000ULL);
+            assert(sC->ledger.readAccumulatedGpuNs() == 1000000ULL);
+            pool.release(sA, gA); pool.release(sB, gB); pool.release(sC, gC);
+        }
+
+        // 7f. Detached/kernel job in a coalesced batch absorbs its slice without inflating neighbor!
+        {
+            static LedgerPool pool{};
+            uint64_t gA = 0;
+            ClientSlot *sA = pool.acquire(100, "ClientA", gA);
+            CompletionLog log{};
+            RingTimeline tl{};
+
+            log.record(2u, 5u * kMs);
+            RetireEntry batch[2] = {
+                makeEntry(nullptr, 0ULL, 1u, 1u * kMs, log),
+                makeEntry(sA, gA, 2u, 2u * kMs, log),
+            };
+            assert(tl.retireBatch(batch, 2u, 6u * kMs) == 4u * kMs);
+            assert(sA->ledger.readAccumulatedGpuNs() == 2u * kMs);
+            pool.release(sA, gA);
+        }
+
+        // 7g. Extreme causality in coalesced batch: A @ 1 ms, B @ 100 ms, end @ 101 ms -> B <= 1 ms, A = 99 ms!
+        {
+            static LedgerPool pool{};
+            uint64_t gA = 0, gB = 0;
+            ClientSlot *sA = pool.acquire(100, "ClientA", gA);
+            ClientSlot *sB = pool.acquire(200, "ClientB", gB);
+            CompletionLog log{};
+            RingTimeline tl{};
+
+            log.record(2u, 101u * kMs);
+            RetireEntry batch[2] = {
+                makeEntry(sA, gA, 1u, 1u * kMs, log),
+                makeEntry(sB, gB, 2u, 100u * kMs, log),
+            };
+            assert(tl.retireBatch(batch, 2u, 102u * kMs) == 100u * kMs);
+            assert(sB->ledger.readAccumulatedGpuNs() <= 1u * kMs);
+            assert(sA->ledger.readAccumulatedGpuNs() == 99u * kMs);
+            assert(sB->ledger.readAccumulatedGpuNs() == 1u * kMs);
+            pool.release(sA, gA); pool.release(sB, gB);
+        }
+
+        // 7h. Wrap-safe fence ordering across 0xFFFFFFFF -> 0x00000001.
+        {
+            assert(fenceBefore(0xFFFFFFFFu, 1u));
+            assert(fenceAtOrBefore(0xFFFFFFFFu, 1u));
+            assert(!fenceBefore(1u, 0xFFFFFFFFu));
+            CompletionLog log{};
+            log.record(0xFFFFFFFFu, 10u * kMs);
+            log.record(1u, 12u * kMs);
+            uint32_t rf = 0u; uint64_t rt = 0ULL;
+            assert(log.lookupUpperBound(0xFFFFFFFFu, rf, rt) && rf == 0xFFFFFFFFu && rt == 10u * kMs);
+            assert(log.lookupUpperBound(1u, rf, rt) && rf == 1u && rt == 12u * kMs);
+        }
+    }
+
     puts("PASS gaokun_gpu_appusage_host");
     return 0;
 }
