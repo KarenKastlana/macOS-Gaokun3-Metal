@@ -564,6 +564,59 @@ def usb_memory_adt(original, node):
     return result
 
 
+# Internal and USB Gaokun3 boots share the same 16 GiB loader memory tables.
+full_memory_adt = usb_memory_adt
+
+
+def adt_set_serial(original, serial, *, mlb=None):
+    """Inject or update plain ASCII /device-tree/serial-number (and optional
+    mlb-serial-number) in a flattened ADT without touching any child node."""
+    require(isinstance(serial, str) and re.fullmatch(r"[A-Za-z0-9]{8,20}", serial),
+            "serial must be 8-20 ASCII alphanumeric characters")
+    if mlb is not None:
+        require(isinstance(mlb, str) and re.fullmatch(r"[A-Za-z0-9]{12,24}", mlb),
+                "mlb-serial must be 12-24 ASCII alphanumeric characters")
+    before = props(original)
+    root_path = "/device-tree"
+    require(root_path in before, "missing /device-tree root node")
+    count, children = struct.unpack_from("<II", original, 0)
+    pos = 8
+    entries = []
+    for _ in range(count):
+        raw_name, raw_len = struct.unpack_from("<32sI", original, pos)
+        pos += 36
+        length = raw_len & 0x7FFFFFFF
+        flags = raw_len & 0x80000000
+        key = raw_name.rstrip(b"\0").decode()
+        value = original[pos : pos + length]
+        pos += (length + 3) & ~3
+        entries.append((key, flags, value))
+    updates = {"serial-number": serial.encode("ascii") + b"\0"}
+    if mlb is not None:
+        updates["mlb-serial-number"] = mlb.encode("ascii") + b"\0"
+    out_entries = []
+    seen = set()
+    for key, flags, value in entries:
+        if key in updates:
+            out_entries.append((key, 0, updates[key]))
+            seen.add(key)
+        else:
+            out_entries.append((key, flags, value))
+    for key, value in updates.items():
+        if key not in seen:
+            out_entries.append((key, 0, value))
+    header = bytearray(struct.pack("<II", len(out_entries), children))
+    for key, flags, value in out_entries:
+        name_bytes = key.encode("ascii")
+        require(len(name_bytes) < 32, "ADT property name too long")
+        header += struct.pack("<32sI", name_bytes, len(value) | flags)
+        header += value + bytes(-len(value) % 4)
+    result = bytes(header) + original[pos:]
+    expected = {**before, root_path: {**before[root_path], **updates}}
+    require(props(result) == expected, "serial ADT changed unrelated properties")
+    return result
+
+
 def validate_usb_options(selected, kernel):
     if selected.get(USB_STORE, "0") != "0":
         image = kernel.read_bytes()
