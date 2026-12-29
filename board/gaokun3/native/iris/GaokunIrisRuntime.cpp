@@ -50,6 +50,7 @@ struct Owner {
     Lease *leases=nullptr;
     uint64_t bytes=0;
     uint32_t maps=0, cycles=0, replies=0, late=0;
+    uint64_t retryAt=0; // owner.lock, no background restart
     uint32_t fault=0;
     int result=0;
     bool starting=false, running=false, winding=false;
@@ -164,10 +165,17 @@ void abortCore(uint32_t code) {
 }
 void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-iris");
-    const int rc=runtime::cycle();
+    bool thermalHold=false;
+    const int rc=runtime::cycle(thermalHold);
     IOLockLock(owner.lock);
     owner.result=rc;
-    if (rc) abortCore(uint32_t(-rc));
+    // A hot or incomplete TSENS sample must refuse this open. Only a
+    // pre-power refusal with no resources can leave the service available.
+    if (thermalHold && rc==kVideoThermalHold && owner.starting && !owner.fault &&
+        !owner.running && !owner.winding && !owner.transport && !owner.api.usage &&
+        !sessions() && !owner.leases && !owner.maps && !owner.bytes) {
+        owner.retryAt=deadline(1000);
+    } else if (rc) abortCore(uint32_t(-rc));
     owner.starting=owner.running=owner.winding=false;
     owner.transport=nullptr;
     if (!owner.fault) owner.api.state=QcomIrisCoreDeinit;
@@ -307,6 +315,7 @@ int pump(gen1::iris_core &core, const VideoShutdown *clocks) {
     IOLockLock(owner.lock);
     owner.api.state=QcomIrisCoreInit;
     owner.transport=&core;
+    owner.result=0;
     owner.running=true; owner.starting=false;
     ++owner.cycles;
     IOLockWakeup(owner.lock,&owner,false);
@@ -393,9 +402,12 @@ extern "C" int qcom_iris_core_get(qcom_iris_core *c) {
     if (c!=&owner.api || !QcomIrisDeviceReady()) return -ENODEV;
     uint64_t until=deadline(5000);
     while (!owner.running && !owner.fault) {
-        if (mach_absolute_time()>=until) return -ETIMEDOUT;
+        const auto now=mach_absolute_time();
+        if (now<owner.retryAt) return -EAGAIN;
+        if (now>=until) return -ETIMEDOUT;
         if (!owner.starting && !owner.winding) {
             thread_t t=nullptr;
+            owner.retryAt=0;
             owner.starting=true;
             if (kernel_thread_start(worker,nullptr,&t)!=KERN_SUCCESS) {
                 owner.starting=false;return -ENOMEM;

@@ -138,6 +138,7 @@ struct PinnedDma {
         sp.run(["xcrun","clang++","-std=gnu++20",*flags,*files,*objs,"-pthread","-o",vt/name],check=True)
         if name=="runtime":
             sp.run([vt/name,"boot"],check=True,timeout=45)
+            sp.run([vt/name,"thermal"],check=True,timeout=45)
             sp.run([vt/name,"rate-fault"],check=True,timeout=45)
             sp.run([vt/name,"pll-lock"],check=True,timeout=45)
         if name=="host":

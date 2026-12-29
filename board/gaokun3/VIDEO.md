@@ -52,7 +52,7 @@ sudo install -d -o root -g wheel -m 0755 /private/var/db/gaokun-video
 sudo install -o root -g wheel -m 0444 firmware/qcvss8280.mbn /private/var/db/gaokun-video/
 ```
 
-重启后无需用户态任务或测试片。内核采用 [TB710FU 的一次性工作线程](https://github.com/limingerf/UniXNU-tb710fu/blob/4c507c15b5932aa0f6319bbe3704688d684a1dbd/package/Tb710fuIris/Tb710fuIrisVideo.cpp#L752-L765)和[一加 Pad 2 Pro 的启动参数开关](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/190aa67ffd3069f0e4b33e0123f2e9b8c246e615/drivers/soc/video/Sm8750Video.cpp#L1786-L1789)。Data 已挂载、WindowServer 开始输出且 A690 就绪后，只执行一次阶段 6。它包含时钟、SMMU、固件校验和 HFI 握手，开关 H.264、HEVC 空会话后释放映射和电源，再发布解码服务。应用首次解码时按需唤醒 VPU。
+重启后无需用户态任务或测试片。内核采用 [TB710FU 的一次性工作线程](https://github.com/limingerf/UniXNU-tb710fu/blob/4c507c15b5932aa0f6319bbe3704688d684a1dbd/package/Tb710fuIris/Tb710fuIrisVideo.cpp#L752-L765)和[一加 Pad 2 Pro 的启动参数开关](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/190aa67ffd3069f0e4b33e0123f2e9b8c246e615/drivers/soc/video/Sm8750Video.cpp#L1786-L1789)。Data 已挂载、WindowServer 开始输出且 A690 就绪后，通过上电前检查后只执行一次阶段 6。它包含时钟、SMMU、固件校验和 HFI 握手，开关 H.264、HEVC 空会话后释放映射和电源，再发布解码服务。应用首次解码时按需唤醒 VPU。
 
 ```sh
 sysctl -n kern.gaokun_vt_boot
@@ -62,6 +62,15 @@ sysctl -n kern.gaokun_vt_info
 - `kern.gaokun_vt_boot` 为 0 表示尚未启动或未开启，1 表示初始化中，2 表示注册成功，负数为失败码。此节点只存在于支持自动初始化的 VT 内核。失败后不会反复上电，先读 `sysctl -n kern.gaokun_video_info`。
 - `up=1 mask=7 pv=2` 表示三种格式已开放。这里的 `mask` 是公开的格式集合，自动初始化不生成帧验证记录。播放前 `runs=0` 是正常状态。有些进程会缓存首次查询结果，必要时重新启动播放器。
 - 要关闭自动注册，移除 `gk-vt=1` 后重启。要跑完整回归，保留 `gk-vfw=1`，按下文准备样本，在手动模式执行[启用脚本](../../tools/iris_vt_start.sh)。服务注册后独占设备到下次重启。
+
+### 上电前返回 `-102`
+
+先读 `kern.gaokun_video_info` 和 `kern.gaokun_vt_info`。旧版阶段 17 遇到温度拒绝会锁定 `up=0 fault=66`，其中 `66` 是十六进制的 102。旧日志没有保存当时的温度和通道有效位，仅凭稍后读到的温度无法排除采样不完整。
+
+- `tsens=有效位/峰值` 记录本次 GPUSS 采样，`vpu_dC` 是 TSENS2 第 8 路视频温度，温度单位为 0.1°C。`mtpl` 是系统热压力。有效位必须为 `ff`，GPUSS 峰值必须为正。
+- 手动诊断仍要求 GPUSS 不超过 55°C。自动注册和应用开流沿用板级 DCVS 的 65°C 热阈值，GPU 和视频单元均需低于该值，系统热压力须低于 3。视频温度或系统热压力不可用时，回到原来的 55°C 限制。频率上限仍为 444 MHz。
+- 只有尚未上电、没有活跃会话和 DMA 资源的温度拒绝允许重试。开机阶段由桌面任务在至少 5 秒后重查。运行时服务保持注册，至少 1 秒后由下一次打开重查。已经退到软件解码的播放器可能需要重新开流。固件、映射和时钟故障仍按原策略停止。
+- 复测应在温度允许后重新打开同一短片，确认 `runs` 增加、`in/out/pic` 同步增长、`fault=0`，停止播放后 `maps=0 bytes=0`。不要将软件回落或单独的 `up=1` 计作成功。
 
 ## 复测应用层
 

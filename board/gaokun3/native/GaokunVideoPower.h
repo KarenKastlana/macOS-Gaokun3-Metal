@@ -3,11 +3,28 @@
 // Keep discovery, clocks, translation, PAS and the VT service separate.
 #pragma once
 #include "GaokunVideoBoard.h"
+#include "GaokunThermalMap.h"
+#include "../../../gpu/native/GaokunDcvs.h"
 #include "Sm8550VideoCc.h"
 
 namespace gaokun::video {
 static_assert(SM8550_GCC_BASE == kGccVideoPagePa && SM8550_GCC_SIZE == kGccVideoPageSize);
 static_assert(SM8550_VIDEO_CC_BASE == kVideoccBasePa && SM8550_VIDEO_CC_SIZE == kVideoccSize);
+
+inline constexpr int kVideoThermalHold = -102;
+
+// Keep manual bring-up at the original cold threshold. The VT service can
+// also start in the board's warm band with fresh video and pressure readings.
+// dcvs::hot is a conservative admission boundary, not a VPU trip point.
+constexpr bool canStartVideo(unsigned gpuMask, int gpu, bool service,
+                             int video, uint32_t pressure) {
+    if (gpuMask!=0xffu || gpu<1) return false;
+    if (!service) return gpu<=dcvs::cool;
+    if (gpu>=dcvs::hot || video>=dcvs::hot) return false;
+    if (pressure!=UINT32_MAX && pressure>=thermal::kLevelTrapping) return false;
+    if (video==thermal::kInvalidDeciC || pressure==UINT32_MAX) return gpu<=dcvs::cool;
+    return video>0;
+}
 
 inline bool firmwareRoute(const SmmuAudit &a) {
     // Initial readback on this UEFI: only the firmware stream is live.

@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         struct GkVtStats before={0};
-        if (!idle_snapshot(&before)) return 1;
+        if (!idle_snapshot(&before,true)) return 1;
         requested=argc==3 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
         // visible frames individually. Use gaokun-vt-check for exact
         // one-session accounting and the VT hardware property.
         struct GkVtStats after={0};
-        if (!idle_snapshot(&after) || after.runs<=before.runs || after.messages<=before.messages ||
+        if (!idle_snapshot(&after,false) || after.runs<=before.runs || after.messages<=before.messages ||
             after.rx<=before.rx || after.closed<=before.closed || after.errors!=before.errors ||
             after.late!=before.late || after.sessionerr!=before.sessionerr || after.hosterr!=before.hosterr ||
             after.skipped!=before.skipped || after.dropped!=before.dropped) return 1;

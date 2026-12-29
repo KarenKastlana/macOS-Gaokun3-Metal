@@ -114,7 +114,13 @@ template<class F> void until(F done) {
 }
 }
 namespace gaokun::video::runtime {
-int cycle() {
+static std::atomic<int> nextStart{0};
+static std::atomic<unsigned> starts{0};
+int cycle(bool &thermalHold) {
+    ++starts;
+    const int refused=nextStart.exchange(0);
+    thermalHold=refused==1;
+    if (refused) return kVideoThermalHold;
     qcom_iris_vpu_io io{nullptr,fakeRead,fakeWrite,delay};
     memset(bytes,0,sizeof(bytes));
     chip.io=&io;chip.report=&report;chip.q={bytes,0x25800000};
@@ -155,6 +161,44 @@ int main(int argc, char **argv) {
     using namespace gaokun::video::runtime;
     using namespace gaokun::video;
     assert(!published() && !QcomIrisDeviceReady());
+    if (argc>1 && !strcmp(argv[1],"thermal")) {
+        constexpr int missing=gaokun::thermal::kInvalidDeciC;
+        static_assert(!canStartVideo(0xfe,500,true,490,0) && !canStartVideo(0xff,0,true,490,0));
+        static_assert(canStartVideo(0xff,550,false,missing,UINT32_MAX));
+        static_assert(!canStartVideo(0xff,551,false,510,0));
+        static_assert(canStartVideo(0xff,628,true,611,2));
+        static_assert(canStartVideo(0xff,649,true,649,2));
+        static_assert(!canStartVideo(0xff,650,true,610,0));
+        static_assert(!canStartVideo(0xff,540,true,650,0));
+        static_assert(!canStartVideo(0xff,628,true,611,3));
+        static_assert(!canStartVideo(0xff,628,true,missing,2));
+        static_assert(!canStartVideo(0xff,628,true,611,UINT32_MAX));
+        static_assert(canStartVideo(0xff,550,true,missing,UINT32_MAX));
+        assert(!publishAtBoot());
+        auto *core=QcomIrisDeviceCore();
+        auto *lock=QcomIrisDeviceLock();
+        IOLockLock(lock);
+        nextStart.store(1);
+        assert(qcom_iris_core_get(core)==-EAGAIN);
+        assert(owner.result==kVideoThermalHold && !owner.starting && !owner.running);
+        assert(!owner.fault && !owner.maps && !owner.bytes && !core->usage);
+        assert(QcomIrisDeviceReady() && gaokun_iris_hevc_enabled());
+        for(unsigned n=0;n<12;++n)assert(qcom_iris_core_get(core)==-EAGAIN);
+        assert(starts==1 && owner.cycles==0);
+        until([]{return mach_absolute_time()>=owner.retryAt;});
+        assert(starts==1 && !qcom_iris_core_get(core));
+        assert(starts==2 && owner.cycles==1 && !owner.result && !owner.retryAt);
+        qcom_iris_core_put(core);
+        until([]{return !owner.running && !owner.winding;});
+        assert(!owner.fault && reclaimed==1 && !owner.maps && !core->usage);
+        // An unrelated return with the same number must still quarantine.
+        nextStart.store(2);
+        assert(qcom_iris_core_get(core)==-EIO);
+        assert(!QcomIrisDeviceReady() && owner.fault==102 && starts==3);
+        IOLockUnlock(lock);
+        puts("PASS pre-power thermal refusal, bounded re-open and unrelated fault quarantine");
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"boot")) {
         assert(publish()==-ENXIO && !qualified());
         assert(!publishAtBoot() && published() && QcomIrisDeviceReady());
@@ -227,6 +271,13 @@ int main(int argc, char **argv) {
     assert(!gk_stats_match(&before,&after,4,true)); // simulated, no client
     after.opens=1;after.messages=8;
     assert(gk_stats_match(&before,&after,4,true));
+    before.result=-102;
+    assert(gk_stats_match(&before,&after,4,true));
+    after.result=-102;
+    assert(!gk_stats_match(&before,&after,4,true));
+    after.result=0;before.fault=102;
+    assert(!gk_stats_match(&before,&after,4,true));
+    before.fault=0;before.result=0;
     ++after.dropped;assert(!gk_stats_match(&before,&after,4,true));--after.dropped;
     ++after.skipped;assert(!gk_stats_match(&before,&after,4,true));--after.skipped;
     ++after.hosterr;assert(!gk_stats_match(&before,&after,4,true));--after.hosterr;

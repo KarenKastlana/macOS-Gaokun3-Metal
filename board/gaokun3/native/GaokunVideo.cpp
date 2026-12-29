@@ -21,6 +21,10 @@
 #if GK3_IRIS_VT
 #include "iris/GaokunIrisRuntime.h"
 #include <kern/thread.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+extern "C" unsigned gaokun_tsens_ext_temperatures(int *);
+extern "C" uint32_t gaokun_thermal_pressure_level(void);
 #include <kern/task.h>
 #endif
 namespace {
@@ -34,6 +38,7 @@ bool gVideoBusy = false;
 unsigned gVerifiedPictures=0;
 bool gBootChecked=false, gManualPower=false;
 int gBootStatus=0;
+uint64_t gBootRetryAt=0;
 #endif
 bool gVideoProbed = false;
 
@@ -73,7 +78,7 @@ struct VideoWindows {
 // GCC branches. Stage 3 runs one VPU2 power cycle. Stage 4 exercises
 // the UC mapping while the processor is held in reset. 5 and 6 require
 // successful teardown of the previous stage in the same boot.
-int testClocks(unsigned stage, bool startup=false) {
+int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr) {
     static bool uncertain;
     static unsigned proven = 3;
     if (uncertain) return -1;
@@ -96,6 +101,9 @@ int testClocks(unsigned stage, bool startup=false) {
     gaokun::MediaLease routes(gaokun::mediaRoutes);
     auditSmmu(smmuBus, smmu);
     int temp=0;
+    unsigned valid=0;
+    int videoTemp=gaokun::thermal::kInvalidDeciC;
+    uint32_t pressure=UINT32_MAX;
     const auto capture = [&]() {
         gaokun::ReadBus gccBus, vccBus, irisBus;
         captureSnapshot(gccBus, vccBus, irisBus, snap,
@@ -103,7 +111,23 @@ int testClocks(unsigned stage, bool startup=false) {
     };
     int result = [&]() -> int {
         if (!firmwareRoute(smmu)) return -101;
-        if (gaokun_gpuss_temperature(&temp) != 255 || temp < 1 || temp > 550) return -102;
+        valid=gaokun_gpuss_temperature(&temp);
+        // The GPUSS poll above also refreshed TSENS2[8] (the VPU).
+        // Read its cached value without issuing any additional MMIO.
+        bool service=false;
+#if GK3_IRIS_VT
+        service=startup || stage==runtime::serviceStage;
+        if (service) {
+            int ext[gaokun::thermal::kExtCount]{};
+            constexpr unsigned channel=gaokun::thermal::kExtVideo;
+            if (gaokun_tsens_ext_temperatures(ext)&(1u<<channel)) videoTemp=ext[channel];
+            pressure=gaokun_thermal_pressure_level();
+        }
+#endif
+        if (!canStartVideo(valid,temp,service,videoTemp,pressure)) {
+            if (thermalHold) *thermalHold=true;
+            return kVideoThermalHold;
+        }
         // Refuse unsupported firmware probes before rail votes, clocks or DMA.
         uint32_t child = 0;
         if (stage>=5 && PE_parse_boot_argn("gk-vfw",&child,sizeof(child)) && child>1) return -195;
@@ -144,6 +168,7 @@ int testClocks(unsigned stage, bool startup=false) {
         }});
     }();
     if (!dma.boot.canRelease() || !trial.finish(io) || win.failed || dma.pinned) uncertain = true;
+    if (uncertain && thermalHold) *thermalHold=false;
     if (!result && uncertain) result = -110;
     if (startup && !result && (!trial.restored || !readyForVideoHost(dma))) result=-269;
     if (!result && stage>proven) proven = stage;
@@ -155,11 +180,11 @@ int testClocks(unsigned stage, bool startup=false) {
     auto &s = trial.cc;
     const auto &b = dma.boot;
     int m = snprintf(gVideoRow+n,sizeof(gVideoRow)-size_t(n),
-        " result=%d step=%u val=%x div=%x/%x cfg=%x op=%x user=%x off=%u"
+        " result=%d tsens=%x/%d vpu_dC=%d mtpl=%u step=%u val=%x div=%x/%x cfg=%x op=%x user=%x off=%u"
         " phase=%u mmu=%u streams=%u slots=%u/%x tbl=%u ctl=%x cfsr=%x cbar=%x/%x t2=%x gf=%x sid=%x early=%x fp=%x res=%u rel=%u pin=%u"
         " tcr=%x mair=%x/%x routes=%x/%x wc=%u/%x api=%x/%x"
         " boot=%u pas=%x/%x low=%u scm=%x/%x stop=%x/%x live=%u noc=%d hwoff=%u lpi=%x/%x/%x status=%x intr=%x cmd=%x pos=%u/%u msg=%x err=%x rx=%u dbg=%u dec=%u sessions=%u child=%u/%u/%u fwfsr=%x leaves=%u back=%u hold=%u image=%s",
-        result,s.failed_step,s.failed_value,trial.divC,trial.div,trial.cfg,
+        result,valid,temp,videoTemp,pressure,s.failed_step,s.failed_value,trial.divC,trial.div,trial.cfg,
         trial.pllOp,trial.pllUser,unsigned(trial.restored && !win.failed),
         dma.phase,dma.mmu,dma.streams,dma.slots,dma.unused,dma.tables,dma.ctl,dma.fsr,dma.attr,dma.attr2,
         dma.tcr2,dma.gfsr,dma.sid,dma.early,dma.faultPage,unsigned(dma.reserved),unsigned(dma.released),unsigned(dma.pinned),
@@ -226,6 +251,7 @@ namespace {
 void bootWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-iris-init");
     int rc=-EBUSY;
+    bool thermalHold=false;
     // Readers briefly hold this guard. Never retry a hardware transaction.
     for (unsigned i=0;i<100;++i) {
         if (__atomic_exchange_n(&gVideoBusy,true,__ATOMIC_ACQUIRE)) {
@@ -233,13 +259,21 @@ void bootWorker(void *, wait_result_t) {
             continue;
         }
         if (!gManualPower && !runtime::published()) {
-            rc=testClocks(6,true);
+            rc=testClocks(6,true,&thermalHold);
             if (!rc) rc=runtime::publishAtBoot();
         }
         __atomic_store_n(&gVideoBusy,false,__ATOMIC_RELEASE);
         break;
     }
     __atomic_store_n(&gBootStatus,rc ? rc : 2,__ATOMIC_RELEASE);
+    // Re-arm only a pre-power refusal. No firmware or DMA work has started.
+    // The existing desktop tick performs the next check after the cooldown.
+    if (thermalHold && rc==kVideoThermalHold) {
+        uint64_t until=0;
+        clock_interval_to_deadline(5000,kMillisecondScale,&until);
+        __atomic_store_n(&gBootRetryAt,until,__ATOMIC_RELEASE);
+        __atomic_store_n(&gBootChecked,false,__ATOMIC_RELEASE);
+    }
     thread_terminate(current_thread());
 }
 }
@@ -249,6 +283,8 @@ extern "C" int gaokun_vt_boot_read(void) {
 }
 extern "C" void gaokun_vt_boot_start(void);
 extern "C" void gaokun_vt_boot_start(void) {
+    if (__atomic_load_n(&gBootChecked,__ATOMIC_ACQUIRE)) return;
+    if (mach_absolute_time()<__atomic_load_n(&gBootRetryAt,__ATOMIC_ACQUIRE)) return;
     if (__atomic_exchange_n(&gBootChecked,true,__ATOMIC_ACQ_REL)) return;
     unsigned enabled=0, child=0;
     if (!PE_parse_boot_argn("gk-vt",&enabled,sizeof(enabled)) || !enabled) return;
@@ -263,7 +299,8 @@ extern "C" void gaokun_vt_boot_start(void) {
     else __atomic_store_n(&gBootStatus,-EAGAIN,__ATOMIC_RELEASE);
 }
 
-int gaokun::video::runtime::cycle() {
+int gaokun::video::runtime::cycle(bool &thermalHold) {
+    thermalHold=false;
     // An app may open while class publication is still returning. An
     // unrelated read-only snapshot also holds this lock for a short time.
     unsigned tries=0;
@@ -271,7 +308,7 @@ int gaokun::video::runtime::cycle() {
         if (++tries>=1000) return -1;
         IOSleep(1);
     }
-    int rc=testClocks(serviceStage);
+    int rc=testClocks(serviceStage,false,&thermalHold);
     __atomic_store_n(&gVideoBusy,false,__ATOMIC_RELEASE);
     return rc;
 }

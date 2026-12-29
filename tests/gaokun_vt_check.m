@@ -75,7 +75,7 @@ static int verify_clip(NSString *path,bool requireBoard)
     unsigned accepted = 0;
     bool hevc=false;
     struct GkVtStats before={0},after={0};
-    if (requireBoard && !idle_snapshot(&before)) {
+    if (requireBoard && !idle_snapshot(&before,true)) {
         fputs("Gaokun3 decoder unavailable or busy\n",stderr);
         return 1;
     }
@@ -148,7 +148,7 @@ static int verify_clip(NSString *path,bool requireBoard)
                (fmt >> 8) & 255, fmt & 255, (decoded - 1) * 1e9 / (last - first));
     bool boardOK=!requireBoard;
     if (requireBoard) {
-        const bool idle=idle_snapshot(&after);
+        const bool idle=idle_snapshot(&after,false);
         const bool ok=hardware && idle && gk_stats_match(&before,&after,accepted,hevc);
         printf("gaokun=%u mask=%x in=%u out=%u pic=%u sessions=%u maps=%u bytes=%llu\n",
             (unsigned)ok,after.mask,after.in-before.in,after.out-before.out,after.pic-before.pic,

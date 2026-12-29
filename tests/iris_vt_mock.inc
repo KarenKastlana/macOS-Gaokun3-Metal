@@ -51,7 +51,8 @@ static bool waitIrq(unsigned ms) {
     return signalled;
 }
 namespace gaokun::video::runtime {
-int cycle() {
+int cycle(bool &thermalHold) {
+    thermalHold=false;
     qcom_iris_vpu_io io{nullptr,readReg,writeReg,[](void*,unsigned){CHECK(false);}};
     BootReport report{};
     chip.io=&io;chip.report=&report;chip.q={shared,0x25800000};chip.waitIrq=waitIrq;

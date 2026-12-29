@@ -13,7 +13,7 @@ void record(unsigned stage, int result, unsigned verified);
 int publish(); // Manual qualification via actual frame tests.
 int publishAtBoot(); // Only after readyForVideoHost on the pinned firmware.
 int pump(gen1::iris_core &, const VideoShutdown *clocks=nullptr);
-int cycle();
+int cycle(bool &thermalHold);
 int map(IOMemoryDescriptor *,uint64_t,uint64_t,uint32_t *);
 int unmap(uint32_t,uint64_t);
 bool reclaim();
