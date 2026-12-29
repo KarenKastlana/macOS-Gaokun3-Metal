@@ -36,7 +36,7 @@ class GaokunNvmeBlock : public IOBlockStorageDevice {
     }
 
 public:
-    bool configure(const GaokunNvme::Report &r) {
+    bool configure(const GaokunNvme::Report &r, bool isInternalNvme) {
         worker = current_thread();
         lock = IOLockAlloc();
         capacity = r.blocks;
@@ -45,8 +45,12 @@ public:
         memcpy(model, r.model, sizeof(model));
         model[sizeof(model) - 1] = 0;
         if (!model[0]) strlcpy(model, "Gaokun3 NVMe", sizeof(model));
-        memcpy(firmware, r.firmware, sizeof(firmware));
-        firmware[sizeof(firmware) - 1] = 0;
+        if (isInternalNvme) {
+            memcpy(firmware, r.firmware, sizeof(firmware));
+            firmware[sizeof(firmware) - 1] = 0;
+        } else {
+            firmware[0] = 0;
+        }
         if (!firmware[0]) strlcpy(firmware, "1.0", sizeof(firmware));
 
         auto setStr = [](OSDictionary *dict, const char *key, const char *val) {
@@ -58,24 +62,28 @@ public:
             return ok;
         };
 
-        if (auto *proto = OSDictionary::withCapacity(2)) {
+        if (auto *proto = OSDictionary::withCapacity(isInternalNvme ? 2 : 1)) {
             const bool locOk = setStr(proto, kIOPropertyPhysicalInterconnectLocationKey,
                                       kIOPropertyInternalKey);
-            (void)setStr(proto, kIOPropertyPhysicalInterconnectTypeKey,
-                         kIOPropertyPhysicalInterconnectTypePCIExpress);
+            if (isInternalNvme) {
+                (void)setStr(proto, kIOPropertyPhysicalInterconnectTypeKey,
+                             kIOPropertyPhysicalInterconnectTypePCIExpress);
+            }
             if (locOk) setProperty(kIOPropertyProtocolCharacteristicsKey, proto);
             proto->release();
         }
-        if (auto *dev = OSDictionary::withCapacity(5)) {
-            const bool ssdOk = setStr(dev, kIOPropertyMediumTypeKey,
-                                      kIOPropertyMediumTypeSolidStateKey);
-            (void)setStr(dev, kIOPropertyVendorNameKey, "Gaokun3");
-            (void)setStr(dev, kIOPropertyProductNameKey, model);
-            (void)setStr(dev, kIOPropertyProductRevisionLevelKey, firmware);
-            if (r.serial[0])
-                (void)setStr(dev, kIOPropertyProductSerialNumberKey, r.serial);
-            if (ssdOk) setProperty(kIOPropertyDeviceCharacteristicsKey, dev);
-            dev->release();
+        if (isInternalNvme) {
+            if (auto *dev = OSDictionary::withCapacity(5)) {
+                const bool ssdOk = setStr(dev, kIOPropertyMediumTypeKey,
+                                          kIOPropertyMediumTypeSolidStateKey);
+                (void)setStr(dev, kIOPropertyVendorNameKey, "Gaokun3");
+                (void)setStr(dev, kIOPropertyProductNameKey, model);
+                (void)setStr(dev, kIOPropertyProductRevisionLevelKey, firmware);
+                if (r.serial[0])
+                    (void)setStr(dev, kIOPropertyProductSerialNumberKey, r.serial);
+                if (ssdOk) setProperty(kIOPropertyDeviceCharacteristicsKey, dev);
+                dev->release();
+            }
         }
 #if GK3_SHARED_APFS
         if (r.espWritable) setProperty("GaokunEspWritable",kOSBooleanTrue);

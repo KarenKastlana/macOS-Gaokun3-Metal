@@ -216,7 +216,7 @@ int main() {
         strlcpy(r.firmware, "HPS0200", sizeof(r.firmware));
 
         GaokunNvmeBlock dev;
-        assert(dev.configure(r));
+        assert(dev.configure(r, true));
         assert(strcmp(dev.getVendorString(), "Gaokun3") == 0);
         assert(strcmp(dev.getProductString(), "YMTC PC300-512GB-B") == 0);
         assert(strcmp(dev.getRevisionString(), "HPS0200") == 0);
@@ -238,16 +238,21 @@ int main() {
     }
     assert(gLiveObjects == baseLive);
 
-    // 2. Empty model/firmware/serial uses safe fallbacks and omits empty Serial Number
+    // 2. Empty model/firmware/serial on internal NVMe uses safe fallbacks and omits empty Serial Number
     {
         GaokunNvme::Report r{};
         r.blocks = 2048ULL;
         r.sector = 512U;
 
         GaokunNvmeBlock dev;
-        assert(dev.configure(r));
+        assert(dev.configure(r, true));
         assert(strcmp(dev.getProductString(), "Gaokun3 NVMe") == 0);
         assert(strcmp(dev.getRevisionString(), "1.0") == 0);
+
+        auto *proto = dynamic_cast<OSDictionary *>(dev.props[kIOPropertyProtocolCharacteristicsKey]);
+        assert(proto != nullptr);
+        assert(strOf(proto, kIOPropertyPhysicalInterconnectLocationKey) == "Internal");
+        assert(strOf(proto, kIOPropertyPhysicalInterconnectTypeKey) == "PCI-Express");
 
         auto *dc = dynamic_cast<OSDictionary *>(dev.props[kIOPropertyDeviceCharacteristicsKey]);
         assert(dc != nullptr);
@@ -258,7 +263,54 @@ int main() {
         dev.free();
     }
     assert(gLiveObjects == baseLive);
-    puts("PASS GaokunNvmeBlock.h ASan/UBSan SSD/PCIe/Identify properties");
+
+    // 3. USB Shared.raw virtual disk (isInternalNvme=false) with USB model string:
+    //    preserves Internal location policy, omits PCI-Express and Solid State/Identify characteristics.
+    {
+        GaokunNvme::Report r{};
+        r.blocks = 75497472ULL;
+        r.sector = 512U;
+        r.writeEnable = true;
+        strlcpy(r.model, "Gaokun3 USB ExFAT (usb0-c0)", sizeof(r.model));
+        // Even if firmware/serial buffers were non-empty, non-NVMe devices must not expose them.
+        strlcpy(r.serial, "SHOULD_NOT_SHOW", sizeof(r.serial));
+        strlcpy(r.firmware, "IGN9999", sizeof(r.firmware));
+
+        GaokunNvmeBlock dev;
+        assert(dev.configure(r, false));
+        assert(strcmp(dev.getProductString(), "Gaokun3 USB ExFAT (usb0-c0)") == 0);
+        assert(strcmp(dev.getRevisionString(), "1.0") == 0);
+
+        auto *proto = dynamic_cast<OSDictionary *>(dev.props[kIOPropertyProtocolCharacteristicsKey]);
+        assert(proto != nullptr);
+        assert(strOf(proto, kIOPropertyPhysicalInterconnectLocationKey) == "Internal");
+        assert(proto->getObject(kIOPropertyPhysicalInterconnectTypeKey) == nullptr);
+        assert(dev.props.find(kIOPropertyDeviceCharacteristicsKey) == dev.props.end());
+        assert(dev.props.find("NVMe SMART Capable") == dev.props.end());
+        dev.free();
+    }
+    assert(gLiveObjects == baseLive);
+
+    // 4. USB Shared.raw with zero-initialized report (isInternalNvme=false)
+    {
+        GaokunNvme::Report r{};
+        r.blocks = 2048ULL;
+        r.sector = 512U;
+
+        GaokunNvmeBlock dev;
+        assert(dev.configure(r, false));
+        assert(strcmp(dev.getProductString(), "Gaokun3 NVMe") == 0);
+        assert(strcmp(dev.getRevisionString(), "1.0") == 0);
+
+        auto *proto = dynamic_cast<OSDictionary *>(dev.props[kIOPropertyProtocolCharacteristicsKey]);
+        assert(proto != nullptr);
+        assert(strOf(proto, kIOPropertyPhysicalInterconnectLocationKey) == "Internal");
+        assert(proto->getObject(kIOPropertyPhysicalInterconnectTypeKey) == nullptr);
+        assert(dev.props.find(kIOPropertyDeviceCharacteristicsKey) == dev.props.end());
+        dev.free();
+    }
+    assert(gLiveObjects == baseLive);
+    puts("PASS GaokunNvmeBlock.h ASan/UBSan SSD/PCIe/Identify + USB isolation properties");
     return 0;
 }
 """
