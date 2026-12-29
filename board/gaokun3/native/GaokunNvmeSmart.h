@@ -14,11 +14,16 @@ namespace GaokunNvmeSmart {
 constexpr uint32_t kAdminOpGetLogPage    = 0x02u;
 constexpr uint32_t kLogIdSmart           = 0x02u;
 constexpr uint32_t kSmartBytes           = 512u;
+// Disjoint upper half of Admin CQ page 1 (r.dma[1] + 0x800, VA pages + 1536,
+// bytes [0x800..0x9FF]). Admin CQ uses only [0x000..0x0FF] (1792 B gap),
+// 0x800 + 512 <= 4096 (single-page PRP1, no PRP2), and no APFS/LogIO path ever
+// touches page 1 — quarantining any late DMA after timeout off the root disk.
+constexpr uint32_t kSmartDmaOffset       = 0x800u;
 constexpr uint32_t kSmartNsid            = 0xFFFFFFFFu;
 // NVMe 1.0..2.0 binary-identical CDW10: NUMDL = (512/4 - 1) = 127 (0x7F), LID = 0x02.
 constexpr uint32_t kSmartCdw10           = ((kSmartBytes / 4u - 1u) << 16) | kLogIdSmart;
 constexpr unsigned kSmartSpinTries       = 32u;
-constexpr unsigned kSmartTimeoutMs       = 50u;
+constexpr unsigned kSmartTimeoutMs       = 300u;
 constexpr uint64_t kSmartPollIntervalUs  = 10000000ULL; // 10 s paced poll
 constexpr uint64_t kSmartStaleUs         = 35000000ULL; // 35 s staleness expiry
 constexpr uint16_t kMinKelvin            = 223u;        // -50 C
@@ -128,8 +133,8 @@ struct SmartCache {
             (uint32_t(s.availSpare) << 16) |
             (uint32_t(s.percentUsed) << 24);
         const uint32_t cur = __atomic_load_n(&seq, __ATOMIC_RELAXED);
-        __atomic_store_n(&seq, cur + 1u, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&seq, cur + 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
         __atomic_store_n(&updatedUs, s.updatedUs, __ATOMIC_RELAXED);
         __atomic_store_n(&compositeBits, static_cast<uint32_t>(s.compositeDeciC), __ATOMIC_RELAXED);
         __atomic_store_n(&sensor1Bits, static_cast<uint32_t>(s.sensor1DeciC), __ATOMIC_RELAXED);

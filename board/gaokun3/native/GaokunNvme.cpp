@@ -527,7 +527,7 @@ struct NvmeSmartPoller {
         (void)IOLockSleepDeadline(l, ev, deadline, THREAD_UNINT);
     }
 
-    void poll(GaokunNvme::Queue<Bus> &q) {
+    __attribute__((noinline)) void poll(GaokunNvme::Queue<Bus> &q) {
         if (!active()) return;
         const uint64_t now = nvmeNowUs();
         if (!state.due(now)) return;
@@ -569,14 +569,17 @@ extern "C" bool gaokun_live_return(bool);
 #endif
 extern "C" void gaokun_log_transition(const char *phase) {
     char retire[96]={};
-    if (!strcmp(phase,"notify-restart") || !strcmp(phase,"notify-halt")) {
+    if (!strcmp(phase,"notify-restart") || !strcmp(phase,"notify-halt") ||
+        !strcmp(phase,"system-off") || !strcmp(phase,"system-reset")) {
         __atomic_store_n(&nvmeSmartQuiesce, 1u, __ATOMIC_RELEASE);
+    }
 #if GK3_MAIN
+    if (!strcmp(phase,"notify-restart") || !strcmp(phase,"notify-halt")) {
         (void)gaokun_live_return(true);
         gaokun_wifi_stop();
         gaokun_dcvs_retire(retire,sizeof(retire));
-#endif
     }
+#endif
     if (!beginLog()) return;
     LogIO io{LogIO::ms()+150};
     auto *line=journal.out->text;

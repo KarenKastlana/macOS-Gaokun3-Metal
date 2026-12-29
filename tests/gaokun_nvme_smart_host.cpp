@@ -33,9 +33,12 @@ struct SmartMockBus {
     uint32_t spinCalls = 0u;
     uint32_t pauseCalls = 0u;
 
-    // Cache-sync ordering proof: track syncs on page 2 (pages + 2048) before & after doorbell.
+    // Cache-sync ordering proof: track syncs on disjoint SMART slot (page 1 + 0x800,
+    // VA pages + 1536) before & after doorbell, and prove page 2 (APFS bounce buffer)
+    // is NEVER synced or touched by readSmartLog().
     uint32_t preSyncCount = 0u;
     uint32_t postSyncCount = 0u;
+    uint32_t page2SyncCount = 0u;
     bool     sawDoorbell = false;
     bool     syncedDataBeforeDoorbell = false;
     bool     injectedDmaPendingSync = false;
@@ -60,13 +63,17 @@ struct SmartMockBus {
         pauseCalls = 0u;
         preSyncCount = 0u;
         postSyncCount = 0u;
+        page2SyncCount = 0u;
         sawDoorbell = false;
         syncedDataBeforeDoorbell = false;
         injectedDmaPendingSync = false;
     }
 
     void sync(uint32_t *p, unsigned bytes) {
-        if (p == pages + 2048U && bytes >= 512U) {
+        if (p >= pages + 2048U && p < pages + 3072U) {
+            ++page2SyncCount;
+        }
+        if (p == pages + 1536U && bytes >= 512U) {
             if (!sawDoorbell) {
                 ++preSyncCount;
                 syncedDataBeforeDoorbell = true;
@@ -74,7 +81,7 @@ struct SmartMockBus {
                 ++postSyncCount;
                 if (injectedDmaPendingSync) {
                     // Simulate non-coherent DMA becoming visible to CPU ONLY after post-CQE sync!
-                    memcpy(pages + 2048U, smartPayload, 512U);
+                    memcpy(pages + 1536U, smartPayload, 512U);
                     injectedDmaPendingSync = false;
                 }
             }
@@ -148,8 +155,8 @@ struct SmartMockBus {
                 return;
             }
 
-            // Success: write poison to CPU cache until post-CQE sync makes DMA visible.
-            memset(pages + 2048U, 0xAA, 512U);
+            // Success: write poison to CPU cache of SMART slot (pages + 1536) until post-CQE sync.
+            memset(pages + 1536U, 0xAA, 512U);
             injectedDmaPendingSync = true;
             cq[0] = 0U;
             cq[1] = 0U;
@@ -228,6 +235,11 @@ void testAdminSeqAndWrapAndSync() {
         // Issue 20 consecutive SMART reads crossing the 16-slot ring wrap twice (phase 1 -> 0 -> 1).
         for (unsigned k = 0; k < 20U; ++k) {
             bus.resetStats();
+            // Fill APFS bounce page 2 with canary to prove readSmartLog() NEVER touches page 2.
+            uint8_t page2Canary[4096];
+            memset(page2Canary, 0xC3, sizeof(page2Canary));
+            memcpy(bus.pages + 2048U, page2Canary, sizeof(page2Canary));
+
             const uint16_t tempK = static_cast<uint16_t>(305U + (k % 20U));
             buildSmartLog(bus.smartPayload, tempK, 312U, 0U, 0x01u, 98u, 10u, 3u,
                           123456ULL + k, 654321ULL + k, 42ULL, 100ULL + k, 1ULL, 0ULL);
@@ -237,15 +249,17 @@ void testAdminSeqAndWrapAndSync() {
             assert(r.adminSeq == expectedStart + k + 1U);
             assert(bus.ccWrites == 0u);
             assert(bus.adminSqDoorbells == 1u && bus.adminCqDoorbells == 1u);
-            // Exact NVMe command encoding + DMA sync order verification!
+            // Exact NVMe command encoding + disjoint page 1 + 0x800 PRP1 + zero page 2 touches!
             assert(bus.lastAdminOpc == kAdminOpGetLogPage);
             assert(bus.lastAdminNsid == kSmartNsid);
-            assert(bus.lastAdminPrp1 == r.dma[2]);
+            assert(bus.lastAdminPrp1 == r.dma[1] + kSmartDmaOffset);
             assert(bus.lastAdminPrp2 == 0ULL);
             assert(bus.lastAdminCdw10 == kSmartCdw10);
             assert(bus.lastAdminCdw11 == 0u && bus.lastAdminCdw12 == 0u && bus.lastAdminCdw13 == 0u);
             assert(bus.syncedDataBeforeDoorbell && bus.preSyncCount == 1u);
             assert(bus.postSyncCount == 1u && !bus.injectedDmaPendingSync);
+            assert(bus.page2SyncCount == 0u);
+            assert(memcmp(bus.pages + 2048U, page2Canary, sizeof(page2Canary)) == 0);
 
             SmartSample s{};
             assert(parseSmartLog(out, 1000000ULL + k * kSmartPollIntervalUs, s));
@@ -331,8 +345,9 @@ void testErrorIsolationAndFaultLatch() {
         assert(q.read(10, 1) == nullptr && bus.ioReads == 1U);
     }
 
-    // 2. Timeout: bounded 32 spin + 50 pause tries, NO adminSeq advance, NO CC/CSTS touch,
-    //    permanent faulted latch, IO SQ1 stays 100% online!
+    // 2. Timeout: bounded 32 spin + 300 pause tries, NO adminSeq advance, NO CC/CSTS touch,
+    //    permanent faulted latch, IO SQ1 stays 100% online, AND late SMART DMA arriving after
+    //    timeout writes ONLY to quarantined page 1 + 0x800 — NEVER corrupting APFS page 2!
     {
         SmartMockBus bus{};
         bus.adminSeqSeen = 3U;
@@ -351,10 +366,21 @@ void testErrorIsolationAndFaultLatch() {
         assert(bus.spinCalls == kSmartSpinTries && bus.pauseCalls == kSmartTimeoutMs);
         assert(bus.adminCqDoorbells == 0u && bus.ccWrites == 0u);
         assert(r.adminSeq == 8U); // untouched!
+        assert(bus.lastAdminPrp1 == r.dma[1] + kSmartDmaOffset);
         assert(ps.noteResult(rc, 2000000ULL));
         assert(ps.faulted && !ps.active() && !ps.due(999999999ULL));
-        // IO SQ1 keeps running unaffected!
+
+        // IO SQ1 keeps running unaffected on page 2!
         assert(q.read(42, 1) == nullptr && bus.ioReads == 1U);
+        uint8_t apfsData[512];
+        memcpy(apfsData, bus.pages + 2048U, sizeof(apfsData));
+        // Simulate late NVMe SMART DMA completing at t > 300 ms into captured PRP1:
+        assert(bus.lastAdminPrp1 >= r.dma[1] && bus.lastAdminPrp1 + kSmartBytes <= r.dma[1] + 4096ULL);
+        const uint64_t offInPage1 = bus.lastAdminPrp1 - r.dma[1];
+        assert(offInPage1 == kSmartDmaOffset && offInPage1 >= 256ULL); // disjoint from 256 B Admin CQ
+        memset(reinterpret_cast<uint8_t *>(bus.pages + 1024U) + offInPage1, 0xEE, kSmartBytes);
+        // APFS page 2 is 100% untouched!
+        assert(memcmp(bus.pages + 2048U, apfsData, sizeof(apfsData)) == 0);
     }
 
     // 3. BadCqe (wrong CID or non-zero SQID) latches faulted permanently without ringing CQ doorbell.
@@ -378,7 +404,7 @@ void testErrorIsolationAndFaultLatch() {
         assert(q.read(7, 1) == nullptr && bus.ioReads == 1U);
     }
 
-    // 4. NotReady guard when DMA/out invalid does not ring doorbell.
+    // 4. NotReady guard when DMA/out invalid or r.dma[1] unaligned does not ring doorbell.
     {
         SmartMockBus bus{};
         GaokunNvme::Report r{};
@@ -386,6 +412,8 @@ void testErrorIsolationAndFaultLatch() {
         uint8_t out[kSmartBytes]{};
         assert(q.readSmartLog(out) == ReadStatus::NotReady);
         assert(q.readSmartLog(nullptr) == ReadStatus::NotReady);
+        r.dma[1] = 0x90001004ULL; // unaligned page 1 -> rejected!
+        assert(q.readSmartLog(out) == ReadStatus::NotReady);
         assert(bus.adminSqDoorbells == 0u);
     }
 }

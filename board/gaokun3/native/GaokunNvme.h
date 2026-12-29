@@ -363,14 +363,18 @@ struct Queue {
     }
 
     // Issue Admin Get Log Page (LID=0x02 SMART/Health, 512 B, NSID=0xFFFFFFFF)
-    // reusing SMMUv3-mapped device-RW scratch page 2 (r.dma[2] / pages + 2048).
+    // targeting the permanently disjoint upper half of SMMUv3-mapped device-RW
+    // page 1 (r.dma[1] + 0x800, VA pages + 1536, bytes [0x800..0x9FF]).
+    // Admin CQ uses only [0x000..0x0FF] and no APFS/LogIO path ever touches
+    // page 1, so even a late DMA after timeout is quarantined off root APFS I/O.
     // Strictly single-threaded on the gaokun-nvme worker between block I/O ops;
-    // never modifies r.cid, r.completion, CC, CSTS, or IO SQ1/CQ1.
+    // never modifies r.cid, r.completion, CC, CSTS, page 2, or IO SQ1/CQ1.
     GaokunNvmeSmart::ReadStatus readSmartLog(uint8_t out[GaokunNvmeSmart::kSmartBytes],
                                              uint32_t *outCqeStatus = nullptr) {
         using GaokunNvmeSmart::ReadStatus;
         if (outCqeStatus) *outCqeStatus = 0u;
-        if (!out || !pages || !r.dma[2]) return ReadStatus::NotReady;
+        if (!out || !pages || !r.dma[1] || (r.dma[1] & 4095U))
+            return ReadStatus::NotReady;
 
         const unsigned index = r.adminSeq;
         const unsigned slot = index & 15U;
@@ -381,7 +385,8 @@ struct Queue {
         uint32_t *sq = pages + slot * 16U;
         uint32_t *cqBase = pages + 1024U;
         volatile uint32_t *cq = cqBase + slot * 4U;
-        uint32_t *data = pages + 2048U;
+        uint32_t *data = cqBase + (GaokunNvmeSmart::kSmartDmaOffset / 4U);
+        const uint64_t smartDma = r.dma[1] + GaokunNvmeSmart::kSmartDmaOffset;
 
         // Clean + invalidate 512 B DMA target BEFORE doorbell so dirty cache lines
         // cannot evict over NVMe's DMA write on non-coherent SC8280XP PCIe.
@@ -391,8 +396,8 @@ struct Queue {
         memset(sq, 0, 64);
         sq[0] = (uint32_t(cid) << 16) | GaokunNvmeSmart::kAdminOpGetLogPage;
         sq[1] = GaokunNvmeSmart::kSmartNsid;
-        sq[6] = uint32_t(r.dma[2]);
-        sq[7] = uint32_t(r.dma[2] >> 32);
+        sq[6] = uint32_t(smartDma);
+        sq[7] = uint32_t(smartDma >> 32);
         sq[10] = GaokunNvmeSmart::kSmartCdw10;
         bus.sync(sq, 64);
         bus.write(0x1000, next);
