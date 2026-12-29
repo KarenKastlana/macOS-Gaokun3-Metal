@@ -163,6 +163,21 @@ static void testIdentityAndUnits() {
     assert(maxCapacityPercent(5000U, 5430U) == 92U);
     assert(maxCapacityPercent(5600U, 5430U) == 100U);
     assert(maxCapacityPercent(10U, 5430U) == 1U);
+
+    // 2S per-cell voltage validation (EC 0x5A/0x5C vs pack 0x92).
+    assert(validCellVoltages2S(4233U, 4230U, 8463U));  // Batch 32 discharge exact sum
+    assert(validCellVoltages2S(4315U, 4315U, 8630U));  // Batch 32 AC charge exact sum
+    assert(validCellVoltages2S(2500U, 2500U, 5000U));  // lower boundary
+    assert(validCellVoltages2S(4600U, 4600U, 9200U));  // upper boundary
+    assert(validCellVoltages2S(4200U, 4200U, 8600U));  // +200 mV tolerance edge
+    assert(validCellVoltages2S(4200U, 4200U, 8200U));  // -200 mV tolerance edge
+    assert(!validCellVoltages2S(4200U, 4200U, 8601U)); // +201 mV skew rejected
+    assert(!validCellVoltages2S(4200U, 4200U, 8199U)); // -201 mV skew rejected
+    assert(!validCellVoltages2S(2499U, 4200U, 6699U)); // below cell min rejected
+    assert(!validCellVoltages2S(4200U, 4601U, 8801U)); // above cell max rejected
+    assert(!validCellVoltages2S(0U, 0U, 8463U));       // unpopulated zeros rejected
+    assert(!validCellVoltages2S(0xFFFFU, 0xFFFFU, 8463U));
+    assert(!validCellVoltages2S(4200U, 4200U, 0U));    // invalid pack voltage rejected
 }
 
 static void testNtcRoundRobin() {

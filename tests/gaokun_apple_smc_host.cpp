@@ -65,19 +65,20 @@ static void testProtocolAndMeasuredSensors() {
     assert(isValidStructSize(168u, 168u));
     assert(!isValidStructSize(80u, 168u));
     assert(isStaticKey(kKeyCountKey) && isStaticKey(kKeyFNum));
-    assert(!isStaticKey(kKeyTe05) && !isStaticKey(kKeyPPBR));
+    assert(!isStaticKey(kKeyTC0c) && !isStaticKey(kKeyPPBR));
+    static_assert(kKeyCount == 31u, "Expected 31 zero-duplication Platform.all-aligned keys");
 
     SensorSnapshot snap{};
     snap.cpuMask = 0x3FFu;
     snap.cpuDeciC[0] = 335; // Ts0P: 33.5 C
-    snap.cpuDeciC[1] = 341; // Te05: 34.1 C
-    snap.cpuDeciC[2] = 345; // Te07: 34.5 C
-    snap.cpuDeciC[3] = 349; // Te08: 34.9 C
-    snap.cpuDeciC[4] = 352; // Te09: 35.2 C
-    snap.cpuDeciC[5] = 378; // Tp00: 37.8 C
-    snap.cpuDeciC[6] = 381; // Tp01: 38.1 C
-    snap.cpuDeciC[7] = 384; // Tp04: 38.4 C
-    snap.cpuDeciC[8] = 389; // Tp05: 38.9 C
+    snap.cpuDeciC[1] = 341; // TC0c: 34.1 C
+    snap.cpuDeciC[2] = 345; // TC1c: 34.5 C
+    snap.cpuDeciC[3] = 349; // TC2c: 34.9 C
+    snap.cpuDeciC[4] = 352; // TC3c: 35.2 C
+    snap.cpuDeciC[5] = 378; // TC4c: 37.8 C
+    snap.cpuDeciC[6] = 381; // TC5c: 38.1 C
+    snap.cpuDeciC[7] = 384; // TC6c: 38.4 C
+    snap.cpuDeciC[8] = 389; // TC7c: 38.9 C
     snap.cpuDeciC[9] = 360;
     snap.extMask = 0xFFu;
     snap.extDeciC[kExtCpuSs]    = 405; // TC0P: 40.5 C (also highest -> TC0D: 40.5 C)
@@ -90,8 +91,8 @@ static void testProtocolAndMeasuredSensors() {
     snap.nvmeCompositeDeciC     = 430; // TH0x: 43.0 C (real NVMe SMART Composite)
     snap.nvmeTempValidMask      = 1u;
     snap.gpuValid = true;
-    snap.gpuPeakDeciC = 412; // Tg05: 41.2 C
-    snap.gpuAvgDeciC  = 396; // Tg0D: 39.6 C
+    snap.gpuPeakDeciC = 412; // TG0D: 41.2 C
+    snap.gpuAvgDeciC  = 396;
     snap.ntcValidMask = 0xFFFFFu;
     snap.ntcMedianDeciC = 298; // Tm0P: 29.8 C
     snap.ntcMaxDeciC    = 342; // Tm0S: 34.2 C
@@ -102,7 +103,7 @@ static void testProtocolAndMeasuredSensors() {
     snap.batTempValid = true;
     snap.batAcOnline = true;
     snap.batCharging = false;
-    snap.batTempDeciC = 253; // TB0T/TB1T/TB2T: 25.3 C
+    snap.batTempDeciC = 253; // TB1T: 25.3 C
     snap.batVoltageMv = 8703u;
     snap.batCurrentMa = -1250;
     snap.batPercent   = 77u;
@@ -174,10 +175,14 @@ static void testProtocolAndMeasuredSensors() {
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 40.5f) < 0.01f);
     plan = readKey(kKeyTC0D, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 40.5f) < 0.01f);
-    plan = readKey(kKeyTe05, snap);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 34.1f) < 0.01f);
-    plan = readKey(kKeyTp05, snap);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 38.9f) < 0.01f);
+    const uint32_t coreKeys[8] = {
+        kKeyTC0c, kKeyTC1c, kKeyTC2c, kKeyTC3c, kKeyTC4c, kKeyTC5c, kKeyTC6c, kKeyTC7c
+    };
+    const float coreExpected[8] = {34.1f, 34.5f, 34.9f, 35.2f, 37.8f, 38.1f, 38.4f, 38.9f};
+    for (unsigned i = 0u; i < 8u; ++i) {
+        plan = readKey(coreKeys[i], snap);
+        assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - coreExpected[i]) < 0.01f);
+    }
     plan = readKey(kKeyTs0P, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 33.5f) < 0.01f);
     plan = readKey(kKeyTs1P, snap);
@@ -189,10 +194,8 @@ static void testProtocolAndMeasuredSensors() {
     plan = readKey(kKeyTs1P, noSkin);
     assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
 
-    plan = readKey(kKeyTg05, snap);
+    plan = readKey(kKeyTG0D, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 41.2f) < 0.01f);
-    plan = readKey(kKeyTg0D, snap);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 39.6f) < 0.01f);
     plan = readKey(kKeyTN0P, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 36.5f) < 0.01f);
     plan = readKey(kKeyTm02, snap);
@@ -221,11 +224,9 @@ static void testProtocolAndMeasuredSensors() {
     plan = readKey(kKeyB0AC, snap);
     assert(out.result == kSmcSuccess && out.dataType == kTypeSi16 && static_cast<int16_t>(decodeLe16(out.bytes)) == -1250);
 
-    // 4. Real measured electrical conversions: VB0R, IB0R, IBAC, PPBR, PSTR (discharge-only), VD0R.
+    // 4. Real measured electrical conversions: VB0R, IBAC, PPBR, PSTR (discharge-only).
     plan = readKey(kKeyVB0R, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 8.703f) < 0.005f);
-    plan = readKey(kKeyIB0R, snap);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 1.25f) < 0.005f);
     plan = readKey(kKeyIBAC, snap);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - (-1.25f)) < 0.005f);
     plan = readKey(kKeyPPBR, snap);
@@ -233,8 +234,6 @@ static void testProtocolAndMeasuredSensors() {
     // snap has batAcOnline == true: PSTR MUST return 0x84 even if batCurrentMa < 0!
     plan = readKey(kKeyPSTR, snap);
     assert(plan.ioStatus == SmcIoStatus::Success && out.result == kSmcKeyNotFound);
-    plan = readKey(kKeyVD0R, snap);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 20.0f) < 0.01f);
 
     // 4b. Exhaustive PSTR (strictly discharge-only) & signed IBAC verification.
     SensorSnapshot disch = snap;
@@ -256,8 +255,6 @@ static void testProtocolAndMeasuredSensors() {
     plan = readKey(kKeyPSTR, acChg);
     assert(out.result == kSmcKeyNotFound);
     plan = readKey(kKeyIBAC, acChg);
-    assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 0.985f) < 0.005f);
-    plan = readKey(kKeyIB0R, acChg);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 0.985f) < 0.005f);
     plan = readKey(kKeyPPBR, acChg);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 8.221f) < 0.005f);
@@ -299,10 +296,16 @@ static void testProtocolAndMeasuredSensors() {
     plan = readKey(kKeyPSTR, edge);
     assert(out.result == kSmcSuccess && fabsf(decodeLeFloat(out.bytes) - 262.144f) < 0.05f);
 
-    // 5. Unmeasured/modeled power keys, spoofed board IDs, and unbacked control keys
-    //    must be unavailable (0x84) on info/read and rejected with NotWritable on write.
+    // 5. Unmeasured/modeled power keys, pruned duplicate/fragmented keys, CMOS Vb0R,
+    //    spoofed board IDs, and unbacked control keys must be unavailable (0x84) on info/read
+    //    and rejected with NotWritable on write.
     const uint32_t unsupported[] = {
         fourcc('R','P','l','t'),
+        fourcc('V','b','0','R'), fourcc('V','D','0','R'), fourcc('I','B','0','R'),
+        fourcc('T','B','0','T'), fourcc('T','B','2','T'),
+        fourcc('T','g','0','5'), fourcc('T','g','0','D'),
+        fourcc('T','e','0','5'), fourcc('T','e','0','7'), fourcc('T','e','0','8'), fourcc('T','e','0','9'),
+        fourcc('T','p','0','0'), fourcc('T','p','0','1'), fourcc('T','p','0','4'), fourcc('T','p','0','5'),
         fourcc('P','D','0','R'), fourcc('P','D','T','R'),
         fourcc('P','C','P','R'), fourcc('P','G','0','R'), fourcc('P','M','T','R'),
         fourcc('P','B','w','o'),
@@ -321,7 +324,7 @@ static void testProtocolAndMeasuredSensors() {
     }
 
     // 6. All known telemetry keys reject writes cleanly with NotWritable (0x85).
-    for (uint32_t k : {kKeyFNum, kKeyTp00, kKeyIBAC, kKeyPPBR, kKeyPSTR, kKeyMSLD, kKeyVD0R}) {
+    for (uint32_t k : {kKeyFNum, kKeyTC4c, kKeyTG0D, kKeyIBAC, kKeyPPBR, kKeyPSTR, kKeyMSLD}) {
         plan = writeKey(k, 1u, 1u, snap);
         assert(plan.ioStatus == SmcIoStatus::NotWritable && out.result == kSmcNotWritable);
     }
@@ -330,12 +333,12 @@ static void testProtocolAndMeasuredSensors() {
     SensorSnapshot empty{};
     const uint32_t dynamicKeys[] = {
         kKeymTPL, kKeyACN, kKeyTC0P, kKeyTC0D,
-        kKeyTe05, kKeyTe07, kKeyTe08, kKeyTe09,
-        kKeyTp00, kKeyTp01, kKeyTp04, kKeyTp05,
-        kKeyTs0P, kKeyTs1P, kKeyTg05, kKeyTg0D,
+        kKeyTC0c, kKeyTC1c, kKeyTC2c, kKeyTC3c,
+        kKeyTC4c, kKeyTC5c, kKeyTC6c, kKeyTC7c,
+        kKeyTs0P, kKeyTs1P, kKeyTG0D,
         kKeyTN0P, kKeyTm02, kKeyTH0x, kKeyTW0P,
-        kKeyTm0P, kKeyTm0S, kKeyTB0T, kKeyTB1T, kKeyTB2T,
-        kKeyB0AV, kKeyB0AC, kKeyVB0R, kKeyIB0R, kKeyIBAC, kKeyPPBR, kKeyPSTR, kKeyVD0R,
+        kKeyTm0P, kKeyTm0S, kKeyTB1T,
+        kKeyB0AV, kKeyB0AC, kKeyVB0R, kKeyIBAC, kKeyPPBR, kKeyPSTR,
     };
     for (uint32_t k : dynamicKeys) {
         plan = readKey(k, empty);
@@ -348,7 +351,7 @@ static void testProtocolAndMeasuredSensors() {
     partialBat.batTempValid = false;
     partialBat.batVoltageMv = 0u;
     partialBat.batCurrentMa = 0;
-    plan = readKey(kKeyTB0T, partialBat);
+    plan = readKey(kKeyTB1T, partialBat);
     assert(out.result == kSmcKeyNotFound);
     plan = readKey(kKeyB0AV, partialBat);
     assert(out.result == kSmcKeyNotFound);
@@ -377,7 +380,7 @@ static void testTelemetrySnapshotFormat() {
     assert(static_cast<size_t>(n) == strlen(buf) + 1u);
     assert(strstr(buf, "v=1 mtpl_ok=0 mtpl=-1 cpu=-32768 ") != nullptr);
     assert(strstr(buf, "nvme=-32768 ssd=-32768 ") != nullptr);
-    assert(strstr(buf, "smc=36/0") != nullptr);
+    assert(strstr(buf, "smc=31/0") != nullptr);
     // Confirm zero modeled rail power fields appear in hw.gaokun.telemetry.
     assert(strstr(buf, "psys=") == nullptr && strstr(buf, "pcpu=") == nullptr &&
            strstr(buf, "pdcin=") == nullptr && strstr(buf, "cal=") == nullptr);
