@@ -6,7 +6,25 @@
 
 #if GK3_DEVICE
 extern "C" void gaokun_gpu_log(const char *,...) __attribute__((format(printf,1,2)));
+extern "C" bool PE_parse_boot_argn(const char *, void *, int);
 #endif
+static volatile uint32_t gIfpcActive = 0;
+static volatile uint32_t gIfpcLock = 0;
+static volatile uint32_t gIfpcSets = 0;
+static volatile uint32_t gIfpcGxWasOff = 0;
+static volatile uint32_t gIfpcErrs = 0;
+static inline void ifpcLockAcquire() {
+    while (__atomic_test_and_set(&gIfpcLock, __ATOMIC_ACQUIRE)) {}
+}
+static inline void ifpcLockRelease() {
+    __atomic_clear(&gIfpcLock, __ATOMIC_RELEASE);
+}
+extern "C" void gaokun_ifpc_stats(uint32_t *active, uint32_t *sets, uint32_t *gxOff, uint32_t *errs) {
+    if (active) *active = __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE);
+    if (sets) *sets = __atomic_load_n(&gIfpcSets, __ATOMIC_RELAXED);
+    if (gxOff) *gxOff = __atomic_load_n(&gIfpcGxWasOff, __ATOMIC_RELAXED);
+    if (errs) *errs = __atomic_load_n(&gIfpcErrs, __ATOMIC_RELAXED);
+}
 namespace gaokun {
 namespace {
 Platform &board(void *ctx) { return *static_cast<Platform *>(ctx); }
@@ -23,13 +41,45 @@ int writeReg(void *ctx, uint32_t reg, uint32_t value) {
     auto &p = board(ctx);
     auto &io = p.io[7];
     if (!p.gpuAllowed || reg >= 0x10000 || !healthy(p)) return -1;
+    if (__atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE)) {
+        ifpcLockAcquire();
+        uint32_t wasOff = 0;
+        if (A690GmuOobGpuSet(&p.device->gmu, &wasOff) != A690GmuSuccess) {
+            __atomic_fetch_add(&gIfpcErrs, 1u, __ATOMIC_RELAXED);
+            ifpcLockRelease();
+            return -1;
+        }
+        __atomic_fetch_add(&gIfpcSets, 1u, __ATOMIC_RELAXED);
+        if (wasOff) __atomic_fetch_add(&gIfpcGxWasOff, 1u, __ATOMIC_RELAXED);
+        int rc = io.write32(io.cookie, size_t(reg)*4, value);
+        if (!rc) rc = io.barrier(io.cookie);
+        (void)A690GmuOobGpuClear(&p.device->gmu);
+        ifpcLockRelease();
+        return rc;
+    }
     return io.write32(io.cookie, size_t(reg)*4, value);
 }
 int readReg(void *ctx, uint32_t reg, uint32_t *v) {
     auto &p = board(ctx);
     auto &io = p.io[7];
-    if (!p.gpuAllowed || reg >= 0x10000 || !healthy(p) ||
-        io.read32(io.cookie, size_t(reg)*4, v)) return -1;
+    if (!p.gpuAllowed || reg >= 0x10000 || !healthy(p)) return -1;
+    if (__atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE)) {
+        ifpcLockAcquire();
+        uint32_t wasOff = 0;
+        if (A690GmuOobGpuSet(&p.device->gmu, &wasOff) != A690GmuSuccess) {
+            __atomic_fetch_add(&gIfpcErrs, 1u, __ATOMIC_RELAXED);
+            ifpcLockRelease();
+            return -1;
+        }
+        __atomic_fetch_add(&gIfpcSets, 1u, __ATOMIC_RELAXED);
+        if (wasOff) __atomic_fetch_add(&gIfpcGxWasOff, 1u, __ATOMIC_RELAXED);
+        int rc = io.read32(io.cookie, size_t(reg)*4, v);
+        if (!rc) rc = synchronize(ctx);
+        (void)A690GmuOobGpuClear(&p.device->gmu);
+        ifpcLockRelease();
+        return rc;
+    }
+    if (io.read32(io.cookie, size_t(reg)*4, v)) return -1;
     return synchronize(ctx);
 }
 int fenceStatus(void *ctx, int clear, uint32_t *value) {
@@ -126,7 +176,17 @@ int publishDesktop(Platform &p,Cp &cp) {
             static_cast<const uint8_t *>(p.device->in.command.cpu) + (fenceVa - ringVa));
         gaokun_flush_set_fence_word(&fencePage[1]);
     }
-    return startDesktop(p,cp,timer(p),readReg);
+    int rc = startDesktop(p,cp,timer(p),readReg);
+    if (rc == 0 && A690GmuEnableIfpc && p.device) {
+        __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
+        if (A690GmuOobGpuClear(&p.device->gmu) == A690GmuSuccess) {
+            gaokun_gpu_log("GMU IFPC active (hyst=0xffff, boot OOB released)");
+        } else {
+            __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&gIfpcErrs, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    return rc;
 }
 #endif
 Failure startHardware(Device &d, Platform &p, Cp &cp) {
@@ -135,6 +195,13 @@ Failure startHardware(Device &d, Platform &p, Cp &cp) {
     if (!p.reserve || !p.healthy || !p.publish || !p.acquireCpu ||
         !p.confirmIdle || !p.zap.pas || !p.zap.stageAndUnmap) return Failure::NoOwner;
     p.device = &d;
+#if GK3_DEVICE
+    {
+        unsigned ifpcArg = 0;
+        if (PE_parse_boot_argn("gk-ifpc", &ifpcArg, sizeof(ifpcArg)) && ifpcArg == 1)
+            A690GmuEnableIfpc = 1;
+    }
+#endif
     if (auto rc = startKit(d, p); rc != Failure::None) return rc;
 #if GK3_DEVICE
     gaokun_gpu_log("GMU HFI ack=%x GX=%u",unsigned(d.start.protocol.acknowledged_stages),unsigned(d.gx.gx_on));

@@ -244,6 +244,69 @@ def port(t):
             .replace("A650", "A690")
             .replace("PIPA_A690", "GAOKUN_A690")
         )
+        if ext == ".h":
+            assert "A690GmuPowerGx(" in txt, "A690GmuPowerGx not found in .h"
+            txt = txt.replace(
+                "A690GmuStatus A690GmuPowerGx(",
+                "extern unsigned A690GmuEnableIfpc;\n"
+                "A690GmuStatus A690GmuOobGpuSet(A690GmuDevice *d, uint32_t *was_off);\n"
+                "A690GmuStatus A690GmuOobGpuClear(A690GmuDevice *d);\n"
+                "A690GmuStatus A690GmuPowerGx(",
+                1,
+            )
+        else:
+            txt = txt.replace(
+                "GMU_PWR_COL_INTER_FRAME_CTRL = 0x50c0, GMU_RPMH_CTRL = 0x50e8,",
+                "GMU_PWR_COL_INTER_FRAME_CTRL = 0x50c0, GMU_PWR_COL_INTER_FRAME_HYST = 0x50c1, GMU_PWR_COL_SPTPRAC_HYST = 0x50c2, GMU_RPMH_CTRL = 0x50e8,",
+                1,
+            )
+            txt = txt.replace(
+                "1, 1, 1, 0x9c40400u};",
+                "1, 1, 1, A690GmuEnableIfpc ? 0x9c40403u : 0x9c40400u};",
+                1,
+            )
+            txt = txt.replace(
+                "        for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; ++i)\n"
+                "            if (core_write(d, regs[i], values[i], r)) {status = A690GmuIoError; goto failed;}",
+                "        if (A690GmuEnableIfpc) {\n"
+                "            if (core_write(d, GMU_PWR_COL_INTER_FRAME_HYST, 0x0000ffffu, r)) {status = A690GmuIoError; goto failed;}\n"
+                "        }\n"
+                "        for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; ++i)\n"
+                "            if (core_write(d, regs[i], values[i], r)) {status = A690GmuIoError; goto failed;}",
+                1,
+            )
+            assert "A690GmuStatus A690GmuPowerGx(" in txt, "A690GmuPowerGx not found in .c"
+            txt = txt.replace(
+                "A690GmuStatus A690GmuPowerGx(",
+                "unsigned A690GmuEnableIfpc = 0;\n"
+                "#define OOB_GPU_CLEAR_REQUEST 31\n"
+                "A690GmuStatus A690GmuOobGpuSet(A690GmuDevice *d, uint32_t *was_off) {\n"
+                "    if (!d || d->poisoned) return A690GmuPoisoned;\n"
+                "    A690GmuResult io = {0};\n"
+                "    uint32_t st = 0, info = 0;\n"
+                "    if (core_read(d, GMU_SPTPRAC_PWR_CLK_STATUS, &st, &io)) return A690GmuIoError;\n"
+                "    if (was_off) *was_off = (st & GX_OFF_BITS) ? 1u : 0u;\n"
+                "    if (core_write(d, GMU_HOST2GMU_INTR_SET, 1u << OOB_GPU_SET_REQUEST, &io) || d->io.barrier(d->io.cookie)) return A690GmuIoError;\n"
+                "    A690GmuStatus status = A690GmuTimeout;\n"
+                "    for (unsigned p = 0; p < 200; ++p) {\n"
+                "        if (core_read(d, GMU_GMU2HOST_INTR_INFO, &info, &io)) return A690GmuIoError;\n"
+                "        if (info & (1u << OOB_GPU_SET_ACK)) { status = A690GmuSuccess; break; }\n"
+                "        if (d->services.wait_us(d->services.cookie, 50)) return A690GmuClockError;\n"
+                "    }\n"
+                "    if (core_write(d, GMU_GMU2HOST_INTR_CLR, 1u << OOB_GPU_SET_ACK, &io) || d->io.barrier(d->io.cookie)) return A690GmuIoError;\n"
+                "    if (core_read(d, GMU_SPTPRAC_PWR_CLK_STATUS, &st, &io)) return A690GmuIoError;\n"
+                "    if (status == A690GmuSuccess && (st & GX_OFF_BITS)) status = A690GmuStateMismatch;\n"
+                "    return status;\n"
+                "}\n"
+                "A690GmuStatus A690GmuOobGpuClear(A690GmuDevice *d) {\n"
+                "    if (!d || d->poisoned) return A690GmuPoisoned;\n"
+                "    A690GmuResult io = {0};\n"
+                "    if (core_write(d, GMU_HOST2GMU_INTR_SET, 1u << OOB_GPU_CLEAR_REQUEST, &io) || d->io.barrier(d->io.cookie)) return A690GmuIoError;\n"
+                "    return A690GmuSuccess;\n"
+                "}\n"
+                "A690GmuStatus A690GmuPowerGx(",
+                1,
+            )
         (t / ("A690Gmu" + ext)).write_text(
             "/* Gaokun3 SC8280XP port of xVanTuring/UniXNU-pipa. */\n" + txt
         )

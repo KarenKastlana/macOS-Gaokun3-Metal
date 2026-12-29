@@ -90,6 +90,7 @@ void gaokun_client_sample(char *,size_t);
 bool native_adreno_fences(uint32_t *,uint32_t *);
 }
 
+extern "C" void gaokun_ifpc_stats(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
 namespace gaokun {
 namespace {
 constexpr uint64_t limit=sqeVa+0xb000;
@@ -132,6 +133,16 @@ void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uin
     putNum("In use system memory", snap.inUseBytes, 64);
     putNum("Alloc system memory", snap.allocBytes, 64);
     putNum("recoveryCount", snap.recoveryCount, 32);
+    {
+        uint32_t ia = 0, is = 0, ig = 0, ie = 0;
+        gaokun_ifpc_stats(&ia, &is, &ig, &ie);
+        if (ia || is || ie) {
+            putNum("GaokunIfpcActive", ia, 32);
+            putNum("GaokunIfpcSets", is, 32);
+            putNum("GaokunIfpcGxOff", ig, 32);
+            putNum("GaokunIfpcErrs", ie, 32);
+        }
+    }
     acc->setProperty("PerformanceStatistics", dict);
     dict->release();
 }

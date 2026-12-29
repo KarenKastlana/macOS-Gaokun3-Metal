@@ -174,12 +174,29 @@ def core(ring):
             "            return NativeAdrenoRingFenceComplete;}",
         )
         require(rc.count(include) == 1, "A690 ring include changed")
-        trace_ring.write_text(
-            rc.replace(
-                include,
-                include + 'extern "C" void gaokun_frame_trace_fence(uint32_t);\n',
-            )
+        rc = rc.replace(
+            include,
+            include + 'extern "C" void gaokun_frame_trace_fence(uint32_t);\n',
+            1,
         )
+        # Wave 2A: CP_SET_MARKER(0x101/0x100) IFPC bracketing around A690 ring submissions
+        rc = rc.replace("RingA6xxPrologueWords = 6,", "RingA6xxPrologueWords = 8,", 1)
+        rc = rc.replace(
+            "    if(n!=RingA6xxPrologueWords+(table?RingA6xxTableWords:0u))return poison();",
+            "    { const uint32_t m_off=0x101u; n=packet(words,n,RingSetMarker,&m_off,1); if(!n)return poison(); }\n"
+            "    if(n!=RingA6xxPrologueWords+(table?RingA6xxTableWords:0u))return poison();",
+            1,
+        )
+        rc = rc.replace("RingFenceWords = 7,", "RingFenceWords = 9,", 1)
+        rc = rc.replace(
+            "    words[4]=(uint32_t)at4;words[5]=(uint32_t)(at4>>32);words[6]=seqno;\n"
+            "    for(uint32_t i=0;i<RingFenceWords;++i)ring_[(at+i)&mask]=words[i];",
+            "    words[4]=(uint32_t)at4;words[5]=(uint32_t)(at4>>32);words[6]=seqno;\n"
+            "    { const uint32_t m_on=0x100u; if(!packet(words,7,RingSetMarker,&m_on,1))return poison(); }\n"
+            "    for(uint32_t i=0;i<RingFenceWords;++i)ring_[(at+i)&mask]=words[i];",
+            1,
+        )
+        trace_ring.write_text(rc)
     submit.write_text(s.replace("native_adreno_unstick[13]=timeout_us;", ""))
     # gk-pt runtime trigger: the next user submission that passes here (under the publish lock) may switch the CP table.
     hook = 'extern "C" bool gaokun_pt_take(uint64_t *);\n'

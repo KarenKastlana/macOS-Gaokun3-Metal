@@ -100,7 +100,7 @@ static bool send(Platform &p,unsigned level) {
     uint32_t rpmh=0,ready=0,reset=0,fault=0;
     if(gmu.poisoned || h.poisoned || h.pending_header || h.cookie!=&gmu ||
        !gmu.startup.completed || !d.gx.gx_on || d.gx.vote_status || d.gx.vote_error ||
-       !telemetry::accessible(p) || !telemetry::word(p.io[2],0x5000,reset) || reset ||
+       !telemetry::accessible(p, false) || !telemetry::word(p.io[2],0x5000,reset) || reset ||
        !telemetry::word(p.io[2],0x5180,ready) || !(ready&1) ||
        !telemetry::word(p.io[2],0x5192,fault) || (fault&0x800000) ||
        !telemetry::word(p.io[2],0x50e8,rpmh) || (rpmh&0xf11)!=0xf11 ||
@@ -153,7 +153,7 @@ static void run(void *cookie,wait_result_t) {
     bool recheck=false;
     // Keep the qualified GMU-only cadence on the SYSMEM profile.
     // CP table-switch validation applies to the ordered M9 path.
-    const bool checkCp=livePanel && livePanel->orderedScan;
+    const bool checkCp=livePanel && livePanel->orderedScan && !A690GmuEnableIfpc;
     const bool rotationGuard=livePanel && livePanel->timed;
     while(!get(st.stop)) {
         if(rotationGuard && !gaokun_rotation_active()) {
@@ -258,7 +258,7 @@ static unsigned sample(Platform &p,char (*rows)[96],unsigned rc,unsigned mask,
         unsigned busy=0;
         const Reading cur{v,us};
         const bool usable=!rc && mask==255 && peak>0 && peak<=cool;
-        const bool checkCp=livePanel && livePanel->orderedScan;
+        const bool checkCp=livePanel && livePanel->orderedScan && !A690GmuEnableIfpc;
         const bool ready=start.observe(usable && loadPct(last,cur,busy,checkCp),cur.c.busy>last.c.busy);
         last=usable?cur:Reading{};
         if(ready && !get(st.stop)) {
