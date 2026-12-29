@@ -416,11 +416,11 @@ int main() {
     IOUserClient *uc = nullptr;
     assert(smc->newUserClient(current_task(), nullptr, 0u, &uc) == kIOReturnSuccess && uc);
 
-    // 1. Cold GPU cache: SMC reads (Tg05/Tg0D) + hw.gaokun.telemetry MUST perform ZERO maps & ZERO MMIO!
+    // 1. Cold GPU cache: SMC read (TG0D) + hw.gaokun.telemetry MUST perform ZERO maps & ZERO MMIO!
     uint8_t bytes[32]{};
     char snap[512]{};
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg05, bytes) == gaokun_smc::kSmcKeyNotFound);
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg0D, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyTG0D, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::fourcc('T','g','0','5'), bytes) == gaokun_smc::kSmcKeyNotFound);
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
     assert(strstr(snap, "mtpl_ok=0 mtpl=-1 ") != nullptr);
     assert(strstr(snap, "gpu=-32768 ") != nullptr);
@@ -433,11 +433,11 @@ int main() {
     assert(gMapCalls == 1u && gMmioReads >= 16u);
     const unsigned readsAfterPoll = gMmioReads;
 
-    // Warm cache: SMC + sysctl read cached GPU peak/avg with ZERO additional MMIO!
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg05, bytes) == gaokun_smc::kSmcSuccess);
+    // Warm cache: SMC + sysctl read cached GPU peak with ZERO additional MMIO!
+    assert(readSmcKey(uc, gaokun_smc::kKeyTG0D, bytes) == gaokun_smc::kSmcSuccess);
     assert(fabsf(decodeFltLe(bytes) - 58.0f) < 0.01f);
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg0D, bytes) == gaokun_smc::kSmcSuccess);
-    assert(fabsf(decodeFltLe(bytes) - 51.0f) < 0.01f);
+    assert(readSmcKey(uc, gaokun_smc::fourcc('T','g','0','5'), bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::fourcc('T','g','0','D'), bytes) == gaokun_smc::kSmcKeyNotFound);
     gMockMtpl = 0u; // Nominal (valid 0!)
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
     assert(strstr(snap, "mtpl_ok=1 mtpl=0 ") != nullptr);
@@ -446,10 +446,9 @@ int main() {
 
     // 3. Boundary freshness at t=10000ms (age == 10000ms: still fresh) vs t=10001ms (age > 10000ms: expired!).
     gNowMs = 10000ULL;
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg05, bytes) == gaokun_smc::kSmcSuccess);
+    assert(readSmcKey(uc, gaokun_smc::kKeyTG0D, bytes) == gaokun_smc::kSmcSuccess);
     gNowMs = 10001ULL;
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg05, bytes) == gaokun_smc::kSmcKeyNotFound);
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg0D, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyTG0D, bytes) == gaokun_smc::kSmcKeyNotFound);
     gMockMtpl = 4u; // Critical
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
     assert(strstr(snap, "mtpl_ok=1 mtpl=4 ") != nullptr);
@@ -461,7 +460,7 @@ int main() {
     gNowMs = 12000ULL;
     setGpuRegs(true, 1050, 1050);
     assert(gaokun_gpuss_temperature(&pk) == 0xFFu && pk == 1050);
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg05, bytes) == gaokun_smc::kSmcSuccess);
+    assert(readSmcKey(uc, gaokun_smc::kKeyTG0D, bytes) == gaokun_smc::kSmcSuccess);
     assert(fabsf(decodeFltLe(bytes) - 105.0f) < 0.01f);
 
     gNowMs = 12500ULL;
@@ -471,8 +470,7 @@ int main() {
     const unsigned readsAfterInvalid = gMmioReads;
     int cpk = 999, cavg = 999;
     assert(gaokun_gpuss_temperature_cached(&cpk, &cavg) == 0u && cpk == 0 && cavg == 0);
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg05, bytes) == gaokun_smc::kSmcKeyNotFound);
-    assert(readSmcKey(uc, gaokun_smc::kKeyTg0D, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyTG0D, bytes) == gaokun_smc::kSmcKeyNotFound);
     gMockMtpl = UINT32_MAX;
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
     assert(strstr(snap, "mtpl_ok=0 mtpl=-1 ") != nullptr);
@@ -513,7 +511,7 @@ int main() {
     assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcSuccess);
     assert(fabsf(decodeFltLe(bytes) - 0.0f) < 0.001f);
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
-    assert(strstr(snap, "smc=36/0") != nullptr);
+    assert(strstr(snap, "smc=31/0") != nullptr);
 
     uc->release();
     smc->release();

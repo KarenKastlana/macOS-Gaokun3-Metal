@@ -58,22 +58,23 @@ static constexpr uint32_t kKeyMSLD     = fourcc('M', 'S', 'L', 'D'); // EC clams
 static constexpr uint32_t kKeyACN      = fourcc('A', 'C', '-', 'N'); // EC AC adapter online 0/1
 
 // SC8280XP TSENS0/1 CPU/SoC keys (4x A78C E-cores + 4x X1C P-cores + AOSS + package).
+// Per-core sensors use cross-platform TC0c..TC7c (Platform.all, average-enabled in Stats.app)
+// rather than fragmented Apple M-generation-specific Te*/Tp* keys.
 static constexpr uint32_t kKeyTC0P     = fourcc('T', 'C', '0', 'P'); // CPUSS package (tsens0/1[9])
 static constexpr uint32_t kKeyTC0D     = fourcc('T', 'C', '0', 'D'); // CPU die peak
-static constexpr uint32_t kKeyTe05     = fourcc('T', 'e', '0', '5'); // cpu0
-static constexpr uint32_t kKeyTe07     = fourcc('T', 'e', '0', '7'); // cpu1
-static constexpr uint32_t kKeyTe08     = fourcc('T', 'e', '0', '8'); // cpu2
-static constexpr uint32_t kKeyTe09     = fourcc('T', 'e', '0', '9'); // cpu3
-static constexpr uint32_t kKeyTp00     = fourcc('T', 'p', '0', '0'); // cpu4
-static constexpr uint32_t kKeyTp01     = fourcc('T', 'p', '0', '1'); // cpu5
-static constexpr uint32_t kKeyTp04     = fourcc('T', 'p', '0', '4'); // cpu6
-static constexpr uint32_t kKeyTp05     = fourcc('T', 'p', '0', '5'); // cpu7
+static constexpr uint32_t kKeyTC0c     = fourcc('T', 'C', '0', 'c'); // cpu0 (A78C)
+static constexpr uint32_t kKeyTC1c     = fourcc('T', 'C', '1', 'c'); // cpu1 (A78C)
+static constexpr uint32_t kKeyTC2c     = fourcc('T', 'C', '2', 'c'); // cpu2 (A78C)
+static constexpr uint32_t kKeyTC3c     = fourcc('T', 'C', '3', 'c'); // cpu3 (A78C)
+static constexpr uint32_t kKeyTC4c     = fourcc('T', 'C', '4', 'c'); // cpu4 (X1C)
+static constexpr uint32_t kKeyTC5c     = fourcc('T', 'C', '5', 'c'); // cpu5 (X1C)
+static constexpr uint32_t kKeyTC6c     = fourcc('T', 'C', '6', 'c'); // cpu6 (X1C)
+static constexpr uint32_t kKeyTC7c     = fourcc('T', 'C', '7', 'c'); // cpu7 (X1C)
 static constexpr uint32_t kKeyTs0P     = fourcc('T', 's', '0', 'P'); // SoC AOSS (tsens0[0])
 static constexpr uint32_t kKeyTs1P     = fourcc('T', 's', '1', 'P'); // Skin sensor (strictly ext[7] only)
 
 // SC8280XP TSENS1..3 GPU / NSP / DRAM / PCIe / Wi-Fi & EC 20-ch NTC board temp keys.
-static constexpr uint32_t kKeyTg05     = fourcc('T', 'g', '0', '5'); // GPU peak
-static constexpr uint32_t kKeyTg0D     = fourcc('T', 'g', '0', 'D'); // GPU average
+static constexpr uint32_t kKeyTG0D     = fourcc('T', 'G', '0', 'D'); // GPU diode peak (Platform.all)
 static constexpr uint32_t kKeyTN0P     = fourcc('T', 'N', '0', 'P'); // Hexagon NSP
 static constexpr uint32_t kKeyTm02     = fourcc('T', 'm', '0', '2'); // LPDDR DRAM
 static constexpr uint32_t kKeyTH0x     = fourcc('T', 'H', '0', 'x'); // PCIe0 / NVMe
@@ -81,18 +82,15 @@ static constexpr uint32_t kKeyTW0P     = fourcc('T', 'W', '0', 'P'); // PCIe1 / 
 static constexpr uint32_t kKeyTm0P     = fourcc('T', 'm', '0', 'P'); // EC NTC board median
 static constexpr uint32_t kKeyTm0S     = fourcc('T', 'm', '0', 'S'); // EC NTC board peak
 
-// Huawei EC measured battery & USB-PD electrical telemetry keys.
-static constexpr uint32_t kKeyTB0T     = fourcc('T', 'B', '0', 'T');
-static constexpr uint32_t kKeyTB1T     = fourcc('T', 'B', '1', 'T');
-static constexpr uint32_t kKeyTB2T     = fourcc('T', 'B', '2', 'T');
+// Huawei EC measured battery electrical telemetry keys (zero single-sensor duplicates;
+// VB0R stays distinct from Vb0R CMOS and VD0R is omitted as fw=0x303 exposes no PD VBUS).
+static constexpr uint32_t kKeyTB1T     = fourcc('T', 'B', '1', 'T'); // Battery thermistor (EC 0x9C)
 static constexpr uint32_t kKeyB0AV     = fourcc('B', '0', 'A', 'V'); // Battery mV (ui16 LE)
 static constexpr uint32_t kKeyB0AC     = fourcc('B', '0', 'A', 'C'); // Battery mA (si16 LE)
 static constexpr uint32_t kKeyVB0R     = fourcc('V', 'B', '0', 'R'); // Battery V (flt)
-static constexpr uint32_t kKeyIB0R     = fourcc('I', 'B', '0', 'R'); // Battery |A| (flt)
 static constexpr uint32_t kKeyIBAC     = fourcc('I', 'B', 'A', 'C'); // Battery signed A (flt)
 static constexpr uint32_t kKeyPPBR     = fourcc('P', 'P', 'B', 'R'); // Battery pack |V*I| W (flt)
 static constexpr uint32_t kKeyPSTR     = fourcc('P', 'S', 'T', 'R'); // System total W (flt, discharge-only)
-static constexpr uint32_t kKeyVD0R     = fourcc('V', 'D', '0', 'R'); // Negotiated UCSI PD V (flt)
 
 // Extended TSENS channel indices matching S2-a gaokun_tsens_ext_temperatures(int outDeciC[8]).
 static constexpr unsigned kExtCpuSs    = 0u;
@@ -118,36 +116,31 @@ static constexpr KeyDesc kKeyTable[] = {
     { kKeyB0AC,     2u, kTypeSi16, kAttrRead }, // 'B0AC'
     { kKeyB0AV,     2u, kTypeUi16, kAttrRead }, // 'B0AV'
     { kKeyFNum,     1u, kTypeUi8,  kAttrRead }, // 'FNum'
-    { kKeyIB0R,     4u, kTypeFlt,  kAttrRead }, // 'IB0R'
     { kKeyIBAC,     4u, kTypeFlt,  kAttrRead }, // 'IBAC'
     { kKeyMSLD,     1u, kTypeUi8,  kAttrRead }, // 'MSLD'
     { kKeyPPBR,     4u, kTypeFlt,  kAttrRead }, // 'PPBR'
     { kKeyPSTR,     4u, kTypeFlt,  kAttrRead }, // 'PSTR'
-    { kKeyTB0T,     4u, kTypeFlt,  kAttrRead }, // 'TB0T'
     { kKeyTB1T,     4u, kTypeFlt,  kAttrRead }, // 'TB1T'
-    { kKeyTB2T,     4u, kTypeFlt,  kAttrRead }, // 'TB2T'
     { kKeyTC0D,     4u, kTypeFlt,  kAttrRead }, // 'TC0D'
     { kKeyTC0P,     4u, kTypeFlt,  kAttrRead }, // 'TC0P'
+    { kKeyTC0c,     4u, kTypeFlt,  kAttrRead }, // 'TC0c'
+    { kKeyTC1c,     4u, kTypeFlt,  kAttrRead }, // 'TC1c'
+    { kKeyTC2c,     4u, kTypeFlt,  kAttrRead }, // 'TC2c'
+    { kKeyTC3c,     4u, kTypeFlt,  kAttrRead }, // 'TC3c'
+    { kKeyTC4c,     4u, kTypeFlt,  kAttrRead }, // 'TC4c'
+    { kKeyTC5c,     4u, kTypeFlt,  kAttrRead }, // 'TC5c'
+    { kKeyTC6c,     4u, kTypeFlt,  kAttrRead }, // 'TC6c'
+    { kKeyTC7c,     4u, kTypeFlt,  kAttrRead }, // 'TC7c'
+    { kKeyTG0D,     4u, kTypeFlt,  kAttrRead }, // 'TG0D'
     { kKeyTH0x,     4u, kTypeFlt,  kAttrRead }, // 'TH0x'
     { kKeyTN0P,     4u, kTypeFlt,  kAttrRead }, // 'TN0P'
     { kKeyTW0P,     4u, kTypeFlt,  kAttrRead }, // 'TW0P'
-    { kKeyTe05,     4u, kTypeFlt,  kAttrRead }, // 'Te05'
-    { kKeyTe07,     4u, kTypeFlt,  kAttrRead }, // 'Te07'
-    { kKeyTe08,     4u, kTypeFlt,  kAttrRead }, // 'Te08'
-    { kKeyTe09,     4u, kTypeFlt,  kAttrRead }, // 'Te09'
-    { kKeyTg05,     4u, kTypeFlt,  kAttrRead }, // 'Tg05'
-    { kKeyTg0D,     4u, kTypeFlt,  kAttrRead }, // 'Tg0D'
     { kKeyTm02,     4u, kTypeFlt,  kAttrRead }, // 'Tm02'
     { kKeyTm0P,     4u, kTypeFlt,  kAttrRead }, // 'Tm0P'
     { kKeyTm0S,     4u, kTypeFlt,  kAttrRead }, // 'Tm0S'
-    { kKeyTp00,     4u, kTypeFlt,  kAttrRead }, // 'Tp00'
-    { kKeyTp01,     4u, kTypeFlt,  kAttrRead }, // 'Tp01'
-    { kKeyTp04,     4u, kTypeFlt,  kAttrRead }, // 'Tp04'
-    { kKeyTp05,     4u, kTypeFlt,  kAttrRead }, // 'Tp05'
     { kKeyTs0P,     4u, kTypeFlt,  kAttrRead }, // 'Ts0P'
     { kKeyTs1P,     4u, kTypeFlt,  kAttrRead }, // 'Ts1P'
     { kKeyVB0R,     4u, kTypeFlt,  kAttrRead }, // 'VB0R'
-    { kKeyVD0R,     4u, kTypeFlt,  kAttrRead }, // 'VD0R'
     { kKeymTPL,     1u, kTypeUi8,  kAttrRead }, // 'mTPL'
 };
 
@@ -507,27 +500,23 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
             avail = readCpuDiePeakDeciC(snap, dC);
             if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u);
             break;
-        case kKeyTe05: avail = readCpuTempDeciC(snap, 1u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTe07: avail = readCpuTempDeciC(snap, 2u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTe08: avail = readCpuTempDeciC(snap, 3u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTe09: avail = readCpuTempDeciC(snap, 4u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTp00: avail = readCpuTempDeciC(snap, 5u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTp01: avail = readCpuTempDeciC(snap, 6u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTp04: avail = readCpuTempDeciC(snap, 7u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
-        case kKeyTp05: avail = readCpuTempDeciC(snap, 8u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC0c: avail = readCpuTempDeciC(snap, 1u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC1c: avail = readCpuTempDeciC(snap, 2u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC2c: avail = readCpuTempDeciC(snap, 3u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC3c: avail = readCpuTempDeciC(snap, 4u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC4c: avail = readCpuTempDeciC(snap, 5u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC5c: avail = readCpuTempDeciC(snap, 6u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC6c: avail = readCpuTempDeciC(snap, 7u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
+        case kKeyTC7c: avail = readCpuTempDeciC(snap, 8u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTs0P: avail = readCpuTempDeciC(snap, 0u, dC); if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTs1P:
             // Strictly real skin sensor only; never alias to EC NTC or SoC temp.
             avail = readExtTempDeciC(snap, kExtSkin, dC);
             if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u);
             break;
-        case kKeyTg05:
+        case kKeyTG0D:
             avail = snap.gpuValid;
             if (avail) putFloatRatioLe(plan.out.bytes, snap.gpuPeakDeciC, 10u);
-            break;
-        case kKeyTg0D:
-            avail = snap.gpuValid;
-            if (avail) putFloatRatioLe(plan.out.bytes, snap.gpuAvgDeciC, 10u);
             break;
         case kKeyTN0P: avail = readExtTempDeciC(snap, kExtNsp, dC);      if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
         case kKeyTm02: avail = readExtTempDeciC(snap, kExtDram, dC);     if (avail) putFloatRatioLe(plan.out.bytes, dC, 10u); break;
@@ -541,9 +530,7 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
             avail = (snap.ntcValidMask != 0u) && (snap.ntcMaxDeciC != -32768);
             if (avail) putFloatRatioLe(plan.out.bytes, snap.ntcMaxDeciC, 10u);
             break;
-        case kKeyTB0T:
         case kKeyTB1T:
-        case kKeyTB2T:
             avail = snap.batValid && snap.batTempValid;
             if (avail) putFloatRatioLe(plan.out.bytes, snap.batTempDeciC, 10u);
             break;
@@ -559,16 +546,6 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
             avail = snap.batValid && snap.batVoltageMv > 0u;
             if (avail) putFloatRatioLe(plan.out.bytes, snap.batVoltageMv, 1000u);
             break;
-        case kKeyIB0R: {
-            avail = snap.batValid;
-            if (avail) {
-                const int32_t absMa = snap.batCurrentMa < 0
-                                          ? -static_cast<int32_t>(snap.batCurrentMa)
-                                          : static_cast<int32_t>(snap.batCurrentMa);
-                putFloatRatioLe(plan.out.bytes, absMa, 1000u);
-            }
-            break;
-        }
         case kKeyIBAC:
             avail = snap.batValid;
             if (avail) {
@@ -588,10 +565,6 @@ inline SmcCallPlan evaluateStructCall(const void *inBuf, size_t inSize,
                 putFloatRatioLe(plan.out.bytes,
                                 batteryPackAbsMw(snap.batVoltageMv, snap.batCurrentMa), 1000u);
             }
-            break;
-        case kKeyVD0R:
-            avail = snap.pdValid && snap.pdVoltageMv > 0u;
-            if (avail) putFloatRatioLe(plan.out.bytes, snap.pdVoltageMv, 1000u);
             break;
         default:
             avail = false;
