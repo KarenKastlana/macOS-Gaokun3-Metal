@@ -140,6 +140,8 @@ static uint32_t gMcuSeq = 0;
 static uint64_t gRx0Count = 0;
 static uint64_t gPressCount = 0;
 static uint64_t gPalmBlockedCount = 0;
+static uint64_t gStylusPose = 0;
+static uint64_t gLastTipDownTime = 0;
 
 } // namespace
 } // namespace ego_pen
@@ -521,6 +523,9 @@ void worker(void *, wait_result_t) {
         releaseAt = 0;
         tilt.reset();
         smooth.reset();
+        // Clear tipDown while retaining last pose/tilt for the 800 ms post-hover fan cone.
+        const uint64_t prevPose = __atomic_load_n(&gStylusPose, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&gStylusPose, prevPose & ~gaokun::touch_opt::kPoseBitTipDown, __ATOMIC_RELEASE);
         IOLockLock(gLock);
         appendPoint(mach_absolute_time(),lastX,lastY,0,0);
         gDiag.inRange = 0;
@@ -712,7 +717,6 @@ void worker(void *, wait_result_t) {
             const bool hasPen = anchor(frame, ar, ac);
             if (hasPen) {
                 lastActiveTime = now;
-                __atomic_store_n(&gLastProximityTime, now, __ATOMIC_RELEASE);
 
                 int g1[81], g2[81];
                 for (unsigned k = 0; k < 81; ++k) {
@@ -767,6 +771,20 @@ void worker(void *, wait_result_t) {
                     lastTx = solver::clampInt(tx, -90, 90);
                     lastTy = solver::clampInt(ty, -90, 90);
                 }
+
+                // Publish lock-free pose + screen-space barrel vector (tip -> barrel)
+                // BEFORE updating gLastProximityTime so palmSnapshot() sees consistent pose.
+                // Note: tilt.outC = asin((col_tip - col_barrel)/len), so with kCtrlFlipX
+                // screen X_barrel - X_tip has the SAME sign as +tilt.outC (and opposite when unflipped).
+                const int palmTiltX = (ctrl.flags & kCtrlTiltEnable)
+                    ? ((ctrl.flags & kCtrlFlipX) ? tilt.outC : -tilt.outC) : 0;
+                const int palmTiltY = (ctrl.flags & kCtrlTiltEnable)
+                    ? ((ctrl.flags & kCtrlFlipY) ? tilt.outR : -tilt.outR) : 0;
+                const uint64_t packedPose = gaokun::touch_opt::packStylusPose(
+                    lastX / 10, lastY / 10, palmTiltX, palmTiltY, true, contact);
+                __atomic_store_n(&gStylusPose, packedPose, __ATOMIC_RELEASE);
+                if (contact) __atomic_store_n(&gLastTipDownTime, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&gLastProximityTime, now, __ATOMIC_RELEASE);
 
                 // 4-slot incell pressure playback (newest decides lift, slots smooth stroke).
                 const uint16_t rawP = (mode==1 && playIdx < 4 && slots[0]) ? slots[playIdx] : newestPress;
@@ -923,6 +941,42 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_pen_ctrl, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLF
 
 } // namespace
 
+#define EGO_PEN_HAS_PALM_SNAPSHOT 1
+inline void notePalmBlocked() {
+    __atomic_add_fetch(&gPalmBlockedCount, 1ULL, __ATOMIC_RELAXED);
+}
+
+inline void palmSnapshot(gaokun::touch_opt::StylusPalmState &out) {
+    out = {};
+    if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) return;
+    if (!(__atomic_load_n(&gCtrl.flags, __ATOMIC_RELAXED) & kCtrlPalmReject)) return;
+    out.enabled = true;
+    const uint64_t now = mach_absolute_time();
+    // Acquire gLastProximityTime before gStylusPose (pairs with release order in worker).
+    const uint64_t prox = __atomic_load_n(&gLastProximityTime, __ATOMIC_ACQUIRE);
+    const uint64_t tipT = __atomic_load_n(&gLastTipDownTime, __ATOMIC_ACQUIRE);
+    const uint64_t pose = __atomic_load_n(&gStylusPose, __ATOMIC_ACQUIRE);
+    const uint64_t pressure = __atomic_load_n(&gMcuPacked, __ATOMIC_ACQUIRE);
+    const uint64_t pressT = uint16_t(pressure) ? ((pressure >> 16) << 8) : 0ULL;
+
+    gaokun::touch_opt::unpackStylusPose(pose, out);
+    auto ageMs = [&](uint64_t stamp) -> uint64_t {
+        if (!stamp) return UINT64_MAX;
+        if (now <= stamp) return 0ULL;
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(now - stamp, &ns);
+        return ns / 1000000ULL;
+    };
+    const uint64_t proxMs  = ageMs(prox);
+    const uint64_t pressMs = ageMs(pressT);
+    const uint64_t tipMs   = ageMs(tipT);
+    out.sinceRangeMs = proxMs < pressMs ? proxMs : pressMs;
+    out.sinceTipMs   = tipMs < pressMs ? tipMs : pressMs;
+    // Fail-safe: never leave tipDown latched if worker stalled past full-withdraw window.
+    if (out.tipDown && out.sinceTipMs >= gaokun::touch_opt::StylusPalmFilter::kFullWithdrawMs)
+        out.tipDown = false;
+}
+
 inline bool palmActive() {
     if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) return false;
     if (!(__atomic_load_n(&gCtrl.flags, __ATOMIC_RELAXED) & kCtrlPalmReject)) return false;
@@ -975,4 +1029,6 @@ extern "C" void gaokun_pen_disconnected(void) {
     ego_pen::storePacket(mach_absolute_time(),0);
     __atomic_store_n(&ego_pen::gMcuPacked, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&ego_pen::gMcuSlots, 0ULL, __ATOMIC_RELEASE);
+    const uint64_t prevPose = __atomic_load_n(&ego_pen::gStylusPose, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&ego_pen::gStylusPose, prevPose & ~gaokun::touch_opt::kPoseBitTipDown, __ATOMIC_RELEASE);
 }
