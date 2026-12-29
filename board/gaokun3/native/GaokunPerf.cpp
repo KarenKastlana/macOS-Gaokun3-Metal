@@ -29,6 +29,7 @@ void gaokun_frame_timing(uint64_t,uint64_t,uint64_t);
 void gaokun_perf_sample(char (*)[96]);
 unsigned gaokun_cpu_temperatures(int outDeciC[10]);
 unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]);
+bool gaokun_tsens_snapshot_raw(gaokun::thermal::TsensRaw46 *out);
 void gaokun_tsens_set_skin(int deciC,bool valid);
 void gaokun_tsens_poll_all(void);
 bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,
@@ -163,12 +164,11 @@ struct Region {
 };
 // One mapping of the containing native page, never alias the 4 KiB domains.
 Region epss{},sensors{},sensors1{};
-// Compute aggregated thermal zones locally on read from per-bank atomic snapshots.
+// Read freshness-gated 46-channel atomic TSENS snapshot without touching MMIO.
 // Each bank stores valid decoded int16_t values BEFORE publishing its mask bit (RELEASE),
 // and never overwrites valid slots with invalid sentinels — eliminating cross-thread
 // clobbering and torn -32768 reads between gaokun-epss, gaokun-dcvs, and gaokun-session.
-gaokun::thermal::ThermalZones readAggregatedZones() {
-    const uint64_t curMs=nowMs();
+gaokun::thermal::TsensRaw46 readRawSnapshot(uint64_t curMs) {
     auto isFresh=[curMs](uint64_t updMs) -> bool {
         return curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
     };
@@ -188,6 +188,14 @@ gaokun::thermal::ThermalZones readAggregatedZones() {
     for (unsigned i=0;i<gaokun::thermal::kTsens1Channels;++i) raw.t1[i]=load(rawT1[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens2Channels;++i) raw.t2[i]=load(rawT2[i]);
     for (unsigned i=0;i<gaokun::thermal::kTsens3Channels;++i) raw.t3[i]=load(rawT3[i]);
+    return raw;
+}
+gaokun::thermal::ThermalZones readAggregatedZones() {
+    const uint64_t curMs=nowMs();
+    auto isFresh=[curMs](uint64_t updMs) -> bool {
+        return curMs<updMs || (curMs-updMs)<=kMaxThermalSampleAgeMs;
+    };
+    const gaokun::thermal::TsensRaw46 raw=readRawSnapshot(curMs);
     const bool skinValid=load(tsensSkinValid)!=0u;
     const bool skinOk=skinValid && isFresh(load(tsensSkinUpdatedMs));
     const int32_t skinVal=load(tsensSkinDeciC);
@@ -566,6 +574,11 @@ extern "C" unsigned gaokun_tsens_ext_temperatures(int outDeciC[8]) {
         for (unsigned i=0;i<gaokun::thermal::kExtCount;++i) outDeciC[i]=z.ext[i];
     }
     return z.extMask;
+}
+extern "C" bool gaokun_tsens_snapshot_raw(gaokun::thermal::TsensRaw46 *out) {
+    if (!out) return false;
+    *out=readRawSnapshot(nowMs());
+    return (out->m0 | out->m1 | out->m2 | out->m3)!=0u;
 }
 extern "C" void gaokun_tsens_set_skin(int deciC,bool valid) {
     if (valid) {
