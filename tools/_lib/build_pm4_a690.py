@@ -1280,6 +1280,18 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "    return writer.emit_reg64(pack_A6XX_VSC_PIPE_DATA_DRAW_BASE({.qword = 0u}), draw_base);",
         "gmem_a740.cpp A6XX PKT4 VSC bases",
     )
+    # Mesa tu_device.h:45 VSC_PAD. Length registers and overflow references
+    # must reserve the same tail in both stream types.
+    gmem_header = stage_dir / "include/pm4_a740/gmem_a740.h"
+    gmem_header.write_text(must_replace(
+        gmem_header.read_text(encoding="utf-8"),
+        "NM_A740_VSC_PAD_BYTES           UINT32_C(0x100)",
+        "NM_A740_VSC_PAD_BYTES           UINT32_C(0x40)",
+        "FD690 VSC stream padding"), encoding="utf-8")
+    # tu_cmd_buffer.cc update_vsc_pipe only clears 0xd08 on A7xx+.
+    start = gmem.index("    // REG_A7XX_VSC_UNKNOWN_0D08")
+    end = gmem.index("    // Disable FS execution", start)
+    gmem = gmem[:start] + "\n" + gmem[end:]
     gmem = must_replace(
         gmem,
         "NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {\n",
@@ -2017,6 +2029,7 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     em = stage_buffer_a2d(em)
     em = stage_gmem_policy(em)
     em = stage_indirect_compute(em)
+    em = stage_vsc(em)
     em_path.write_text(em, encoding="utf-8")
 
     print(
@@ -2201,6 +2214,65 @@ def stage_indirect_compute(em: str) -> str:
                 if (need_wg_load) {
                     const bool has_16b_room = remaining >= 16u;
 """ + em[end:]
+
+
+def stage_vsc(em: str) -> str:
+    # Same exact opt-in as the Rust VSC allocator. No A750 simultaneous
+    # binning, scratch visibility snapshots, ABS_MASK or empty-tile skip.
+    anchor = "bool hw_vsc_disabled(uint32_t chip_id) {"
+    em = must_replace(em, anchor, anchor + r'''
+    if (chip_id == nm::pm4::a690::kChipIdA690) {
+        static const bool disabled = [] {
+            const char *v = std::getenv("NATIVE_METAL_DISABLE_HW_VSC");
+            const char *skip = std::getenv("NATIVE_METAL_DISABLE_VSC_OVERFLOW_TEST");
+            return !v || v[0] != '0' || v[1] != '\0' || (skip && *skip && *skip != '0');
+        }();
+        return disabled;
+    }''', "FD690 explicit VSC opt-in")
+    # LRZ eligibility is decided before the VS-only IB can be accepted.
+    # A BO alone cannot guarantee that a multi-tile pass actually bins.
+    em = must_replace(em, "                            (plan.total_tiles >= 2u &&\n"
+                      "                             !hw_vsc_disabled(limits.chip_id) &&",
+                      "                            (limits.chip_id != nm::pm4::a690::kChipIdA690 &&\n"
+                      "                             plan.total_tiles >= 2u && !hw_vsc_disabled(limits.chip_id) &&",
+                      "FD690 keep multi-tile LRZ independent of VSC allocation")
+    anchor = "                        const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&"
+    em = must_replace(em, anchor, """                        // First FD690 qualification envelope. The vertex cap is policy,
+                        // not an estimate of the hardware stream encoding.
+                        auto a690_vsc_safe = [&]() {
+                            if (limits.chip_id != nm::pm4::a690::kChipIdA690) return false;
+                            if ((limits.vsc_bo_va & 4095u) ||
+                                limits.vsc_bo_va > UINT64_MAX - limits.vsc_bo_bytes ||
+                                !rp.has_depth_stencil || rp.sample_count > 1u || rp.reserved > 1u ||
+                                rp.color_count > 4u || plan.total_tiles > 24u || pass_draw_count > 256u ||
+                                pass_has_indirect_draw || pass_has_uav_writes || feedback || is_fb_fetch_pass ||
+                                resolve_mask || oq_vis_va || !cur_pass_oq.slots.empty() ||
+                                fused_spans.size() != 1u || pass_body_has_sync_or_uav_write(ci, end_ci))
+                                return false;
+                            uint64_t vertices = 0;
+                            for (uint32_t j = ci + 1u; j < end_ci; ++j) {
+                                const auto &c = commands[j];
+                                if (c.opcode == NM_CMD_DRAW_PRIMITIVES) {
+                                    vertices += (c.inline_args[1] >> 32) * uint32_t(c.inline_args[2]);
+                                } else if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                                    vertices += (c.inline_args[2] >> 32) * uint32_t(c.inline_args[2]);
+                                }
+                                if (vertices > 65536u) return false;
+                            }
+                            return vertices > 0u;
+                        };
+""" + anchor + "\n                            a690_vsc_safe() &&", "FD690 direct 3D VSC policy")
+    # Gen6 SET_BIN_DATA5_OFFSET reads real VSC registers. Reissue the
+    # three address pairs per tile, as in tu_render_tile_select (1565-1575).
+    anchor = "                                    st = emit_gmem_tile_begin(writer, rp, plan, tx, ty,"
+    em = must_replace(em, anchor, """                                    if (run_hw_vsc) {
+                                        st = emit_gmem_vsc_pseudo_regs(writer, limits.vsc_bo_va, &vsc_plan);
+                                        if (st != NM_EMIT_OK) return st;
+                                    }
+""" + anchor, "restore Gen6 VSC bases per tile")
+    return must_replace(em, "static_cast<uint64_t>(gmem_active_tiles) * 28ULL)",
+                        "static_cast<uint64_t>(gmem_active_tiles) * (28ULL + 9ULL))",
+                        "VSC per-tile address budget")
 
 
 
