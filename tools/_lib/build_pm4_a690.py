@@ -2003,6 +2003,7 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         '    }();\n',
         "emitter.cpp disable A7XX unaligned B2T A2D on A690",
     )
+    em = stage_gmem_policy(em)
     em_path.write_text(em, encoding="utf-8")
 
     print(
@@ -2061,6 +2062,65 @@ def build_library(stage_dir: Path, out_dir: Path, arm64e: bool = False) -> Path:
     subprocess.run(["ar", "rcs", str(lib_path)] + [str(o) for o in objs], check=True)
     print(f"[build] Built {lib_path} ({lib_path.stat().st_size} bytes)")
     return lib_path
+
+
+def stage_gmem_policy(em: str) -> str:
+    # Memoryless textures also have tokens and VAs. Use actions as the
+    # observable transient hint, never drop a VA or rewrite a store/resolve.
+    em = must_replace(
+        em,
+        "                    const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;",
+        "                    const bool prefer_requested = limits.prefer_gmem_1x || envPreferGmemTiled1x;",
+        "preserve explicit preference")
+    anchor = "                    const bool feedback = raster_order_feedback || facts.fb_mask || facts.fb_barriers;"
+    em = must_replace(em, anchor, anchor + """
+                    const bool a690_transient = [&] {
+                        if (limits.chip_id != nm::pm4::a690::kChipIdA690 ||
+                            rp.render_mode != NM_RENDER_MODE_GMEM || rp.sample_count > 1u ||
+                            rp.reserved > 1u || feedback || facts.general_barrier ||
+                            pass_has_uav_writes || resolve_mask || facts.indirect) return false;
+                        auto transient = [](uint32_t load, uint32_t store) {
+                            return load != NM_LOAD_ACTION_LOAD && store == NM_STORE_ACTION_DONT_CARE;
+                        };
+                        for (uint32_t i = 0; i < rp.color_count; ++i) {
+                            const auto &a = rp.colors[i];
+                            if (a.pixel_format != NM_FMT_NONE &&
+                                transient(a.load_action, a.store_action)) return true;
+                        }
+                        if (!rp.has_depth_stencil) return false;
+                        const auto &ds = rp.depth_stencil;
+                        if (transient(ds.load_action, ds.store_action)) return true;
+                        return (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) &&
+                            transient((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK,
+                                      (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK);
+                    }();
+                    const bool preferGmem1x = prefer_requested || a690_transient;""", "transient 1x policy")
+    # Let short adjacent passes reach the existing full seam checks. No
+    # changes to alias, state reset, query, barrier or capacity validation.
+    return must_replace(em,
+        "                                const bool a690_keep_gmem = a690_2d_gmem || a690_3d_gmem;",
+        """                                const bool a690_merge_candidate = [&] {
+                                    if (!a690_base_gmem || sA690StrictGmem || pass_has_uav_writes ||
+                                        facts.general_barrier || resolve_mask || oq_vis_va ||
+                                        rp.has_depth_stencil || rp.color_count != 1u ||
+                                        rp.colors[0].store_action != NM_STORE_ACTION_STORE ||
+                                        plan.total_tiles != 1u || !early_draw_count ||
+                                        facts.end + 1u >= hdr.command_count) return false;
+                                    const auto &next = commands[facts.end + 1u];
+                                    NmRenderPassBeginPayload rp2{};
+                                    if (next.opcode != NM_CMD_BEGIN_PASS || next.inline_args[3] ||
+                                        next.payload_bytes < sizeof(rp2)) return false;
+                                    std::memcpy(&rp2, batch_bytes + hdr.payload_offset + next.payload_offset,
+                                                sizeof(rp2));
+                                    return rp2.render_mode == NM_RENDER_MODE_GMEM && !rp2.has_depth_stencil &&
+                                        rp2.color_count == 1u && rp2.colors[0].va == rp.colors[0].va &&
+                                        rp2.colors[0].load_action == NM_LOAD_ACTION_LOAD;
+                                }();
+                                const bool a690_keep_transient = a690_base_gmem && a690_transient &&
+                                    plan.total_tiles <= 24u && !sA690StrictGmem;
+                                const bool a690_keep_gmem = a690_keep_transient || a690_merge_candidate ||
+                                    a690_2d_gmem || a690_3d_gmem;""", "keep GMEM through fusion checks")
+
 
 
 def run_host_tests(stage_dir: Path, out_dir: Path) -> Path:
