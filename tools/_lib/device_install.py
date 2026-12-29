@@ -39,6 +39,7 @@ from device_package import (
     TOUCH_SPI,
     TOUCH_GENI,
     TOUCH_SYNC,
+    TOUCH_IDLE,
     EC_INFO,
     ESP_RW,
     SE6_PROBE,
@@ -1231,7 +1232,8 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
                         (EC_INFO,b"GaokunBatteryTempValid"),
                         (TOUCH_GENI,b"GaokunTouchTransport"),
                         (TOUCH_SYNC,b"GaokunTouchTimedScans"),
-                        (TOUCH_SPI,b"GK3Touch: SPI fallback to I2C")):
+                        (TOUCH_SPI,b"GK3Touch: SPI fallback to I2C"),
+                        (TOUCH_IDLE,b"GaokunTouchIdleState")):
         if key in effective(flags):
             image = (root / D31).read_bytes()
             require(key.encode()+b"\0" in image and marker in image, "selected image lacks " + key)

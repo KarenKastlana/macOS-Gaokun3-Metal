@@ -263,6 +263,144 @@ bool waitForReport(unsigned limit,Pending pending,Sleep sleep,bool fine=false) {
     return false;
 }
 
+// Extended guard wait used only while HX83121A has confirmed hardware IDLE
+// (status word 0 == 1, ~0.33 Hz heartbeat). Wakes immediately on any predicate
+// trigger (GPIO175 finger/pen wake, shutdown, rate switch, or pen activity).
+template<class WakeFn, class Sleep>
+bool waitForIdleReport(unsigned limitMs, unsigned stepMs, WakeFn shouldWake, Sleep sleep) {
+    if (shouldWake()) return true;
+    if (stepMs == 0U) stepMs = 1U;
+    while (limitMs > 0U) {
+        const unsigned step = limitMs < stepMs ? limitMs : stepMs;
+        sleep(step);
+        if (shouldWake()) return true;
+        limitMs -= step;
+    }
+    return false;
+}
+
+// Port of gaokun3-linux himax-spi-core.c:himax_idle_update().
+// After kIdleDelayMs (3000 ms) of quiet frames (no zone, no track, no fw_finger,
+// and no pen activity within kPenHoldMs = 3000 ms), asks HX83121A to enter its
+// hardware IDLE scan (mailbox cmd 0x0a). In IDLE the IC emits one frame every
+// ~3 s (~0.33 Hz instead of 120 Hz) and wakes immediately on finger or pen touch.
+struct HxIdleController {
+    enum State : uint8_t { Busy = 0U, Wait = 1U, Asked = 2U, On = 3U };
+    enum SendStatus : uint8_t { SendOk = 0U, SendRetry = 1U, SendLocked = 2U };
+
+    static constexpr uint64_t kIdleDelayMs   = 3000ULL; // algo->idle_ms
+    static constexpr uint64_t kPenHoldMs     = 3000ULL; // HIMAX_PEN_IDLE_HOLD_MS
+    static constexpr uint64_t kRetryMs       = 100ULL;  // HIMAX_IDLE_RETRY_MS
+    static constexpr uint64_t kGiveUpMs      = 1000ULL; // HIMAX_IDLE_GIVE_UP_MS
+    static constexpr uint8_t  kMaxRequests   = 8U;      // HIMAX_IDLE_MAX_REQUESTS
+    static constexpr unsigned kIcIdleGuardMs = 7500U;   // >6 s IDLE-entry gap, <10 s pen IDLE_FRAME_GAP
+    static constexpr unsigned kIcIdleStepMs  = 4U;      // <=4 ms wake latency
+
+    State    state           = Busy;
+    uint8_t  requests        = 0U;
+    bool     icIdle          = false;
+    bool     transportLocked = false;
+    unsigned missingIdle = 0;
+    uint32_t idleMisses = 0, idleFallbacks = 0;
+
+    // Linux only feeds the decoder after a new IRQ. A stale edge or the
+    // watchdog expiring in the slow cadence can instead yield an empty
+    // stack on the polling transport. Don't turn one empty read into a
+    // burst of active-rate reads/resets. Never swallow an active contact,
+    // a firmware reset, a transport error, or an unbounded silent period.
+    enum Gap { Normal, WaitForEdge, FallBack };
+    Gap onGap(int rc, bool enabled, bool active, bool switching) {
+        if (rc!=-1 || !enabled || active || switching || !cascadeIdle()) {
+            missingIdle=0;
+            return Normal;
+        }
+        ++idleMisses;
+        if (++missingIdle < 3U) return WaitForEdge;
+        ++idleFallbacks;
+        missingIdle=0;
+        return FallBack;
+    }
+    uint64_t deadlineMs      = 0ULL;
+    uint32_t idleCmds        = 0U;
+    uint32_t idleFrames      = 0U;
+    uint32_t idleCmdErrors   = 0U;
+
+    void reset(bool clearTransportLock = false) {
+        state = Busy;
+        requests = 0U;
+        missingIdle = 0;
+        icIdle = false;
+        deadlineMs = 0ULL;
+        if (clearTransportLock) transportLocked = false;
+    }
+
+    void startWait(uint64_t nowMs) {
+        requests = 0U;
+        deadlineMs = nowMs + kIdleDelayMs;
+        state = Wait;
+    }
+
+    // Observe one checksum-valid frame. Returns true when caller should issue
+    // mailbox command HIMAX_CMD_ENTER_IDLE (0x0a, 0) and report result via onSendResult().
+    bool observeFrame(uint64_t nowMs, bool enabled, bool frameIcIdle,
+                      bool quiet, bool penRecent) {
+        missingIdle = 0;
+        icIdle = frameIcIdle;
+        if (frameIcIdle) ++idleFrames;
+        if (!enabled || transportLocked || !quiet || penRecent) {
+            state = Busy;
+            requests = 0U;
+            return false;
+        }
+        if (frameIcIdle) {
+            state = On;
+            requests = 0U;
+            return false;
+        }
+        if (state == Busy || state == On) {
+            startWait(nowMs);
+            return false;
+        }
+        if (nowMs < deadlineMs) return false;
+        if (requests >= kMaxRequests) {
+            startWait(nowMs);
+            return false;
+        }
+        ++requests;
+        const uint64_t next = (requests < kMaxRequests) ? kRetryMs : kGiveUpMs;
+        deadlineMs = nowMs + next;
+        return true;
+    }
+
+    void onSendResult(SendStatus status) {
+        if (status == SendOk) {
+            ++idleCmds;
+            state = Asked;
+        } else if (status == SendLocked) {
+            ++idleCmdErrors;
+            transportLocked = true;
+            state = Busy;
+            requests = 0U;
+        } else {
+            ++idleCmdErrors;
+        }
+    }
+
+    // Use extended GPIO175-gated wait in BOTH Asked and On: if the IC still scans
+    // after 0x0a, GPIO175 wakes in 8-16 ms so retries proceed at 100 ms; if the IC
+    // immediately drops into its silent 3-6 s IDLE cadence, we sleep with zero
+    // spurious SPI reads or false kSpiResync resets until heartbeat or touch wake.
+    bool useExtendedWait(bool enabled, bool busy, unsigned failures) const {
+        return enabled && (state == Asked || state == On) && !busy && failures == 0U;
+    }
+
+    // Mirrors Linux himax-spi-core.c:1679 himax_cascade_idle: the slave IC
+    // slows down immediately once enter-IDLE is sent (Asked) or active (On).
+    bool cascadeIdle() const {
+        return icIdle || state >= Asked;
+    }
+};
+
 // Bounded exponential backoff for automatic SPI re-probe after transient
 // resync exhaustion when I2C fallback is unavailable (e.g. rc=-8 on gaokun3).
 // Never terminates the touch worker thread while gTouch.ready != 0.

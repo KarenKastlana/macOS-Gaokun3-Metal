@@ -101,7 +101,7 @@ struct Spi {
     uint32_t irqIntrCfg;
     bool claimed;
 #if GK3_MAIN
-    bool useGeni, chunked, singleScan, timedFilter, rawChanged, irqLatch, hasLastHash;
+    bool useGeni, chunked, singleScan, timedFilter, rawChanged, irqLatch, hasLastHash, lastFrameIdle;
     uint64_t lastContact, lastFrameHash;
     unsigned geniErrLogs, dupeStreak;
     GeniMmioBus gcc, voteBus, wrapper, se;
@@ -392,6 +392,7 @@ int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2], bool dedupe = fal
             bus.dupeStreak=0;
         }
     }
+    bus.lastFrameIdle=(bus.useGeni && rc>=0 && bus.wire[geni_frame::kStatusIdleWordIdx]==1U);
     // Do not consume an interval for a rejected or torn frame. A real UP
     // ends the series so a long idle never changes the next DOWN.
     if(bus.useGeni && bus.timedFilter && rc>=0) {
@@ -419,6 +420,19 @@ void geniAckPending() {
 }
 bool geniIrqLatched() {return bus.useGeni && bus.irqLatch;}
 bool geniStartingContact() {return bus.useGeni && gk_hx_starting(bus.solver);}
+bool geniFrameIdle() {return bus.useGeni && bus.lastFrameIdle;}
+bool geniFrameQuiet() {return bus.useGeni && bus.solver && gk_hx_frame_quiet(bus.solver);}
+int requestEnterIdle() {
+    using Mailbox=geni_frame::ScanMailbox;
+    if(!bus.claimed || !bus.useGeni || !bus.singleScan || !bus.solver ||
+       bus.dev.ic_id!=HIMAX_IC_ID || geniStartingContact() ||
+       (bus.se.read(GaokunGeniSpi::kGeniStatus)&GaokunGeniSpi::kStatusMActive))
+        return 0;
+    const auto result=bus.mailbox.enterIdle(
+        [](uint32_t reg,const uint8_t *p,size_t len){return !himax_reg_write(&bus.dev,reg,p,len);},
+        [](uint32_t reg,uint8_t *p,size_t len){return !himax_reg_read(&bus.dev,reg,p,len);});
+    return result==Mailbox::Sent ? 1 : -1;
+}
 bool requestScan120() {
     using Mailbox=geni_frame::ScanMailbox;
     auto result=Mailbox::Ineligible;
@@ -452,6 +466,7 @@ static bool restartRaw(bool report) {
     bus.rawChanged=false;
     bus.lastContact=0;
     bus.hasLastHash=false;
+    bus.lastFrameIdle=false;
     bus.dupeStreak=0;
     gk_hx_begin(bus.solver);
     IOSleep(25);
@@ -567,6 +582,7 @@ bool openSpi() {
     unsigned timed=0,extra=0;
     bus.lastContact=0;
     bus.hasLastHash=false;
+    bus.lastFrameIdle=false;
     bus.dupeStreak=0;
     bus.irqLatch=false;
     bus.timedFilter=bus.singleScan && GK_BOOT_ARG("gaokun-touch-sync",&timed,sizeof(timed))
