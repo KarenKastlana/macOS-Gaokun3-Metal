@@ -30,6 +30,21 @@ class SnapshotTest(unittest.TestCase):
                 self.assertNotIn("%", longest, "review the width of the new format specifier")
                 self.assertGreaterEqual(capacity, len(longest.encode()) + 1)
 
+    def test_agx_accelerator_publishes_ioclass_and_iogpu_userclient_abi(self):
+        desktop = (ROOT / "gpu/native/GaokunDesktop.cpp").read_text()
+        self.assertIn('!acc->setProperty("IOClass","AGXAccelerator")', desktop)
+        self.assertIn('OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily")', desktop)
+        self.assertIn('ucBase->getClassSize()!=304 || native_adreno_userclient_base_size()!=304', desktop)
+        # Preserve PR #73 zero-fabrication rule: never synthesize unmeasured Apple-only keys.
+        self.assertNotIn("Renderer Utilization %", desktop)
+        self.assertNotIn("Tiler Utilization %", desktop)
+        self.assertNotIn("gpu-core-count", desktop)
+
+        abi = (ROOT / "tools/_lib/device_abi.py").read_text()
+        self.assertIn("__ZN21IOGPUDeviceUserClient10gMetaClassE", abi)
+        self.assertIn("__ZN21IOGPUDeviceUserClientC2EPK11OSMetaClass", abi)
+        self.assertIn("__ZN21IOGPUDeviceUserClientD2Ev", abi)
+
 
 if __name__ == "__main__":
     unittest.main()
