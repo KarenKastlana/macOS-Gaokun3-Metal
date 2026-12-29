@@ -87,13 +87,15 @@ ScopedMmio gDpu{};            // protected by gLock
 ProbeSnapshot gProbe{};       // protected by gLock
 Controller gCtrl{};           // protected by gLock
 
-void publishLocked(uint32_t mode) {
+uint32_t gFaultLogs = 0U;     // protected by gLock
+
+__attribute__((noinline)) void publishLocked(uint32_t mode) {
     IOService *plat = IOService::getPlatform();
     if (!plat) return;
-    char buf[224];
+    char buf[384];
     snprintf(buf, sizeof(buf),
              "m=%u ok=%u hw=%x ctl=%x/%x/%x l=%x/%x fl=%x df=%x/%x/%x/%x "
-             "op=%x/%x d0=%x/%x/%x act=%u c=%u u=%u flsh=%u to=%u err=%u den=%u "
+             "op=%x/%x d0=%x/%x/%x act=%u flt=%u b29=%u c=%u u=%u flsh=%u to=%u err=%u den=%u "
              "fn=%u idx=%u diag=%x/%x/%x off=%u",
              unsigned(mode),
              gProbe.topologyOk ? 1U : 0U,
@@ -106,6 +108,8 @@ void publishLocked(uint32_t mode) {
              gProbe.dsppPccOp[0], gProbe.dsppPccOp[1],
              gProbe.dsppPccDiag[0][0], gProbe.dsppPccDiag[0][1], gProbe.dsppPccDiag[0][2],
              gCtrl.active ? 1U : 0U,
+             gCtrl.faultLatched ? 1U : 0U,
+             gCtrl.lastBit29Resident ? 1U : 0U,
              gCtrl.calls, gCtrl.unityCalls, gCtrl.flushed,
              gCtrl.timeouts, gCtrl.readbackErrors, gCtrl.denied,
              gCtrl.lastFunc, gCtrl.lastIndex,
@@ -115,25 +119,6 @@ void publishLocked(uint32_t mode) {
         plat->setProperty("GaokunDpuPcc", s);
         s->release();
     }
-}
-
-IOReturn toIOReturn(ApplyStatus st) {
-    switch (st) {
-        case ApplyStatus::Ok:
-        case ApplyStatus::NoOp:
-            return kIOReturnSuccess;
-        case ApplyStatus::BadArgument:
-            return kIOReturnBadArgument;
-        case ApplyStatus::Unsupported:
-            return kIOReturnUnsupported;
-        case ApplyStatus::NotReady:
-            return kIOReturnNotReady;
-        case ApplyStatus::Timeout:
-            return kIOReturnTimeout;
-        case ApplyStatus::ReadbackError:
-            return kIOReturnIOError;
-    }
-    return kIOReturnUnsupported;
 }
 
 } // namespace
@@ -155,12 +140,13 @@ extern "C" void gaokun_dpu_pcc_start(void) {
     IOLockLock(gLock);
     gCtrl = Controller{};
     gProbe = ProbeSnapshot{};
+    gFaultLogs = 0U;
     const bool rw = (mode == 1U);
     const bool mapped = gMdss.open(kMdss0Base, kMdss0Len, false) &&
                         gDpu.open(kDpu0Base, kDpu0PccLen, rw);
     if (mapped) {
         (void)probeHardware(gMdss, gDpu, gProbe);
-        if (rw && gProbe.topologyOk) gCtrl.ensureSaved(gDpu);
+        if (rw && gProbe.topologyOk) (void)gCtrl.ensureSaved(gDpu);
     } else {
         gMdss.close();
         gDpu.close();
@@ -198,23 +184,41 @@ extern "C" IOReturn gaokun_dpu_set_color_matrix(const void *matrix, uint32_t fun
         input = &local;
     }
 
-    IOReturn ret = kIOReturnSuccess;
+    // Always return kIOReturnSuccess to IOMobileFramebuffer: returning an error
+    // causes WindowServer to spin-retry swapSetColorMatrix every ~18 ms.
+    bool logFault = false;
+    ApplyStatus faultSt = ApplyStatus::Ok;
+    uint32_t faultTo = 0U, faultErr = 0U, faultDen = 0U;
+    bool faultLatched = false;
+
     IOLockLock(gLock);
     if (mode == 2U) {
         AffineMatrix parsed{};
         (void)gCtrl.parseAndRecord(input, function, index, parsed);
         (void)probeHardware(gMdss, gDpu, gProbe);
         publishLocked(mode);
-        ret = kIOReturnSuccess;
     } else if (mode == 1U) {
         const ApplyStatus st = gCtrl.apply(gDpu, [](unsigned ms) { IOSleep(ms); },
                                            input, function, index);
-        if (st != ApplyStatus::NoOp) {
+        if (st != ApplyStatus::NoOp && st != ApplyStatus::FaultLatched) {
             (void)probeHardware(gMdss, gDpu, gProbe);
             publishLocked(mode);
+            if (st != ApplyStatus::Ok && gFaultLogs < 4U) {
+                ++gFaultLogs;
+                logFault = true;
+                faultSt = st;
+                faultTo = gCtrl.timeouts;
+                faultErr = gCtrl.readbackErrors;
+                faultDen = gCtrl.denied;
+                faultLatched = gCtrl.faultLatched;
+            }
         }
-        ret = toIOReturn(st);
     }
     IOLockUnlock(gLock);
-    return ret;
+
+    if (logFault) {
+        IOLog("GaokunDpuPcc: apply status=%u to=%u err=%u den=%u latched=%u\n",
+              unsigned(faultSt), faultTo, faultErr, faultDen, faultLatched ? 1U : 0U);
+    }
+    return kIOReturnSuccess;
 }

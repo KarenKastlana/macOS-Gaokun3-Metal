@@ -25,7 +25,9 @@ struct MockDpu {
     unsigned clearFlushAfterPolls = 1U;
     unsigned flushPolls = 0U;
     bool stickyBit29 = false;
+    bool stickySubFlush = false;
     bool corruptReadback = false;
+    uint32_t faultReadAddr = UINT32_MAX;
 
     MockDpu() {
         regs[kCtl0Base + kCtlIntfActiveOff] = kExpectedIntfActive;
@@ -41,21 +43,34 @@ struct MockDpu {
         }
     }
 
-    uint32_t read(uint32_t off) const {
-        if (off == kCtl0Base + kCtlFlushOff) {
-            auto it = regs.find(off);
-            uint32_t v = (it != regs.end()) ? it->second : 0U;
-            if ((v & kCtlFlushDsppBit) && !stickyBit29) {
-                auto *self = const_cast<MockDpu *>(this);
-                ++self->flushPolls;
-                if (self->flushPolls > clearFlushAfterPolls) {
-                    v &= ~kCtlFlushDsppBit;
-                    self->regs[off] = v;
-                    for (unsigned i = 0U; i < kDsppCount; ++i)
-                        self->regs[ctlDsppFlushReg(i)] = 0U;
-                }
+    void advanceFlushState() const {
+        auto *self = const_cast<MockDpu *>(this);
+        const bool subPending =
+            (self->regs[ctlDsppFlushReg(0U)] & kDsppFlushPccBit) != 0U ||
+            (self->regs[ctlDsppFlushReg(1U)] & kDsppFlushPccBit) != 0U;
+        const bool bit29Pending = (self->regs[kCtl0Base + kCtlFlushOff] & kCtlFlushDsppBit) != 0U;
+        if (!subPending && !bit29Pending) return;
+        ++self->flushPolls;
+        if (self->flushPolls > clearFlushAfterPolls) {
+            if (!stickySubFlush) {
+                for (unsigned i = 0U; i < kDsppCount; ++i)
+                    self->regs[ctlDsppFlushReg(i)] &= ~kDsppFlushPccBit;
             }
-            return v;
+            if (!stickyBit29)
+                self->regs[kCtl0Base + kCtlFlushOff] &= ~kCtlFlushDsppBit;
+        }
+    }
+
+    uint32_t read(uint32_t off) const {
+        if (off == faultReadAddr) return UINT32_MAX;
+        if (off == kCtl0Base + kCtlFlushOff) {
+            advanceFlushState();
+            auto it = regs.find(off);
+            return (it != regs.end()) ? it->second : 0U;
+        }
+        if (off == ctlDsppFlushReg(0U) || off == ctlDsppFlushReg(1U)) {
+            auto it = regs.find(off);
+            return (it != regs.end()) ? it->second : 0U;
         }
         if (corruptReadback && (off == dsppPccBase(0U) || off == dsppPccBase(1U)))
             return 0U;
@@ -240,38 +255,69 @@ void testControllerLifecycleSaveRestoreAndErrors() {
     assert(dpu.regs[dsppPccBase(0U)] == 1U && dpu.regs[dsppPccBase(0U) + 0x10U] == 0x07f00U);
     assert(dpu.regs[dsppPccBase(1U)] == 1U && dpu.regs[dsppPccBase(1U) + 0x10U] == 0x07f00U);
 
-    // 4. Sticky BIT(29) pre-flush timeout -> ZERO MMIO writes, dirty=true!
+    // 4. Real gaokun3 UEFI resident BIT(29) (0x20000000U) while CTL_DSPP_0/1_FLUSH
+    //    PCC bits clear cleanly: MUST SUCCEED with zero timeout!
     dpu.regs[kCtl0Base + kCtlFlushOff] = kCtlFlushDsppBit;
     dpu.stickyBit29 = true;
-    const size_t beforeTo = dpu.writes.size();
-    assert(ctrl.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::Timeout);
-    assert(dpu.writes.size() == beforeTo && ctrl.timeouts == 1U && ctrl.dirty);
+    assert(ctrl.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::Ok);
+    assert(ctrl.lastBit29Resident && ctrl.active && !ctrl.dirty && ctrl.timeouts == 0U);
+    assert(ctrl.apply(dpu, sleep, nullptr, 0U, 0U) == ApplyStatus::Ok);
+    assert(!ctrl.active && ctrl.timeouts == 0U);
 
-    // 5. Once BIT(29) clears, dirty flag allows retry of same warm matrix;
-    //    inject corrupt readback -> ReadbackError & dirty stays true.
+    // 5. Sticky per-pipe PCC sub-flush timeout -> ZERO PCC writes, dirty=true;
+    //    2nd consecutive HW fault latches faultLatched -> O(1) zero-sleep short-circuit!
     dpu.stickyBit29 = false;
     dpu.regs[kCtl0Base + kCtlFlushOff] = 0U;
+    dpu.regs[ctlDsppFlushReg(0U)] = kDsppFlushPccBit;
+    dpu.stickySubFlush = true;
+    const size_t beforeTo = dpu.writes.size();
+    assert(ctrl.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::Timeout);
+    assert(dpu.writes.size() == beforeTo && ctrl.timeouts == 1U && ctrl.dirty && !ctrl.faultLatched);
+    assert(ctrl.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::Timeout);
+    assert(dpu.writes.size() == beforeTo && ctrl.timeouts == 2U && ctrl.faultLatched);
+    const unsigned sleepsAfterLatch = dpu.sleeps;
+    assert(ctrl.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::FaultLatched);
+    assert(dpu.sleeps == sleepsAfterLatch && dpu.writes.size() == beforeTo);
+
+    // 6. Fresh controller: readback error + clean retry clears consecutiveFaults.
+    Controller ctrl2{};
+    dpu.stickySubFlush = false;
+    dpu.regs[ctlDsppFlushReg(0U)] = 0U;
+    dpu.regs[ctlDsppFlushReg(1U)] = 0U;
     dpu.corruptReadback = true;
-    assert(ctrl.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::ReadbackError);
-    assert(ctrl.readbackErrors == 1U && ctrl.dirty);
-
-    // 6. Clean retry succeeds and clears dirty!
+    assert(ctrl2.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::ReadbackError);
+    assert(ctrl2.readbackErrors == 1U && ctrl2.dirty && !ctrl2.faultLatched);
     dpu.corruptReadback = false;
-    assert(ctrl.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::Ok);
-    assert(!ctrl.dirty && ctrl.active && ctrl.flushed == 3U);
+    assert(ctrl2.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::Ok);
+    assert(!ctrl2.dirty && ctrl2.active && ctrl2.consecutiveFaults == 0U && ctrl2.flushed == 1U);
 
-    // 7. Bad function/index and out-of-range coefficients rejected with 0 MMIO writes
+    // 7. ensureSaved() UINT32_MAX read fault MUST reject without poisoning originalPcc!
+    dpu.regs[dsppPccBase(0U)] = 1U;
+    dpu.regs[dsppPccBase(0U) + 0x10U] = 0x07f00U;
+    dpu.regs[dsppPccBase(1U)] = 1U;
+    dpu.regs[dsppPccBase(1U) + 0x10U] = 0x07f00U;
+    Controller ctrl3{};
+    dpu.faultReadAddr = dsppPccBase(1U) + 0x10U;
+    const size_t beforeFaultRead = dpu.writes.size();
+    assert(ctrl3.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::NotReady);
+    assert(!ctrl3.saved && dpu.writes.size() == beforeFaultRead);
+    assert(ctrl3.originalPcc[0][0] == 0U && ctrl3.originalPcc[1][4] == 0U);
+    dpu.faultReadAddr = UINT32_MAX;
+    assert(ctrl3.apply(dpu, sleep, &warm, 0U, 0U) == ApplyStatus::Ok);
+    assert(ctrl3.saved && ctrl3.originalPcc[0][4] == 0x07f00U && ctrl3.originalPcc[1][4] == 0x07f00U);
+
+    // 8. Bad function/index and out-of-range coefficients rejected with 0 MMIO writes
     const size_t beforeBad = dpu.writes.size();
-    assert(ctrl.apply(dpu, sleep, &warm, 4U, 0U) == ApplyStatus::BadArgument);
+    assert(ctrl2.apply(dpu, sleep, &warm, 4U, 0U) == ApplyStatus::BadArgument);
     SwapMatrix bad{};
     bad.transform.q[0] = 8LL * kQ32One;
-    assert(ctrl.apply(dpu, sleep, &bad, 0U, 0U) == ApplyStatus::Unsupported);
-    assert(dpu.writes.size() == beforeBad && ctrl.denied == 2U);
+    assert(ctrl2.apply(dpu, sleep, &bad, 0U, 0U) == ApplyStatus::Unsupported);
+    assert(dpu.writes.size() == beforeBad && ctrl2.denied == 2U);
 
-    // 8. Topology mismatch refuses writes safely
+    // 9. Topology mismatch refuses writes safely
     dpu.regs[kCtl0Base + kCtlFetchPipeOff] = 0U;
-    assert(ctrl.apply(dpu, sleep, nullptr, 0U, 0U) == ApplyStatus::NotReady);
-    assert(dpu.writes.size() == beforeBad && ctrl.dirty);
+    assert(ctrl2.apply(dpu, sleep, nullptr, 0U, 0U) == ApplyStatus::NotReady);
+    assert(dpu.writes.size() == beforeBad && ctrl2.dirty);
 }
 
 } // namespace

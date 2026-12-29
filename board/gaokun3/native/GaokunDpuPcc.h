@@ -265,15 +265,20 @@ enum class ApplyStatus : uint8_t {
     NotReady,
     Timeout,
     ReadbackError,
+    FaultLatched,
 };
 
 // Stateful single-lock PCC v4 controller (owns UEFI register snapshot + dedup cache).
 struct Controller {
     static constexpr unsigned kFlushTimeoutMs = 55U;
+    static constexpr unsigned kMaxConsecutiveFaults = 2U;
 
     bool saved = false;
     bool active = false;
     bool dirty = false;
+    bool faultLatched = false;
+    bool lastBit29Resident = false;
+    unsigned consecutiveFaults = 0U;
     uint32_t originalPcc[kDsppCount][kPccRegCount]{};
     AffineMatrix applied = kUnityAffine;
 
@@ -296,26 +301,47 @@ struct Controller {
                dpu.read(kCtl0Base + kCtlFetchPipeOff) == kExpectedFetchPipe;
     }
 
+    // Check per-pipe CTL_DSPP_0/1_FLUSH PCC bits (BIT(4)). On real gaokun3 UEFI,
+    // CTL_FLUSH BIT(29) can remain residently set across VBlanks (#36924/#49028);
+    // require BIT(29) clear only when it was not already resident pre-write.
     template <typename DpuBus, typename SleepMs>
-    bool waitDsppIdle(const DpuBus &dpu, SleepMs sleepMs) {
+    bool waitPccSubFlushIdle(const DpuBus &dpu, SleepMs sleepMs, bool requireBit29Clear) {
         for (unsigned i = 0U; i < kFlushTimeoutMs; ++i) {
-            const uint32_t fl = dpu.read(kCtl0Base + kCtlFlushOff);
-            if (fl != UINT32_MAX && !(fl & kCtlFlushDsppBit)) return true;
+            const uint32_t df0 = dpu.read(ctlDsppFlushReg(0U));
+            const uint32_t df1 = dpu.read(ctlDsppFlushReg(1U));
+            const uint32_t fl  = dpu.read(kCtl0Base + kCtlFlushOff);
+            if (df0 != UINT32_MAX && df1 != UINT32_MAX && fl != UINT32_MAX &&
+                !(df0 & kDsppFlushPccBit) && !(df1 & kDsppFlushPccBit) &&
+                (!requireBit29Clear || !(fl & kCtlFlushDsppBit))) {
+                return true;
+            }
             sleepMs(1U);
         }
         ++timeouts;
         return false;
     }
 
+    void recordHwFault() {
+        if (++consecutiveFaults >= kMaxConsecutiveFaults) faultLatched = true;
+    }
+
+    // Validate all 68 UEFI PCC registers before committing snapshot (all-or-nothing).
+    // Rejects any UINT32_MAX read fault so unity restore can never write 0xFFFFFFFF.
     template <typename DpuBus>
-    void ensureSaved(const DpuBus &dpu) {
-        if (saved) return;
+    bool ensureSaved(const DpuBus &dpu) {
+        if (saved) return true;
+        uint32_t staged[kDsppCount][kPccRegCount]{};
         for (unsigned i = 0U; i < kDsppCount; ++i) {
             const uint32_t b = dsppPccBase(i);
-            for (unsigned n = 0U; n < kPccRegCount; ++n)
-                originalPcc[i][n] = dpu.read(b + n * 4U);
+            for (unsigned n = 0U; n < kPccRegCount; ++n) {
+                const uint32_t v = dpu.read(b + n * 4U);
+                if (v == UINT32_MAX) return false;
+                staged[i][n] = v;
+            }
         }
+        memcpy(originalPcc, staged, sizeof(originalPcc));
         saved = true;
+        return true;
     }
 
     // Parse & record SwapMatrix telemetry without touching DPU MMIO (used by gk-pcc=2).
@@ -354,17 +380,29 @@ struct Controller {
             ++denied;
             return ApplyStatus::BadArgument;
         }
+        if (faultLatched) return ApplyStatus::FaultLatched;
         if (!dirty && memcmp(&next, &applied, sizeof(next)) == 0)
             return ApplyStatus::NoOp;
         if (!topologyMatches(dpu)) {
             dirty = true;
             return ApplyStatus::NotReady;
         }
-        if (!waitDsppIdle(dpu, sleepMs)) {
+        if (!waitPccSubFlushIdle(dpu, sleepMs, false)) {
             dirty = true;
+            recordHwFault();
             return ApplyStatus::Timeout;
         }
-        ensureSaved(dpu);
+        const uint32_t flPre = dpu.read(kCtl0Base + kCtlFlushOff);
+        if (flPre == UINT32_MAX) {
+            dirty = true;
+            return ApplyStatus::NotReady;
+        }
+        const bool bit29Resident = (flPre & kCtlFlushDsppBit) != 0U;
+        lastBit29Resident = bit29Resident;
+        if (!ensureSaved(dpu)) {
+            dirty = true;
+            return ApplyStatus::NotReady;
+        }
 
         const bool usePcc = !isUnityAffine(next);
         uint32_t regs[kPccRegCount]{};
@@ -389,8 +427,9 @@ struct Controller {
         dpu.write(kCtl0Base + kCtlFlushOff, kCtlFlushDsppBit);
         dpu.barrier();
 
-        if (!waitDsppIdle(dpu, sleepMs)) {
+        if (!waitPccSubFlushIdle(dpu, sleepMs, !bit29Resident)) {
             dirty = true;
+            recordHwFault();
             return ApplyStatus::Timeout;
         }
         for (unsigned i = 0U; i < kDsppCount; ++i) {
@@ -399,6 +438,7 @@ struct Controller {
             if (gotOp == UINT32_MAX || (gotOp & 1U) != expectedOp) {
                 ++readbackErrors;
                 dirty = true;
+                recordHwFault();
                 return ApplyStatus::ReadbackError;
             }
         }
@@ -406,6 +446,7 @@ struct Controller {
         applied = next;
         active = usePcc;
         dirty = false;
+        consecutiveFaults = 0U;
         ++flushed;
         return ApplyStatus::Ok;
     }

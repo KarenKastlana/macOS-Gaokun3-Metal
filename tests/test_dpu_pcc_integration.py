@@ -158,7 +158,8 @@ static unsigned gMapCalls = 0U;
 static unsigned gRwMapCalls = 0U;
 static unsigned gRoMapCalls = 0U;
 static unsigned gSleeps = 0U;
-static bool gAutoClearBit29 = true;
+static bool gAutoClearSubFlush = true;
+static bool gResidentBit29 = false;
 static std::string gPropVal;
 static IOService gPlat{};
 
@@ -190,8 +191,12 @@ IOMemoryMap *IODeviceMemory::map(IOOptionBits opts) {
 
 void IOSleep(unsigned ms) {
     gSleeps += ms;
-    if (gAutoClearBit29)
-        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] &= ~kCtlFlushDsppBit;
+    if (gAutoClearSubFlush) {
+        gDpuMem[ctlDsppFlushReg(0U) / 4U] &= ~kDsppFlushPccBit;
+        gDpuMem[ctlDsppFlushReg(1U) / 4U] &= ~kDsppFlushPccBit;
+        if (!gResidentBit29)
+            gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] &= ~kCtlFlushDsppBit;
+    }
 }
 
 static void initFakeDpu() {
@@ -242,21 +247,22 @@ int main(int argc, char **argv) {
 
     if (mode == "1") {
         gBootPccMode = 1U;
-        // Simulate factory UEFI diagonal on DSPP_0/1 with PCC_OP=0
+        // Simulate real gaokun3 UEFI: resident BIT(29) in CTL_FLUSH + factory diagonal with PCC_OP=0
+        gResidentBit29 = true;
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = kCtlFlushDsppBit;
         gDpuMem[(dsppPccBase(0U) + 0x10U) / 4U] = 0x08000U;
         gDpuMem[(dsppPccBase(1U) + 0x10U) / 4U] = 0x08000U;
         gaokun_dpu_pcc_start();
         assert(gMapCalls == 2U && gRoMapCalls == 1U && gRwMapCalls == 1U);
         assert(gPropVal.find("m=1 ok=1") != std::string::npos);
 
-        // Apply Night Shift warm matrix
+        // Apply Night Shift warm matrix with resident BIT(29): must succeed cleanly!
         assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U && gDpuMem[dsppPccBase(1U) / 4U] == 1U);
         assert(gDpuMem[(dsppPccBase(0U) + 0x20U) / 4U] == 0x06000U);
         assert(gDpuMem[(dsppPccBase(1U) + 0x30U) / 4U] == 0x04000U);
-        assert(gDpuMem[ctlDsppFlushReg(0U) / 4U] == kDsppFlushPccBit);
-        assert(gDpuMem[ctlDsppFlushReg(1U) / 4U] == kDsppFlushPccBit);
-        assert(gPropVal.find("act=1 c=1 u=0 flsh=1") != std::string::npos);
+        assert(gPropVal.find("act=1 flt=0 b29=1 c=1 u=0 flsh=1") != std::string::npos);
+        assert(gPropVal.find("diag=8000/6000/4000 off=0") != std::string::npos); // no truncation!
 
         // Duplicate warm matrix is a zero-sleep NoOp
         const unsigned sleepsBefore = gSleeps;
@@ -267,16 +273,22 @@ int main(int argc, char **argv) {
         assert(gaokun_dpu_set_color_matrix(nullptr, 0U, 0U) == kIOReturnSuccess);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 0U && gDpuMem[dsppPccBase(1U) / 4U] == 0U);
         assert(gDpuMem[(dsppPccBase(0U) + 0x10U) / 4U] == 0x08000U);
-        assert(gPropVal.find("act=0 c=3 u=1 flsh=2") != std::string::npos);
+        assert(gPropVal.find("act=0 flt=0 b29=1 c=3 u=1 flsh=2") != std::string::npos);
 
-        // Sticky BIT(29) returns kIOReturnTimeout with zero PCC writes
-        gAutoClearBit29 = false;
-        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = kCtlFlushDsppBit;
-        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnTimeout);
+        // Sticky PCC sub-flush: ALWAYS returns kIOReturnSuccess (no WindowServer 18ms retry storm!),
+        // writes 0 PCC regs, and after 2 faults latches flt=1 so subsequent calls sleep 0 ms!
+        gAutoClearSubFlush = false;
+        gDpuMem[ctlDsppFlushReg(0U) / 4U] = kDsppFlushPccBit;
+        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 0U);
-        assert(gPropVal.find("to=1") != std::string::npos);
+        assert(gPropVal.find("flt=0") != std::string::npos && gPropVal.find("to=1") != std::string::npos);
+        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        assert(gPropVal.find("flt=1") != std::string::npos && gPropVal.find("to=2") != std::string::npos);
+        const unsigned sleepsLatched = gSleeps;
+        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        assert(gSleeps == sleepsLatched); // O(1) non-blocking once fault-latched!
 
-        puts("PASS GaokunDpuPcc.cpp gk-pcc=1 active DSPP0/1 PCC apply, dedup, restore & timeout (ASan/UBSan)");
+        puts("PASS GaokunDpuPcc.cpp gk-pcc=1 resident-BIT29, restore, fault-latch & non-blocking kIOReturnSuccess (ASan/UBSan)");
         return 0;
     }
 
