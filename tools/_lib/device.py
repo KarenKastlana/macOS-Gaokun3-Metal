@@ -284,6 +284,7 @@ def configure():
             "rt-cluster-spill.patch",
             "daemon-ecore-pinning.patch",
             "fg-pcore-guard.patch",
+            "cpu-recount-usage.patch",
             "vm-bind-group-unbind.patch",
             "desktop-metal.patch",
             public,

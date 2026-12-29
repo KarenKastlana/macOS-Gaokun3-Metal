@@ -73,6 +73,29 @@ constexpr uint32_t kStandbyExitPermille  = 160u;
 constexpr uint64_t kStandbyHoldMs        = 600u;
 constexpr uint32_t kMinTickWindow        = 16u;
 
+// Per-cluster recount sampler thresholds (SC8280XP: cpu0..3 E, cpu4..7 P).
+constexpr unsigned kMaxLogicalCpus       = 8u;
+constexpr unsigned kClusterSplitCpu      = 4u;
+constexpr uint64_t kMinClusterMachWindow = 100000ULL; // ~4.2 ms at 24 MHz
+constexpr uint32_t kClusterMaxStalePolls = 5u;        // expire after 5 stale polls
+constexpr uint64_t kClusterStaleExpireMs = 250u;      // or 250 ms without fresh deltas
+constexpr uint32_t kPMaxBurstPermille    = 880u;
+constexpr uint32_t kPAvgBurstPermille    = 550u;
+constexpr uint32_t kPMaxFgPermille       = 700u;
+constexpr uint32_t kPAvgFgPermille       = 350u;
+constexpr uint32_t kPMaxNormalPermille   = 450u;
+constexpr uint32_t kPAvgNormalPermille   = 200u;
+constexpr uint32_t kPMaxBalPermille      = 250u;
+constexpr uint32_t kPAvgBalPermille      = 120u;
+constexpr uint32_t kEAvgFgPermille       = 700u;
+constexpr uint32_t kEMaxFgPermille       = 950u;
+constexpr uint32_t kEAvgNormalPermille   = 480u;
+constexpr uint32_t kEMaxNormalPermille   = 880u;
+constexpr uint32_t kEAvgBalPermille      = 300u;
+constexpr uint32_t kEMaxBalPermille      = 800u;
+constexpr uint32_t kEAvgLightPermille    = 220u;
+constexpr uint32_t kSingleCoreBurstTicks = 2u;
+
 struct GearTarget {
     unsigned eSlot = 0, pSlot = 0, lSlot = 0;
     unsigned eKHz = 0, pKHz = 0, lKHz = 0;
@@ -150,6 +173,119 @@ struct CpuSampler {
     }
 };
 
+struct ClusterBusySample {
+    uint32_t eAvgPermille = 0;
+    uint32_t eMaxCorePermille = 0;
+    uint32_t pAvgPermille = 0;
+    uint32_t pMaxCorePermille = 0;
+    uint32_t totalAvgPermille = 0;
+    bool valid = false;
+    bool fresh = false;
+};
+
+struct ClusterBusySampler {
+    uint8_t seenMask = 0;
+    bool hasSample = false;
+    uint32_t stalePolls = 0;
+    uint64_t lastFreshMs = 0;
+    uint64_t prevBusy[kMaxLogicalCpus]{};
+    uint64_t prevIdle[kMaxLogicalCpus]{};
+    ClusterBusySample last{};
+
+    void resetSample() {
+        hasSample = false;
+        stalePolls = 0;
+        last = {};
+    }
+
+    ClusterBusySample update(const uint64_t busy[kMaxLogicalCpus],
+                             const uint64_t idle[kMaxLogicalCpus],
+                             uint8_t validMask,
+                             uint64_t nowMs) {
+        uint64_t eSum = 0, pSum = 0, tSum = 0;
+        uint32_t eMax = 0, pMax = 0;
+        unsigned eCnt = 0, pCnt = 0, tCnt = 0;
+        for (unsigned c = 0; c < kMaxLogicalCpus; ++c) {
+            const uint8_t bit = uint8_t(1u << c);
+            if (!(validMask & bit)) {
+                // CPU went offline/unavailable: clear baseline so rejoin rebases cleanly.
+                seenMask &= uint8_t(~bit);
+                prevBusy[c] = 0;
+                prevIdle[c] = 0;
+                continue;
+            }
+            if (!(seenMask & bit)) {
+                seenMask |= bit;
+                prevBusy[c] = busy[c];
+                prevIdle[c] = idle[c];
+                continue;
+            }
+            // Counter rollback (e.g. reset/re-online): rebase immediately instead of pinning stale prev.
+            if (busy[c] < prevBusy[c] || idle[c] < prevIdle[c]) {
+                prevBusy[c] = busy[c];
+                prevIdle[c] = idle[c];
+                continue;
+            }
+            const uint64_t dBusy = busy[c] - prevBusy[c];
+            const uint64_t dIdle = idle[c] - prevIdle[c];
+            const uint64_t dTotal = dBusy + dIdle;
+            if (dTotal < kMinClusterMachWindow) continue;
+            prevBusy[c] = busy[c];
+            prevIdle[c] = idle[c];
+            const uint32_t pct = uint32_t((dBusy * 1000ULL + dTotal / 2ULL) / dTotal);
+            tSum += pct;
+            ++tCnt;
+            if (c < kClusterSplitCpu) {
+                eSum += pct;
+                if (pct > eMax) eMax = pct;
+                ++eCnt;
+            } else {
+                pSum += pct;
+                if (pct > pMax) pMax = pct;
+                ++pCnt;
+            }
+        }
+        // If an entire cluster disappeared from validMask, expire into fallback immediately.
+        if (!(validMask & 0x0fu) || !(validMask & 0xf0u)) {
+            resetSample();
+            return last;
+        }
+        if (eCnt == 0u || pCnt == 0u) {
+            if (!hasSample) {
+                last = {};
+                return last;
+            }
+            ++stalePolls;
+            const bool timeExpired = (nowMs >= lastFreshMs &&
+                                      nowMs - lastFreshMs >= kClusterStaleExpireMs);
+            if (stalePolls >= kClusterMaxStalePolls || timeExpired) {
+                resetSample();
+                return last;
+            }
+            ClusterBusySample cached = last;
+            cached.fresh = false;
+            return cached;
+        }
+        const uint32_t rawEAvg = uint32_t((eSum + eCnt / 2u) / eCnt);
+        const uint32_t rawPAvg = uint32_t((pSum + pCnt / 2u) / pCnt);
+        const uint32_t rawTAvg = uint32_t((tSum + tCnt / 2u) / tCnt);
+        auto ewma = [](uint32_t prev, uint32_t cur, bool init) -> uint32_t {
+            return init ? (prev + cur + 1u) / 2u : cur;
+        };
+        last.eAvgPermille     = ewma(last.eAvgPermille, rawEAvg, hasSample);
+        last.eMaxCorePermille = ewma(last.eMaxCorePermille, eMax, hasSample);
+        last.pAvgPermille     = ewma(last.pAvgPermille, rawPAvg, hasSample);
+        last.pMaxCorePermille = ewma(last.pMaxCorePermille, pMax, hasSample);
+        last.totalAvgPermille = ewma(last.totalAvgPermille, rawTAvg, hasSample);
+        last.valid = true;
+        last.fresh = true;
+        hasSample = true;
+        stalePolls = 0;
+        lastFreshMs = nowMs;
+        return last;
+    }
+};
+
 struct Sample {
     uint64_t nowMs = 0;
     uint32_t tempDeciC = 0;
@@ -166,6 +302,12 @@ struct Sample {
     uint32_t observedBigKHz = 0;
     uint32_t requestedBigKHz = 0;
     bool mediaBoost = false;
+    bool splitClusters = false;
+    bool splitFresh = false;
+    uint32_t eAvgPermille = 0;
+    uint32_t eMaxCorePermille = 0;
+    uint32_t pAvgPermille = 0;
+    uint32_t pMaxCorePermille = 0;
 };
 
 struct Decision {
@@ -176,6 +318,9 @@ struct Decision {
     bool sensorBad = false;
     bool gpuYield = false;
     bool lmhLimited = false;
+    unsigned eTier = kQuietGear;
+    unsigned pTier = kQuietGear;
+    unsigned lTier = kQuietGear;
 };
 
 struct Governor {
@@ -198,8 +343,19 @@ struct Governor {
     uint64_t lastFrameMs = 0;
     uint64_t lastMeasuredFrameMs = 0;
     uint64_t lastDecayMs = 0;
+    uint64_t eBoostUntilMs = 0;
+    uint64_t eNormalUntilMs = 0;
+    uint64_t eLastDecayMs = 0;
+    uint32_t pHighStreak = 0;
+    uint32_t eHighStreak = 0;
+    bool eStandbyBoost = false;
+    bool pStandbyBoost = false;
+    uint64_t eStandbyUntilMs = 0;
+    uint64_t pStandbyUntilMs = 0;
     unsigned thermalCap = kBurstGear;
     unsigned currentTier = kForegroundGear;
+    unsigned currentETier = kForegroundGear;
+    unsigned currentPTier = kForegroundGear;
 
     static void extend(uint64_t &deadline, uint64_t target) {
         if (target > deadline) deadline = target;
@@ -217,6 +373,7 @@ struct Governor {
             lastFrameMs = s.nowMs;
             lastMeasuredFrameMs = s.nowMs;
             lastDecayMs = s.nowMs;
+            eLastDecayMs = s.nowMs;
             boostUntilMs = s.nowMs + 1500u;
             normalUntilMs = boostUntilMs + kNormalCooldownMs;
         }
@@ -244,17 +401,19 @@ struct Governor {
         lastInputSeq = s.inputSeq;
 
         if (sensorBad) {
-            currentTier = kQuietGear;
+            currentTier = currentETier = currentPTier = kQuietGear;
             calmFrames = 0;
             burstSubTargetFrames = 0;
-            standbyBoost = false;
-            standbyUntilMs = 0;
+            pHighStreak = eHighStreak = 0;
+            standbyBoost = eStandbyBoost = pStandbyBoost = false;
+            standbyUntilMs = eStandbyUntilMs = pStandbyUntilMs = 0;
             gpuYield = false;
             lmhLatched = false;
             lmhHasPriorHold = false;
             lmhHoldUntilMs = 0;
             lmhHoldDurationMs = kLmhHoldMs;
-            return {kQuietGear, 7u, kQuietGear, false, true, false, false};
+            return {kQuietGear, 7u, kQuietGear, false, true, false, false,
+                    kQuietGear, kQuietGear, kQuietGear};
         }
 
         // GPU-priority thermal yield: protect Adreno 690 from its 60/65 C thermal wall.
@@ -292,14 +451,16 @@ struct Governor {
         }
         const bool lmhLimited = lmhGap || lmhLatched;
 
-        unsigned effCap = thermalCap;
-        if (gpuYield && effCap > kNormalGear) effCap = kNormalGear;
+        unsigned eEffCap = thermalCap;
+        if (gpuYield && eEffCap > kNormalGear) eEffCap = kNormalGear;
+        unsigned effCap = eEffCap;
         if (lmhLimited && effCap > kForegroundGear) effCap = kForegroundGear;
 
         if (s.staticPin) {
             const unsigned want = kForegroundGear < thermalCap ? kForegroundGear : thermalCap;
-            currentTier = want;
-            return {want, hot ? 4u : 3u, thermalCap, hot, false, false, lmhLimited};
+            currentTier = currentETier = currentPTier = want;
+            return {want, hot ? 4u : 3u, thermalCap, hot, false, false, lmhLimited,
+                    want, want, want};
         }
 
         if (s.panelOff) {
@@ -307,12 +468,44 @@ struct Governor {
             inputUntilMs = s.nowMs;
             boostUntilMs = s.nowMs;
             normalUntilMs = s.nowMs;
+            eBoostUntilMs = s.nowMs;
+            eNormalUntilMs = s.nowMs;
             calmFrames = 0;
             burstSubTargetFrames = 0;
+            pHighStreak = eHighStreak = 0;
             lmhLatched = false;
             lmhHasPriorHold = false;
             lmhHoldUntilMs = 0;
             lmhHoldDurationMs = kLmhHoldMs;
+            if (s.splitClusters) {
+                if (s.splitFresh) {
+                    if (s.eAvgPermille >= kStandbyBusyPermille || s.eMaxCorePermille >= kEMaxNormalPermille) {
+                        eStandbyBoost = true;
+                        extend(eStandbyUntilMs, s.nowMs + kStandbyHoldMs);
+                    } else if (eStandbyBoost && s.eAvgPermille < kStandbyExitPermille && s.nowMs >= eStandbyUntilMs) {
+                        eStandbyBoost = false;
+                    }
+                    if (s.pAvgPermille >= kStandbyBusyPermille || s.pMaxCorePermille >= kPMaxFgPermille) {
+                        pStandbyBoost = true;
+                        extend(pStandbyUntilMs, s.nowMs + kStandbyHoldMs);
+                    } else if (pStandbyBoost && s.pAvgPermille < kStandbyExitPermille && s.nowMs >= pStandbyUntilMs) {
+                        pStandbyBoost = false;
+                    }
+                } else {
+                    if (eStandbyBoost && s.nowMs >= eStandbyUntilMs) eStandbyBoost = false;
+                    if (pStandbyBoost && s.nowMs >= pStandbyUntilMs) pStandbyBoost = false;
+                }
+                unsigned eWant = eStandbyBoost ? kNormalGear : kQuietGear;
+                unsigned pWant = pStandbyBoost ? kNormalGear : kQuietGear;
+                if (eWant > eEffCap) eWant = eEffCap;
+                if (pWant > effCap) pWant = effCap;
+                const unsigned lWant = eWant > pWant ? eWant : pWant;
+                currentETier = eWant;
+                currentPTier = pWant;
+                currentTier = lWant;
+                return {lWant, hot ? 4u : (lWant ? 2u : 1u), thermalCap, hot, false, gpuYield, lmhLimited,
+                        eWant, pWant, lWant};
+            }
             if (s.busyPermille >= kStandbyBusyPermille) {
                 standbyBoost = true;
                 extend(standbyUntilMs, s.nowMs + kStandbyHoldMs);
@@ -321,11 +514,12 @@ struct Governor {
             }
             unsigned want = standbyBoost ? kNormalGear : kQuietGear;
             if (want > effCap) want = effCap;
-            currentTier = want;
-            return {want, hot ? 4u : (want ? 2u : 1u), thermalCap, hot, false, gpuYield, lmhLimited};
+            currentTier = currentETier = currentPTier = want;
+            return {want, hot ? 4u : (want ? 2u : 1u), thermalCap, hot, false, gpuYield, lmhLimited,
+                    want, want, want};
         }
-        standbyBoost = false;
-        standbyUntilMs = 0;
+        standbyBoost = eStandbyBoost = pStandbyBoost = false;
+        standbyUntilMs = eStandbyUntilMs = pStandbyUntilMs = 0;
 
         if (wasPanelOff) {
             wasPanelOff = false;
@@ -351,6 +545,7 @@ struct Governor {
         unsigned frameWant = 0u;
         bool calmStepDown = false;
         bool burstRelease = false;
+        const unsigned prevPTier = s.splitClusters ? currentPTier : currentTier;
         if (s.frameDelta > 0u) {
             lastFrameMs = s.nowMs;
             const bool is120 = (s.lastGapUs > 0u && s.lastGapUs <= kFrame120GapMaxUs);
@@ -359,23 +554,20 @@ struct Governor {
             if (s.lastFrameCostUs > 0u) {
                 lastMeasuredFrameMs = s.nowMs;
                 if (s.lastFrameCostUs >= overUs) {
-                    frameWant = currentTier + 2u > kBurstGear ? kBurstGear : currentTier + 2u;
+                    frameWant = prevPTier + 2u > kBurstGear ? kBurstGear : prevPTier + 2u;
                     if (frameWant < kForegroundGear) frameWant = kForegroundGear;
                     extend(boostUntilMs, s.nowMs + kFrameBoostHoldMs);
                     extend(normalUntilMs, s.nowMs + kFrameBoostHoldMs + kNormalCooldownMs);
                     calmFrames = 0;
                     burstSubTargetFrames = 0;
                 } else if (s.lastFrameCostUs >= targetUs) {
-                    frameWant = currentTier + 1u > kBurstGear ? kBurstGear : currentTier + 1u;
+                    frameWant = prevPTier + 1u > kBurstGear ? kBurstGear : prevPTier + 1u;
                     if (frameWant < kNormalGear) frameWant = kNormalGear;
                     extend(normalUntilMs, s.nowMs + 600u);
                     calmFrames = 0;
                     burstSubTargetFrames = 0;
                 } else {
-                    // Measured frame met deadline (< targetUs): arm burst release
-                    // (G5 -> G4) even in the 60%..100% mid-band, while holding
-                    // sustainable gears (<= G4) unless firmly calm (< 60% target).
-                    if (currentTier == kBurstGear) {
+                    if (prevPTier == kBurstGear) {
                         if (++burstSubTargetFrames >= kBurstReleaseFrames) {
                             burstSubTargetFrames = 0;
                             burstRelease = true;
@@ -393,13 +585,6 @@ struct Governor {
                     }
                 }
             } else {
-                // Unmeasured swap tick (cost==0, e.g. legacy swaps without fresh
-                // frameCount): do NOT refresh lastMeasuredFrameMs so bounded decay
-                // still steps down from burst/high gears once demand subsides.
-                // Preserve measured calm/sub-target streaks across missing
-                // measurements unless a large unmeasured burst arrives, so
-                // alternating measured + swap-only ticks cannot mutually block
-                // both measured step-down and unmeasured decay.
                 if (s.frameDelta >= 3u) {
                     frameWant = kForegroundGear;
                     extend(boostUntilMs, s.nowMs + kFrameBoostHoldMs);
@@ -410,7 +595,128 @@ struct Governor {
             }
         }
 
-        // Non-GUI CPU busy demand with Schmitt hysteresis.
+        if (s.splitClusters) {
+            // Decoupled per-cluster DVFS:
+            //   - Single P-core >=700 permille immediately lifts P to G4 (G5 after 2 fresh ticks >=880)
+            //     while idle E stays at G0/G1.
+            //   - Background E-cluster saturation lifts E to G3/G4 while idle P stays at G0.
+            //   - Cached/sub-window reads (splitFresh == false) NEVER advance burst streaks or
+            //     extend hold timers; existing floors hold until either fresh data arrives or the
+            //     sampler expires into HOST_CPU_LOAD_INFO fallback.
+            unsigned pBusyWant = kQuietGear;
+            if (s.splitFresh) {
+                if (s.pMaxCorePermille >= kPMaxBurstPermille) {
+                    ++pHighStreak;
+                } else {
+                    pHighStreak = 0;
+                }
+                if (s.pAvgPermille >= kPAvgBurstPermille || pHighStreak >= kSingleCoreBurstTicks) {
+                    pBusyWant = kBurstGear;
+                    extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
+                    extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+                    calmFrames = 0;
+                    burstSubTargetFrames = 0;
+                } else if (s.pMaxCorePermille >= kPMaxFgPermille || s.pAvgPermille >= kPAvgFgPermille) {
+                    pBusyWant = kForegroundGear;
+                    extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
+                    extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+                    calmFrames = 0;
+                } else if (s.pMaxCorePermille >= kPMaxNormalPermille || s.pAvgPermille >= kPAvgNormalPermille) {
+                    pBusyWant = kNormalGear;
+                } else if (s.pMaxCorePermille >= kPMaxBalPermille || s.pAvgPermille >= kPAvgBalPermille) {
+                    pBusyWant = kBalancedGear;
+                }
+            }
+
+            unsigned pFloor = kQuietGear;
+            if (s.nowMs < inputUntilMs || s.nowMs < boostUntilMs) pFloor = kForegroundGear;
+            else if (s.nowMs < normalUntilMs) pFloor = kNormalGear;
+            else if (s.frameDelta > 0u) pFloor = kLightGear;
+
+            // Interactive floor (input/frames/media) excluding pure single-core compute.
+            const bool uiActive = (s.nowMs < inputUntilMs || frameWant >= kForegroundGear || s.mediaBoost);
+
+            unsigned pWant = pFloor;
+            if (frameWant > pWant) pWant = frameWant;
+            if (pBusyWant > pWant) pWant = pBusyWant;
+
+            if (pWant < currentPTier) {
+                const bool quietFrames = (s.nowMs >= lastFrameMs + kQuietFrameIdleMs);
+                const bool unmeasuredFrames = (s.nowMs >= lastMeasuredFrameMs + kQuietFrameIdleMs);
+                if (calmStepDown) {
+                    const unsigned stepped = currentPTier > kLightGear ? currentPTier - 1u : kLightGear;
+                    pWant = stepped > pWant ? stepped : pWant;
+                    lastDecayMs = s.nowMs;
+                } else if (burstRelease && currentPTier == kBurstGear) {
+                    pWant = kForegroundGear > pWant ? kForegroundGear : pWant;
+                    lastDecayMs = s.nowMs;
+                } else if (quietFrames && s.nowMs >= lastDecayMs + kQuietStepDecayMs) {
+                    pWant = currentPTier - 1u;
+                    lastDecayMs = s.nowMs;
+                } else if (unmeasuredFrames && s.nowMs >= lastDecayMs + kUnmeasuredStepDecayMs) {
+                    pWant = currentPTier - 1u;
+                    lastDecayMs = s.nowMs;
+                } else {
+                    pWant = currentPTier;
+                }
+            } else {
+                lastDecayMs = s.nowMs;
+            }
+            if (pWant > effCap) pWant = effCap;
+
+            unsigned eBusyWant = kQuietGear;
+            if (s.splitFresh) {
+                if (s.eMaxCorePermille >= kEMaxFgPermille) {
+                    ++eHighStreak;
+                } else {
+                    eHighStreak = 0;
+                }
+                if (s.eAvgPermille >= kEAvgFgPermille || eHighStreak >= kSingleCoreBurstTicks) {
+                    eBusyWant = kForegroundGear;
+                    extend(eBoostUntilMs, s.nowMs + kLoadBoostHoldMs);
+                    extend(eNormalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
+                } else if (s.eAvgPermille >= kEAvgNormalPermille || s.eMaxCorePermille >= kEMaxNormalPermille) {
+                    eBusyWant = kNormalGear;
+                    extend(eNormalUntilMs, s.nowMs + kLoadBoostHoldMs);
+                } else if (s.eAvgPermille >= kEAvgBalPermille || s.eMaxCorePermille >= kEMaxBalPermille) {
+                    eBusyWant = kBalancedGear;
+                } else if (s.eAvgPermille >= kEAvgLightPermille) {
+                    eBusyWant = kLightGear;
+                }
+            }
+
+            unsigned eFloor = kQuietGear;
+            if (s.nowMs < eBoostUntilMs) eFloor = kForegroundGear;
+            else if (s.nowMs < eNormalUntilMs) eFloor = kNormalGear;
+            else if (uiActive) eFloor = kBalancedGear;
+
+            unsigned eWant = eFloor > eBusyWant ? eFloor : eBusyWant;
+            if (eWant < currentETier) {
+                if (s.nowMs >= eLastDecayMs + kQuietStepDecayMs) {
+                    eWant = currentETier - 1u;
+                    eLastDecayMs = s.nowMs;
+                } else {
+                    eWant = currentETier;
+                }
+            } else {
+                eLastDecayMs = s.nowMs;
+            }
+            if (eWant > eEffCap) eWant = eEffCap;
+
+            const unsigned lWant = eWant > pWant ? eWant : pWant;
+            currentETier = eWant;
+            currentPTier = pWant;
+            currentTier = lWant;
+            const unsigned outMode = hot ? 4u : (lWant >= kForegroundGear ? 3u : (lWant >= kBalancedGear ? 2u : 1u));
+            return {lWant, outMode, thermalCap, hot, false, gpuYield, lmhLimited,
+                    eWant, pWant, lWant};
+        }
+
+        // Fallback or gkfq-split=0: clear split burst streaks so stale streaks cannot leak across modes.
+        pHighStreak = 0;
+        eHighStreak = 0;
+
+        // Legacy coupled 8-core CPU busy demand with Schmitt hysteresis (gkfq-split=0).
         unsigned busyWant = kQuietGear;
         if (s.busyPermille >= kBurstEnterPermille) {
             busyWant = kBurstGear;
@@ -422,8 +728,6 @@ struct Governor {
             busyWant = kForegroundGear;
             extend(boostUntilMs, s.nowMs + kLoadBoostHoldMs);
             extend(normalUntilMs, s.nowMs + kLoadBoostHoldMs + kNormalCooldownMs);
-            // G4-only busy demand prevents calm step-down below G4, but must
-            // NOT block burst release (G5 -> G4) once frames are sub-target.
             calmFrames = 0;
         } else if (s.busyPermille >= (currentTier >= kNormalGear ? kNormalExitPermille : kNormalEnterPermille)) {
             busyWant = kNormalGear;
@@ -438,12 +742,6 @@ struct Governor {
         if (frameWant > want) want = frameWant;
         if (busyWant > want) want = busyWant;
 
-        // Asymmetric slow step-down: never cliff-drop from high gear in one tick.
-        // - Calm measured frames (<60% target) step down 1 gear per kCalmFrameCount frames.
-        // - Mid-band measured frames (<100% target) hold sustainable gears (<= G4)
-        //   but release Burst (G5 -> G4) after kBurstReleaseFrames sub-target frames.
-        // - Quiet frames (>= kQuietFrameIdleMs without any frame) decay per kQuietStepDecayMs.
-        // - Unmeasured frames (cost==0) decay on bounded kUnmeasuredStepDecayMs cadence.
         if (want < currentTier) {
             const bool quietFrames = (s.nowMs >= lastFrameMs + kQuietFrameIdleMs);
             const bool unmeasuredFrames = (s.nowMs >= lastMeasuredFrameMs + kQuietFrameIdleMs);
@@ -468,9 +766,10 @@ struct Governor {
         }
 
         if (want > effCap) want = effCap;
-        currentTier = want;
+        currentTier = currentETier = currentPTier = want;
         const unsigned outMode = hot ? 4u : (want >= kForegroundGear ? 3u : (want >= kBalancedGear ? 2u : 1u));
-        return {want, outMode, thermalCap, hot, false, gpuYield, lmhLimited};
+        return {want, outMode, thermalCap, hot, false, gpuYield, lmhLimited,
+                want, want, want};
     }
 
     unsigned pollIntervalMs(bool staticPin, bool panelOff) const {
@@ -480,7 +779,7 @@ struct Governor {
     }
 
     bool allowEarlyWake(bool staticPin, bool panelOff) const {
-        return !hot && !staticPin && (panelOff || currentTier < kForegroundGear);
+        return !hot && !staticPin && (panelOff || currentPTier < kForegroundGear);
     }
     bool allowEarlyInputWake(bool staticPin, bool panelOff) const {
         return allowEarlyWake(staticPin, panelOff);
