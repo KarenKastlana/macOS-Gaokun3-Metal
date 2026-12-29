@@ -119,9 +119,13 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     # and A690 supportsNonUniformThreadgroupSize=NO patch to ObjC runtime.
     weather_patch = ROOT / "gpu/native/nm-objc-weather.patch"
     subprocess.run(["patch", "-p1", "-N", "-i", str(weather_patch)], cwd=src, check=True)
+    bicubic_patch = ROOT / "gpu/native/nm-objc-bicubic-linear.patch"
+    subprocess.run(["git", "apply", "--no-index", str(bicubic_patch)], cwd=src, check=True)
     mm_check = (src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text(encoding="utf-8")
     if "failed to initialize Tier-2 bindless descriptor heaps" not in mm_check:
         raise RuntimeError("nm-objc-weather.patch did not take effect on NativeAdrenoMetalV2.mm")
+    if "cubic filtering approximated by linear" not in mm_check:
+        raise RuntimeError("nm-objc-bicubic-linear.patch did not take effect on NativeAdrenoMetalV2.mm")
 
     # 3. Patch Rust schema: accept ADRENO690_CHIP_ID (0x0609_0000) & 4 MiB GMEM constant.
     res_rs = src / "schema/rust/src/resource.rs"
