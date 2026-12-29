@@ -25,7 +25,7 @@ class TestBuildConfig(unittest.TestCase):
         self.assertEqual(cfg["IMAGE_USERNAME"], "gaokun")
         self.assertEqual(cfg["IMAGE_NO_USER"], "false")
         self.assertEqual(cfg["IMAGE_DEFAULT_PASSWORD"], "0000")
-        self.assertEqual(cfg["IMAGE_OUTPUT_MODE"], "efi-only")
+        self.assertEqual(cfg["IMAGE_OUTPUT_MODE"], "rclone-remote")
         self.assertTrue(cfg["TCBLAUNCH_URL"].startswith("https://"))
         self.assertEqual(len(cfg["TCBLAUNCH_SHA256"]), 64)
 
@@ -67,7 +67,7 @@ class TestBuildConfig(unittest.TestCase):
             build_config.write_github_output(cfg, out)
             text = out.read_text(encoding="utf-8")
             self.assertIn("size_gib=64\n", text)
-            self.assertIn("output_mode=efi-only\n", text)
+            self.assertIn("output_mode=rclone-remote\n", text)
             self.assertNotIn("0000", text)
             self.assertNotIn("password", text.lower())
 
