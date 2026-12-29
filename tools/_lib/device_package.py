@@ -921,6 +921,7 @@ def abi(folder):
         if (
             "IOBlockStorageDevice" in name
             or "IOAccelerator" in name
+            or "IOGPUDeviceUserClient" in name
             or "IOHIDDevice" in name
             or "AppleUSBXHCI" in name
             or "IOUSBHost" in name
@@ -944,9 +945,12 @@ def abi(folder):
             "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj.original"
             in dict(defs)
         )
+        # Activity Monitor / SafeEjectGPU conformance adds 3 IOGPUDeviceUserClient base symbols.
+        iogpu_uc = int("__ZN21IOGPUDeviceUserClient10gMetaClassE" in dict(defs))
         count = (
             307
             + 3 * async_pipe
+            + 3 * iogpu_uc
             - int(BUFFER_OVERRIDE in nm)
             - int(DMA_OVERRIDE in nm)
             - sum(

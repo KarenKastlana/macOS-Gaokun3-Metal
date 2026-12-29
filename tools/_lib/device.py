@@ -223,7 +223,16 @@ def modules(tree, out, cc):
     metal = desktop_gpu.accelerator(tree)
     make_transport(out)
     touch = compile_obj(SOURCE / "GaokunTouch.cpp", True)
-    bindings(out, driver, metal, hid=touch, board_hid=board_hid, cover=cover_links)
+    gpu_client = out / "libGaokunA690Platform.a" if kind == "stable" else None
+    bindings(
+        out,
+        driver,
+        metal,
+        hid=touch,
+        board_hid=board_hid,
+        cover=cover_links,
+        gpu_client=gpu_client,
+    )
     return [
         driver,
         metal,

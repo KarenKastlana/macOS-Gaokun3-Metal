@@ -365,6 +365,8 @@ int main() {
         assert(vm.heldCount == 6u && vm.retiredCount == 6u);
         assert(sA->ledger.readAccumulatedGpuNs() == 2u * kMs);
         assert(sB->ledger.readAccumulatedGpuNs() == 2u * kMs);
+        assert(sA->ledger.readLastSubmittedNs() == 1u * kMs);
+        assert(sB->ledger.readLastSubmittedNs() == 2u * kMs);
         pool.release(sA, gA); pool.release(sB, gB);
         gkcache::stats.mode = 0u;
     }
@@ -404,6 +406,19 @@ class TestGpuAppUsageStage(unittest.TestCase):
             self.assertIn("gAppUsagePool.acquire(", pub)
             self.assertIn("LedgerPool::readSnapshot(", pub)
             self.assertIn("OSSerializer::forTarget(accountingSlot_,&serializeClientAppUsage", pub)
+            self.assertIn('dict->setObject("lastSubmittedTime",lastSubNs)', pub)
+            self.assertIn("class IOGPUDeviceUserClient : public IOUserClient {", pub)
+            self.assertIn("static_assert(sizeof(IOUserClient)==216 && sizeof(IOGPUDeviceUserClient)==304,", pub)
+            self.assertIn("class AGXDeviceUserClient : public IOGPUDeviceUserClient {", pub)
+            self.assertIn("OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOGPUDeviceUserClient)", pub)
+            self.assertIn("bool start(IOService *provider) APPLE_KEXT_OVERRIDE {return IOUserClient::start(provider);}", pub)
+            self.assertIn("void stop(IOService *provider) APPLE_KEXT_OVERRIDE {IOUserClient::stop(provider);}", pub)
+            self.assertIn("IOUserClient::registerNotificationPort(port,type,refCon)", pub)
+            self.assertIn("IOUserClient::getTargetAndTrapForIndex(targetP,index)", pub)
+            self.assertIn("IOReturn deviceUserClientStart() APPLE_KEXT_OVERRIDE", pub)
+            self.assertIn("void deviceUserClientStop() APPLE_KEXT_OVERRIDE", pub)
+            self.assertIn("IOReturn set_display_params_for_gpu(uint64_t,uint64_t) APPLE_KEXT_OVERRIDE", pub)
+            self.assertNotIn("super::", pub)
             self.assertIn("ownerTask_ && current_task()==ownerTask_", pub)
             self.assertIn("ml_gpu_stat_update(deltaNs)", pub)
             self.assertIn('removeProperty("AppUsage")', pub)
@@ -419,6 +434,7 @@ class TestGpuAppUsageStage(unittest.TestCase):
             self.assertIn("return retireUpTo(observed?observed:fence);", sub_c)
             self.assertIn("return retireUpTo(observed?observed:oldest->fence);", sub_c)
             self.assertIn("gaokun_flush_lookup_fence", sub_c)
+            self.assertIn("LedgerPool::noteSubmittedIfLive(acct,acctGen,submitNs);", sub_c)
             # Ensure submitNs is sampled strictly BEFORE submitFramed kicks WPTR.
             self.assertLess(sub_c.index("absolutetime_to_nanoseconds(mach_absolute_time(),&submitNs);"),
                             sub_c.index("status=ring_->submitFramed(words,word_count,&value);"))

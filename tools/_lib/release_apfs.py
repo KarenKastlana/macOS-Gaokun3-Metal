@@ -195,6 +195,7 @@ def symbols():
                     for t in (
                         "IOBlockStorageDevice",
                         "IOAccelerator",
+                        "IOGPUDeviceUserClient",
                         "IOHIDDevice",
                         "AppleUSBXHCI",
                         "IOUSBHost",

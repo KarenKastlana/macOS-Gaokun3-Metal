@@ -78,6 +78,7 @@ struct ClientLedger {
     uint32_t queueCount         = 1u;
     uint64_t accumulatedGpuNs   = 0ULL;
     uint64_t pendingCoalitionNs = 0ULL;
+    uint64_t lastSubmittedNs    = 0ULL;
 
     void init(int32_t p, const char *name) {
         pid = p;
@@ -85,6 +86,7 @@ struct ClientLedger {
         __atomic_store_n(&queueCount, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&accumulatedGpuNs, 0ULL, __ATOMIC_RELAXED);
         __atomic_store_n(&pendingCoalitionNs, 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&lastSubmittedNs, 0ULL, __ATOMIC_RELAXED);
     }
 
     void addGpuTime(uint64_t deltaNs) {
@@ -93,8 +95,21 @@ struct ClientLedger {
         __atomic_fetch_add(&pendingCoalitionNs, deltaNs, __ATOMIC_RELAXED);
     }
 
+    void noteSubmitted(uint64_t submitNs) {
+        if (!submitNs) return;
+        uint64_t cur = __atomic_load_n(&lastSubmittedNs, __ATOMIC_RELAXED);
+        while (submitNs > cur &&
+               !__atomic_compare_exchange_n(&lastSubmittedNs, &cur, submitNs, true,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        }
+    }
+
     uint64_t readAccumulatedGpuNs() const {
         return __atomic_load_n(&accumulatedGpuNs, __ATOMIC_RELAXED);
+    }
+
+    uint64_t readLastSubmittedNs() const {
+        return __atomic_load_n(&lastSubmittedNs, __ATOMIC_RELAXED);
     }
 
     uint32_t readQueueCount() const {
@@ -174,16 +189,31 @@ struct LedgerPool {
     // Lock-free tear-proof snapshot for OSSerializer callbacks.
     // Returns false if the client closed or the slot was recycled before/during the read.
     static bool readSnapshot(const ClientSlot *slot, uint64_t expectedGen,
-                             uint64_t &outGpuNs, uint32_t &outQueueCount) {
+                             uint64_t &outGpuNs, uint32_t &outQueueCount,
+                             uint64_t &outLastSubmittedNs) {
         if (!slot || !isLiveGen(expectedGen)) return false;
         if (__atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != expectedGen) return false;
         const uint64_t gpuNs = slot->ledger.readAccumulatedGpuNs();
         const uint32_t qCnt = slot->ledger.readQueueCount();
+        const uint64_t lastSubNs = slot->ledger.readLastSubmittedNs();
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != expectedGen) return false;
         outGpuNs = gpuNs;
         outQueueCount = qCnt;
+        outLastSubmittedNs = lastSubNs;
         return true;
+    }
+
+    static bool readSnapshot(const ClientSlot *slot, uint64_t expectedGen,
+                             uint64_t &outGpuNs, uint32_t &outQueueCount) {
+        uint64_t ignoredLastSubNs = 0ULL;
+        return readSnapshot(slot, expectedGen, outGpuNs, outQueueCount, ignoredLastSubNs);
+    }
+
+    static void noteSubmittedIfLive(ClientSlot *slot, uint64_t expectedGen, uint64_t submitNs) {
+        if (!slot || !submitNs || !isLiveGen(expectedGen)) return;
+        if (__atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != expectedGen) return;
+        slot->ledger.noteSubmitted(submitNs);
     }
 
     static void addGpuTimeIfLive(ClientSlot *slot, uint64_t expectedGen, uint64_t deltaNs) {

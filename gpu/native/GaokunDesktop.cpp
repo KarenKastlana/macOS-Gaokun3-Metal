@@ -57,6 +57,9 @@ void publishInit() __asm__("__GLOBAL__sub_I_NativeAdrenoPublish.cpp");
 void acceleratorInit() __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
 IOService *native_adreno_accelerator_allocate();
 unsigned native_adreno_accelerator_instance_size();
+#if GK3_MAIN
+unsigned native_adreno_userclient_base_size();
+#endif
 IOService *native_adreno_published_service();
 IOReturn native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *,NativeAdrenoRing *,
     const NativeAdrenoRingClock *,const NativeAdrenoTimer *,const NativeAdrenoAbiDeviceInfo *,uint32_t,uint32_t);
@@ -522,6 +525,13 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
     auto *base=key?OSMetaClass::getMetaClassWithName(key):nullptr;
     OSSafeReleaseNULL(key);
     if(!base || base->getClassSize()!=136 || native_adreno_accelerator_instance_size()!=136)return -211;
+#if GK3_MAIN
+    OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+    auto *ucKey=OSSymbol::withCString("IOGPUDeviceUserClient");
+    auto *ucBase=ucKey?OSMetaClass::getMetaClassWithName(ucKey):nullptr;
+    OSSafeReleaseNULL(ucKey);
+    if(!ucBase || ucBase->getClassSize()!=304 || native_adreno_userclient_base_size()!=304)return -211;
+#endif
     void *token=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!token)return -212;
     publishInit();
@@ -580,7 +590,8 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
     gaokun_gpu_log("NativeAdrenoGPU registered chip=%x gmem=%u",info.chip_id,info.gmem_bytes);
     auto *acc=native_adreno_accelerator_allocate();
     if(!acc || !acc->init() || !acc->attach(parent))return -216;
-    if(!acc->setProperty("MetalPluginName","NativeAdrenoMetal") ||
+    if(!acc->setProperty("IOClass","AGXAccelerator") ||
+       !acc->setProperty("MetalPluginName","NativeAdrenoMetal") ||
        !acc->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice") ||
        !acc->setProperty("model","Qualcomm Adreno 690") ||
        !acc->start(parent) || !acc->metaCast(base) || !acc->getRegistryEntryID())return -217;
