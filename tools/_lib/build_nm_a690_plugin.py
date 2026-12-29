@@ -83,6 +83,42 @@ def pinned_unixnu_script(name: str) -> bytes:
                                     PINS["UniXNU-latest"] + ":scripts/" + name])
 
 
+def stage_gmem_layout(layout: str) -> str:
+    """Keep Rust's hazard/fusion tile count in sync with the FD690 emitter."""
+    layout = must_replace(layout, "    if chip_id == ADRENO750_CHIP_ID {",
+                          """    if chip_id == native_metal_schema::ADRENO690_CHIP_ID {
+        0x003e_0000 // 4 MiB minus the 128 KiB CCU reservation
+    } else if chip_id == ADRENO750_CHIP_ID {""", "A690 usable GMEM")
+    layout = must_replace(layout, "    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;",
+                          """    let (mut tile_align_w, limit_w, limit_h) =
+        if chip_id == native_metal_schema::ADRENO690_CHIP_ID {
+            (64u32, 1024u32, 1024u32)
+        } else {
+            (ADRENO740_TILE_ALIGN_W, ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
+        };""", "A690 planning geometry")
+    for axis in ("W", "H"):
+        layout = must_replace(layout, f"ADRENO740_TILE_MAX_{axis}.min(",
+                              f"limit_{axis.lower()}.min(", "A690 tile limit " + axis)
+    return layout
+
+
+def stage_memoryless(mm: str) -> str:
+    # Check the actual attachment after any single-sample resolve swap. Keep
+    # real tokens for late store actions and the planner's legal fallback.
+    for anchor, texture, load, store in (
+        ("        dst.store_action = cStore;", "tex", "dst.load_action", "cStore"),
+        ("        rp.depth_stencil.store_action = dStore;", "dtex", "rp.depth_stencil.load_action", "dStore"),
+        ("        const uint32_t sLoad = nm_v2_map_load_action(stencilAtt.loadAction);",
+         "stex", "sLoad", "sStore"),
+    ):
+        mm = must_replace(mm, anchor, anchor + f"""
+        if (!sForceSysmem && a690Sysmem && passSampleCount == 1u && {load} != NM_LOAD_ACTION_LOAD &&
+            {store} == NM_STORE_ACTION_DONT_CARE && {texture}.storageMode == MTLStorageModeMemoryless)
+            rp.render_mode = NM_RENDER_MODE_GMEM;""", "A690 memoryless " + texture)
+    return mm
+
+
+
 def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> tuple[Path, Path]:
     src = work_root / "src"
     if src.exists():
@@ -169,6 +205,8 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
         "schema/rust/src/resource.rs ADRENO690_CHIP_ID",
     )
     res_rs.write_text(res_txt, encoding="utf-8")
+    layout = src / "rust/metal-plan/src/layout.rs"
+    layout.write_text(stage_gmem_layout(layout.read_text(encoding="utf-8")), encoding="utf-8")
 
     # Track stores that follow an aliased in-pass read of another UBWC mip.
     patch = ROOT / "gpu/native/nm-ubwc-store.patch"
@@ -562,6 +600,7 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     mm_txt = mm_path.read_text(encoding="utf-8")
     shutil.copyfile(ROOT / "gpu/native/GaokunAirCache.h", mm_path.parent / "GaokunAirCache.h")
     mm_txt = stage_air_cache(mm_txt)
+    mm_txt = stage_memoryless(mm_txt)
     mm_txt = must_replace(
         mm_txt,
         """        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
@@ -1478,6 +1517,14 @@ def stage_ws_gmem(src: Path) -> None:
         '    const BOOL gkM9Gmem = ((gGkM9Flags.load(std::memory_order_acquire) & 1u) != 0u);\n    const BOOL a690Sysmem = (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u && !sForceGmem && !gkM9Gmem && rp.sample_count <= 1u);\n    rp.render_mode = (sForceSysmem || a690Sysmem) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;\n    if (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u) {\n        gGkM9Counters[rp.render_mode == NM_RENDER_MODE_GMEM ? 1u : 2u].fetch_add(1u, std::memory_order_relaxed);\n    }\n',
         'M9 NativeAdrenoMetalV2.mm request NM_RENDER_MODE_GMEM on A690',
     )
+    # Count after the final attachment has had a chance to request GMEM.
+    counters = """
+    if (_device && nm_v2_state_chip_id(nm_v2_state(_device)) == 0x06090000u) {
+        gGkM9Counters[rp.render_mode == NM_RENDER_MODE_GMEM ? 1u : 2u].fetch_add(1u, std::memory_order_relaxed);
+    }"""
+    mm_txt = must_replace(mm_txt, counters, "", "move M9 render mode counters")
+    sample_count = '    rp.sample_count = passSampleCount ? passSampleCount : 1u;'
+    mm_txt = must_replace(mm_txt, sample_count, sample_count + counters, "count final M9 render mode requests")
     mm_path.write_text(mm_txt, encoding="utf-8")
     print('Staged A690 M9 (gkh=8): 4 MiB on-chip GMEM binning + standalone private 2D color UBWC 4.0', flush=True)
 
