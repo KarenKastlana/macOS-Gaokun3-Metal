@@ -1,6 +1,7 @@
 // The guest uses the same worker, command/message rings, descriptor
 // leases and IRQ drain as the board. Only the hardware side is simulated.
 #include "GaokunIrisRuntime.h"
+#include "GaokunIrisCache.h"
 #include "GaokunVideoHfi.h"
 extern "C" {
 volatile uint32_t vt_paravirt_stage=0,vt_paravirt_opens=0,vt_paravirt_messages=0;
@@ -114,7 +115,56 @@ static void pauseInitAck() {
     guard.unlock();
     IOLockLock(&gDeviceLock);
 }
-static bool offerHevc=false;
+// Exercise the actual descriptor range helper including a short tail
+// and a mid-buffer failure. No frame is deliverable after a partial sync.
+static void testLargeCapture() {
+    struct Memory {
+        uint64_t bytes=0;
+        unsigned calls=0, fail=0;
+        uint64_t getLength() const { return (24u<<20)+4096; }
+        int performOperation(int op,uint64_t at,uint64_t n) {
+            CHECK(op==kIOMemoryIncoherentIOFlush && at==bytes && n && n<(8u<<20));
+            CHECK(at+n<=getLength());
+            if (++calls==fail) return -1;
+            bytes+=n;
+            return 0;
+        }
+    } m;
+    CHECK(!gk_iris_cache_sync(&m,0) && !gk_iris_cache_sync(&m,m.getLength()+1) && !m.calls);
+    CHECK(gk_iris_cache_sync(&m,m.getLength()) && m.bytes==m.getLength());
+    m={};m.fail=2;
+    CHECK(!gk_iris_cache_sync(&m,m.getLength()) && m.calls==2 && m.bytes<m.getLength());
+}
+
+extern bool testVp9Description(const uint8_t *,uint32_t);
+static void testVp9Config(bool allowed) {
+    uint8_t atom[]={0,0,0,20,'v','p','c','C',1,0,0,0,0,41,0x82,1,1,1,0,0};
+    const auto ok=[&]{ return testVp9Description(atom,sizeof atom); };
+    CHECK(ok()==allowed);
+    for (unsigned n=0;n<sizeof atom;++n) CHECK(!testVp9Description(atom,n));
+    atom[12]=2;CHECK(!ok());
+    atom[14]=0xa2;CHECK(ok()==allowed);
+    atom[12]=3;CHECK(!ok());
+    atom[12]=2;atom[14]=0xa4;CHECK(!ok());
+    atom[14]=0xc2;CHECK(!ok());
+    atom[14]=0xa2;atom[19]=1;CHECK(!ok());
+    atom[19]=0;atom[8]=0;CHECK(!ok());
+}
+
+static bool offerHevc=false,offerVp9=false;
+extern "C" volatile uint32_t vt_host_error_stage;
+static void waitForFailedSession() {
+    char stats[512]{};
+    for (unsigned i=0;i<400;i++) {
+        CHECK(gaokun_vt_info_read(stats,sizeof(stats))>0 && strstr(stats,"up=1") && strstr(stats,"fault=0 "));
+        if (strstr(stats,"state=0 ")) break;
+        IOSleep(5);
+    }
+    fprintf(stderr,"%s\n",stats);
+    CHECK(strstr(stats,"state=0 ") && strstr(stats,"maps=0 bytes=0") && strstr(stats,"hosterr=1 "));
+    CHECK(testFailure && vt_host_error_stage==(testFault==1 ? 8u : testFault==3 ? 54u : 84u));
+    CHECK(iris_media_stats[0]==iris_media_stats[1]);
+}
 static unsigned changeSize=0;
 static std::atomic<bool> resizeNext{false};
 static std::atomic<unsigned> reconfigured{0}, resizedPools{0};
@@ -132,7 +182,9 @@ static void testCloseAndCapabilities() {
     };
     sizes(h264,true);
     sizes(hevc,offerHevc);
-    sizes(0x30395056,false); // VP9
+    testLargeCapture();
+    testVp9Config(offerVp9);
+    sizes(0x30395056,offerVp9); // VP9
     sizes(0x31305641,false); // AV1
     auto configure=[](uint32_t sid,uint32_t format,uint32_t width,uint32_t height) {
         uint32_t data[52]={10,0,width,height,format};
@@ -225,6 +277,8 @@ static void fwHandleCmd(const void *msg,uint32_t n) {
             CHECK(p[3]==HFI_SESSION_TYPE_DEC);
             pauseInitAck();
             fw.codec=p[4];
+            CHECK(fw.codec==(s->codec==QcomIrisCodecH264 ? HFI_VIDEO_CODEC_H264 :
+                            s->codec==QcomIrisCodecVp9 ? HFI_VIDEO_CODEC_VP9 : HFI_VIDEO_CODEC_HEVC));
             fw.id=p[2];
             fw.bitDepth=gNextDecBitDepth;
             reply(s,HFI_MSG_SYS_SESSION_INIT);break;
@@ -239,7 +293,8 @@ static void fwHandleCmd(const void *msg,uint32_t n) {
             CHECK(n==sizeof(hfi_session_empty_buffer_compressed_pkt));
             if (p[10]) {
                 const uint8_t *start=iovaToCpu(p[12]);
-                CHECK(start && p[10]>=4 && !start[0] && !start[1] &&
+                if (fw.codec==HFI_VIDEO_CODEC_VP9) CHECK(start && (start[0]>>6)==2);
+                else CHECK(start && p[10]>=4 && !start[0] && !start[1] &&
                       (start[2]==1 || (!start[2] && start[3]==1)));
             } else CHECK(p[5]&HFI_BUFFERFLAG_EOS);
             fw.pendingInputs.push_back({p[11],p[12],p[9],p[10],(uint64_t(p[3])<<32)|p[4]});

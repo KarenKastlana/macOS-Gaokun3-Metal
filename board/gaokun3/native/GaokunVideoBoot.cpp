@@ -187,6 +187,15 @@ bool record(BootReport &r, ScmResult result) {
 // __qcom_scm_is_call_available() takes owner + function ID as its
 // argument, without the SMC64 bit. This never invokes the queried
 // operations or takes ownership of an existing shared memory bridge.
+static int serviceAvailable(uint32_t service,uint32_t command) {
+    const auto id=qcom_scm_fn(service,command) & ~(1u<<30);
+    const auto reply=scm(GK_SCM_SVC_INFO,GK_SCM_INFO_IS_CALL_AVAIL,1,id,0,0,0);
+    return availability(reply.x0,reply.x1);
+}
+int queryAssignSupport() {
+    return serviceAvailable(kSvcMp,GK_SCM_MP_ASSIGN);
+}
+
 void queryBootServices(BootReport &r) {
     constexpr uint8_t items[][2] = {
         {QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED},
@@ -202,10 +211,9 @@ void queryBootServices(BootReport &r) {
     };
     uint32_t bit = 1;
     for (auto &item : items) {
-        const auto id = qcom_scm_fn(item[0],item[1]) & ~(1u<<30);
-        auto reply = scm(GK_SCM_SVC_INFO,GK_SCM_INFO_IS_CALL_AVAIL,1,id,0,0,0);
-        if (reply.x0 || reply.x1>1) r.queryErrors |= bit;
-        else if (reply.x1) r.caps |= bit;
+        const int supported=serviceAvailable(item[0],item[1]);
+        if (supported<0) r.queryErrors |= bit;
+        else if (supported) r.caps |= bit;
         bit <<= 1;
     }
 }
