@@ -131,6 +131,13 @@ public:
         setProperty("GaokunTouchDupes",get(gTouch.dupes),32);
         setProperty("GaokunTouchPalms",get(gTouch.palms),32);
         setProperty("GaokunTouchIrqLatch",get(gTouch.irqLatch),32);
+        const unsigned irqMode=get(gTouch.irqMode);
+        setProperty("GaokunTouchIrqMode",irqMode,32);
+        setProperty("GaokunTouchIrqFired",get(gTouch.irqFired),32);
+        setProperty("GaokunTouchIrqSpurious",get(gTouch.irqSpurious),32);
+        setProperty("GaokunTouchIrqStorm",get(gTouch.irqStorm),32);
+        if(irqMode==2U)
+            setProperty("GaokunTouchIrqForeignPin",get(gTouch.irqForeignPin),32);
         if(get(gTouch.timedScans)) {
             setProperty("GaokunTouchFilterHz",get(gTouch.filterHz),32);
             setProperty("GaokunTouchTimedScans",get(gTouch.timedScans),32);
@@ -231,6 +238,9 @@ public:
     }
     void stop(IOService *provider) override {
         GaokunTouchStats::set(gTouch.ready,0);
+#if GK3_SPI && GK3_MAIN
+        gaokun::wakeSpiWaiter();
+#endif
         if (notification) {notification->remove(); notification=nullptr;}
         OSSafeReleaseNULL(reportBuf);
         IOHIDDevice::stop(provider);
@@ -426,6 +436,7 @@ bool runSpi() {
     gaokun_standby::TouchLidGate lidGate{};
     uint32_t lastReportPolls=0;
     uint32_t lastIdleState=0U;
+    uint32_t lastIrqMode=GaokunTouchStats::get(gTouch.irqMode);
     unsigned idleArg=1U;
     PE_parse_boot_argn("gk-touch-idle",&idleArg,sizeof(idleArg));
     bool idleEnabled=(geni==1 && idleArg!=0U);
@@ -442,9 +453,38 @@ bool runSpi() {
     syncIdleStats();
     auto rateSwitchPending=[&] {
         return (liveRate && gRuntimeRate.pending()) ||
-            (panelTrial && __atomic_load_n(&gPanelHandoff.phase,__ATOMIC_RELAXED)!=GaokunPanelHandoff::Idle);
+            (panelTrial && __atomic_load_n(&gPanelHandoff.phase,__ATOMIC_ACQUIRE)==GaokunPanelHandoff::Requested);
+    };
+    struct WaitWakeCtx { bool liveRate, panelTrial; } wakeCtx{liveRate, panelTrial};
+    auto checkStopOnly=[](void *) -> bool {
+        return !GaokunTouchStats::get(gTouch.ready);
+    };
+    auto checkExternalWake=[](void *arg) -> bool {
+        if(!GaokunTouchStats::get(gTouch.ready))return true;
+        const auto &w=*static_cast<const WaitWakeCtx *>(arg);
+        return (w.liveRate && gRuntimeRate.pending()) ||
+            (w.panelTrial && __atomic_load_n(&gPanelHandoff.phase,__ATOMIC_ACQUIRE)==GaokunPanelHandoff::Requested);
+    };
+    auto waitGeniIrq=[&](unsigned limitMs, bool &rateWake, bool &extWoke, bool allowRateWake) -> bool {
+        rateWake=false;
+        extWoke=false;
+        const bool edge=gaokun::waitForGeniIrq(
+            limitMs,
+            allowRateWake ? checkExternalWake : checkStopOnly,
+            allowRateWake ? static_cast<void *>(&wakeCtx) : nullptr,
+            extWoke);
+        if(!edge && extWoke && allowRateWake && GaokunTouchStats::get(gTouch.ready) && rateSwitchPending())
+            rateWake=true;
+        return edge;
     };
     auto waitIcIdle=[&](bool &rateWake) -> bool {
+        if(gaokun::geniIrqArmed()) {
+            bool extWoke=false;
+            const bool edge=waitGeniIrq(gaokun::HxIdleController::kIcIdleGuardMs,rateWake,extWoke,true);
+            if(edge || extWoke || !GaokunTouchStats::get(gTouch.ready) || gaokun::geniIrqArmed())
+                return edge;
+            // Storm breaker tripped mid-wait: seamlessly finish via polled fallback!
+        }
         bool edge=false;
         rateWake=false;
         (void)gaokun::waitForIdleReport(
@@ -483,8 +523,9 @@ bool runSpi() {
                 low=gaokun::geniPending();
             } else if(hxIdle.useExtendedWait(idleEnabled,busy,fails)) {
                 // HX83121A entering (Asked) or in hardware IDLE (On, ~0.33 Hz):
-                // wait in 4 ms steps up to 7500 ms (above 6 s entry gap), waking
-                // immediately on GPIO175, shutdown, or a pending refresh-rate switch.
+                // sleep cleanly on GPIO175 summary IRQ (or 4 ms polled fallback)
+                // up to 7500 ms (above 6 s entry gap), waking immediately on touch,
+                // shutdown, or a pending refresh-rate switch.
                 low=waitIcIdle(rateWake);
             } else if(idle) {
                 const unsigned panelHz=gRuntimeRate.hz();
@@ -495,15 +536,35 @@ bool runSpi() {
                     IOSleep(skip);
                     gaokun::geniAckPending();
                 }
-                // Wait in 1 ms steps so the first tap edge never pays coarse 2 ms jitter.
-                low=gaokun::waitForReport(cadence.idleWaitMs(panelHz),gaokun::geniPending,
-                                          [](unsigned ms){IOSleep(ms);},true);
+                const unsigned idleWait=cadence.idleWaitMs(panelHz);
+                if(gaokun::geniIrqArmed()) {
+                    bool extWoke=false;
+                    const bool allowRate=(count==0 && !busy);
+                    low=waitGeniIrq(idleWait,rateWake,extWoke,allowRate);
+                    if(!low && !extWoke && GaokunTouchStats::get(gTouch.ready) && !gaokun::geniIrqArmed())
+                        low=gaokun::waitForReport(idleWait,gaokun::geniPending,
+                                                  [](unsigned ms){IOSleep(ms);},true);
+                } else {
+                    // Wait in 1 ms steps so the first tap edge never pays coarse 2 ms jitter.
+                    low=gaokun::waitForReport(idleWait,gaokun::geniPending,
+                                              [](unsigned ms){IOSleep(ms);},true);
+                }
             } else {
-                // Active / warm / single-glitch recovery: wait in 1 ms steps for
-                // the hardware-latched GPIO175 edge across the full scan period.
+                // Active / warm / single-glitch recovery: wait on GPIO175 summary IRQ
+                // (or 1 ms polled latch fallback) across the full scan period.
+                // Never wake early on rateSwitchPending while active/warm/faulted so a
+                // pending rate request cannot spin until tryRateHandoff() can claim it.
                 if(fails==1U) IOSleep(1U);
-                low=gaokun::waitForReport(wait,gaokun::geniPending,
-                                          [](unsigned ms){IOSleep(ms);},true);
+                if(gaokun::geniIrqArmed()) {
+                    bool extWoke=false;
+                    low=waitGeniIrq(wait,rateWake,extWoke,false);
+                    if(!low && !extWoke && GaokunTouchStats::get(gTouch.ready) && !gaokun::geniIrqArmed())
+                        low=gaokun::waitForReport(wait,gaokun::geniPending,
+                                                  [](unsigned ms){IOSleep(ms);},true);
+                } else {
+                    low=gaokun::waitForReport(wait,gaokun::geniPending,
+                                              [](unsigned ms){IOSleep(ms);},true);
+                }
             }
             GaokunTouchStats::bump(low?gTouch.low:gTouch.guardReads);
         } else IOSleep(active?1:24);
@@ -551,6 +612,22 @@ bool runSpi() {
                 unsigned left=gaokun::HxIdleController::kIcIdleGuardMs;
                 n.rc=gaokun::resumeScan120([&]{
                     if(n.slow && !n.restarted) {
+                        if(left && !gaokun::geniPending() && GaokunTouchStats::get(gTouch.ready) &&
+                           gaokun::geniIrqArmed()) {
+                            uint64_t t0=0, t1=0;
+                            absolutetime_to_nanoseconds(mach_absolute_time(),&t0);
+                            bool extWoke=false;
+                            const bool edge=gaokun::waitForGeniIrq(
+                                left,
+                                [](void *) -> bool { return !GaokunTouchStats::get(gTouch.ready); },
+                                nullptr, extWoke);
+                            absolutetime_to_nanoseconds(mach_absolute_time(),&t1);
+                            const uint64_t elapsedMs=(t1>t0) ? ((t1-t0)/1000000ULL) : 0ULL;
+                            left=(elapsedMs>=left) ? 0U : (left-unsigned(elapsedMs));
+                            if(!edge && !extWoke && GaokunTouchStats::get(gTouch.ready) &&
+                               gaokun::geniIrqArmed())
+                                left=0U;
+                        }
                         while(left && !gaokun::geniPending() && GaokunTouchStats::get(gTouch.ready)) {
                             constexpr unsigned step=gaokun::HxIdleController::kIcIdleStepMs;
                             const unsigned ms=left<step ? left : step;
@@ -616,8 +693,18 @@ bool runSpi() {
             // do not feed zero-displacement frame into hx-algo or bump failures.
             // Do not clear irqLatch here: if a new edge arrived during the read,
             // wake immediately to fetch the fresh frame.
-            const bool low=gaokun::waitForReport(10U,gaokun::geniPending,
-                                                 [](unsigned ms){IOSleep(ms);},true);
+            bool dupRateWake=false;
+            bool low=false;
+            if(gaokun::geniIrqArmed()) {
+                bool extWoke=false;
+                low=waitGeniIrq(10U,dupRateWake,extWoke,false);
+                if(!low && !extWoke && GaokunTouchStats::get(gTouch.ready) && !gaokun::geniIrqArmed())
+                    low=gaokun::waitForReport(10U,gaokun::geniPending,
+                                              [](unsigned ms){IOSleep(ms);},true);
+            } else {
+                low=gaokun::waitForReport(10U,gaokun::geniPending,
+                                          [](unsigned ms){IOSleep(ms);},true);
+            }
             GaokunTouchStats::bump(low?gTouch.low:gTouch.guardReads);
             if(!GaokunTouchStats::get(gTouch.ready))break;
             count=sample();
@@ -888,13 +975,16 @@ bool runSpi() {
             if((uint32_t(hxIdle.state)!=lastIdleState || (frameIdle && !(hxIdle.idleFrames%2u))) &&
                GaokunTouchStats::get(gTouch.ready)) {
                 lastIdleState=uint32_t(hxIdle.state);
+                lastIrqMode=GaokunTouchStats::get(gTouch.irqMode);
                 touch->reportSpi();
             }
         }
         if(geni==1 && !active && count==0) {
             const uint32_t polls=GaokunTouchStats::get(gTouch.polls);
-            if(polls-lastReportPolls>=128U) {
+            const uint32_t curIrqMode=GaokunTouchStats::get(gTouch.irqMode);
+            if(polls-lastReportPolls>=128U || curIrqMode!=lastIrqMode) {
                 lastReportPolls=polls;
+                lastIrqMode=curIrqMode;
                 touch->reportSpi();
             }
         }

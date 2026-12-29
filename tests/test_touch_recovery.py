@@ -62,6 +62,20 @@ class TestTouchRecovery(unittest.TestCase):
         self.assertIn("GK3Touch: SPI fallback to I2C", touch_cpp)
         self.assertIn("GaokunTouchOfflineRecoveries", touch_cpp)
         self.assertIn("GaokunTouchPrio", touch_cpp)
+        self.assertIn("GaokunTouchIrqMode", touch_cpp)
+        self.assertIn("GaokunTouchIrqFired", touch_cpp)
+        self.assertIn("GaokunTouchIrqSpurious", touch_cpp)
+        self.assertIn("GaokunTouchIrqStorm", touch_cpp)
+        self.assertIn("GaokunTouchIrqForeignPin", touch_cpp)
+        self.assertIn("gaokun::wakeSpiWaiter();", touch_cpp)
+        self.assertIn("gaokun::waitForGeniIrq(", touch_cpp)
+        spi_cpp = (ROOT / "board/gaokun3/native/Himax/GaokunSpi.cpp").read_text()
+        self.assertIn('#include "GaokunTouchIrq.h"', spi_cpp)
+        self.assertIn("gk-touch-irq", spi_cpp)
+        self.assertIn("armcpu_spi_share(", spi_cpp)
+        self.assertIn("armcpu_spi_mask(", spi_cpp)
+        session_cpp = (ROOT / "board/gaokun3/native/GaokunSession.cpp").read_text()
+        self.assertIn("gaokun_touch_wake_waiter();", session_cpp)
         self.assertIn("if(active && GaokunTouchStats::get(gTouch.ready))\n                touch->frame(0,nullptr,nullptr,nullptr,true);", touch_cpp)
         self.assertIn("if(geni==1 && GaokunTouchStats::get(gTouch.ready)) {\n                GaokunTouchStats::set(gTouch.bus,0);\n                touch->reportSpi();", touch_cpp)
         self.assertIn("if(geni==1 && GaokunTouchStats::get(gTouch.ready))touch->reportSpi();", touch_cpp)
@@ -651,6 +665,10 @@ enum class Scenario {
     IdleDisabledRollback,
     IdleMailboxLockedNoSpam,
     IdleRateSwitchEarlyWake,
+    IrqArmedIdleAndStopWake,
+    IrqStormMidIdleFallback,
+    IrqPanelTrialCompleteNoSpin,
+    IrqActiveAndDuplicatePendingRateNoSpin,
 };
 
 struct HarnessState {
@@ -664,6 +682,13 @@ struct HarnessState {
     unsigned sampleCalls = 0;
     unsigned sleepCalls = 0;
     unsigned sleep4Calls = 0;
+    unsigned irqWaitCalls = 0;
+    unsigned irqWaitActiveChecked = 0;
+    unsigned irqWaitDupChecked = 0;
+    unsigned wakeWaiterCalls = 0;
+    bool mockIrqArmed = false;
+    bool stormMidWaitPending = false;
+    bool bootPanelTrial = false;
     unsigned enterIdleCalls = 0;
     unsigned reportsBeforeStop = 0;
     unsigned reportsAfterStop = 0;
@@ -764,6 +789,10 @@ extern "C" bool PE_parse_boot_argn(const char *arg, void *out, int len) {
         *static_cast<uint32_t *>(out) = 3u; // GaokunPanelMode::runtime(3) == true
         return true;
     }
+    if (!strcmp(arg, "gaokun-dpu-hz") && gH.bootPanelTrial) {
+        *static_cast<uint32_t *>(out) = 120u;
+        return true;
+    }
     if (!strcmp(arg, "gaokun-touch-geni") || !strcmp(arg, "gaokun-digitizer") ||
         !strcmp(arg, "gaokun-touch-recover")) {
         *static_cast<uint32_t *>(out) = 1u;
@@ -805,6 +834,20 @@ void IOSleep(unsigned ms) {
         if (gH.sawIdleOn && gH.reportsBeforeStop >= 1u && !gH.stopped) {
             triggerStop();
         }
+        return;
+    }
+    if (gH.scenario == Scenario::IrqStormMidIdleFallback) {
+        // After storm breaker tripped mid-IDLE wait, waitIcIdle() finishes the 6 s silence in 4 ms steps!
+        if (gH.inSilenceWindow) {
+            gH.silenceSleptMs += ms;
+            if (gH.silenceSleptMs >= 6000u) {
+                gH.inSilenceWindow = false;
+                gH.mockFrameIdle = true;
+                gH.mockPendingEdge = true;
+            }
+            return;
+        }
+        if (gH.sawIdleOn && !gH.stopped) triggerStop();
         return;
     }
     if (gH.scenario == Scenario::IdleDisabledRollback) {
@@ -871,6 +914,143 @@ bool geniTrunks() { return true; }
 bool geniPending() { return gH.mockPendingEdge; }
 void geniAckPending() {}
 bool geniIrqLatched() { return false; }
+bool geniIrqArmed() { return gH.mockIrqArmed; }
+void wakeSpiWaiter() { ++gH.wakeWaiterCalls; }
+bool waitForGeniIrq(unsigned limitMs, bool (*externalWake)(void *), void *ctx, bool &externalWoke) {
+    ++gH.irqWaitCalls;
+    externalWoke = false;
+    if (gH.scenario == Scenario::IrqArmedIdleAndStopWake) {
+        if (gH.enterIdleCalls == 0u && gH.sampleCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return true;
+        }
+        if (gH.inSilenceWindow) {
+            // Single 6000 ms interrupt sleep (ZERO 4 ms polling wakeups!)
+            assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+            gH.nowNs += 6000ULL * 1000000ULL;
+            gH.inSilenceWindow = false;
+            gH.mockFrameIdle = true;
+            gH.mockPendingEdge = true;
+            return true;
+        }
+        if (gH.sawIdleOn && gH.reportsBeforeStop == 0u) {
+            assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+            gH.mockPendingEdge = true;
+            return true;
+        }
+        if (gH.sawIdleOn && gH.reportsBeforeStop >= 1u && !gH.stopped) {
+            triggerStop();
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        return true;
+    }
+    if (gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
+        // IRQ-armed bidirectional rate switch: tests both 60->120 Hz wasSlow
+        // (normal & silentSwitch) AND 120->60 Hz post-rateWake waitIcIdle!
+        if (gH.enterIdleCalls == 0u && gH.sampleCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return true;
+        }
+        if (gH.enterIdleCalls == 1u && gH.refreshIdleCalls == 0u &&
+            limitMs == gaokun::HxIdleController::kIcIdleGuardMs) {
+            assert(gRuntimeRate.request(gH.switchDown ? 60u : 120u));
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        if (gH.refreshIdleCalls >= 1u && !gH.stopped) {
+            if (gH.switchDown && gH.waitingScans == 0u) {
+                assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+                gH.afterSwitchWait += 3000u;
+                gH.nowNs += 3000ULL * 1000000ULL;
+                gH.mockPendingEdge = true;
+                return true;
+            }
+            if (!gH.switchDown && !gH.didReprobe) {
+                assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+                if (gH.silentSwitch) {
+                    gH.afterSwitchWait += limitMs;
+                    gH.nowNs += uint64_t(limitMs) * 1000000ULL;
+                    return false; // clean IRQ timeout with zero edge
+                }
+                gH.afterSwitchWait += 100u;
+                gH.nowNs += 100ULL * 1000000ULL;
+                gH.mockPendingEdge = true;
+                return true;
+            }
+            if (gH.switchDown || gH.didReprobe) {
+                triggerStop();
+                externalWoke = externalWake && externalWake(ctx);
+                return false;
+            }
+        }
+        return true;
+    }
+    if (gH.scenario == Scenario::IrqStormMidIdleFallback) {
+        if (gH.enterIdleCalls == 0u && gH.sampleCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return true;
+        }
+        if (gH.inSilenceWindow && gH.stormMidWaitPending) {
+            // Storm breaker trips 200 ms into 7500 ms IDLE sleep!
+            // Disarms IRQ and returns false with externalWoke=false so pace()
+            // MUST seamlessly finish via waitIcIdle() without issuing a premature SPI read!
+            gH.nowNs += 200ULL * 1000000ULL;
+            gH.stormMidWaitPending = false;
+            gH.mockIrqArmed = false;
+            GaokunTouchStats::set(gTouch.irqStorm, 1u);
+            GaokunTouchStats::set(gTouch.irqMode, 3u);
+            return false;
+        }
+        return true;
+    }
+    if (gH.scenario == Scenario::IrqPanelTrialCompleteNoSpin) {
+        // After gPanelHandoff reaches Complete, externalWake MUST stay false so
+        // waitForGeniIrq sleeps normally (no 0 ms busy-spin!).
+        assert(!(externalWake && externalWake(ctx)));
+        if (gH.irqWaitCalls == 1u) {
+            gH.nowNs += 3000ULL * 1000000ULL;
+            return true;
+        }
+        if (gH.inSilenceWindow) {
+            assert(limitMs == gaokun::HxIdleController::kIcIdleGuardMs);
+            gH.nowNs += 6000ULL * 1000000ULL;
+            gH.inSilenceWindow = false;
+            gH.mockFrameIdle = true;
+            gH.mockPendingEdge = true;
+            return true;
+        }
+        if (gH.sawIdleOn && !gH.stopped) {
+            triggerStop();
+            externalWoke = externalWake && externalWake(ctx);
+            assert(externalWoke); // stop() MUST still wake!
+            return false;
+        }
+        return true;
+    }
+    if (gH.scenario == Scenario::IrqActiveAndDuplicatePendingRateNoSpin) {
+        // Pending 60->120 Hz rate switch while finger is active OR kSpiDuplicate:
+        // externalWake MUST remain FALSE on active/duplicate waits (ZERO 0 ms spin)!
+        if (gH.refreshIdleCalls == 0u) {
+            assert(gRuntimeRate.pending());
+            assert(!(externalWake && externalWake(ctx)));
+            if (limitMs == 10u) ++gH.irqWaitDupChecked;
+            else ++gH.irqWaitActiveChecked;
+            gH.nowNs += 16ULL * 1000000ULL;
+            return true;
+        }
+        if (!gH.stopped) {
+            triggerStop();
+            externalWoke = externalWake && externalWake(ctx);
+            return false;
+        }
+        return true;
+    }
+    (void)limitMs;
+    (void)externalWake;
+    (void)ctx;
+    return false;
+}
 bool geniStartingContact() { return false; }
 bool geniFrameIdle() { return gH.mockFrameIdle; }
 bool geniFrameQuiet() { return gH.mockFrameQuiet; }
@@ -879,7 +1059,10 @@ int requestEnterIdle() {
     if (gH.scenario == Scenario::IdleMailboxLockedNoSpam) {
         return -1; // ScanMailbox::Uncertain / failed latched
     }
-    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake) {
+    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake ||
+        gH.scenario == Scenario::IrqArmedIdleAndStopWake ||
+        gH.scenario == Scenario::IrqStormMidIdleFallback ||
+        gH.scenario == Scenario::IrqPanelTrialCompleteNoSpin) {
         // IC enters silent IDLE scan immediately (no fw[0]==1 heartbeat for 6000 ms!)
         gH.inSilenceWindow = true;
         gH.silenceSleptMs = 0u;
@@ -909,7 +1092,10 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
     if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake ||
         gH.scenario == Scenario::IdleDisabledRollback ||
         gH.scenario == Scenario::IdleMailboxLockedNoSpam ||
-        gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
+        gH.scenario == Scenario::IdleRateSwitchEarlyWake ||
+        gH.scenario == Scenario::IrqArmedIdleAndStopWake ||
+        gH.scenario == Scenario::IrqStormMidIdleFallback ||
+        gH.scenario == Scenario::IrqPanelTrialCompleteNoSpin) {
         return 0; // boot idle with zero contacts
     }
     if (gH.offlineRecoverNext) {
@@ -936,7 +1122,10 @@ int sampleSpi(GkContact contacts[10], bool) {
         ++gH.sampleCallsDuringSilence;
         return -1; // empty EVENT_STACK during silence would trip resync if polled!
     }
-    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake) {
+    if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake ||
+        gH.scenario == Scenario::IrqArmedIdleAndStopWake ||
+        gH.scenario == Scenario::IrqStormMidIdleFallback ||
+        gH.scenario == Scenario::IrqPanelTrialCompleteNoSpin) {
         if (gH.mockPendingEdge) {
             gH.mockPendingEdge = false;
             if (!gH.sawIdleOn) {
@@ -954,6 +1143,17 @@ int sampleSpi(GkContact contacts[10], bool) {
             contacts[0] = {1200, 800, 1, false};
             return 1;
         }
+        return 0;
+    }
+    if (gH.scenario == Scenario::IrqActiveAndDuplicatePendingRateNoSpin) {
+        // Sample 1: duplicate frame while finger still held down & rateSwitchPending!
+        if (gH.sampleCalls == 1u) return gaokun::kSpiDuplicate;
+        // Sample 2: finger still held down (active=1) -> active pace() wait checked again!
+        if (gH.sampleCalls == 2u) {
+            contacts[0] = {1205, 800, 1, false};
+            return 1;
+        }
+        // Sample 3: finger lifts (count=0) -> tryRateHandoff() claims 120 Hz!
         return 0;
     }
     if (gH.scenario == Scenario::IdleDisabledRollback ||
@@ -1136,7 +1336,105 @@ int main() {
     assert(gH.enterIdleCalls==1 && gH.refreshIdleCalls==1 && gH.waitingScans==1);
     assert(gRuntimeRate.hz()==60 && !gH.didReprobe);
     assert(!GaokunTouchStats::get(gTouch.recoveries));
-    puts("PASS real GaokunTouch.cpp runSpi() stop/fault/resync/pen + HX83121A 6s-IDLE, rollback, mailbox-lock & rate-switch (ASan/UBSan)");
+
+    // Scenario I: GPIO175 IRQ-armed mode sleeps cleanly across 6 s IDLE gap +
+    // 2 onGap==WaitForEdge blank edges with ZERO 4 ms poll wakeups, wakes on finger,
+    // and GaokunTouch::stop() calls wakeSpiWaiter().
+    resetAll(Scenario::IrqArmedIdleAndStopWake);
+    gH.mockIrqArmed = true;
+    gH.blankEdges = 2u;
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    assert(runSpi());
+    assert(gH.stopped);
+    assert(gH.enterIdleCalls == 1u);
+    assert(gH.sleep4Calls == 0u); // ZERO 4 ms idle polling wakeups when IRQ armed!
+    assert(gH.irqWaitCalls >= 5u);
+    assert(gH.wakeWaiterCalls == 1u); // GaokunTouch::stop() woke the IRQ waiter!
+    assert(gH.sampleCallsDuringSilence == 0u);
+    assert(!gH.blankEdges && GaokunTouchStats::get(gTouch.idleMisses) == 2u);
+    assert(!GaokunTouchStats::get(gTouch.idleFallbacks) && !GaokunTouchStats::get(gTouch.recoveries));
+    assert(gH.sawIdleOn && gH.reportsBeforeStop == 1u && gH.reportsAfterStop == 0u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario J: Storm breaker trips mid-IDLE wait -> pace() seamlessly finishes via
+    // polled waitIcIdle() with ZERO premature SPI reads during 6 s silence and ZERO resyncs!
+    resetAll(Scenario::IrqStormMidIdleFallback);
+    gH.mockIrqArmed = true;
+    gH.stormMidWaitPending = true;
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    assert(runSpi());
+    assert(gH.stopped);
+    assert(!gH.mockIrqArmed);
+    assert(gH.enterIdleCalls == 1u);
+    assert(gH.sampleCallsDuringSilence == 0u); // NO premature read after mid-IDLE storm trip!
+    assert(gH.sleep4Calls >= 1500u);           // seamlessly finished via 4 ms polled fallback!
+    assert(GaokunTouchStats::get(gTouch.irqStorm) == 1u);
+    assert(GaokunTouchStats::get(gTouch.irqMode) == 3u);
+    assert(GaokunTouchStats::get(gTouch.recoveries) == 0u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario K: IRQ-armed 60->120 Hz silent wasSlow switch inside resumeScan120
+    // uses single bounded IRQ wait (ZERO 4 ms polls) then runs checked reprobeScan120().
+    resetAll(Scenario::IdleRateSwitchEarlyWake);
+    gH.mockIrqArmed = true;
+    gH.bootLiveRate = true;
+    gH.silentSwitch = true;
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    gRuntimeRate.enable();
+    assert(runSpi());
+    assert(gH.sleep4Calls == 0u); // ZERO 4 ms polls inside resumeScan120 wasSlow!
+    assert(gH.afterSwitchWait == gaokun::HxIdleController::kIcIdleGuardMs);
+    assert(gH.didReprobe && gRuntimeRate.hz() == 120u && gH.refreshIdleCalls == 1u);
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario L: IRQ-armed 120->60 Hz switchDown uses IRQ-driven post-rateWake waitIcIdle
+    // (ZERO 4 ms polls) and completes without reprobeScan120()!
+    resetAll(Scenario::IdleRateSwitchEarlyWake);
+    gH.mockIrqArmed = true;
+    gH.bootLiveRate = true;
+    gH.switchDown = true;
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    gRuntimeRate.complete(120U, 0);
+    assert(runSpi());
+    assert(gH.sleep4Calls == 0u); // ZERO 4 ms polls in post-rateWake waitIcIdle!
+    assert(gH.enterIdleCalls == 1u && gH.refreshIdleCalls == 1u && gH.waitingScans == 1u);
+    assert(gRuntimeRate.hz() == 60u && !gH.didReprobe);
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario M: panelTrial (gaokun-dpu-hz=120) AFTER gPanelHandoff reaches Complete
+    // MUST NOT treat phase==Complete as pending (zero 0 ms busy-spin, normal IDLE sleep!).
+    resetAll(Scenario::IrqPanelTrialCompleteNoSpin);
+    gH.mockIrqArmed = true;
+    gH.bootPanelTrial = true;
+    gPanelHandoff.finish(true); // phase == GaokunPanelHandoff::Complete!
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    assert(runSpi());
+    assert(gH.stopped);
+    assert(gH.enterIdleCalls == 1u && gH.sawIdleOn);
+    assert(gH.sleep4Calls == 0u && gH.irqWaitCalls >= 3u);
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario N: Active finger + kSpiDuplicate while gRuntimeRate.pending() == true
+    // MUST NOT short-circuit waitForGeniIrq to 0 ms (shutdown-only externalWake);
+    // once the finger lifts (count==0), tryRateHandoff() claims 120 Hz immediately!
+    resetAll(Scenario::IrqActiveAndDuplicatePendingRateNoSpin);
+    gH.mockIrqArmed = true;
+    gH.bootLiveRate = true;
+    GaokunTouchStats::set(gTouch.irqMode, 1u);
+    gRuntimeRate.enable();
+    assert(gRuntimeRate.request(120u)); // pending BEFORE active pace & kSpiDuplicate!
+    assert(runSpi());
+    assert(gH.stopped);
+    assert(gH.irqWaitActiveChecked >= 2u); // active pace() checked with externalWake==false!
+    assert(gH.irqWaitDupChecked == 1u);    // kSpiDuplicate checked with externalWake==false!
+    assert(gH.refreshIdleCalls == 1u && gRuntimeRate.hz() == 120u);
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    puts("PASS real GaokunTouch.cpp runSpi() stop/fault/resync/pen + HX83121A 6s-IDLE + GPIO175 IRQ, onGap, wasSlow, no-spin & storm fallback (ASan/UBSan)");
     return 0;
 }
 """
