@@ -706,10 +706,24 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     )
     marker = "static inline BOOL nm_v2_multimip_ubwc_enabled(void) {"
     mm_txt = must_replace(mm_txt, marker, heap_policy + marker, "A690 heap batch policy")
-    for condition in ("!sDisableHeapUbwc && !isSmallHeapRt &&",
-                      "!sDisableHeapDepthUbwc && !is3D && mips == 1 &&"):
-        mm_txt = must_replace(mm_txt, condition, "nm_v2_heap_batch_ubwc(chipId) && " + condition,
-                              "A690 heap layout " + condition)
+    mm_txt = must_replace(
+        mm_txt,
+        "!sDisableHeapUbwc && !isSmallHeapRt &&",
+        "(nm_v2_heap_batch_ubwc(chipId) || ((gGkM9Flags.load(std::memory_order_acquire) & 2u) != 0u)) && !(chipId == 0x06090000u && (isStorage || usage == 0x10005u)) && !sDisableHeapUbwc && !isSmallHeapRt &&",
+        "A690 heap color layout (M9 UBWC unlock, no ShaderWrite)",
+    )
+    mm_txt = must_replace(
+        mm_txt,
+        "!sDisableHeapDepthUbwc && !is3D && mips == 1 &&",
+        "(chipId != 0x06090000u) && nm_v2_heap_batch_ubwc(chipId) && !sDisableHeapDepthUbwc && !is3D && mips == 1 &&",
+        "A690 heap depth layout (broken_ds_ubwc_quirk)",
+    )
+    mm_txt = must_replace(
+        mm_txt,
+        "if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&",
+        "if ((nm_v2_multimip_ubwc_enabled() || ((gGkM9Flags.load(std::memory_order_acquire) & 2u) != 0u)) && !(chipId == 0x06090000u && (isStorage || usage == 0x10005u)) && !sDisableHeapUbwc && !isSmallHeapMipRt &&",
+        "A690 multimip heap color layout (M9 UBWC unlock, no ShaderWrite)",
+    )
     # Preserve the pinned WindowServer-only implementation when requested.
     # It checks both upstream kill switches and never enables tile shaders.
     apple4 = "        case MTLGPUFamilyApple4: {\n"
@@ -792,6 +806,31 @@ def test_private_memory(work_root: Path, src: Path) -> None:
                     str(pvt_src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, env=dict(os.environ, NATIVE_METAL_MAX_PVTMEM_MIB="256"))
     print("[m4] PASS: A690 private memory layout and budget (ASan/UBSan)", flush=True)
+
+
+
+def test_heap_ubwc(work_root: Path, src: Path) -> None:
+    """ASan/UBSan test of staged A690 MTLHeap color layout selector (0x10005 / 0x7 / 0x5)."""
+    test_src = ROOT / "tests/nm_a690_heap_ubwc.mm"
+    pm4_lib = work_root / "pm4_host/libpm4_a690.a"
+    if not test_src.is_file() or not pm4_lib.is_file():
+        return
+    mm = (src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text()
+    start = mm.index("static inline BOOL nm_v2_heap_batch_ubwc(")
+    fn_start = mm.index("static inline uint16_t nm_v2_heap_color_layout_for_desc(", start)
+    end = mm.index("\n}", fn_start) + 2
+    (work_root / "heap_ubwc.inc").write_text(mm[start:end] + "\n")
+    exe = work_root / "heap_ubwc_test"
+    subprocess.run(
+        [
+            "xcrun", "clang++", "-std=c++20", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all", "-framework", "Foundation", "-framework", "Metal",
+            "-I", str(work_root), "-I", str(src / "cpp/pm4-a740/include"), "-I", str(src / "schema/include"),
+            str(test_src), str(pm4_lib), "-o", str(exe),
+        ],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
 
 
 def run_tier_a_host_e2e(work_root: Path, src: Path) -> None:
@@ -1401,7 +1440,7 @@ def report_ws_compute_blur(src: Path) -> None:
     text = must_replace(
         text,
         "gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc())",
-        "(desc.usage != 0x10005u && gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc()))",
+        "(desc.usage != 0x10005u && ((desc.usage & MTLTextureUsageShaderWrite) == 0) && gk_m9_ubwc_target(desc, fmt, chipId, gkM9Ubwc, nm_v2_is_window_server_proc()))",
         "A690 --ws-compute-blur exclude 0x10005u from UBWC (no supports_uav_ubwc)",
     )
     path.write_text(must_replace(text, marker, report + marker, "WindowServer compute blur report"))
@@ -1467,6 +1506,7 @@ def main() -> None:
             test_recycled_planes(work_root, src)
         test_private_memory(work_root, src)
         run_tier_a_host_e2e(work_root, src)
+        test_heap_ubwc(work_root, src)
         if args.ws_tiles or args.ws_gmem:
             test_ws_tiles(work_root, src)
     if not args.skip_tier_b:

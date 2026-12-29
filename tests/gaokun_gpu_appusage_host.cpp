@@ -335,6 +335,45 @@ int main() {
         }
     }
 
+    // 8. Monotonic lastSubmittedNs tracking & lifetime safety (SafeEjectGPU/Activity Monitor).
+    {
+        static LedgerPool pool{};
+        uint64_t g1 = 0;
+        ClientSlot *s1 = pool.acquire(700, "Activity Monitor", g1);
+        assert(s1 != nullptr);
+        uint64_t gpuNs = 99ULL, lastSubNs = 99ULL;
+        uint32_t qCnt = 0u;
+        assert(LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt, lastSubNs));
+        assert(gpuNs == 0ULL && qCnt == 1u && lastSubNs == 0ULL);
+
+        // Zero timestamp ignored; advancing timestamp recorded; older timestamp never regresses.
+        LedgerPool::noteSubmittedIfLive(s1, g1, 0ULL);
+        assert(s1->ledger.readLastSubmittedNs() == 0ULL);
+        LedgerPool::noteSubmittedIfLive(s1, g1, 526140449928666ULL);
+        assert(s1->ledger.readLastSubmittedNs() == 526140449928666ULL);
+        LedgerPool::noteSubmittedIfLive(s1, g1, 526140000000000ULL);
+        assert(s1->ledger.readLastSubmittedNs() == 526140449928666ULL);
+        LedgerPool::noteSubmittedIfLive(s1, g1, 526140900000000ULL);
+        assert(LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt, lastSubNs));
+        assert(lastSubNs == 526140900000000ULL);
+
+        // Closing / stale generation / released slots MUST NOT accept late submission timestamps.
+        pool.markClosing(s1, g1);
+        LedgerPool::noteSubmittedIfLive(s1, g1, 526141999999999ULL);
+        assert(s1->ledger.readLastSubmittedNs() == 526140900000000ULL);
+        assert(!LedgerPool::readSnapshot(s1, g1, gpuNs, qCnt, lastSubNs));
+
+        pool.release(s1, g1);
+        uint64_t g2 = 0;
+        ClientSlot *s2 = pool.acquire(701, "Terminal", g2);
+        assert(s2 == s1 && g2 != g1);
+        assert(LedgerPool::readSnapshot(s2, g2, gpuNs, qCnt, lastSubNs));
+        assert(lastSubNs == 0ULL);
+        LedgerPool::noteSubmittedIfLive(s2, g1, 999999999999999ULL); // stale gen
+        assert(s2->ledger.readLastSubmittedNs() == 0ULL);
+        pool.release(s2, g2);
+    }
+
     puts("PASS gaokun_gpu_appusage_host");
     return 0;
 }

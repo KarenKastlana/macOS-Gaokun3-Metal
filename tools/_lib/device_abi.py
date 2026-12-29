@@ -14,7 +14,7 @@ LLVM = Path("/opt/homebrew/opt/llvm/bin")
 
 
 def bindings(
-    out, obj, provider, candidate=None, *, hid=None, board_hid=None, cover=None
+    out, obj, provider, candidate=None, *, hid=None, board_hid=None, cover=None, gpu_client=None
 ):
     nm = LLVM / "llvm-nm"
     if release_os.ACTIVE:
@@ -51,6 +51,20 @@ def bindings(
             "unexpected accelerator ABI",
         )
         imports.update(accel)
+    if gpu_client is not None:
+        iogpu = {
+            x for x in read(nm, "-u", "-j", gpu_client).split() if "IOGPUDeviceUserClient" in x
+        }
+        require(
+            iogpu
+            == {
+                "__ZN21IOGPUDeviceUserClient10gMetaClassE",
+                "__ZN21IOGPUDeviceUserClientC2EPK11OSMetaClass",
+                "__ZN21IOGPUDeviceUserClientD2Ev",
+            },
+            "unexpected IOGPUDeviceUserClient ABI",
+        )
+        imports.update(iogpu)
     if hid is not None:
         verify_hid(hid, prior)
         imports.update(
@@ -65,8 +79,18 @@ def bindings(
         imports.update(x for x in native if "11IOHIDDevice" in x)
         cover.update(cover_abi.pipe_symbols(native, symbols))
         imports.update(cover)
+        if (out / "GaokunCover.o").is_file():
+            imports.update(
+                x
+                for x in read(nm, "-u", "-j", out / "GaokunCover.o").split()
+                if "15IOUSBHostDevice" in x
+            )
     for name in sorted(imports):
-        data = name.endswith("10gMetaClassE") or name.startswith("__ZTV")
+        data = (
+            name.endswith("10gMetaClassE")
+            or name.endswith("9metaClassE")
+            or name.startswith("__ZTV")
+        )
         target = name if data else name + ".original"
         m = re.search(r"^([a-f0-9]+) A " + re.escape(target) + "$", prior, re.MULTILINE)
         if cover and name in cover:

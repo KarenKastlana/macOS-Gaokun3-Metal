@@ -962,8 +962,8 @@ static bool appTask() {
             + "static bool serializeClientAppUsage(void *target,void *ref,OSSerialize *s) {\n"
             + "    const auto *slot=static_cast<const gaokun::appusage::ClientSlot *>(target);\n"
             + "    if(!slot || !s)return false;\n"
-            + "    uint64_t gpuNsVal=0ULL; uint32_t qCntVal=1u;\n"
-            + "    if(!gaokun::appusage::LedgerPool::readSnapshot(slot,uint64_t(uintptr_t(ref)),gpuNsVal,qCntVal)) {\n"
+            + "    uint64_t gpuNsVal=0ULL; uint32_t qCntVal=1u; uint64_t lastSubNsVal=0ULL;\n"
+            + "    if(!gaokun::appusage::LedgerPool::readSnapshot(slot,uint64_t(uintptr_t(ref)),gpuNsVal,qCntVal,lastSubNsVal)) {\n"
             + "        auto *empty=OSArray::withCapacity(0);\n"
             + "        if(!empty)return false;\n"
             + "        const bool ok=empty->serialize(s);\n"
@@ -971,21 +971,80 @@ static bool appTask() {
             + "        return ok;\n"
             + "    }\n"
             + "    auto *arr=OSArray::withCapacity(1);\n"
-            + "    auto *dict=OSDictionary::withCapacity(3);\n"
+            + "    auto *dict=OSDictionary::withCapacity(4);\n"
             + "    if(!arr || !dict){OSSafeReleaseNULL(dict);OSSafeReleaseNULL(arr);return false;}\n"
             + '    auto *api=OSString::withCString("Metal");\n'
             + "    auto *gpuNs=OSNumber::withNumber(gpuNsVal,64);\n"
+            + "    auto *lastSubNs=OSNumber::withNumber(lastSubNsVal,64);\n"
             + "    auto *qCnt=OSNumber::withNumber(uint64_t(qCntVal),32);\n"
-            + "    bool ok=api && gpuNs && qCnt &&\n"
+            + "    bool ok=api && gpuNs && lastSubNs && qCnt &&\n"
             + '            dict->setObject("API",api) &&\n'
             + '            dict->setObject("accumulatedGPUTime",gpuNs) &&\n'
+            + '            dict->setObject("lastSubmittedTime",lastSubNs) &&\n'
             + '            dict->setObject("CommandQueueCount",qCnt) &&\n'
             + "            arr->setObject(dict);\n"
-            + "    OSSafeReleaseNULL(api);OSSafeReleaseNULL(gpuNs);OSSafeReleaseNULL(qCnt);OSSafeReleaseNULL(dict);\n"
+            + "    OSSafeReleaseNULL(api);OSSafeReleaseNULL(gpuNs);OSSafeReleaseNULL(lastSubNs);OSSafeReleaseNULL(qCnt);OSSafeReleaseNULL(dict);\n"
             + "    if(ok)ok=arr->serialize(s);\n"
             + "    arr->release();\n"
             + "    return ok;\n"
             + "}\n"
+            + "// Audited 26C62 com.apple.iokit.IOGPUFamily::IOGPUDeviceUserClient ABI:\n"
+            + "// sizeof(IOUserClient)==216, sizeof(IOGPUDeviceUserClient)==304; C2/D2 only forward\n"
+            + "// to IOUserClient::C2/D2 with zero field accesses. AGXDeviceUserClient overrides all\n"
+            + "// 7 overridden IOUserClient virtuals (forwarding directly to IOUserClient::) plus all\n"
+            + "// 3 appended virtuals so zero IOGPUDeviceUserClient runtime methods are entered.\n"
+            + "class IOGPUDeviceUserClient : public IOUserClient {\n"
+            + "    OSDeclareAbstractStructors(IOGPUDeviceUserClient)\n"
+            + "protected:\n"
+            + "    uint8_t _iogpu_reserved[304 - sizeof(IOUserClient)];\n"
+            + "public:\n"
+            + "    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;\n"
+            + "    void stop(IOService *provider) APPLE_KEXT_OVERRIDE;\n"
+            + "    void free() APPLE_KEXT_OVERRIDE;\n"
+            + "    IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,\n"
+            + "        IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;\n"
+            + "    using IOUserClient::registerNotificationPort;\n"
+            + "    IOReturn registerNotificationPort(mach_port_t port,UInt32 type,io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;\n"
+            + "    IOReturn clientClose() APPLE_KEXT_OVERRIDE;\n"
+            + "    IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP,UInt32 index) APPLE_KEXT_OVERRIDE;\n"
+            + "    virtual IOReturn deviceUserClientStart();\n"
+            + "    virtual void deviceUserClientStop();\n"
+            + "    virtual IOReturn set_display_params_for_gpu(uint64_t,uint64_t);\n"
+            + "};\n"
+            + "static_assert(sizeof(IOUserClient)==216 && sizeof(IOGPUDeviceUserClient)==304,\n"
+            + '              "Qualified original IOGPUDeviceUserClient base extent");\n'
+            + 'extern "C" unsigned native_adreno_userclient_base_size(void) {return sizeof(IOGPUDeviceUserClient);}\n'
+        ), 1)
+        pc_cls = "class AGXDeviceUserClient : public IOUserClient {"
+        require(pc.count(pc_cls) == 1, "Publish.cpp AGXDeviceUserClient base changed")
+        pc = pc.replace(pc_cls, "class AGXDeviceUserClient : public IOGPUDeviceUserClient {", 1)
+        pc_meta = "OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOUserClient)"
+        require(pc.count(pc_meta) == 1, "Publish.cpp AGXDeviceUserClient metaclass changed")
+        pc = pc.replace(pc_meta, "OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOGPUDeviceUserClient)", 1)
+        pc_ext_decl = (
+            "    IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,\n"
+            "        IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;\n"
+            "};\n"
+            "OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOGPUDeviceUserClient)"
+        )
+        require(pc.count(pc_ext_decl) == 1, "Publish.cpp externalMethod decl changed")
+        pc = pc.replace(pc_ext_decl, (
+            "    IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,\n"
+            "        IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;\n"
+            "    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {return IOUserClient::start(provider);}\n"
+            "    void stop(IOService *provider) APPLE_KEXT_OVERRIDE {IOUserClient::stop(provider);}\n"
+            "    using IOUserClient::registerNotificationPort;\n"
+            "    IOReturn registerNotificationPort(mach_port_t port,UInt32 type,io_user_reference_t refCon) APPLE_KEXT_OVERRIDE {\n"
+            "        return IOUserClient::registerNotificationPort(port,type,refCon);\n"
+            "    }\n"
+            "    IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP,UInt32 index) APPLE_KEXT_OVERRIDE {\n"
+            "        return IOUserClient::getTargetAndTrapForIndex(targetP,index);\n"
+            "    }\n"
+            "    IOReturn deviceUserClientStart() APPLE_KEXT_OVERRIDE {return kIOReturnUnsupported;}\n"
+            "    void deviceUserClientStop() APPLE_KEXT_OVERRIDE {}\n"
+            "    IOReturn set_display_params_for_gpu(uint64_t,uint64_t) APPLE_KEXT_OVERRIDE {return kIOReturnUnsupported;}\n"
+            "};\n"
+            "OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOGPUDeviceUserClient)"
         ), 1)
         pc_fld = "    bool yieldHint_=false;"
         require(pc.count(pc_fld) == 1, "Publish.cpp yieldHint_ field changed")
@@ -1081,6 +1140,11 @@ static bool appTask() {
 
         pub.write_text(pc)
         run("git", "apply", "--no-index", GPU / "ro-cache-skip.patch", cwd=ring)
+        sc = (ring / "NativeAdrenoSubmit.cpp").read_text()
+        sc_sub_ts = "    job->submit_ns=submitNs;job->accounting=acct;job->accounting_gen=acctGen;"
+        require(sc.count(sc_sub_ts) == 1, "Submit.cpp submit_ns anchor changed")
+        sc = sc.replace(sc_sub_ts, sc_sub_ts + "\n    gaokun::appusage::LedgerPool::noteSubmittedIfLive(acct,acctGen,submitNs);", 1)
+        (ring / "NativeAdrenoSubmit.cpp").write_text(sc)
     if os.environ.get("A740_PORT_VM") == "1":
         # Base port experiment: Adreno740 VM/Memory/ABI group replaces the A650-derived copies; callers adapt below.
         # Keep the A650 fixed HandleIndex for the A650-derived UserClient; the A740 VM gets its dynamic index under a new name.

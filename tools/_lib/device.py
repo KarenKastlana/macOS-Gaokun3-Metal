@@ -205,7 +205,20 @@ def modules(tree, out, cc):
         # require the restore path whenever ATU0 verification is compiled in.
         require((b"atu-verify" not in probe) or (b"atu-restore" in probe),
                 "W2 ATU0 probe missing mandatory restore path")
-        host = compile_obj(SOURCE / "GaokunCover.cpp", True)
+        sdk_hdrs = (
+            read("xcrun", "--sdk", "macosx", "--show-sdk-path")
+            + "/System/Library/Frameworks/Kernel.framework/Versions/A/Headers"
+        )
+        cover_obj = out / "GaokunCover.o"
+        cc(tree, SOURCE / "GaokunCover.cpp", cover_obj, [*includes, "-isystem", sdk_hdrs])
+        host = out / "GaokunCover.late.o"
+        run(
+            LLVM / "llvm-objcopy",
+            "--remove-section=__DATA,__mod_init_func",
+            "--globalize-symbol=__GLOBAL__sub_I_GaokunCover.cpp",
+            cover_obj,
+            host,
+        )
         extra.extend([board_hid, host])
         cover_links = cover_abi.verify(spec, out / "GaokunCover.o")
     if usb:
@@ -224,7 +237,16 @@ def modules(tree, out, cc):
     metal = desktop_gpu.accelerator(tree)
     make_transport(out)
     touch = compile_obj(SOURCE / "GaokunTouch.cpp", True)
-    bindings(out, driver, metal, hid=touch, board_hid=board_hid, cover=cover_links)
+    gpu_client = out / "libGaokunA690Platform.a" if kind == "stable" else None
+    bindings(
+        out,
+        driver,
+        metal,
+        hid=touch,
+        board_hid=board_hid,
+        cover=cover_links,
+        gpu_client=gpu_client,
+    )
     return [
         driver,
         metal,
