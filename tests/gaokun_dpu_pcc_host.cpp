@@ -320,6 +320,137 @@ void testControllerLifecycleSaveRestoreAndErrors() {
     assert(dpu.writes.size() == beforeBad && ctrl2.dirty);
 }
 
+void testNightShiftBootRefBlankingAndDualComposition() {
+    MockDpu dpu{};
+    // Seed UEFI factory PCC state to verify exact save/restore across dual sources
+    dpu.regs[dsppPccBase(0U)] = 1U;
+    dpu.regs[dsppPccBase(0U) + 0x10U] = 0x07e00U;
+    dpu.regs[dsppPccBase(1U)] = 1U;
+    dpu.regs[dsppPccBase(1U) + 0x10U] = 0x07e00U;
+
+    // 1. Matrix inverse edge cases
+    Matrix inv{};
+    assert(invertMatrixQ32(kUnityMatrix, inv));
+    for (unsigned i = 0U; i < 9U; ++i) assert(inv.q[i] == kUnityMatrix.q[i]);
+
+    Matrix diagHalf{{kQ32One / 2, 0, 0, 0, kQ32One / 2, 0, 0, 0, kQ32One / 2}};
+    assert(invertMatrixQ32(diagHalf, inv));
+    assert(inv.q[0] == 2LL * kQ32One && inv.q[4] == 2LL * kQ32One && inv.q[8] == 2LL * kQ32One);
+
+    Matrix singular{{kQ32One, 0, 0, 0, kQ32One, 0, 0, 0, 0}};
+    assert(!invertMatrixQ32(singular, inv));
+
+    Matrix tinyDiag{{kQ32One, 0, 0, 0, kQ32One, 0, 0, 0, kQ32One / 10}}; // inverse=10.0 > 4.0
+    assert(!invertMatrixQ32(tinyDiag, inv));
+
+    // 2. Real macOS 27.3 location=9 fixtures (non-identity boot adaptation -> warm -> off)
+    const Matrix boot{{
+        0x00000000e93ec600LL, 0x00000000135d7980LL, 0x000000000363c088LL,
+        -0x0000000000eb6c4bLL, 0x00000000d904d800LL, 0x000000000071a262LL,
+        -0x0000000001d75250LL, -0x0000000006b20000LL, 0x00000000b74e0000LL,
+    }};
+    const Matrix warm{{
+        0x00000000a69c0000LL, 0x000000004fa80000LL, 0x0000000009bc0000LL,
+        -0x0000000003d60000LL, 0x0000000061be0000LL, 0x0000000000ce0000LL,
+        -0x0000000004a00000LL, -0x000000000e7c0000LL, 0x0000000022540000LL,
+    }};
+    const Matrix blank{};
+    assert(isZeroMatrix(blank) && !isZeroMatrix(boot));
+
+    Controller ctrl{};
+    auto sleep = [&](unsigned ms) { dpu.sleeps += ms; };
+
+    // Non-loc=9 and nullptr rejected safely with 0 MMIO writes
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, 0U, &boot) == ApplyStatus::Unsupported);
+    assert(ctrl.nsOtherLocCalls == 1U && !ctrl.nsRefValid && dpu.writes.empty());
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, nullptr) == ApplyStatus::BadArgument);
+    assert(ctrl.denied == 1U && !ctrl.nsRefValid && dpu.writes.empty());
+
+    // All-zero blanking matrix before boot ref must be ignored (never sets nsRefValid or writes MMIO)
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &blank) == ApplyStatus::NoOp);
+    assert(ctrl.nsBlankCalls == 1U && !ctrl.nsRefValid && dpu.writes.empty());
+
+    // Singular boot matrix rejected without consuming nsRefValid
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &singular) == ApplyStatus::Unsupported);
+    assert(!ctrl.nsRefValid && dpu.writes.empty());
+
+    // Boot adaptation baseline captured -> nsRel = identity -> NoOp with 0 MMIO writes!
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &boot) == ApplyStatus::NoOp);
+    assert(ctrl.nsRefValid && !ctrl.active && dpu.writes.empty());
+    assert(ctrl.composedDiag[0] == 0x08000U && ctrl.composedDiag[1] == 0x08000U && ctrl.composedDiag[2] == 0x08000U);
+
+    // Night Shift ON (warm) -> warm relative PCC programmed to both DSPPs!
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &warm) == ApplyStatus::Ok);
+    assert(ctrl.active && ctrl.flushed == 1U);
+    assert(dpu.regs[dsppPccBase(0U)] == 1U && dpu.regs[dsppPccBase(1U)] == 1U);
+    // Warm tint: red gain > green gain > blue gain > 0
+    assert(ctrl.composedDiag[0] > ctrl.composedDiag[1] && ctrl.composedDiag[1] > ctrl.composedDiag[2]);
+    assert(ctrl.composedDiag[2] > 0U && ctrl.composedDiag[2] < 0x04000U);
+    const uint32_t warmDspp0B = dpu.regs[dsppPccBase(0U) + 0x30U];
+
+    // Display blanking while Night Shift active MUST keep warm PCC untouched (no blackout!)
+    const size_t writesAfterWarm = dpu.writes.size();
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &blank) == ApplyStatus::NoOp);
+    assert(ctrl.nsBlankCalls == 2U && ctrl.active && dpu.writes.size() == writesAfterWarm);
+    assert(dpu.regs[dsppPccBase(0U) + 0x30U] == warmDspp0B);
+
+    // Accessibility Color Filter (0.5x red scale + 0.125 post offset) composed ON TOP of Night Shift:
+    //   y = M_ax * (M_ns_rel * x) + o_ax
+    SwapMatrix ax{};
+    ax.transform = {{kQ32One / 2, 0, 0, 0, kQ32One, 0, 0, 0, kQ32One}};
+    ax.post[0] = kQ32One / 8;
+    assert(ctrl.apply(dpu, sleep, &ax, 2U, 0U) == ApplyStatus::Ok);
+    assert(ctrl.active && ctrl.flushed == 2U);
+    assert(dpu.regs[dsppPccBase(0U) + 0x04U] == 0x01000U); // C_R = +0.125 preserved
+    assert(dpu.regs[dsppPccBase(0U) + 0x10U] < 0x06000U);  // R_R halved by M_ax!
+    assert(dpu.regs[dsppPccBase(0U) + 0x30U] == warmDspp0B); // B_B unchanged by R-only M_ax
+
+    // Overflow during composition (2.5x AX on top of 2.5x NS = 6.25 > 4.0) rejected cleanly
+    {
+        AffineMatrix ax25 = kUnityAffine;
+        ax25.m.q[0] = (kQ32One * 5) / 2;
+        Matrix ns25 = kUnityMatrix;
+        ns25.q[0] = (kQ32One * 5) / 2;
+        AffineMatrix ovfOut{};
+        assert(!combineAffine(ax25, ns25, ovfOut));
+    }
+    // Also verify controller rejects composition overflow with 0 MMIO writes & preserved state
+    {
+        Controller ctrlOvf{};
+        MockDpu dpuOvf{};
+        auto sleepOvf = [&](unsigned ms) { dpuOvf.sleeps += ms; };
+        Matrix nsBase = kUnityMatrix;
+        assert(ctrlOvf.applyDisplayMatrix(dpuOvf, sleepOvf, kNightShiftLocation, &nsBase) == ApplyStatus::NoOp);
+        Matrix nsBoost = kUnityMatrix;
+        nsBoost.q[0] = (kQ32One * 5) / 2; // 2.5x
+        assert(ctrlOvf.applyDisplayMatrix(dpuOvf, sleepOvf, kNightShiftLocation, &nsBoost) == ApplyStatus::Ok);
+        SwapMatrix axHuge{};
+        axHuge.transform = {{(kQ32One * 5) / 2, 0, 0, 0, kQ32One, 0, 0, 0, kQ32One}}; // 2.5 * 2.5 = 6.25 > 4.0
+        const size_t writesBeforeOvf = dpuOvf.writes.size();
+        assert(ctrlOvf.apply(dpuOvf, sleepOvf, &axHuge, 2U, 0U) == ApplyStatus::Unsupported);
+        assert(dpuOvf.writes.size() == writesBeforeOvf && ctrlOvf.denied == 1U);
+    }
+
+    // Night Shift turned OFF (returns to boot ref) while Accessibility still ON -> keeps AX only!
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &boot) == ApplyStatus::Ok);
+    assert(ctrl.active && ctrl.flushed == 3U);
+    assert(dpu.regs[dsppPccBase(0U) + 0x10U] == 0x04000U); // pure AX R_R = 0.5
+    assert(dpu.regs[dsppPccBase(0U) + 0x30U] == 0x08000U); // B_B back to 1.0
+
+    // Accessibility turned OFF (nullptr) -> BOTH neutral -> restores exact saved UEFI PCC!
+    assert(ctrl.apply(dpu, sleep, nullptr, 2U, 0U) == ApplyStatus::Ok);
+    assert(!ctrl.active && ctrl.flushed == 4U);
+    assert(dpu.regs[dsppPccBase(0U)] == 1U && dpu.regs[dsppPccBase(0U) + 0x10U] == 0x07e00U);
+    assert(dpu.regs[dsppPccBase(1U)] == 1U && dpu.regs[dsppPccBase(1U) + 0x10U] == 0x07e00U);
+
+    // Sub-LSB delta around boot ref (quantizes to exact S3.15 unity) stays NoOp!
+    Matrix nearBoot = boot;
+    nearBoot.q[0] += 1000LL; // ~2.3e-7 << 1 S3.15 LSB
+    const size_t writesBeforeNear = dpu.writes.size();
+    assert(ctrl.applyDisplayMatrix(dpu, sleep, kNightShiftLocation, &nearBoot) == ApplyStatus::NoOp);
+    assert(!ctrl.active && dpu.writes.size() == writesBeforeNear);
+}
+
 } // namespace
 
 int main() {
@@ -327,6 +458,7 @@ int main() {
     testWriteAllowlist();
     testAffineFoldingAndColumnMajorEncoding();
     testControllerLifecycleSaveRestoreAndErrors();
+    testNightShiftBootRefBlankingAndDualComposition();
     puts("PASS gaokun_dpu_pcc_host");
     return 0;
 }

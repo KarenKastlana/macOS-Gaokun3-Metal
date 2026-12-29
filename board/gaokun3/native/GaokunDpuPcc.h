@@ -105,6 +105,7 @@ struct AffineMatrix {
 };
 
 constexpr int64_t kQ32One = 1LL << 32;
+constexpr uint32_t kNightShiftLocation = 9U; // QuartzCore IOMFBDisplay::update_color_matrix -> IOMobileFramebufferSetMatrix(loc=9)
 constexpr Matrix kUnityMatrix = {{kQ32One, 0, 0, 0, kQ32One, 0, 0, 0, kQ32One}};
 constexpr AffineMatrix kUnityAffine = {kUnityMatrix, {0, 0, 0}};
 
@@ -121,6 +122,29 @@ inline bool validMatrix(const Matrix &m) {
     return true;
 }
 
+inline bool isZeroMatrix(const Matrix &m) {
+    for (int64_t x : m.q) {
+        if (x != 0) return false;
+    }
+    return true;
+}
+
+inline bool isUnityMatrix(const Matrix &m) {
+    for (unsigned i = 0U; i < 9U; ++i) {
+        if (m.q[i] != kUnityMatrix.q[i]) return false;
+    }
+    return true;
+}
+
+inline bool hasMatrixOffDiag(const Matrix &m) {
+    for (unsigned r = 0U; r < 3U; ++r) {
+        for (unsigned c = 0U; c < 3U; ++c) {
+            if (r != c && m.q[3U * r + c] != 0) return true;
+        }
+    }
+    return false;
+}
+
 inline bool validAffine(const AffineMatrix &a) {
     if (!validMatrix(a.m)) return false;
     for (int64_t c : a.offset) {
@@ -130,9 +154,7 @@ inline bool validAffine(const AffineMatrix &a) {
 }
 
 inline bool isUnityAffine(const AffineMatrix &a) {
-    for (unsigned i = 0U; i < 9U; ++i) {
-        if (a.m.q[i] != kUnityMatrix.q[i]) return false;
-    }
+    if (!isUnityMatrix(a.m)) return false;
     for (unsigned i = 0U; i < 3U; ++i) {
         if (a.offset[i] != 0) return false;
     }
@@ -142,11 +164,8 @@ inline bool isUnityAffine(const AffineMatrix &a) {
 inline bool hasOffDiagOrOffset(const AffineMatrix &a) {
     for (unsigned r = 0U; r < 3U; ++r) {
         if (a.offset[r] != 0) return true;
-        for (unsigned c = 0U; c < 3U; ++c) {
-            if (r != c && a.m.q[3U * r + c] != 0) return true;
-        }
     }
-    return false;
+    return hasMatrixOffDiag(a.m);
 }
 
 // Convert validated Q32.32 value to 18-bit two's-complement S3.15 (0x08000 = +1.0,
@@ -161,6 +180,96 @@ inline uint32_t encodeS315(int64_t x) {
     return static_cast<uint32_t>(0U - static_cast<uint32_t>(q)) & 0x3ffffU;
 }
 
+inline int32_t q32ToQ16(int64_t x) {
+    if (x >= 0) return static_cast<int32_t>((static_cast<uint64_t>(x) + 0x8000ULL) >> 16);
+    const uint64_t mag = 0ULL - static_cast<uint64_t>(x);
+    return -static_cast<int32_t>((mag + 0x8000ULL) >> 16);
+}
+
+inline int64_t q32ToQ27(int64_t x) {
+    if (x >= 0) return static_cast<int64_t>((static_cast<uint64_t>(x) + 16ULL) >> 5);
+    const uint64_t mag = 0ULL - static_cast<uint64_t>(x);
+    return -static_cast<int64_t>((mag + 16ULL) >> 5);
+}
+
+inline int64_t q54ToQ32(int64_t acc) {
+    if (acc >= 0) return static_cast<int64_t>((static_cast<uint64_t>(acc) + (1ULL << 21)) >> 22);
+    const uint64_t mag = 0ULL - static_cast<uint64_t>(acc);
+    return -static_cast<int64_t>((mag + (1ULL << 21)) >> 22);
+}
+
+// 3x3 Q32.32 matrix product out = a * b (b applied first, a second).
+// Inputs bounded to [-4.0, +4.0) => |a27|, |b27| <= 2^29, |3*a27*b27| <= 3*2^58 << INT64_MAX.
+inline bool combineMatrix(const Matrix &a, const Matrix &b, Matrix &out) {
+    if (!validMatrix(a) || !validMatrix(b)) return false;
+    for (unsigned r = 0U; r < 3U; ++r) {
+        for (unsigned c = 0U; c < 3U; ++c) {
+            int64_t acc = 0;
+            for (unsigned k = 0U; k < 3U; ++k) {
+                acc += q32ToQ27(a.q[3U * r + k]) * q32ToQ27(b.q[3U * k + c]);
+            }
+            out.q[3U * r + c] = q54ToQ32(acc);
+        }
+    }
+    return validMatrix(out);
+}
+
+// Compose Accessibility affine (ax) over Night Shift linear matrix (ns):
+//   y = ax.m * (ns * x) + ax.offset = (ax.m * ns) * x + ax.offset.
+inline bool combineAffine(const AffineMatrix &ax, const Matrix &ns, AffineMatrix &out) {
+    if (!validAffine(ax) || !validMatrix(ns)) return false;
+    if (!combineMatrix(ax.m, ns, out.m)) return false;
+    for (unsigned i = 0U; i < 3U; ++i) out.offset[i] = ax.offset[i];
+    return validAffine(out);
+}
+
+// Exact integer 3x3 inverse for well-conditioned boot reference matrices (|det| >= 1/64,
+// inverse entries within [-4.0, +4.0 - 2^-15]). Zero floating point, zero 128-bit helpers.
+inline bool invertMatrixQ32(const Matrix &m, Matrix &inv) {
+    if (!validMatrix(m)) return false;
+    int32_t m16[3][3]{};
+    for (unsigned r = 0U; r < 3U; ++r)
+        for (unsigned c = 0U; c < 3U; ++c)
+            m16[r][c] = q32ToQ16(m.q[3U * r + c]);
+
+    // Adjugate in Q32: |m16| < 2^18 => |adj| < 2^37.
+    int64_t adj[3][3]{};
+    for (unsigned o = 0U; o < 3U; ++o) {
+        for (unsigned i = 0U; i < 3U; ++i) {
+            adj[o][i] = int64_t(m16[(i + 1U) % 3U][(o + 1U) % 3U]) * m16[(i + 2U) % 3U][(o + 2U) % 3U] -
+                        int64_t(m16[(i + 1U) % 3U][(o + 2U) % 3U]) * m16[(i + 2U) % 3U][(o + 1U) % 3U];
+        }
+    }
+
+    // Determinant in Q48: |det48| <= 3 * 2^55 << INT64_MAX. Reject |det| < 1/64 (2^42).
+    int64_t det48 = 0;
+    for (unsigned i = 0U; i < 3U; ++i) det48 += int64_t(m16[0][i]) * adj[i][0];
+    if (det48 > -(1LL << 42) && det48 < (1LL << 42)) return false;
+    const int64_t det32 = det48 / (1LL << 16); // |det32| >= 2^26, never zero
+    const uint64_t detAbs = (det32 >= 0) ? static_cast<uint64_t>(det32)
+                                         : (0ULL - static_cast<uint64_t>(det32));
+
+    // Compute inverse in Q24 (|adj| * 2^24 < 2^61 << UINT64_MAX), then lift by 2^8 to Q32.32.
+    Matrix out{};
+    for (unsigned o = 0U; o < 3U; ++o) {
+        for (unsigned i = 0U; i < 3U; ++i) {
+            const int64_t a = adj[o][i];
+            const bool neg = (a < 0) != (det32 < 0);
+            const uint64_t aAbs = (a >= 0) ? static_cast<uint64_t>(a)
+                                           : (0ULL - static_cast<uint64_t>(a));
+            const uint64_t num = (aAbs << 24) + (detAbs >> 1);
+            const uint64_t q24 = num / detAbs;
+            if (q24 > (4ULL << 24)) return false;
+            const int64_t q32 = neg ? -static_cast<int64_t>(q24 << 8)
+                                    : static_cast<int64_t>(q24 << 8);
+            if (!validCoeff(q32)) return false;
+            out.q[3U * o + i] = q32;
+        }
+    }
+    inv = out;
+    return true;
+}
+
 // Fold Apple SwapMatrix y = M * (x + pre) + post into y = M * x + (M * pre + post).
 // Inputs are bounded to [-4.0, +4.0), so Q27 intermediate products stay well inside
 // signed 64-bit without needing 128-bit runtime helpers.
@@ -173,22 +282,15 @@ inline bool swapToAffine(const SwapMatrix &s, AffineMatrix &out) {
     for (unsigned i = 0U; i < 3U; ++i) {
         int64_t acc = 0;
         for (unsigned k = 0U; k < 3U; ++k) {
-            const int64_t a = s.transform.q[3U * i + k];
-            const int64_t b = s.pre[k];
-            const int64_t a27 = (a >= 0) ? ((a + 16) / 32) : -((-a + 16) / 32);
-            const int64_t b27 = (b >= 0) ? ((b + 16) / 32) : -((-b + 16) / 32);
-            acc += a27 * b27; // |a27| <= 2^29, |b27| <= 2^29 -> |3 * a27 * b27| <= 3*2^58
+            acc += q32ToQ27(s.transform.q[3U * i + k]) * q32ToQ27(s.pre[k]);
         }
-        const int64_t prod = (acc >= 0)
-            ? static_cast<int64_t>((static_cast<uint64_t>(acc) + (1ULL << 21)) >> 22)
-            : -static_cast<int64_t>((static_cast<uint64_t>(-acc) + (1ULL << 21)) >> 22);
-        out.offset[i] = prod + s.post[i];
+        out.offset[i] = q54ToQ32(acc) + s.post[i];
     }
     return validAffine(out);
 }
 
 // Encode affine color transform into the 34-register PCC v4 column-major block.
-// regs[0] = PCC_OP (1 if non-unity, 0 if unity bypass);
+// regs[0] = PCC_OP (1 if encoded transform is non-unity, 0 if unity bypass);
 // regs[1..3]   = C_{R,G,B} (+0x04..+0x0c);
 // regs[4..6]   = R_in col  (+0x10..+0x18: m[0][0], m[1][0], m[2][0]);
 // regs[7..9]   = G_in col  (+0x1c..+0x24: m[0][1], m[1][1], m[2][1]);
@@ -196,20 +298,19 @@ inline bool swapToAffine(const SwapMatrix &s, AffineMatrix &out) {
 // regs[13..33] = 0 (higher-order polynomial terms).
 inline void encodePccRegs(const AffineMatrix &a, uint32_t (&regs)[kPccRegCount]) {
     memset(regs, 0, sizeof(regs));
-    if (isUnityAffine(a)) {
-        regs[0] = 0U;
-        regs[4] = encodeS315(kQ32One);
-        regs[8] = encodeS315(kQ32One);
-        regs[12] = encodeS315(kQ32One);
-        return;
-    }
-    regs[0] = kPccEnBit;
+    constexpr uint32_t kOneS315 = 0x08000U;
     for (unsigned c = 0U; c < 3U; ++c) {
         regs[1U + c] = encodeS315(a.offset[c]);
         regs[4U + c] = encodeS315(a.m.q[3U * c + 0U]);
         regs[7U + c] = encodeS315(a.m.q[3U * c + 1U]);
         regs[10U + c] = encodeS315(a.m.q[3U * c + 2U]);
     }
+    const bool hwUnity =
+        regs[1] == 0U && regs[2] == 0U && regs[3] == 0U &&
+        regs[4] == kOneS315 && regs[5] == 0U && regs[6] == 0U &&
+        regs[7] == 0U && regs[8] == kOneS315 && regs[9] == 0U &&
+        regs[10] == 0U && regs[11] == 0U && regs[12] == kOneS315;
+    regs[0] = hwUnity ? 0U : kPccEnBit;
 }
 
 struct ProbeSnapshot {
@@ -280,9 +381,21 @@ struct Controller {
     bool lastBit29Resident = false;
     unsigned consecutiveFaults = 0U;
     uint32_t originalPcc[kDsppCount][kPccRegCount]{};
+    uint32_t appliedRegs[kPccRegCount]{};
     AffineMatrix applied = kUnityAffine;
 
-    // Telemetry
+    // Dual-source color pipeline state:
+    //   axState: slot 343 swapSetColorMatrix (Accessibility Color Filters, affine)
+    //   nsRel  : slot 309 setDisplayMatrix(loc=9) (Night Shift, normalized to boot ref)
+    //   composed = M_ax * M_ns_rel * x + o_ax
+    AffineMatrix axState = kUnityAffine;
+    Matrix nsRef = kUnityMatrix;
+    Matrix nsInvRef = kUnityMatrix;
+    bool nsRefValid = false;
+    Matrix nsRel = kUnityMatrix;
+    AffineMatrix composed = kUnityAffine;
+
+    // Telemetry (Accessibility slot 343 + Night Shift slot 309 + composed output)
     uint32_t calls = 0U;
     uint32_t unityCalls = 0U;
     uint32_t flushed = 0U;
@@ -293,6 +406,13 @@ struct Controller {
     uint32_t lastIndex = 0U;
     uint32_t lastDiag[3]{0x8000U, 0x8000U, 0x8000U};
     bool lastOffDiag = false;
+    uint32_t nsCalls = 0U;
+    uint32_t nsBlankCalls = 0U;
+    uint32_t nsOtherLocCalls = 0U;
+    uint32_t lastNsLoc = 0U;
+    uint32_t lastNsRawDiag[3]{0x8000U, 0x8000U, 0x8000U};
+    bool lastNsRawOffDiag = false;
+    uint32_t composedDiag[3]{0x8000U, 0x8000U, 0x8000U};
 
     template <typename DpuBus>
     static bool topologyMatches(const DpuBus &dpu) {
@@ -344,45 +464,132 @@ struct Controller {
         return true;
     }
 
-    // Parse & record SwapMatrix telemetry without touching DPU MMIO (used by gk-pcc=2).
+    void updateComposedDiag() {
+        composedDiag[0] = encodeS315(composed.m.q[0]);
+        composedDiag[1] = encodeS315(composed.m.q[4]);
+        composedDiag[2] = encodeS315(composed.m.q[8]);
+    }
+
+    // Parse & record SwapMatrix (slot 343, Accessibility Color Filters) and update
+    // composed = M_ax * M_ns_rel without touching DPU MMIO (used by gk-pcc=2 & 1).
     ApplyStatus parseAndRecord(const SwapMatrix *input, uint32_t function, uint32_t index,
-                               AffineMatrix &outAffine) {
+                               AffineMatrix &outComposed) {
         ++calls;
         lastFunc = function;
         lastIndex = index;
+        AffineMatrix nextAx = kUnityAffine;
         if (!input) {
-            outAffine = kUnityAffine;
             ++unityCalls;
             lastDiag[0] = lastDiag[1] = lastDiag[2] = encodeS315(kQ32One);
             lastOffDiag = false;
-            return ApplyStatus::Ok;
+        } else {
+            if (!swapToAffine(*input, nextAx)) {
+                ++denied;
+                return ApplyStatus::Unsupported;
+            }
+            if (isUnityAffine(nextAx)) ++unityCalls;
+            lastDiag[0] = encodeS315(nextAx.m.q[0]);
+            lastDiag[1] = encodeS315(nextAx.m.q[4]);
+            lastDiag[2] = encodeS315(nextAx.m.q[8]);
+            lastOffDiag = hasOffDiagOrOffset(nextAx);
         }
-        if (!swapToAffine(*input, outAffine)) {
-            ++denied;
-            return ApplyStatus::Unsupported;
-        }
-        if (isUnityAffine(outAffine)) ++unityCalls;
-        lastDiag[0] = encodeS315(outAffine.m.q[0]);
-        lastDiag[1] = encodeS315(outAffine.m.q[4]);
-        lastDiag[2] = encodeS315(outAffine.m.q[8]);
-        lastOffDiag = hasOffDiagOrOffset(outAffine);
-        return ApplyStatus::Ok;
-    }
-
-    // Apply SwapMatrix (or nullptr -> unity restore) to DSPP_0 & DSPP_1 PCC v4.
-    template <typename DpuBus, typename SleepMs>
-    ApplyStatus apply(DpuBus &dpu, SleepMs sleepMs, const SwapMatrix *input,
-                      uint32_t function, uint32_t index) {
-        AffineMatrix next = kUnityAffine;
-        const ApplyStatus parsed = parseAndRecord(input, function, index, next);
-        if (parsed != ApplyStatus::Ok) return parsed;
         if (function > 3U || index > 3U) {
             ++denied;
             return ApplyStatus::BadArgument;
         }
-        if (faultLatched) return ApplyStatus::FaultLatched;
-        if (!dirty && memcmp(&next, &applied, sizeof(next)) == 0)
+        AffineMatrix nextComposed{};
+        if (!combineAffine(nextAx, nsRel, nextComposed)) {
+            ++denied;
+            return ApplyStatus::Unsupported;
+        }
+        axState = nextAx;
+        composed = nextComposed;
+        updateComposedDiag();
+        outComposed = composed;
+        return ApplyStatus::Ok;
+    }
+
+    // Parse & record setDisplayMatrix (slot 309, Night Shift loc=9) and update
+    // composed = M_ax * M_ns_rel without touching DPU MMIO (used by gk-pcc=2 & 1).
+    // Ignores all-zero display-blanking matrices (QuartzCore IOMFBDisplay::finish_update)
+    // and non-loc=9 calls safely without blacking out the panel or poisoning nsRef.
+    ApplyStatus parseDisplayMatrix(uint32_t location, const Matrix *input,
+                                   AffineMatrix &outComposed) {
+        ++nsCalls;
+        lastNsLoc = location;
+        if (location != kNightShiftLocation) {
+            ++nsOtherLocCalls;
+            return ApplyStatus::Unsupported;
+        }
+        if (!input) {
+            ++denied;
+            return ApplyStatus::BadArgument;
+        }
+        if (isZeroMatrix(*input)) {
+            ++nsBlankCalls;
             return ApplyStatus::NoOp;
+        }
+        if (!validMatrix(*input)) {
+            ++denied;
+            return ApplyStatus::Unsupported;
+        }
+        lastNsRawDiag[0] = encodeS315(input->q[0]);
+        lastNsRawDiag[1] = encodeS315(input->q[4]);
+        lastNsRawDiag[2] = encodeS315(input->q[8]);
+        lastNsRawOffDiag = hasMatrixOffDiag(*input);
+
+        // Capture boot adaptation baseline once on first well-conditioned non-blank
+        // loc=9 matrix so Night Shift OFF remains exact neutral UEFI bypass.
+        Matrix nextRef = nsRef;
+        Matrix nextInvRef = nsInvRef;
+        bool capturedRef = false;
+        if (!nsRefValid) {
+            if (!invertMatrixQ32(*input, nextInvRef)) {
+                ++denied;
+                return ApplyStatus::Unsupported;
+            }
+            nextRef = *input;
+            capturedRef = true;
+        }
+
+        Matrix nextNsRel = kUnityMatrix;
+        if (!capturedRef && !isUnityMatrix(*input) &&
+            memcmp(input, &nextRef, sizeof(nextRef)) != 0) {
+            if (!combineMatrix(*input, nextInvRef, nextNsRel)) {
+                ++denied;
+                return ApplyStatus::Unsupported;
+            }
+        }
+
+        AffineMatrix nextComposed{};
+        if (!combineAffine(axState, nextNsRel, nextComposed)) {
+            ++denied;
+            return ApplyStatus::Unsupported;
+        }
+        if (capturedRef) {
+            nsRef = nextRef;
+            nsInvRef = nextInvRef;
+            nsRefValid = true;
+        }
+        nsRel = nextNsRel;
+        composed = nextComposed;
+        updateComposedDiag();
+        outComposed = composed;
+        return ApplyStatus::Ok;
+    }
+
+    template <typename DpuBus, typename SleepMs>
+    ApplyStatus commitComposed(DpuBus &dpu, SleepMs sleepMs, const AffineMatrix &next) {
+        if (faultLatched) return ApplyStatus::FaultLatched;
+        uint32_t regs[kPccRegCount]{};
+        encodePccRegs(next, regs);
+        const bool usePcc = (regs[0] & kPccEnBit) != 0U;
+
+        if (!dirty && ((!usePcc && !active) ||
+                       (usePcc && active && memcmp(regs, appliedRegs, sizeof(regs)) == 0))) {
+            applied = next;
+            return ApplyStatus::NoOp;
+        }
         if (!topologyMatches(dpu)) {
             dirty = true;
             return ApplyStatus::NotReady;
@@ -403,10 +610,6 @@ struct Controller {
             dirty = true;
             return ApplyStatus::NotReady;
         }
-
-        const bool usePcc = !isUnityAffine(next);
-        uint32_t regs[kPccRegCount]{};
-        if (usePcc) encodePccRegs(next, regs);
 
         for (unsigned i = 0U; i < kDsppCount; ++i) {
             const uint32_t b = dsppPccBase(i);
@@ -444,11 +647,32 @@ struct Controller {
         }
 
         applied = next;
+        memcpy(appliedRegs, regs, sizeof(appliedRegs));
         active = usePcc;
         dirty = false;
         consecutiveFaults = 0U;
         ++flushed;
         return ApplyStatus::Ok;
+    }
+
+    // Apply SwapMatrix (slot 343, or nullptr -> unity AX) composed with Night Shift.
+    template <typename DpuBus, typename SleepMs>
+    ApplyStatus apply(DpuBus &dpu, SleepMs sleepMs, const SwapMatrix *input,
+                      uint32_t function, uint32_t index) {
+        AffineMatrix next = kUnityAffine;
+        const ApplyStatus parsed = parseAndRecord(input, function, index, next);
+        if (parsed != ApplyStatus::Ok) return parsed;
+        return commitComposed(dpu, sleepMs, next);
+    }
+
+    // Apply DisplayMatrix (slot 309, Night Shift loc=9) composed with Accessibility.
+    template <typename DpuBus, typename SleepMs>
+    ApplyStatus applyDisplayMatrix(DpuBus &dpu, SleepMs sleepMs, uint32_t location,
+                                   const Matrix *input) {
+        AffineMatrix next = kUnityAffine;
+        const ApplyStatus parsed = parseDisplayMatrix(location, input, next);
+        if (parsed != ApplyStatus::Ok) return parsed;
+        return commitComposed(dpu, sleepMs, next);
     }
 };
 

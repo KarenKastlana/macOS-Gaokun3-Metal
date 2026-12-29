@@ -38,7 +38,76 @@ class TestDpuPccIntegration(unittest.TestCase):
                 subprocess.run(["git", "apply", "--no-index", str(disp / p)], cwd=stage, check=True)
             patched = (stage / "NativeLegacyDisplay.cpp").read_text()
             self.assertIn("gaokun_dpu_set_color_matrix", patched)
+            self.assertIn("gaokun_dpu_set_display_matrix", patched)
+            self.assertIn("#ifdef setDisplayMatrix", patched)
             self.assertIn("legacyHwColorEnabled()?gaokun_dpu_set_color_matrix(matrix,function,index):kIOReturnUnsupported", patched)
+            self.assertIn("legacyHwColorEnabled()?gaokun_dpu_set_display_matrix(location,matrix):kIOReturnUnsupported", patched)
+
+    def test_release_apfs_legacy_display_exposes_slot309_pac_0x8901(self):
+        """Verify slot 309 (IOMobileFramebufferLegacy::set_matrix, PAC 0x8901) ABI wiring."""
+        import json
+        import struct
+
+        def ptrauth_disc(name: str) -> int:
+            mask = (1 << 64) - 1
+            rotl = lambda x, b: ((x << b) | (x >> (64 - b))) & mask
+            key = bytes([0xb5, 0xd4, 0xc9, 0xeb, 0x79, 0x10, 0x4a, 0x79,
+                         0x6f, 0xec, 0x8b, 0x1b, 0x42, 0x87, 0x81, 0xd4])
+            k0, k1 = struct.unpack("<2Q", key)
+            v = [0x736f6d6570736575 ^ k0, 0x646f72616e646f6d ^ k1,
+                 0x6c7967656e657261 ^ k0, 0x7465646279746573 ^ k1]
+
+            def rounds(n: int) -> None:
+                for _ in range(n):
+                    v[0] = (v[0] + v[1]) & mask; v[1] = rotl(v[1], 13) ^ v[0]; v[0] = rotl(v[0], 32)
+                    v[2] = (v[2] + v[3]) & mask; v[3] = rotl(v[3], 16) ^ v[2]
+                    v[0] = (v[0] + v[3]) & mask; v[3] = rotl(v[3], 21) ^ v[0]
+                    v[2] = (v[2] + v[1]) & mask; v[1] = rotl(v[1], 17) ^ v[2]; v[2] = rotl(v[2], 32)
+
+            data = name.encode()
+            full = len(data) & ~7
+            for i in range(0, full, 8):
+                m = struct.unpack_from("<Q", data, i)[0]
+                v[3] ^= m; rounds(2); v[0] ^= m
+            b = (len(data) << 56) & mask
+            for i, c in enumerate(data[full:]):
+                b |= c << (8 * i)
+            v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xff; rounds(4)
+            return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xffff + 1
+
+        # Exact 26C62 IOMobileFramebufferLegacy::set_matrix PAC discriminator (verified from s_set_matrix braa #35073)
+        self.assertEqual(
+            ptrauth_disc("_ZN25IOMobileFramebufferLegacy16opaque309_255734EjPKv"),
+            0x8901,
+        )
+
+        # If UniXNU-caihong + UniXNU-sheng are cached, exercise real release_apfs.fixture("legacy-display")
+        cai_candidates = [
+            ROOT / ".build/upstream/UniXNU-caihong",
+            ROOT.parents[1] / "gaokun3-macos/.build/upstream/UniXNU-caihong",
+        ]
+        cai = next((p for p in cai_candidates if (p / ".git").exists()), None)
+        sheng = ROOT / ".build/src/UniXNU-sheng/scripts/legacy-display-26C5035r.json"
+        if cai is None or not sheng.is_file():
+            return
+        env = dict(os.environ)
+        env["GK3_OS"] = "26C5035r"  # avoids requiring local APFS layout.json in clean worktrees
+        env["GK3_UPSTREAM_DIR"] = str(cai.parent)
+        out = subprocess.check_output(
+            [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {str(ROOT / 'tools/_lib')!r}); "
+                "import release_apfs; print(release_apfs.fixture('legacy-display'))",
+            ],
+            env=env,
+            text=True,
+        )
+        spec = json.loads(out)
+        self.assertEqual(spec["methods"]["setDisplayMatrix"], 309)
+        self.assertEqual(spec["prototypes"]["setDisplayMatrix"], "IOReturn setDisplayMatrix(uint32_t,const void *)")
+        self.assertEqual(spec["names"]["setDisplayMatrix"], ["opaque309_255734", "EjPKv"])
+        self.assertNotIn("opaque309", spec["names"])
+        self.assertEqual(spec["slots"][309][1], "0x8901")
 
     def test_real_gaokun_dpu_pcc_cpp_modes_0_1_2_under_asan(self):
         """Compile real GaokunDpuPcc.cpp under ASan/UBSan and verify:
@@ -147,6 +216,7 @@ extern "C" bool PE_parse_boot_argn(const char *arg, void *out, int len);
 extern "C" {
 void gaokun_dpu_pcc_start(void);
 IOReturn gaokun_dpu_set_color_matrix(const void *matrix, uint32_t function, uint32_t index);
+IOReturn gaokun_dpu_set_display_matrix(uint32_t location, const void *matrix);
 }
 
 using namespace gaokun::dpu_pcc;
@@ -220,11 +290,25 @@ int main(int argc, char **argv) {
     warm.transform.q[4] = (kQ32One * 3) / 4;
     warm.transform.q[8] = kQ32One / 2;
 
+    Matrix nsBoot{{
+        0x00000000e93ec600LL, 0x00000000135d7980LL, 0x000000000363c088LL,
+        -0x0000000000eb6c4bLL, 0x00000000d904d800LL, 0x000000000071a262LL,
+        -0x0000000001d75250LL, -0x0000000006b20000LL, 0x00000000b74e0000LL,
+    }};
+    Matrix nsWarm{{
+        0x00000000a69c0000LL, 0x000000004fa80000LL, 0x0000000009bc0000LL,
+        -0x0000000003d60000LL, 0x0000000061be0000LL, 0x0000000000ce0000LL,
+        -0x0000000004a00000LL, -0x000000000e7c0000LL, 0x0000000022540000LL,
+    }};
+    Matrix nsBlank{};
+
     if (mode == "0") {
         gBootPccMode = 0U;
         gaokun_dpu_pcc_start();
         assert(gMapCalls == 0U && gPropVal.empty());
         assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        // Default gk-pcc=0 keeps base IOMobileFramebufferLegacy::set_matrix kIOReturnUnsupported!
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsWarm) == kIOReturnUnsupported);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 0U);
         puts("PASS GaokunDpuPcc.cpp gk-pcc=0 disabled zero-MMIO (ASan/UBSan)");
         return 0;
@@ -238,9 +322,16 @@ int main(int argc, char **argv) {
         assert(gMapCalls == 2U && gRoMapCalls == 2U && gRwMapCalls == 0U);
         assert(gPropVal.find("m=2 ok=1 hw=80000000 ctl=6/3/30000 l=1/2 fl=20000000") != std::string::npos);
         assert(gaokun_dpu_set_color_matrix(&warm, 1U, 2U) == kIOReturnSuccess);
+        assert(gaokun_dpu_set_display_matrix(1U, &nsBoot) == kIOReturnUnsupported);
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsBlank) == kIOReturnUnsupported);
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsBoot) == kIOReturnUnsupported);
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsWarm) == kIOReturnUnsupported);
         assert(gDpuMem == snapshotBefore); // strictly ZERO writes!
         assert(gPropVal.find("c=1 u=0 flsh=0") != std::string::npos);
         assert(gPropVal.find("fn=1 idx=2 diag=8000/6000/4000 off=0") != std::string::npos);
+        assert(gPropVal.find("ns=4/1/1 loc=9 nref=1") != std::string::npos);
+        assert(gPropVal.find("noff=1") != std::string::npos);
+        assert(gPropVal.find("pd=") != std::string::npos);
         puts("PASS GaokunDpuPcc.cpp gk-pcc=2 read-only kIOMapReadOnly probe (ASan/UBSan)");
         return 0;
     }
@@ -256,39 +347,64 @@ int main(int argc, char **argv) {
         assert(gMapCalls == 2U && gRoMapCalls == 1U && gRwMapCalls == 1U);
         assert(gPropVal.find("m=1 ok=1") != std::string::npos);
 
-        // Apply Night Shift warm matrix with resident BIT(29): must succeed cleanly!
-        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        // Capture Night Shift boot baseline (loc=9) -> 0 MMIO writes, returns kIOReturnSuccess!
+        const unsigned sleepsAtBoot = gSleeps;
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsBoot) == kIOReturnSuccess);
+        assert(gDpuMem[dsppPccBase(0U) / 4U] == 0U && gSleeps == sleepsAtBoot);
+        assert(gPropVal.find("ns=1/0/0 loc=9 nref=1") != std::string::npos);
+
+        // Apply Night Shift warm matrix (slot 309, loc=9) with resident BIT(29): must succeed!
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsWarm) == kIOReturnSuccess);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U && gDpuMem[dsppPccBase(1U) / 4U] == 1U);
+        const uint32_t nsWarmB = gDpuMem[(dsppPccBase(0U) + 0x30U) / 4U];
+        assert(nsWarmB > 0U && nsWarmB < 0x04000U);
+        assert(gPropVal.find("act=1 flt=0 b29=1") != std::string::npos);
+
+        // All-zero blanking matrix MUST preserve active warm PCC (0 blackout!)
+        const unsigned sleepsBeforeBlank = gSleeps;
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsBlank) == kIOReturnSuccess);
+        assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U && gDpuMem[(dsppPccBase(0U) + 0x30U) / 4U] == nsWarmB);
+        assert(gSleeps == sleepsBeforeBlank);
+        assert(gPropVal.find("ns=3/1/0") != std::string::npos);
+
+        // Compose Accessibility filter (slot 343) on top of active Night Shift -> dual DSPP updated
+        assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
+        assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U && gDpuMem[dsppPccBase(1U) / 4U] == 1U);
+        assert(gDpuMem[(dsppPccBase(0U) + 0x30U) / 4U] < nsWarmB); // blue halved by warm AX!
+
+        // Turn Night Shift OFF (back to nsBoot) while AX still active -> pure AX remains!
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsBoot) == kIOReturnSuccess);
+        assert(gDpuMem[dsppPccBase(0U) / 4U] == 1U);
         assert(gDpuMem[(dsppPccBase(0U) + 0x20U) / 4U] == 0x06000U);
         assert(gDpuMem[(dsppPccBase(1U) + 0x30U) / 4U] == 0x04000U);
-        assert(gPropVal.find("act=1 flt=0 b29=1 c=1 u=0 flsh=1") != std::string::npos);
-        assert(gPropVal.find("diag=8000/6000/4000 off=0") != std::string::npos); // no truncation!
 
-        // Duplicate warm matrix is a zero-sleep NoOp
+        // Duplicate AX matrix is a zero-sleep NoOp
         const unsigned sleepsBefore = gSleeps;
-        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
         assert(gSleeps == sleepsBefore);
 
-        // Reset via nullptr restores UEFI bypass (PCC_OP=0, R_R=0x8000)
-        assert(gaokun_dpu_set_color_matrix(nullptr, 0U, 0U) == kIOReturnSuccess);
+        // Reset AX via nullptr restores UEFI bypass (PCC_OP=0, R_R=0x8000)
+        assert(gaokun_dpu_set_color_matrix(nullptr, 2U, 0U) == kIOReturnSuccess);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 0U && gDpuMem[dsppPccBase(1U) / 4U] == 0U);
         assert(gDpuMem[(dsppPccBase(0U) + 0x10U) / 4U] == 0x08000U);
-        assert(gPropVal.find("act=0 flt=0 b29=1 c=3 u=1 flsh=2") != std::string::npos);
+        assert(gPropVal.find("act=0 flt=0 b29=1") != std::string::npos);
 
-        // Sticky PCC sub-flush: ALWAYS returns kIOReturnSuccess (no WindowServer 18ms retry storm!),
-        // writes 0 PCC regs, and after 2 faults latches flt=1 so subsequent calls sleep 0 ms!
+        // Sticky PCC sub-flush: swapSetColorMatrix ALWAYS returns kIOReturnSuccess (no WindowServer
+        // 18ms retry storm!), writes 0 PCC regs, and after 2 faults latches flt=1 so subsequent calls
+        // on BOTH slot 343 and slot 309 sleep 0 ms!
         gAutoClearSubFlush = false;
         gDpuMem[ctlDsppFlushReg(0U) / 4U] = kDsppFlushPccBit;
-        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
         assert(gDpuMem[dsppPccBase(0U) / 4U] == 0U);
         assert(gPropVal.find("flt=0") != std::string::npos && gPropVal.find("to=1") != std::string::npos);
-        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
         assert(gPropVal.find("flt=1") != std::string::npos && gPropVal.find("to=2") != std::string::npos);
         const unsigned sleepsLatched = gSleeps;
-        assert(gaokun_dpu_set_color_matrix(&warm, 0U, 0U) == kIOReturnSuccess);
+        assert(gaokun_dpu_set_color_matrix(&warm, 2U, 0U) == kIOReturnSuccess);
+        assert(gaokun_dpu_set_display_matrix(kNightShiftLocation, &nsWarm) == kIOReturnUnsupported);
         assert(gSleeps == sleepsLatched); // O(1) non-blocking once fault-latched!
 
-        puts("PASS GaokunDpuPcc.cpp gk-pcc=1 resident-BIT29, restore, fault-latch & non-blocking kIOReturnSuccess (ASan/UBSan)");
+        puts("PASS GaokunDpuPcc.cpp gk-pcc=1 resident-BIT29, Night Shift+AX composition, restore & fault-latch (ASan/UBSan)");
         return 0;
     }
 
@@ -319,16 +435,27 @@ int main(int argc, char **argv) {
                 subprocess.run([exe, mode], check=True)
 
     def test_device_package_whitelists_gk_pcc_modes(self):
-        import sys
-        sys.path.insert(0, str(ROOT / "tools/_lib"))
-        import device_package as dp
-
-        for v in ("0", "1", "2"):
-            sel = dp.effective(f"gk-pcc={v}")
-            self.assertEqual(sel.get("gk-pcc"), v)
-        for bad in ("gk-pcc=3", "gk-pcc=-1", "gk-pcc=01", "gk-pcc=abc", "gk-pcc=1 gk-pcc=2"):
-            with self.assertRaises(ValueError, msg=f"expected rejection for {bad}"):
-                dp.effective(bad)
+        env = dict(os.environ)
+        if not (ROOT / ".build/26C62/layout.json").is_file():
+            env.setdefault("GK3_OS", "26C5035r")
+        subprocess.run(
+            [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {str(ROOT / 'tools/_lib')!r}); "
+                "import device_package as dp\n"
+                "for v in ('0', '1', '2'):\n"
+                "    assert dp.effective(f'gk-pcc={v}').get('gk-pcc') == v\n"
+                "for bad in ('gk-pcc=3', 'gk-pcc=-1', 'gk-pcc=01', 'gk-pcc=abc', 'gk-pcc=1 gk-pcc=2'):\n"
+                "    try:\n"
+                "        dp.effective(bad)\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise AssertionError(f'expected rejection for {bad}')\n",
+            ],
+            env=env,
+            check=True,
+        )
 
 
 if __name__ == "__main__":

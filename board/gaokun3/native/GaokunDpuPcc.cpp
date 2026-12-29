@@ -2,12 +2,15 @@
 // SC8280XP (gaokun3) DPU 8.0 DSPP_0/DSPP_1 PCC v4 hardware color matrix bridge.
 //
 // Boot-arg `gk-pcc` (0 B added to daily boot-args):
-//   0 (default): disabled — returns kIOReturnSuccess immediately without mapping MMIO.
-//   1          : active hardware PCC — programs DSPP_0/1 PCC v4 (S3.15) and flushes
-//                via CTL_DSPP_0/1_FLUSH (0x10) + CTL_FLUSH BIT(29).
+//   0 (default): disabled — swapSetColorMatrix returns kIOReturnSuccess and
+//                setDisplayMatrix returns kIOReturnUnsupported without mapping MMIO.
+//   1          : active hardware PCC — composes Accessibility swapSetColorMatrix
+//                (slot 343) and Night Shift setDisplayMatrix(loc=9, slot 309) into
+//                DSPP_0/1 PCC v4 (S3.15) and flushes via CTL_DSPP_0/1_FLUSH (0x10)
+//                + CTL_FLUSH BIT(29).
 //   2          : read-only probe — maps MDSS0/DPU0 with kIOMapReadOnly (hardware MMU
 //                enforced, 0 MMIO writes), dumps CTL/DSPP/PCC topology at boot, and
-//                records swapSetColorMatrix calls into `GaokunDpuPcc` property.
+//                records swapSetColorMatrix & setDisplayMatrix calls in `GaokunDpuPcc`.
 #include "GaokunDpuPcc.h"
 #include "GaokunBootArgs.h"
 #include <IOKit/IODeviceMemory.h>
@@ -22,6 +25,7 @@
 extern "C" {
 void gaokun_dpu_pcc_start(void);
 IOReturn gaokun_dpu_set_color_matrix(const void *matrix, uint32_t function, uint32_t index);
+IOReturn gaokun_dpu_set_display_matrix(uint32_t location, const void *matrix);
 }
 
 namespace {
@@ -96,7 +100,8 @@ __attribute__((noinline)) void publishLocked(uint32_t mode) {
     snprintf(buf, sizeof(buf),
              "m=%u ok=%u hw=%x ctl=%x/%x/%x l=%x/%x fl=%x df=%x/%x/%x/%x "
              "op=%x/%x d0=%x/%x/%x act=%u flt=%u b29=%u c=%u u=%u flsh=%u to=%u err=%u den=%u "
-             "fn=%u idx=%u diag=%x/%x/%x off=%u",
+             "fn=%u idx=%u diag=%x/%x/%x off=%u "
+             "ns=%u/%u/%u loc=%u nref=%u nd=%x/%x/%x noff=%u pd=%x/%x/%x",
              unsigned(mode),
              gProbe.topologyOk ? 1U : 0U,
              gProbe.mdssHwVer,
@@ -114,7 +119,12 @@ __attribute__((noinline)) void publishLocked(uint32_t mode) {
              gCtrl.timeouts, gCtrl.readbackErrors, gCtrl.denied,
              gCtrl.lastFunc, gCtrl.lastIndex,
              gCtrl.lastDiag[0], gCtrl.lastDiag[1], gCtrl.lastDiag[2],
-             gCtrl.lastOffDiag ? 1U : 0U);
+             gCtrl.lastOffDiag ? 1U : 0U,
+             gCtrl.nsCalls, gCtrl.nsBlankCalls, gCtrl.nsOtherLocCalls,
+             gCtrl.lastNsLoc, gCtrl.nsRefValid ? 1U : 0U,
+             gCtrl.lastNsRawDiag[0], gCtrl.lastNsRawDiag[1], gCtrl.lastNsRawDiag[2],
+             gCtrl.lastNsRawOffDiag ? 1U : 0U,
+             gCtrl.composedDiag[0], gCtrl.composedDiag[1], gCtrl.composedDiag[2]);
     if (OSString *s = OSString::withCString(buf)) {
         plat->setProperty("GaokunDpuPcc", s);
         s->release();
@@ -221,4 +231,66 @@ extern "C" IOReturn gaokun_dpu_set_color_matrix(const void *matrix, uint32_t fun
               unsigned(faultSt), faultTo, faultErr, faultDen, faultLatched ? 1U : 0U);
     }
     return kIOReturnSuccess;
+}
+
+extern "C" IOReturn gaokun_dpu_set_display_matrix(uint32_t location, const void *matrix) {
+    const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+    // Default gk-pcc=0 keeps unmodified IOMobileFramebufferLegacy::set_matrix behavior.
+    if (mode == 0U || !gLock) return kIOReturnUnsupported;
+
+    Matrix local{};
+    const Matrix *input = nullptr;
+    if (matrix) {
+        memcpy(&local, matrix, sizeof(local));
+        input = &local;
+    }
+
+    bool logFault = false;
+    ApplyStatus faultSt = ApplyStatus::Ok;
+    uint32_t faultTo = 0U, faultErr = 0U, faultDen = 0U;
+    bool faultLatched = false;
+    IOReturn ret = kIOReturnUnsupported;
+
+    IOLockLock(gLock);
+    if (mode == 2U) {
+        AffineMatrix parsed{};
+        (void)gCtrl.parseDisplayMatrix(location, input, parsed);
+        (void)probeHardware(gMdss, gDpu, gProbe);
+        publishLocked(mode);
+        ret = kIOReturnUnsupported;
+    } else if (mode == 1U) {
+        const bool prevRef = gCtrl.nsRefValid;
+        const uint32_t prevBlank = gCtrl.nsBlankCalls;
+        const uint32_t prevOther = gCtrl.nsOtherLocCalls;
+        const ApplyStatus st = gCtrl.applyDisplayMatrix(gDpu, [](unsigned ms) { IOSleep(ms); },
+                                                        location, input);
+        const bool metaChanged = (prevRef != gCtrl.nsRefValid) ||
+                                 (prevBlank != gCtrl.nsBlankCalls) ||
+                                 (prevOther != gCtrl.nsOtherLocCalls);
+        if ((st != ApplyStatus::NoOp && st != ApplyStatus::FaultLatched) || metaChanged) {
+            (void)probeHardware(gMdss, gDpu, gProbe);
+            publishLocked(mode);
+            if (st != ApplyStatus::Ok && st != ApplyStatus::NoOp &&
+                st != ApplyStatus::FaultLatched && gFaultLogs < 4U) {
+                ++gFaultLogs;
+                logFault = true;
+                faultSt = st;
+                faultTo = gCtrl.timeouts;
+                faultErr = gCtrl.readbackErrors;
+                faultDen = gCtrl.denied;
+                faultLatched = gCtrl.faultLatched;
+            }
+        }
+        ret = (st == ApplyStatus::Ok || st == ApplyStatus::NoOp)
+                  ? kIOReturnSuccess
+                  : kIOReturnUnsupported;
+    }
+    IOLockUnlock(gLock);
+
+    if (logFault) {
+        IOLog("GaokunDpuPcc: set_matrix loc=%u status=%u to=%u err=%u den=%u latched=%u\n",
+              location, unsigned(faultSt), faultTo, faultErr, faultDen,
+              faultLatched ? 1U : 0U);
+    }
+    return ret;
 }
