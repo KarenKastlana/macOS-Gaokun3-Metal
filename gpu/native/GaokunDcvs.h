@@ -242,6 +242,9 @@ struct Policy {
             if (busyPct >= 75 && level < 6) {
                 want = level + 2u > 6u ? 6u : level + 2u;
                 why = Load;
+            } else if (level == 2 && busyPct >= 40) {
+                want = 4u;
+                why = Load;
             } else if (busyPct >= 52 && level < 6) {
                 want = level + 1u;
                 why = Load;
@@ -250,9 +253,6 @@ struct Policy {
                 // at L5 (615/547 MHz) 44% scales to ~39%, well above L5's <32%
                 // demotion threshold so 4 <-> 5 cannot oscillate.
                 want = 5u;
-                why = Load;
-            } else if (level == 2 && busyPct >= 40) {
-                want = 4u;
                 why = Load;
             } else if (level == 2 && busyPct >= 28) {
                 want = 3u;
