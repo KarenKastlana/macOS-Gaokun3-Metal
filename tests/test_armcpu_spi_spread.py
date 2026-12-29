@@ -130,7 +130,7 @@ int main() {
             stage = Path(tmp)
             shutil.copyfile(UPSTREAM_ARMCPU, stage / "ArmCpu.cpp")
             shutil.copyfile(ARMCPU_DIR / "GaokunSpiSpread.h", stage / "GaokunSpiSpread.h")
-            for name in ("register-order", "gpu-exclusive", "gaokun-startup", "ordered-online", "cover-masked", "cpu8", "spi-spread"):
+            for name in ("gaokun3-armcpu", "spi-spread"):
                 subprocess.run(
                     ["git", "apply", "--no-index", str(ARMCPU_DIR / f"{name}.patch")],
                     cwd=stage, check=True,
