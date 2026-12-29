@@ -24,6 +24,7 @@ class GaokunNvmeBlock : public IOBlockStorageDevice {
     uint32_t sector = 0;
     bool online = false, rwEnabled = false;
     char model[41] = {};
+    char firmware[9] = {};
     uint8_t writeScratch[8192] = {};
     thread_t worker = THREAD_NULL;
 
@@ -42,18 +43,43 @@ public:
         sector = r.sector;
         rwEnabled = r.writeEnable;
         memcpy(model, r.model, sizeof(model));
+        model[sizeof(model) - 1] = 0;
         if (!model[0]) strlcpy(model, "Gaokun3 NVMe", sizeof(model));
+        memcpy(firmware, r.firmware, sizeof(firmware));
+        firmware[sizeof(firmware) - 1] = 0;
+        if (!firmware[0]) strlcpy(firmware, "1.0", sizeof(firmware));
 
-        auto *props = OSDictionary::withCapacity(1);
-        auto *loc = OSString::withCString(kIOPropertyInternalKey);
-        if (props && loc && props->setObject(kIOPropertyPhysicalInterconnectLocationKey, loc)) {
-            setProperty(kIOPropertyProtocolCharacteristicsKey, props);
+        auto setStr = [](OSDictionary *dict, const char *key, const char *val) {
+            if (!dict || !val || !val[0]) return false;
+            auto *s = OSString::withCString(val);
+            if (!s) return false;
+            const bool ok = dict->setObject(key, s);
+            s->release();
+            return ok;
+        };
+
+        if (auto *proto = OSDictionary::withCapacity(2)) {
+            const bool locOk = setStr(proto, kIOPropertyPhysicalInterconnectLocationKey,
+                                      kIOPropertyInternalKey);
+            (void)setStr(proto, kIOPropertyPhysicalInterconnectTypeKey,
+                         kIOPropertyPhysicalInterconnectTypePCIExpress);
+            if (locOk) setProperty(kIOPropertyProtocolCharacteristicsKey, proto);
+            proto->release();
+        }
+        if (auto *dev = OSDictionary::withCapacity(5)) {
+            const bool ssdOk = setStr(dev, kIOPropertyMediumTypeKey,
+                                      kIOPropertyMediumTypeSolidStateKey);
+            (void)setStr(dev, kIOPropertyVendorNameKey, "Gaokun3");
+            (void)setStr(dev, kIOPropertyProductNameKey, model);
+            (void)setStr(dev, kIOPropertyProductRevisionLevelKey, firmware);
+            if (r.serial[0])
+                (void)setStr(dev, kIOPropertyProductSerialNumberKey, r.serial);
+            if (ssdOk) setProperty(kIOPropertyDeviceCharacteristicsKey, dev);
+            dev->release();
         }
 #if GK3_SHARED_APFS
         if (r.espWritable) setProperty("GaokunEspWritable",kOSBooleanTrue);
 #endif
-        OSSafeReleaseNULL(loc);
-        OSSafeReleaseNULL(props);
         online = lock && capacity && sector && (4096 % sector == 0);
         return online;
     }
@@ -68,7 +94,7 @@ public:
     UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
     char *getVendorString() override { return const_cast<char *>("Gaokun3"); }
     char *getProductString() override { return model; }
-    char *getRevisionString() override { return const_cast<char *>("1.0"); }
+    char *getRevisionString() override { return firmware; }
     char *getAdditionalDeviceInfoString() override {
         return const_cast<char *>(rwEnabled ? (GK3_SHARED_APFS ? "NVMe APFS" : "NVMe p9-RW") : "NVMe RO");
     }
