@@ -6,11 +6,11 @@ import json
 import re
 import struct
 
-from d30 import HASH, KERNEL, digest, require
+from board import digest, require
 from device_abi import macho, object_symbols, object_vtable
 from toolchain import llvm_tool
 from kernel_board import kernel_cpp
-from paths import kernel_src_pins, optional_d30_backup
+from paths import kernel_src_pins
 from rebuild import T
 from stack import R, X, read
 

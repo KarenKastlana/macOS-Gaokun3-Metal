@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.request
 
-from d30 import R, require
+from board import R, require
 from stack import X, read, run
 
 PIANO = "https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/db63836ae7da5cd70731462f93905010d8fcd364/package/PianoTouch/"

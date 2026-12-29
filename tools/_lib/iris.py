@@ -9,7 +9,7 @@ from paths import ROOT, SOURCES_LOCK, upstream_repo, firmware_file
 
 
 def firmware_policy(out: Path):
-    from d30 import PROFILE, digest, require
+    from board import PROFILE, digest, require
     fw = firmware_file("qcvss8280.mbn")
     sha = PROFILE["firmware_sha256"][fw.name]
     require(digest(fw) == sha, "unknown video firmware")

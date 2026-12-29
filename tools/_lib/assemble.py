@@ -20,7 +20,7 @@ import tempfile
 import time
 import uuid
 
-from d30 import digest, require
+from board import digest, require
 import prepare_images
 import release_apfs as release
 import shared_apfs

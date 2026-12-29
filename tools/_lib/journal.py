@@ -5,7 +5,7 @@ import struct
 import uuid
 import zlib
 
-from d30 import PROFILE, require
+from board import PROFILE, require
 
 BLOCK = 4096
 SLOTS = 1023

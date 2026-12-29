@@ -3,7 +3,7 @@
 from paths import kernel_src_pins
 import json
 
-from d30 import R, require
+from board import R, require
 from stack import X, read, run
 
 ROOT = R / "board/gaokun3"

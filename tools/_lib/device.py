@@ -15,7 +15,7 @@ import native_volumes
 import osk
 from wifi import port, services
 import rebuild
-from d30 import R, digest, require
+from board import R, digest, require
 from device_abi import bindings, make_transport
 from native_releases import STABLE
 from stack import M, X, ensure_source, read, run
@@ -317,9 +317,8 @@ def xnu_base_patches(*, assertions=False):
             "sleh-irq-null-guard.patch",
             "necp-signing-identifier.patch",
             "native-journal.patch",
-            "platform-transition.patch",
+            "gaokun3-iokit-pm.patch",
             "platform-serial-string.patch",
-            "pm-active-event-sources.patch",
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
             "scanout.patch",
@@ -371,7 +370,7 @@ def configure(*, assertions=False):
         name = "opd2404-launch-constraint-26c62.patch"
         (patches / name).write_text(rebuild.release.source("patches/xnu/" + name) + "\n")
         f.write(name + "\n")
-        for name in (*xnu_base_patches(assertions=assertions), "ordered-online.patch"):
+        for name in xnu_base_patches(assertions=assertions):
             f.write(name + "\n")
         # Ship the same CPU admission policy that the host tests compile.
         # Add the includes to the isolated XNU tree, never the source pin.
@@ -386,7 +385,7 @@ def configure(*, assertions=False):
         f.write("cpu8.patch\n")
         f.write("pmap-slice.patch\n")
         f.write("login-osk.patch\nwifi-service.patch\nwifi-association-event.patch\n")
-        f.write("shared-apfs-firmlinks.patch\nshared-apfs-bootshim.patch\n")
+        f.write("shared-apfs-firmlinks.patch\n")
         # The Darwin 26 libsystem_kernel stub stores x0/x1 back into
         # fildes even after a successful copyout (UniXNU f7ea553).
         f.write("upstream-darwin26-pipe2-retval.patch\n")

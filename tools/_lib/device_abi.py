@@ -6,7 +6,7 @@ import re
 import struct
 from pathlib import Path
 
-from d30 import require
+from board import require
 from paths import kernel_src_pins
 from stack import R, X, read, run
 from toolchain import llvm_tool

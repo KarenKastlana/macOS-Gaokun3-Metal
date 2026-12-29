@@ -13,7 +13,7 @@ import uuid
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
-from d30 import require
+from board import require
 import release_apfs as release
 
 ESP = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
@@ -111,7 +111,7 @@ def capture(path, *, location=False):
 
 def stage_esp(disk, tree, output, layout):
     """Check a private daily export against the target before creating a local image."""
-    from d30 import KERNEL, MENU, digest
+    from board import KERNEL, KERNEL_AUDIO, MENU, digest
     from esp_fat import LOG, boot_entry, build_image, wifi_paths, wifi_images
     import efi_pair
     target, first = capture(disk, location=True)
@@ -123,7 +123,7 @@ def stage_esp(disk, tree, output, layout):
     require(MENU in files, "missing ESP boot menu")
     entry = boot_entry((tree / MENU).read_bytes())
     audio_boot = entry["path"] == "Payloads/AdspTrial.efi"
-    kernel = KERNEL.replace("kernel-test", "kernel-rw2" if audio_boot else "kernel-d31")
+    kernel = KERNEL_AUDIO if audio_boot else KERNEL
     expected = {kernel + ext for ext in ("", ".adt", ".vroot", ".trustcache", ".gpuaddon")}
     if audio_boot:
         expected.add("EFI/UniXNU/Payloads/AdspTrial.efi")

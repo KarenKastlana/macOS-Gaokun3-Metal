@@ -3,7 +3,7 @@
 import shutil
 from pathlib import Path
 
-from d30 import R, digest, require
+from board import R, digest, require
 from paths import kernel_src_pins
 from stack import X, read, run
 from toolchain import llvm_tool

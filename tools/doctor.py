@@ -24,7 +24,7 @@ if __name__ == "__main__":
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
 import release_apfs as release
-from d30 import PROFILE, digest, require
+from board import PROFILE, digest, require
 from paths import BUILD, ROOT, firmware_file
 from toolchain import bison_tool, llvm_tool, install_rust, rust_env, zstd_libdir
 

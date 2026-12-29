@@ -71,11 +71,12 @@ Verified in iDroid guest (`Darwin 27.2.0 / Xcode 27.3 / MacOSX27.3.sdk + iPhoneO
 - Eliminated all hardcoded `/opt/homebrew/opt/llvm/bin` & `/opt/homebrew/lib` paths across 12 `tools/_lib/` modules via `tools/_lib/toolchain.py`.
 - Dropped legacy Turnip/D30 addon paths (`desktop_addon.py`), historical `GK3_BUILD_KIND` variants (`device.py`, `rebuild.py`, `kernel_board.py`, `desktop_gpu.py`, `build_kernel.py`), and unused `board/gaokun3/patches/xnu/renderer-vm.patch`.
 - Consolidated 6 `armcpu` patches into `board/gaokun3/patches/armcpu/gaokun3-armcpu.patch` and 10 `display` patches into `board/gaokun3/display/gaokun3-display.patch` (verified byte-identical against pinned upstreams).
+- Replaced historical `tools/_lib/d30.py` + `board/D30-Screen.{toml,sha256}` with clean `tools/_lib/board.py` and direct `device_package.menu()` template generation (verified byte-identical `unixnu.toml`).
+- Consolidated disjoint settled XNU patches (`gaokun3-arm64-base.patch`, `gaokun3-iokit-pm.patch`, folded `shared-apfs-bootshim.patch` into `desktop-metal.patch`; kept upstream/tested patches `edge-scheduler.patch`, `daemon-ecore-pinning.patch`, `wifi-service.patch`, `upstream-darwin26-pipe2-retval.patch` distinct).
+- Added standalone per-device `IDENTITY.BIN` (`DRID` v2) generator/extractor/patcher (`tools/identity.py`) integrated with `tools/flash-gaokun3.sh` and `tools/esp_export.py`.
 
 ### Remaining Cleanup (Execute Incrementally, Keep `make check` Green at Every Commit)
-1. **Prune remaining `D30-Screen.*` template metadata**: replace `tools/_lib/d30.py` + `board/D30-Screen.*` with a small `board.py` helper once menu/firmware digests live cleanly in `board/gaokun3.json`.
-2. **Consolidate settled XNU patches** (`board/gaokun3/patches/xnu/`): group settled sequential `kern_exec.c` patches while keeping upstream backports (`upstream-darwin26-pipe2-retval.patch`, `edge-scheduler.patch`, `wifi-service.patch`) distinct.
-3. **Docs**: `README.md`, `REPRODUCE.md`, `STATUS.md`, and `tools/SHARED_APFS.md` are now updated for `26C91` + M9 + Portable GPT + 2-stage ARM64 Linux/iDroid CI + `flash-gaokun3.sh`. Keep `.github/workflows/idroid-poc.yml` until `dev` becomes the default branch (so `build-tablet-image.yml` can be manually dispatched via `workflow_dispatch`), then remove `idroid-poc.yml`.
+1. **Docs & CI**: Keep `.github/workflows/idroid-poc.yml` until `dev` becomes the default branch (so `build-tablet-image.yml` can be manually dispatched via `workflow_dispatch`), then remove `idroid-poc.yml`.
 
 ## 5. Required Verification Before Every Push
 

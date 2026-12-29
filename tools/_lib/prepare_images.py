@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import zipfile
 
 import release_apfs as release
-from d30 import digest, require
+from board import digest, require
 from paths import BUILD, ROOT, SOURCES_LOCK, kernel_src_pins, upstream_repo
 from stack import U, read
 

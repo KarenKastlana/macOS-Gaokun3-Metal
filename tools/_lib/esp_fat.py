@@ -12,7 +12,7 @@ import tempfile
 import tomllib
 
 import journal
-from d30 import PROFILE
+from board import PROFILE
 
 SECTORS = 2097152
 LOG = "GK3LOG.BIN"

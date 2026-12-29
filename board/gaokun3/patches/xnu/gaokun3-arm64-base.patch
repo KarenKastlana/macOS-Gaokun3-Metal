@@ -1,0 +1,166 @@
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -16,6 +16,8 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
++#define XNU_BOARD_GAOKUN3         1
++#define __ARM_16K_PG__            1
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ 
+ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
+diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
+index 1111ccf..069db94 100644
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -154,6 +154,13 @@ roundup_pow2(vm_offset_t size)
+ static vm_offset_t stack_alloc_internal(void);
+ static void stack_free_stack(vm_offset_t);
+ 
++/*
++ * log2 of the stack allocation alignment (stack_addr_mask + 1). Original components measure the stack room left as
++ * sp & ((1 << shift) - 1) and read PAGE_SHIFT_CONST for the shift, which is right only where the lower guard pages
++ * keep the stack base aligned (16 KiB pages). XnuPrelink binds those reads here (reviewed sites in its fixtures).
++ */
++__attribute__((used)) SECURITY_READ_ONLY_LATE(uint32_t) unixnu_kernel_stack_shift;
++
+ static void
+ stack_init(void)
+ {
+@@ -173,8 +180,14 @@ stack_init(void)
+ 		    (void *) kernel_stack_size, PAGE_SIZE);
+ 	}
+ 
+-	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++	/*
++	 * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:
++	 * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask
++	 * never comes near zero inside a stack (see unixnu_kernel_stack_shift).
++	 */
++	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
+ 	kernel_stack_mask = ~stack_addr_mask;
++	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);
+ 
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -127,6 +127,66 @@
+ 	.align	7
+ 	.globl EXT(reset_vector)
+ LEXT(reset_vector)
++	// PSCI can return a secondary at EL2. Keep the EL1 entry unchanged.
++	mrs	x16, CurrentEL
++	cmp	x16, #8
++	b.ne	Lgk_el1
++	msr	DAIFSet, #15
++	mov	x16, #0x0830
++	movk	x16, #0x30c5, lsl #16
++	msr	SCTLR_EL2, x16
++	isb
++	tlbi	alle2
++	dsb	sy
++	isb
++	adrp	x16, gaokun3_secondary_el2_vectors@page
++	add	x16, x16, gaokun3_secondary_el2_vectors@pageoff
++	msr	VBAR_EL2, x16
++	isb
++	mrs	x16, MIDR_EL1
++	msr	VPIDR_EL2, x16
++	mrs	x16, MPIDR_EL1
++	msr	VMPIDR_EL2, x16
++	mov	x16, #0x80000000
++	mov	x17, #3
++	orr	x16, x16, x17, lsl #40
++	msr	HCR_EL2, x16
++	isb
++	msr	HSTR_EL2, xzr
++	msr	VTTBR_EL2, xzr
++	msr	VTCR_EL2, xzr
++	isb
++	mov	x16, #3
++	msr	CNTHCTL_EL2, x16
++	msr	CNTVOFF_EL2, xzr
++	mov	x16, #0x33ff
++	msr	CPTR_EL2, x16
++	msr	MDCR_EL2, xzr
++	mrs	x16, ID_AA64PFR0_EL1
++	ubfx	x16, x16, #24, #4
++	cbz	x16, Lgk_no_gic
++	mrs	x16, S3_4_C12_C9_5
++	orr	x16, x16, #1
++	orr	x16, x16, #8
++	msr	S3_4_C12_C9_5, x16
++	isb
++	msr	S3_4_C12_C11_0, xzr
++Lgk_no_gic:
++	mov	x16, #0x0800
++	movk	x16, #0x30d0, lsl #16
++	msr	SCTLR_EL1, x16
++	msr	TCR_EL1, xzr
++	msr	TTBR0_EL1, xzr
++	msr	TTBR1_EL1, xzr
++	tlbi	vmalle1
++	dsb	sy
++	isb
++	adr	x16, Lgk_el1
++	msr	ELR_EL2, x16
++	mov	x16, #0x3c5
++	msr	SPSR_EL2, x16
++	eret
++Lgk_el1:
+ 	// Preserve x0 for start_first_cpu, if called
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+@@ -901,3 +961,15 @@
+ LEXT(native_pac_keys)
+ 	.space	(NATIVE_PAC_KEY_WORDS + 1) * 8, 0
+ #endif /* HAS_NATIVE_PAC */
++
++    .text
++    .balign 2048
++gaokun3_secondary_el2_vectors:
++    .rept 16
++    b Lgk_secondary_fault
++    .balign 128
++    .endr
++Lgk_secondary_fault:
++    msr DAIFSet, #15
++1:  wfe
++    b 1b
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -934,6 +934,20 @@
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		{
++			/* Secondary CPUs wake from PSCI CPU_ON with MMU and D-cache off and read
++			 * CpuDataEntries, ResetHandlerData, const_boot_args, and cpu_ttep directly
++			 * from DRAM (reset_vector, start_cpu, common_start). If cpu_ttep is still
++			 * dirty in CPU 0's cache, the secondary loads TTBR1=0 and faults/resets the
++			 * SoC immediately on KVA trampoline. Flush them to PoC before CPU_ON. */
++			extern boot_args const_boot_args;
++			flush_dcache((vm_offset_t)&CpuDataEntries[0], sizeof(CpuDataEntries), FALSE);
++			flush_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
++			flush_dcache((vm_offset_t)&const_boot_args, sizeof(const_boot_args), FALSE);
++			flush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
++		}
++#endif
+ #if CONFIG_SPTM
+ 		/**
+ 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -56,6 +56,10 @@
+ #else
+ 	__builtin_arm_dsb(DSB_ISH);
+ #endif /* HAS_FEAT_XS */
++#if XNU_BOARD_GAOKUN3
++    /* Repeat broadcast completion for A78C and X1C. No local-only TLBI change. */
++    asm volatile ("tlbi vale1is, xzr; dsb ish" ::: "memory");
++#endif
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 

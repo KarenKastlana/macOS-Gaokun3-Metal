@@ -11,7 +11,7 @@ from toolchain import llvm_tool
 
 import native
 import platform_a690 as a690
-from d30 import PROFILE, digest, require
+from board import PROFILE, digest, require
 from paths import firmware_file, kernel_src_pins
 from stack import R, X, read, run
 

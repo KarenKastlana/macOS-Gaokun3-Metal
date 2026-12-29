@@ -1,0 +1,71 @@
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -868,6 +868,8 @@
+ 	}
+ }
+ 
++extern "C" void gaokun_log_transition(const char *);
++
+ /* IOShutdownNotificationsTimedOut
+  * - Called from a timer installed by PEHaltRestart
+  */
+@@ -1053,7 +1055,9 @@
+ 			thread_call_enter1_delayed( shutdown_hang, (thread_call_param_t)(uintptr_t)timeout, deadline );
+ 		}
+ 
++		gaokun_log_transition(type == kPERestartCPU ? "notify-restart" : "notify-halt");
+ 		pmRootDomain->handlePlatformHaltRestart(type);
++		gaokun_log_transition("notify-complete");
+ 		/* This notification should have few clients who all do
+ 		 *  their work synchronously.
+ 		 *
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -9035,6 +9035,9 @@ IOPMRequestQueue::init( IOService * inOwner, Action inAction )
+ 		return false;
+ 	}
+ 
++	flags &= ~IOEventSource::kPassive;
++	flags |= IOEventSource::kActive;
++
+ 	queue_init(&fQueue);
+ 	fLock = IOLockAlloc();
+ 	return fLock != NULL;
+@@ -9148,6 +9151,9 @@ IOPMWorkQueue::init( IOService * inOwner, Action invoke, Action retire )
+ 		return false;
+ 	}
+ 
++	flags &= ~IOEventSource::kPassive;
++	flags |= IOEventSource::kActive;
++
+ 	queue_init(&fWorkQueue);
+ 
+ 	fInvokeAction  = invoke;
+@@ -9397,6 +9403,9 @@ IOPMCompletionQueue::init( IOService * inOwner, Action inAction )
+ 		return false;
+ 	}
+ 
++	flags &= ~IOEventSource::kPassive;
++	flags |= IOEventSource::kActive;
++
+ 	queue_init(&fQueue);
+ 	return true;
+ }
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1094,6 +1094,15 @@
+ 	splx(s);
+ }
+ 
++/* Gaokun3 physical boot. Keep the XNU-private start kind and the
++ * standard bring-up timeout inside XNU, not in the board ABI. */
++void gaokun_wait_for_cpu_online(processor_t processor);
++void
++gaokun_wait_for_cpu_online(processor_t processor)
++{
++	processor_wait_for_start(processor, PROCESSOR_FIRST_BOOT);
++}
++
+ LCK_GRP_DECLARE(processor_updown_grp, "processor_updown");
+ LCK_MTX_DECLARE(processor_updown_lock, &processor_updown_grp);
+ 

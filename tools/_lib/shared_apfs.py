@@ -17,7 +17,7 @@ import struct
 import sys
 import uuid
 
-from d30 import digest, require
+from board import digest, require
 from stack import read
 
 from paths import upstream_repo

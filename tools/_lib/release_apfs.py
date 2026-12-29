@@ -12,7 +12,7 @@ import uuid
 from functools import lru_cache
 from pathlib import Path
 
-from d30 import digest, require
+from board import digest, require
 from paths import SOURCES_LOCK, upstream_repo
 from stack import R, U, X, read
 

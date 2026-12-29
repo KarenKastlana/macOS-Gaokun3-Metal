@@ -9,7 +9,7 @@ import tomllib
 
 import release_apfs as release
 import shared_apfs
-from d30 import require
+from board import require
 from stack import U, X
 
 DIR = X / "native"

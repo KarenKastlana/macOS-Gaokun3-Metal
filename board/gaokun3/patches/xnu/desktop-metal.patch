@@ -4,9 +4,9 @@
  	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
  	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
-+	/* PID 1, after the authenticated payload reached Data and before userspace discovery. */
++	/* PID 1, after authenticated payload (5 NativeMetal or 6 Turnip + 1 APFS helper) reached Data. */
 +	if (native_gpu_addon_stage == 5 && !native_gpu_addon_status && !native_gpu_addon_error &&
-+	    !native_gpu_bundle_protect_error && !native_gpu_addon_failed && native_gpu_addon_files == 6 &&
++	    !native_gpu_bundle_protect_error && !native_gpu_addon_failed && (native_gpu_addon_files == 6 || native_gpu_addon_files == 7) &&
 +	    native_gpu_addon_written + native_gpu_addon_same == native_gpu_addon_files) {
 +		extern void gaokun_gpu_launch(void);
 +		gaokun_gpu_launch();

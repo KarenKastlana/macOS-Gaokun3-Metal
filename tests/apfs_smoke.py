@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/_lib"))
 import assemble
 import shared_apfs
-from d30 import digest, require
+from board import digest, require
 
 
 def test(work):

@@ -8,7 +8,7 @@ import shutil
 import subprocess as sp
 import sys
 
-from d30 import R, require
+from board import R, require
 from stack import U, X, read, run
 
 SOURCE = X / "src/Adreno650"

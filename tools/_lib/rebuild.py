@@ -12,7 +12,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from d30 import HASH, PROFILE, digest, require
+from board import PROFILE, digest, require
 from paths import firmware_file, kernel_src_pins
 from stack import R, U, X, ensure_source, link, read, run
 from toolchain import llvm_tool
@@ -637,35 +637,17 @@ def check_adt():
         "-o",
         dtb,
     )
-    from paths import optional_d30_backup
     candidate = props(
         generate(dtb, merge(OS, board), unique_chip_id="1", trust=True, addon=True)
     )
     path = "/device-tree/chosen"
-    d30_dir = optional_d30_backup()
-    if d30_dir is not None:
-        key = "EFI/UniXNU/Payloads/kernel-test.macho.adt"
-        backup = d30_dir / key
-        require(digest(backup) == HASH[key], "reference ADT mismatch")
-        before = props(backup.read_bytes().replace(release.BASE_UUID, release.SYSTEM))
-        soc_name = expect_board_soc(before, board)
-        for key in ["random-seed", "unique-chip-id"]:
-            require(
-                len(before[path][key]) == len(candidate[path][key]),
-                "identity or seed width",
-            )
-            del before[path][key], candidate[path][key]
+    soc_name = board["adt"]["product"]["string"].get("product-soc-name")
+    if soc_name is not None:
         require(
-            before == candidate, "unexpected change to D30 ADT"
+            candidate["/device-tree/product"].get("product-soc-name")
+            == soc_name.encode("ascii") + b"\0",
+            "missing or mismatched SoC name in ADT",
         )
-    else:
-        soc_name = board["adt"]["product"]["string"].get("product-soc-name")
-        if soc_name is not None:
-            require(
-                candidate["/device-tree/product"].get("product-soc-name")
-                == soc_name.encode("ascii") + b"\0",
-                "missing or mismatched SoC name in ADT",
-            )
     mpidrs = [
         int.from_bytes(n["reg"], "little")
         for p, n in candidate.items()
@@ -682,7 +664,7 @@ def check_adt():
         "cpu_affinity": [hex(m) for m in mpidrs],
         "owned_bytes": ram,
         "product_soc_name": soc_name,
-        "match": "D30 plus declared SoC name, except unique-chip-id and random-seed; not a deployment ADT",
+        "match": "board.toml + gaokun3.dts template ADT (per-device identity applied at flash time)",
     }
 
 

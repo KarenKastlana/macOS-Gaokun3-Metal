@@ -10,7 +10,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from d30 import R, digest, require
+from board import R, digest, require
 
 SOURCE = R / "board/gaokun3/osk"
 EXE = "gaokun-osk"

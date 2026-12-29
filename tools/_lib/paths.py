@@ -52,15 +52,6 @@ def runtime_dir(name: str) -> Path:
     return p
 
 
-def optional_d30_backup() -> Path | None:
-    for parent in (BUILD / "backups", ROOT / ".local/backups"):
-        if parent.is_dir():
-            matches = sorted(parent.glob("D30-Screen-*"))
-            if matches:
-                return matches[-1]
-    return None
-
-
 def deployment_dir(root=ROOT):
     """Never split an existing install across state directories or change its lock."""
     old, new = root / ".build/native", root / ".local/deploy"

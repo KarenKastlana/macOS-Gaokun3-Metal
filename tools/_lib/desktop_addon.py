@@ -14,7 +14,7 @@ import zlib
 from pathlib import Path
 
 import release_apfs as release_os
-from d30 import R, digest, require
+from board import R, digest, require
 
 BUILD = R / ".build"
 TOOLS = BUILD / "src/UniXNU/scripts"
