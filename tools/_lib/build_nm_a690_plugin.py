@@ -125,6 +125,8 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     subprocess.run(["git", "apply", "--no-index", str(bicubic_patch)], cwd=src, check=True)
     res_comp_patch = ROOT / "gpu/native/nm-objc-resource-completion.patch"
     subprocess.run(["git", "apply", "--no-index", str(res_comp_patch)], cwd=src, check=True)
+    a690_props_patch = ROOT / "gpu/native/nm-objc-a690-device-props.patch"
+    subprocess.run(["git", "apply", "--no-index", str(a690_props_patch)], cwd=src, check=True)
     mm_check = (src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text(encoding="utf-8")
     if "failed to initialize Tier-2 bindless descriptor heaps" not in mm_check:
         raise RuntimeError("nm-objc-weather.patch did not take effect on NativeAdrenoMetalV2.mm")
@@ -134,6 +136,8 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
         raise RuntimeError("nm-objc-bicubic-linear.patch did not take effect on NativeAdrenoMetalV2.mm")
     if "nm_v2_gpu_use_pending(self)" not in mm_check:
         raise RuntimeError("nm-objc-resource-completion.patch did not take effect on NativeAdrenoMetalV2.mm")
+    if "nm_v2_a690_clamp_working_set_bytes(" not in mm_check:
+        raise RuntimeError("nm-objc-a690-device-props.patch did not take effect on NativeAdrenoMetalV2.mm")
 
     # 3. Patch Rust schema: accept ADRENO690_CHIP_ID (0x0609_0000) & 4 MiB GMEM constant.
     res_rs = src / "schema/rust/src/resource.rs"
