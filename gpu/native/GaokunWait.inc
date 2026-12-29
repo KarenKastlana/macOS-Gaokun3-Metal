@@ -2,6 +2,7 @@
 // CACHE_FLUSH_TS only signals progress. WaitFence always rechecks the CP
 // timestamp and takes the normal Submit::wait path for reference retirement.
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/cpu_data.h>
@@ -12,7 +13,9 @@
 
 namespace {
 uint32_t flushEpoch, sleeping, wakeCount, elapsedCount, raceCount;
+uint64_t flushLastTicks;
 void signalFlush() {
+    __atomic_store_n(&flushLastTicks,mach_absolute_time(),__ATOMIC_RELEASE);
     __atomic_add_fetch(&flushEpoch,1u,__ATOMIC_RELEASE);
 #if GK3_DISPLAY_IRQ
     signalPanel(false);
@@ -22,6 +25,10 @@ void signalFlush() {
 }
 }
 extern "C" uint32_t gaokun_flush_epoch(void);
+extern "C" uint64_t gaokun_flush_last_ticks(void);
+extern "C" uint64_t gaokun_flush_last_ticks(void) {
+    return __atomic_load_n(&flushLastTicks,__ATOMIC_ACQUIRE);
+}
 #if GK3_MAIN
 extern "C" bool gaokun_can_await_flush(void);
 extern "C" bool gaokun_can_await_flush(void) {
