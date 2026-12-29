@@ -34,7 +34,7 @@ Only MVS0 is used. Do not touch PLL1, MVS1 or TZ registers.
      Sm8550VideoStepPll0Lock, Sm8550VideoStepPll1Lock, Sm8550VideoStepRcg, Sm8550VideoStepMvs0cGdsc,
      Sm8550VideoStepMvs0Gdsc, Sm8550VideoStepAxiClock, Sm8550VideoStepCtrlClock, Sm8550VideoStepHwClock,
      Sm8550VideoStepRate, Sm8550VideoStepHwMode,
-+    VideoStepGcc, VideoStepInterface, VideoStepOwned, VideoStepDivider,
++    VideoStepGcc, VideoStepInterface, VideoStepOwned, VideoStepDivider, VideoStepRateFault,
  };
  struct sm8550_video_cc_state {
      bool configured;        /* the PLLs were configured and the always-on branches turned on */
@@ -347,7 +347,7 @@ Only MVS0 is used. Do not touch PLL1, MVS1 or TZ registers.
      s->controller_on = true;
      return true;
  }
-@@ -279,20 +303,72 @@ bool sm8550_video_cc_hardware_on(const struct sm8550_video_cc_io *io, struct sm8
+@@ -279,20 +303,101 @@ bool sm8550_video_cc_hardware_on(const struct sm8550_video_cc_io *io, struct sm8
  {
      if (!io || !s || !s->controller_on) return false;
      if (s->hardware_on) return true;
@@ -370,11 +370,16 @@ Only MVS0 is used. Do not touch PLL1, MVS1 or TZ registers.
  }
  
 +/* alpha_pll_lucid_5lpe_set_rate -> __alpha_pll_trion_set_rate: latch L/ALPHA in place
-+ * while PLL0 stays on the same VCO (249.6..1800 MHz) and MVS0 RCG stays on PLL0 div-1. */
++ * while PLL0 stays on the same VCO (249.6..1800 MHz) and MVS0 RCG stays on PLL0 div-1.
++ * Returns Sm8550VideoStepRate only when no register was modified or rollback read back
++ * clean; any post-write MMIO fault or unverified state fails closed as VideoStepRateFault
++ * (or Sm8550VideoStepPll0Lock if PLL0 fails to relock). */
 +bool sm8550_video_cc_set_rate(const struct sm8550_video_cc_io *io, struct sm8550_video_cc_state *s, uint32_t mvs0_hz)
 +{
++    if (!io || !s || !io->read || !io->write || !io->delay_us) return false;
 +    const struct sc8280_pll_rate *rate = find_rate(mvs0_hz);
-+    if (!io || !s || !s->configured || !s->controller_on || !rate) return false;
++    if (!s->configured || !s->controller_on || !rate)
++        return fail(s, Sm8550VideoStepRate, mvs0_hz);
 +    if (s->mvs0_hz == mvs0_hz) return true;
 +    s->failed_step = Sm8550VideoStepNone;
 +    s->failed_value = 0;
@@ -384,29 +389,53 @@ Only MVS0 is used. Do not touch PLL1, MVS1 or TZ registers.
 +    const uint32_t mode0 = rd(io, Sm8550VideoCc, Pll0 + PllMode);
 +    const uint32_t saved_l = rd(io, Sm8550VideoCc, Pll0 + PllLVal);
 +    const uint32_t saved_alpha = rd(io, Sm8550VideoCc, Pll0 + PllAlpha);
-+    if (mode0 == UINT32_MAX || saved_l == UINT32_MAX || saved_alpha == UINT32_MAX)
++    const uint32_t op0 = rd(io, Sm8550VideoCc, Pll0 + PllOpmode);
++    if (mode0 == UINT32_MAX || saved_l == UINT32_MAX || saved_alpha == UINT32_MAX || op0 == UINT32_MAX)
 +        return fail(s, Sm8550VideoStepRate, UINT32_MAX);
-+    update(io, Sm8550VideoCc, Pll0 + PllLVal, LUCID_5LPE_PLL_L_VAL_MASK, rate->l);
++    const uint32_t latch_mode = mode0 | LUCID_5LPE_PLL_LATCH_INPUT;
++    if ((mode0 & LUCID_5LPE_PLL_LATCH_INPUT) || latch_mode == UINT32_MAX)
++        return fail(s, Sm8550VideoStepRate, mode0);
++    const uint32_t next_l = (saved_l & ~LUCID_5LPE_PLL_L_VAL_MASK) | (rate->l & LUCID_5LPE_PLL_L_VAL_MASK);
++    wr(io, Sm8550VideoCc, Pll0 + PllLVal, next_l);
 +    wr(io, Sm8550VideoCc, Pll0 + PllAlpha, rate->alpha);
-+    update(io, Sm8550VideoCc, Pll0 + PllMode, LUCID_5LPE_PLL_LATCH_INPUT, LUCID_5LPE_PLL_LATCH_INPUT);
++    wr(io, Sm8550VideoCc, Pll0 + PllMode, latch_mode);
 +    bool acked = false;
 +    uint32_t mode = 0;
 +    for (unsigned i = 0; i < 10; ++i) {
 +        io->delay_us(io->context, 1);
 +        mode = rd(io, Sm8550VideoCc, Pll0 + PllMode);
-+        if (mode == UINT32_MAX) break;
++        if (mode == UINT32_MAX)
++            return fail(s, VideoStepRateFault, UINT32_MAX);
 +        if (mode & LUCID_5LPE_ALPHA_PLL_ACK_LATCH) { acked = true; break; }
 +    }
-+    if (mode != UINT32_MAX)
-+        update(io, Sm8550VideoCc, Pll0 + PllMode, LUCID_5LPE_PLL_LATCH_INPUT, 0);
++    wr(io, Sm8550VideoCc, Pll0 + PllMode, mode & ~LUCID_5LPE_PLL_LATCH_INPUT);
 +    if (!acked) {
-+        if (mode != UINT32_MAX) {
-+            update(io, Sm8550VideoCc, Pll0 + PllLVal, LUCID_5LPE_PLL_L_VAL_MASK, saved_l & LUCID_5LPE_PLL_L_VAL_MASK);
-+            wr(io, Sm8550VideoCc, Pll0 + PllAlpha, saved_alpha);
-+        }
++        wr(io, Sm8550VideoCc, Pll0 + PllLVal, saved_l);
++        wr(io, Sm8550VideoCc, Pll0 + PllAlpha, saved_alpha);
++        const uint32_t rb_mode = rd(io, Sm8550VideoCc, Pll0 + PllMode);
++        const uint32_t rb_l = rd(io, Sm8550VideoCc, Pll0 + PllLVal);
++        const uint32_t rb_alpha = rd(io, Sm8550VideoCc, Pll0 + PllAlpha);
++        const uint32_t rb_op = rd(io, Sm8550VideoCc, Pll0 + PllOpmode);
++        if (rb_mode == UINT32_MAX || rb_l == UINT32_MAX || rb_alpha == UINT32_MAX || rb_op == UINT32_MAX)
++            return fail(s, VideoStepRateFault, UINT32_MAX);
++        const bool was_enabled = ((op0 & PLL_RUN) && (mode0 & PLL_OUTCTRL)) ||
++                                 ((rb_op & PLL_RUN) && (rb_mode & PLL_OUTCTRL));
++        if ((rb_mode & LUCID_5LPE_PLL_LATCH_INPUT) ||
++            (rb_l & LUCID_5LPE_PLL_L_VAL_MASK) != (saved_l & LUCID_5LPE_PLL_L_VAL_MASK) ||
++            rb_alpha != saved_alpha ||
++            (was_enabled && (!(rb_op & PLL_RUN) || !(rb_mode & PLL_OUTCTRL) || !(rb_mode & PLL_LOCK_DET))))
++            return fail(s, VideoStepRateFault, rb_mode);
 +        return fail(s, Sm8550VideoStepRate, mode);
 +    }
-+    if (pll_enabled(io, Pll0) && !pll_wait_lock(io, Pll0))
++    const uint32_t op1 = rd(io, Sm8550VideoCc, Pll0 + PllOpmode);
++    const uint32_t mode1 = rd(io, Sm8550VideoCc, Pll0 + PllMode);
++    if (op1 == UINT32_MAX || mode1 == UINT32_MAX)
++        return fail(s, VideoStepRateFault, UINT32_MAX);
++    if (mode1 & LUCID_5LPE_PLL_LATCH_INPUT)
++        return fail(s, VideoStepRateFault, mode1);
++    const bool need_lock = ((op0 & PLL_RUN) && (mode0 & PLL_OUTCTRL)) ||
++                           ((op1 & PLL_RUN) && (mode1 & PLL_OUTCTRL));
++    if (need_lock && !pll_wait_lock(io, Pll0))
 +        return fail(s, Sm8550VideoStepPll0Lock, rd(io, Sm8550VideoCc, Pll0 + PllMode));
 +    io->delay_us(io->context, 100);
 +    s->mvs0_hz = mvs0_hz;

@@ -180,8 +180,11 @@ struct ClockRun {
     bool setRate(const sm8550_video_cc_io &io, uint32_t sourceHz) {
         if (!cc.configured || !cc.controller_on || !cc.mvs0_div ||
             !sm8550_video_cc_mvs0_rate_supported(sourceHz) ||
-            sourceHz / cc.mvs0_div > kVideoMaxCoreHz)
+            sourceHz / cc.mvs0_div > kVideoMaxCoreHz) {
+            cc.failed_step = Sm8550VideoStepRate;
+            cc.failed_value = sourceHz;
             return false;
+        }
         return sm8550_video_cc_set_rate(&io, &cc, sourceHz);
     }
 

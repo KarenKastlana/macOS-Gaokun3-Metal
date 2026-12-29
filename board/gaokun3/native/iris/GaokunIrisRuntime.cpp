@@ -343,7 +343,7 @@ int pump(gen1::iris_core &core, const VideoShutdown *clocks) {
             } else {
                 clocksDisabled=true;
                 __atomic_fetch_add(&dvfs.errors,1u,__ATOMIC_RELAXED);
-                if (clocks->run.cc.failed_step==Sm8550VideoStepPll0Lock) {
+                if (clocks->run.cc.failed_step!=Sm8550VideoStepRate) {
                     IOLockLock(owner.lock);
                     abortCore(0x30007);
                     break;

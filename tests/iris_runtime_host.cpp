@@ -36,10 +36,11 @@ gen1::iris_core chip{};
 std::atomic<bool> irq{false};
 unsigned mapped=0, unmaps=0, reclaimed=0;
 bool failMap=false, failUnmap=false;
-std::atomic<bool> useClockModel{false}, jamAckLatch{false}, jamPllLock{false};
+std::atomic<bool> useClockModel{false}, jamAckLatch{false}, jamPllLock{false}, faultPollMode{false};
+std::atomic<unsigned> vccWritesAfterFault{0};
 struct VccModel {
     uint32_t gcc[kGccVideoPageSize/4]{}, cc[kVideoccSize/4]{};
-    bool latchSeen=false;
+    bool latchSeen=false, faultInjected=false;
     VccModel() {
         gcc[kGccVideoAxi0Cbcr/4]=0x80000220;
         gcc[kGccVideoAhbCbcr/4]=0x80000008;
@@ -54,6 +55,10 @@ struct VccModel {
         auto high=[&](bool set){ r=(r&0x7fffffffu)|(uint32_t(set)<<31); };
         if (w==Sm8550VideoCc) {
             if (off==kVccPll0Base) {
+                if (faultPollMode.load() && (r&(1u<<14)) && !m.faultInjected) {
+                    m.faultInjected=true;
+                    return UINT32_MAX;
+                }
                 high(!(jamPllLock.load() && m.latchSeen) && (m.cc[(off+kVccPllOpmodeOff)/4]&1u));
                 if ((r&(1u<<14)) && !jamAckLatch.load()) r|=(1u<<13);
                 else r&=~(1u<<13);
@@ -69,6 +74,10 @@ struct VccModel {
     static void wr(void *p, sm8550_video_cc_window w, uint32_t off, uint32_t val) {
         auto &m=*static_cast<VccModel *>(p);
         uint32_t &r=(w==Sm8550VideoGcc) ? m.gcc[off/4] : m.cc[off/4];
+        if (w==Sm8550VideoCc && m.faultInjected &&
+            (off==kVccPll0Base+kVccPllLValOff || off==kVccPll0Base+kVccPllAlphaOff ||
+             (off==kVccPll0Base && (val&(1u<<14))==0 && (r&(1u<<14))!=0 && (val&1u)!=0)))
+            vccWritesAfterFault.fetch_add(1u);
         if (w==Sm8550VideoCc && off==kVccPll0Base && (val&(1u<<14))) m.latchSeen=true;
         r=val;
     }
@@ -142,11 +151,11 @@ int unmap(uint32_t iova,uint64_t length) {
 }
 }
 
-int main(int argc, char **) {
+int main(int argc, char **argv) {
     using namespace gaokun::video::runtime;
     using namespace gaokun::video;
     assert(!published() && !QcomIrisDeviceReady());
-    if (argc>1) {
+    if (argc>1 && !strcmp(argv[1],"boot")) {
         assert(publish()==-ENXIO && !qualified());
         assert(!publishAtBoot() && published() && QcomIrisDeviceReady());
         assert(!qualified() && gaokun_iris_hevc_enabled());
@@ -156,6 +165,40 @@ int main(int argc, char **) {
         assert(gaokun_vt_info_read(text,sizeof(text)) && gk_stats_parse(text,&stats));
         assert(stats.mask==7 && !stats.runs && gk_stats_idle(&stats));
         puts("PASS automatic VT registration independent of diagnostic bits");
+        return 0;
+    }
+    if (argc>1 && (!strcmp(argv[1],"rate-fault") || !strcmp(argv[1],"pll-lock"))) {
+        const bool isRateFault=!strcmp(argv[1],"rate-fault");
+        assert(!publishAtBoot() && published() && QcomIrisDeviceReady());
+        auto *core=QcomIrisDeviceCore();
+        auto *lock=QcomIrisDeviceLock();
+        IOLockLock(lock);
+        useClockModel.store(true);
+        if (isRateFault) faultPollMode.store(true);
+        else jamPllLock.store(true);
+        assert(!qcom_iris_core_get(core));
+        uint32_t sessionErr=0;
+        qcom_iris_session_ops ops{};
+        ops.context=&sessionErr;
+        ops.failed=[](void *ctx, qcom_iris_session *, uint32_t err) {
+            *static_cast<uint32_t *>(ctx)=err;
+        };
+        qcom_iris_session s4k{};
+        s4k.ops=&ops;
+        s4k.state=QcomIrisStreaming;
+        s4k.src_width=3840u; s4k.src_height=2160u;
+        s4k.g1.rate_measured=true; s4k.g1.measured_fps=60u;
+        core->sessions[0]=&s4k;
+        until([]{return !owner.running && !owner.winding;});
+        assert(owner.fault==0x30007u && sessionErr==0x30007u && !QcomIrisDeviceReady());
+        assert(__atomic_load_n(&dvfs.errors,__ATOMIC_RELAXED)==1u);
+        assert(__atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==0u);
+        if (isRateFault) assert(vccWritesAfterFault.load()==0u);
+        core->sessions[0]=nullptr;
+        qcom_iris_core_put(core);
+        assert(reclaimed==1 && qcom_iris_core_get(core)==-ENODEV);
+        IOLockUnlock(lock);
+        printf("PASS iris runtime fail-closed abort on %s (fault=0x%x)\n", argv[1], owner.fault);
         return 0;
     }
     for (unsigned n=7;n<13;++n) record(n,0,4);
