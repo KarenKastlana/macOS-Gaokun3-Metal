@@ -313,6 +313,7 @@ class TelemetrySnapshotTest(unittest.TestCase):
 #include <mach/host_info.h>
 #include <mach/kmod.h>
 #include "GaokunAppleSmcProto.h"
+#include "GaokunEcBus.h"
 #include "GaokunTouchStats.h"
 
 GaokunTouchStats gTouch{};
@@ -354,7 +355,9 @@ extern "C" bool gaokun_nvme_smart_telemetry(
     return gMockSmartValid;
 }
 
+static uint64_t gNowMs = 0ULL;
 static bool gMockBatValid = false;
+static uint64_t gMockBatUpdatedMs = 0ULL;
 static unsigned gMockBatMv = 0u;
 static int gMockBatMa = 0;
 static bool gMockBatAc = false;
@@ -362,7 +365,8 @@ static bool gMockBatChg = false;
 extern "C" bool gaokun_ec_battery_telemetry(
     int *tempDeciC, bool *tempValid, unsigned *voltageMv, int *currentMa,
     unsigned *percent, bool *acOnline, bool *charging) {
-    if (!gMockBatValid) return false;
+    if (!gaokun_ec::isBatteryTelemetryFresh(gMockBatValid, gMockBatUpdatedMs, gNowMs))
+        return false;
     if (tempDeciC) *tempDeciC = 320;
     if (tempValid) *tempValid = true;
     if (voltageMv) *voltageMv = gMockBatMv;
@@ -373,7 +377,6 @@ extern "C" bool gaokun_ec_battery_telemetry(
     return true;
 }
 
-static uint64_t gNowMs = 0ULL;
 uint64_t mach_absolute_time(void) { return gNowMs * 1000000ULL; }
 task_t current_task(void) { return reinterpret_cast<task_t>(0x1001); }
 bool PE_parse_boot_argn(const char *, void *, int) { return false; }
@@ -518,6 +521,7 @@ int main() {
     assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcKeyNotFound);
     // Pure battery discharge -> PSTR = |V*I| W, IBAC = negative A.
     gMockBatValid = true;
+    gMockBatUpdatedMs = gNowMs;
     gMockBatMv = 8200u;
     gMockBatMa = -1500;
     gMockBatAc = false;
@@ -541,7 +545,23 @@ int main() {
     assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcKeyNotFound);
     assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcSuccess);
     assert(fabsf(decodeFltLe(bytes) - 0.0f) < 0.001f);
+
+    // 7. EC battery producer-stall TTL expiry (30 s): valid at +30000 ms, 0x84 at +30001 ms!
+    gMockBatAc = false;
+    gMockBatMa = -1500;
+    gMockBatUpdatedMs = gNowMs;
+    gNowMs = gMockBatUpdatedMs + gaokun_ec::kBatteryTelemetryMaxAgeMs;
+    assert(readSmcKey(uc, gaokun_smc::kKeyTB1T, bytes) == gaokun_smc::kSmcSuccess);
+    assert(readSmcKey(uc, gaokun_smc::kKeyVB0R, bytes) == gaokun_smc::kSmcSuccess);
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcSuccess);
+    gNowMs = gMockBatUpdatedMs + gaokun_ec::kBatteryTelemetryMaxAgeMs + 1ULL;
+    assert(readSmcKey(uc, gaokun_smc::kKeyTB1T, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyVB0R, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyIBAC, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyPSTR, bytes) == gaokun_smc::kSmcKeyNotFound);
+    assert(readSmcKey(uc, gaokun_smc::kKeyPPBR, bytes) == gaokun_smc::kSmcKeyNotFound);
     assert(gaokun_telemetry_read(snap, sizeof(snap)) > 0);
+    assert(strstr(snap, "bat=0 ") != nullptr);
     assert(strstr(snap, "smc=31/0") != nullptr);
 
     uc->release();

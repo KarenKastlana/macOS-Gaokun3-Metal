@@ -277,6 +277,7 @@ public:
 #include <IOKit/IOWorkLoop.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include "GaokunEcBus.h"
 #include "GaokunHidSensorsModel.h"
 #include "OriginalHidEventServiceABI.h"
 
@@ -314,9 +315,14 @@ static std::vector<IOHIDEventService *> gRegisteredSensors;
 // Live sensor data providers (strong definitions overriding weak stubs in GaokunHidSensors.cpp)
 static gaokun::thermal::TsensRaw46 gTsensRaw{};
 static bool     gTsensValid = false;
+static uint64_t gTsensUpdatedMs = 0ULL;
+static bool     gUseClockTtl = false;
+static uint64_t gClockMs = 0ULL;
+static gaokun_ec::NtcSnapshot gEcNtcSnap{};
 static uint32_t gEcNtcMask = 0u;
 static int16_t  gEcNtcMedian = gaokun::thermal::kInvalidDeciC;
 static bool     gEcBatPresent = false;
+static uint64_t gEcBatUpdatedMs = 0ULL;
 static int      gEcBatTemp = 0;
 static bool     gEcBatTempOk = false;
 static unsigned gEcBatMv = 0u;
@@ -339,12 +345,18 @@ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *id) {
 
 extern "C" bool gaokun_tsens_snapshot_raw(gaokun::thermal::TsensRaw46 *out) {
     if (!out || !gTsensValid) return false;
+    if (gUseClockTtl && gClockMs > gTsensUpdatedMs && (gClockMs - gTsensUpdatedMs) > 10000ULL) {
+        return false;
+    }
     *out = gTsensRaw;
     return (out->m0 | out->m1 | out->m2 | out->m3) != 0u;
 }
 
 extern "C" uint32_t gaokun_ec_ntc_telemetry(
     int16_t outDeciC[20], int16_t *outMaxDeciC, int16_t *outMedianDeciC) {
+    if (gUseClockTtl) {
+        return gEcNtcSnap.readFresh(gClockMs, outDeciC, outMaxDeciC, outMedianDeciC);
+    }
     (void)outDeciC;
     if (outMaxDeciC) *outMaxDeciC = gEcNtcMedian;
     if (outMedianDeciC) *outMedianDeciC = gEcNtcMedian;
@@ -355,7 +367,13 @@ extern "C" bool gaokun_ec_battery_telemetry(
     int *tempDeciC, bool *tempValid, unsigned *voltageMv, int *currentMa,
     unsigned *percent, bool *acOnline, bool *charging) {
     (void)currentMa; (void)percent; (void)acOnline; (void)charging;
-    if (!gEcBatPresent) return false;
+    if (gUseClockTtl) {
+        if (!gaokun_ec::isBatteryTelemetryFresh(gEcBatPresent, gEcBatUpdatedMs, gClockMs)) {
+            return false;
+        }
+    } else if (!gEcBatPresent) {
+        return false;
+    }
     if (tempDeciC) *tempDeciC = gEcBatTemp;
     if (tempValid) *tempValid = gEcBatTempOk;
     if (voltageMv) *voltageMv = gEcBatMv;
@@ -682,6 +700,90 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (mode == "ttl-stall") {
+        // Producer-stall clock-advance regression across per-source TTLs:
+        // TSENS 10 s, EC Battery 30 s (GaokunEcBus::isBatteryTelemetryFresh), EC NTC 45 s.
+        populateLiveSources();
+        gUseClockTtl = true;
+        gClockMs = 1000ULL;
+        gTsensUpdatedMs = 1000ULL;
+        gEcBatUpdatedMs = 1000ULL;
+        gEcNtcSnap.clear();
+        for (size_t ch = 0U; ch < gaokun_ec::kNtcChannelCount; ++ch) {
+            gEcNtcSnap.deciC[ch] = 375;
+            gEcNtcSnap.sampleMs[ch] = 1000ULL;
+            gEcNtcSnap.validMask |= (1U << ch);
+        }
+        gEcNtcSnap.recomputeSummary();
+
+        gaokun_hid_sensors_start();
+        assert(gRegisteredSensors.size() == kSensorCount);
+
+        auto expectSensor = [](unsigned idx, bool wantValid) {
+            IOHIDEventService *s = gRegisteredSensors[idx];
+            IOHIDEvent *ev = s->copyEvent(kSensors[idx].eventType, nullptr, 0u);
+            IOHIDEvent *mev = s->copyMatchingEvent(nullptr);
+            if (wantValid) {
+                assert(ev != nullptr && mev != nullptr);
+                ev->release();
+                mev->release();
+            } else {
+                assert(ev == nullptr && mev == nullptr);
+            }
+        };
+
+        // 1. t = 11000 ms (age == 10000 ms): ALL 14 sensors fresh.
+        gClockMs = 11000ULL;
+        for (unsigned i = 0u; i < kSensorCount; ++i) expectSensor(i, true);
+
+        // 2. t = 11001 ms (age == 10001 ms): 11 TSENS expire; 3 EC sensors stay fresh.
+        gClockMs = 11001ULL;
+        for (unsigned i = 0u; i <= kPcieNvme; ++i) expectSensor(i, false);
+        expectSensor(kEcChassis, true);
+        expectSensor(kEcBatTemp, true);
+        expectSensor(kEcBatVolt, true);
+
+        // 3. t = 31000 ms (age == 30000 ms): EC Battery exact 30 s boundary still fresh.
+        gClockMs = 31000ULL;
+        expectSensor(kEcChassis, true);
+        expectSensor(kEcBatTemp, true);
+        expectSensor(kEcBatVolt, true);
+
+        // 4. t = 31001 ms (age == 30001 ms): stalled EC Battery expires -> nullptr
+        //    (even while gEcBatPresent remains true!), EC Chassis NTC (45 s) stays fresh.
+        gClockMs = 31001ULL;
+        expectSensor(kEcChassis, true);
+        expectSensor(kEcBatTemp, false);
+        expectSensor(kEcBatVolt, false);
+
+        // 5. t = 46000 ms (age == 45000 ms): EC Chassis NTC exact 45 s boundary still fresh.
+        gClockMs = 46000ULL;
+        expectSensor(kEcChassis, true);
+        expectSensor(kEcBatTemp, false);
+        expectSensor(kEcBatVolt, false);
+
+        // 6. t = 46001 ms (age == 45001 ms): ALL 14 sensors expired -> nullptr.
+        gClockMs = 46001ULL;
+        for (unsigned i = 0u; i < kSensorCount; ++i) expectSensor(i, false);
+
+        // 7. Fresh EC Battery publish at t = 46001 ms restores EC Battery Pack & Voltage immediately.
+        gEcBatUpdatedMs = 46001ULL;
+        expectSensor(kEcBatTemp, true);
+        expectSensor(kEcBatVolt, true);
+        expectSensor(kEcChassis, false);
+
+        for (auto *s : gRegisteredSensors) {
+            s->stop(gRegisteredBus[0]);
+            s->detach(gRegisteredBus[0]);
+        }
+        gRegisteredBus[0]->stop(gPlatform);
+        gRegisteredBus[0]->detach(gPlatform);
+        delete gFakeEsMeta;
+        gPlatform->release();
+        puts("PASS GaokunHidSensors.cpp per-source TTL stall expiry (10s/30s/45s) & recovery (ASan/UBSan)");
+        return 0;
+    }
+
     return 2;
 }
 """
@@ -708,7 +810,7 @@ int main(int argc, char **argv) {
                 ],
                 check=True,
             )
-            for mode in ("disabled", "abi-mismatch", "live"):
+            for mode in ("disabled", "abi-mismatch", "live", "ttl-stall"):
                 subprocess.run([exe, mode], check=True)
 
     def test_real_gaokun_perf_tsens_snapshot_raw_under_asan(self):

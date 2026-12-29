@@ -4,7 +4,8 @@
 //   and 14 curated, zero-duplication GaokunHidSensor (IOHIDEventService) children.
 // - Lazy O(1) copyEvent() backed strictly by existing in-memory TSENS rawT0..3 and
 //   EC telemetry caches: zero extra MMIO, zero I2C, zero polling threads, 0% idle CPU.
-// - Returns nullptr when underlying sample is stale/absent (strictly zero-fabrication).
+// - Returns nullptr when underlying sample is stale/absent (strictly zero-fabrication;
+//   per-source monotonic TTLs: TSENS 10 s, EC battery 30 s, EC 20-ch NTC 45 s).
 // - Private non-4CC LocationIDs (0x00010001..0x0001000E) and honest Qualcomm/Huawei
 //   Product names guarantee 100% zero collision with thermalmonitord (K114cAP / MAC).
 // - Rollback switch: gaokun-hid-sensors=0 disables registration (0 B daily boot-args).
