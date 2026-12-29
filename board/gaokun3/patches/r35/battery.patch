@@ -133,8 +133,8 @@
    uint16_t cycles = 0;
 +  char vendor[gaokun_ec::kEcBatStrBufLen]{};
 +  char model[gaokun_ec::kEcBatStrBufLen]{};
-+};
-+
+ };
+ 
 +struct EcTelemetry {
 +  bool valid = false;
 +  bool tempValid = false;
@@ -144,7 +144,7 @@
 +  unsigned voltageMv = 0;
 +  int currentMa = 0;
 +  unsigned percent = 0;
- };
++};
 +static IOLock *g_telemLock = nullptr;
 +static EcTelemetry g_telem{};
 +static gaokun_ec::NtcSnapshot g_ntcTelem{};
@@ -156,7 +156,7 @@
 +  g_telem = next;
 +  IOLockUnlock(lock);
 +}
- 
++
 +static void publishNtcTelemetry(const gaokun_ec::NtcSnapshot &next) {
 +  IOLock *lock = __atomic_load_n(&g_telemLock, __ATOMIC_ACQUIRE);
 +  if (!lock) return;
@@ -383,8 +383,8 @@
 -      adp->release();
 +    } else {
 +      clearKey("BatteryData");
-+    }
-+
+     }
+ 
 +    // Update lock-guarded telemetry snapshot for GaokunAppleSmc consumers.
 +    EcTelemetry next{};
 +    if (s.present) {
@@ -397,9 +397,9 @@
 +      next.percent = pct;
 +      next.acOnline = s.acOnline;
 +      next.charging = s.charging;
-     }
++    }
 +    publishTelemetry(next);
- 
++
 +    // The EC does not expose a negotiated adapter wattage here.
 +    setFlag("AppleClamshellState",!s.lidOpen);
      if (!published) {
@@ -506,7 +506,7 @@
    // Register GaokunBattery metaclass late & attach to IOPlatformExpert
    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
    if (!handle) {
-@@ -553,143 +813,165 @@ static void ecBatteryThread(void *, wait_result_t) {
+@@ -553,143 +813,175 @@ static void ecBatteryThread(void *, wait_result_t) {
      thread_terminate(current_thread());
      return;
    }
@@ -649,7 +649,6 @@
 -        lockRetried = true;
 -        printf("GaokunEC: lid still CLOSED & lit -> retry lock\n");
 -        gaokun_buttons_inject_power_tap();
--      }
 +    bool statusOk = false;
 +    if(!(tick%20) || changed || recovered) {
 +      EcSnapshot now{};
@@ -666,15 +665,20 @@
 +        now.lidOpen = !lidDebounce.stableClosed;
 +        g_snap=now;
 +        g_battery->publishSnapshot(now);
-+      } else g_battery->clearEstimate();
++      } else {
++        ntcSampler.reset();
++        publishNtcTelemetry(ntcSampler.snap);
++        g_battery->clearEstimate();
+       }
      }
 -
 -    ++tick;
 -    IOSleep(150);
 +    if (g_ecInfo && statusOk && !changed && !recovered && !(tick % 20U) && tick > 0U) {
++      const uint64_t sampleMs = EcI2c::nowUs() / 1000ULL;
 +      ntcSampler.pollBatch([](uint8_t sensorId, int16_t &outDeciC) -> bool {
 +        return g_ec.ecReadNtc(sensorId, &outDeciC) == 0;
-+      });
++      }, sampleMs);
 +      publishNtcTelemetry(ntcSampler.snap);
 +    }
 +    IOSleep(250);
@@ -706,7 +710,7 @@
 +  if (!__atomic_load_n(&g_telemLock, __ATOMIC_ACQUIRE)) {
 +    IOLock *lock = IOLockAlloc();
 +    if (lock) __atomic_store_n(&g_telemLock, lock, __ATOMIC_RELEASE);
-+  }
+   }
 +  if (!__atomic_load_n(&g_ec.busLock, __ATOMIC_ACQUIRE)) {
 +    IOLock *lock = IOLockAlloc();
 +    if (lock) __atomic_store_n(&g_ec.busLock, lock, __ATOMIC_RELEASE);
@@ -715,7 +719,7 @@
 +      !__atomic_load_n(&g_ec.busLock, __ATOMIC_ACQUIRE)) {
 +    g_ecStage = -4;
 +    return;
-   }
++  }
 +  g_ecStage=1;
 +  thread_t th=nullptr;
 +  if(kernel_thread_start(ecBatteryThread,nullptr,&th)==KERN_SUCCESS)thread_deallocate(th);
@@ -770,14 +774,19 @@
 +                                 int16_t *outMaxDeciC,
 +                                 int16_t *outMedianDeciC) {
 +  IOLock *lock = __atomic_load_n(&g_telemLock, __ATOMIC_ACQUIRE);
-+  if (!lock) return 0U;
++  if (!lock) {
++    if (outDeciC) {
++      for (size_t i = 0U; i < gaokun_ec::kNtcChannelCount; ++i)
++        outDeciC[i] = gaokun_ec::kInvalidTempDeciC;
++    }
++    if (outMaxDeciC) *outMaxDeciC = gaokun_ec::kInvalidTempDeciC;
++    if (outMedianDeciC) *outMedianDeciC = gaokun_ec::kInvalidTempDeciC;
++    return 0U;
++  }
 +  IOLockLock(lock);
 +  const gaokun_ec::NtcSnapshot snap = g_ntcTelem;
 +  IOLockUnlock(lock);
-+  if (outDeciC) memcpy(outDeciC, snap.deciC, sizeof(snap.deciC));
-+  if (outMaxDeciC) *outMaxDeciC = snap.maxDeciC;
-+  if (outMedianDeciC) *outMedianDeciC = snap.medianDeciC;
-+  return snap.validMask;
++  return snap.readFresh(EcI2c::nowUs() / 1000ULL, outDeciC, outMaxDeciC, outMedianDeciC);
 +}
 +void gaokun_ec_bus_stats(uint32_t *txCount, uint32_t *txErrs,
 +                         uint32_t *paceWaits, uint32_t *paceTopups) {
