@@ -327,6 +327,8 @@ exec "{real_dd}" "${{args[@]}}"
 
     def _run(self, *args: str, extra_env: dict[str, str] | None = None, strip_path: bool = False) -> subprocess.CompletedProcess:
         env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
         env["GK3_FLASH_TEST_MOCK_DEV"] = "1"
         env["GK3_FLASH_ALLOW_NONROOT"] = "1"
         base_path = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
@@ -741,6 +743,286 @@ exec "{real_dd}" "${{args[@]}}"
         self.assertIn("preserve pre-personalized input ESP identity", r.stdout)
         got_id = subprocess.check_output(["mcopy", "-i", str(self.esp_part), "::/EFI/UniXNU/IDENTITY.BIN", "-"])
         self.assertEqual(got_id, prof_a)
+
+    def _build_custom_gpt_disk(
+        self,
+        disk_path: Path,
+        total_sectors: int,
+        parts: list[tuple[int, bytes, int, int, str]],
+    ) -> None:
+        end_lba = total_sectors - 1
+        disk_id = uuid.uuid4().bytes_le
+        entries = bytearray(128 * 128)
+        for slot, ptype, lo, hi, name in parts:
+            struct.pack_into(
+                "<16s16sQQ8x72s",
+                entries,
+                128 * (slot - 1),
+                ptype,
+                uuid.uuid4().bytes_le,
+                lo,
+                hi,
+                name.encode("utf-16le"),
+            )
+        arr_crc = zlib.crc32(entries) & 0xFFFFFFFF
+        with disk_path.open("wb") as f:
+            f.truncate(total_sectors * 512)
+            mbr = bytearray(512)
+            mbr[450], mbr[454], mbr[510:512] = 0xEE, 1, b"\x55\xaa"
+            f.seek(0)
+            f.write(mbr)
+            for cur, alt, tbl in ((1, end_lba, 2), (end_lba, 1, end_lba - 32)):
+                hdr = bytearray(512)
+                struct.pack_into(
+                    "<8sII8xQQQQ16sQIII",
+                    hdr,
+                    0,
+                    b"EFI PART",
+                    0x00010000,
+                    92,
+                    cur,
+                    alt,
+                    34,
+                    end_lba - 33,
+                    disk_id,
+                    tbl,
+                    128,
+                    128,
+                    arr_crc,
+                )
+                struct.pack_into("<I", hdr, 16, zlib.crc32(hdr[:92]) & 0xFFFFFFFF)
+                f.seek(cur * 512)
+                f.write(hdr)
+                f.seek(tbl * 512)
+                f.write(entries)
+
+    def _install_auto_partition_sgdisk(self) -> None:
+        """Mock sgdisk that actually applies -n/-t/-c to the GPT disk file and creates mock partition files."""
+        self._write_tool(
+            "sgdisk",
+            f"""
+echo "sgdisk $*" >> "{self.log_file}"
+python3 - "$@" <<'PY'
+import pathlib, struct, sys, uuid, zlib
+args = sys.argv[1:]
+disk = pathlib.Path(args[-1])
+ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
+APFS_TYPE = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC").bytes_le
+type_map = {{"ef00": ESP_TYPE, "af0a": APFS_TYPE}}
+specs = {{}}
+i = 0
+while i < len(args) - 1:
+    flag = args[i]
+    val = args[i + 1]
+    if flag == "-n":
+        slot_s, lo_s, hi_s = val.split(":")
+        specs.setdefault(int(slot_s), {{}}).update(lo=int(lo_s), hi=int(hi_s))
+    elif flag == "-t":
+        slot_s, tcode = val.split(":")
+        specs.setdefault(int(slot_s), {{}})["ptype"] = type_map[tcode.lower()]
+    elif flag == "-c":
+        slot_s, name = val.split(":", 1)
+        specs.setdefault(int(slot_s), {{}})["name"] = name
+    i += 2
+
+dsize = disk.stat().st_size
+end_lba = dsize // 512 - 1
+with disk.open("r+b") as f:
+    f.seek(512)
+    ph = bytearray(f.read(512))
+    _, _, _, _, disk_guid, tbl_lba, cnt, stride, _ = struct.unpack_from("<QQQQ16sQIII", ph, 24)
+    f.seek(tbl_lba * 512)
+    entries = bytearray(f.read(cnt * stride))
+    for slot, s in specs.items():
+        struct.pack_into(
+            "<16s16sQQ8x72s",
+            entries,
+            (slot - 1) * 128,
+            s["ptype"],
+            uuid.uuid4().bytes_le,
+            s["lo"],
+            s["hi"],
+            s["name"].encode("utf-16le"),
+        )
+        pfile = pathlib.Path(f"{{disk}}p{{slot}}")
+        with pfile.open("wb") as pf:
+            pf.truncate((s["hi"] - s["lo"] + 1) * 512)
+    arr_crc = zlib.crc32(entries) & 0xFFFFFFFF
+    for cur, alt, tbl in ((1, end_lba, 2), (end_lba, 1, end_lba - 32)):
+        hdr = bytearray(512)
+        struct.pack_into(
+            "<8sII8xQQQQ16sQIII",
+            hdr,
+            0,
+            b"EFI PART",
+            0x00010000,
+            92,
+            cur,
+            alt,
+            34,
+            end_lba - 33,
+            disk_guid,
+            tbl,
+            cnt,
+            stride,
+            arr_crc,
+        )
+        struct.pack_into("<I", hdr, 16, zlib.crc32(hdr[:92]) & 0xFFFFFFFF)
+        f.seek(cur * 512)
+        f.write(hdr)
+        f.seek(tbl * 512)
+        f.write(entries)
+PY
+""",
+        )
+
+    def test_auto_partition_start_middle_tail_and_write(self) -> None:
+        win_type = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").bytes_le
+        lin_type = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
+        esp_secs = ESP_BYTES // 512       # 2,097,152 (1 GiB)
+        apfs_secs = APFS_BYTES // 512     # 8,192 (4 MiB)
+        gap_secs = esp_secs + apfs_secs + 4096
+        part_secs = 16384                 # 8 MiB mock Win/Linux parts
+
+        # 1. Start gap (before p1 Win, p2 Linux)
+        self._build_custom_gpt_disk(
+            self.disk,
+            2048 + gap_secs + 2 * part_secs + 2048,
+            [
+                (1, win_type, 2048 + gap_secs, 2048 + gap_secs + part_secs - 1, "WinC"),
+                (2, lin_type, 2048 + gap_secs + part_secs, 2048 + gap_secs + 2 * part_secs - 1, "Linux"),
+            ],
+        )
+        r_start = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr + r_start.stdout)
+        self.assertIn("start (before p1 'WinC')", r_start.stdout)
+        self.assertIn("LBA 2048..", r_start.stdout)
+        self.assertFalse(self.log_file.exists(), "dry-run must never invoke sgdisk or dd")
+
+        # 2. Middle gap (between p1 Win and p2 Linux) + actual --yes write
+        self._install_auto_partition_sgdisk()
+        mid_lo = 2048 + part_secs
+        p2_lo = mid_lo + gap_secs
+        self._build_custom_gpt_disk(
+            self.disk,
+            p2_lo + part_secs + 2048,
+            [
+                (1, win_type, 2048, mid_lo - 1, "WinC"),
+                (2, lin_type, p2_lo, p2_lo + part_secs - 1, "Linux"),
+            ],
+        )
+        r_mid = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity", "--yes")
+        self.assertEqual(r_mid.returncode, 0, r_mid.stderr + r_mid.stdout)
+        self.assertIn("middle (between p1 and p2)", r_mid.stdout)
+        self.assertIn("Flashing and read-back verification succeeded", r_mid.stdout)
+        self.assertTrue((self.root / "nvme0n1p3").is_file())
+        self.assertTrue((self.root / "nvme0n1p4").is_file())
+
+        # 3. Tail gap (after p1 Win, p2 Linux)
+        self.log_file.unlink(missing_ok=True)
+        self._build_custom_gpt_disk(
+            self.disk,
+            2048 + 2 * part_secs + gap_secs + 2048,
+            [
+                (1, win_type, 2048, 2048 + part_secs - 1, "WinC"),
+                (2, lin_type, 2048 + part_secs, 2048 + 2 * part_secs - 1, "Linux"),
+            ],
+        )
+        r_tail = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity")
+        self.assertEqual(r_tail.returncode, 0, r_tail.stderr + r_tail.stdout)
+        self.assertIn("tail (after p2 'Linux')", r_tail.stdout)
+
+    def test_auto_partition_multi_gap_selection_and_guards(self) -> None:
+        win_type = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").bytes_le
+        lin_type = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
+        gap_secs = (ESP_BYTES + APFS_BYTES) // 512 + 4096
+        part_secs = 16384
+
+        # Two qualifying gaps: gap 1 in middle, gap 2 at tail
+        p1_lo = 2048
+        p1_hi = p1_lo + part_secs - 1
+        p2_lo = p1_hi + 1 + gap_secs
+        p2_hi = p2_lo + part_secs - 1
+        total_secs = p2_hi + 1 + gap_secs + 2048
+        self._build_custom_gpt_disk(
+            self.disk,
+            total_secs,
+            [(1, win_type, p1_lo, p1_hi, "WinC"), (2, lin_type, p2_lo, p2_hi, "Linux")],
+        )
+
+        # Ambiguous without --gap
+        r_amb = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r_amb.returncode, 0)
+        self.assertIn("--gap 1", r_amb.stderr)
+        self.assertIn("--gap 2", r_amb.stderr)
+
+        # Out-of-range --gap
+        r_oob = self._run("--auto-partition", "--disk", str(self.disk), "--gap", "9", "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r_oob.returncode, 0)
+        self.assertIn("out of range", r_oob.stderr)
+
+        # Explicit --gap 2 selects tail
+        r_g2 = self._run("--auto-partition", "--disk", str(self.disk), "--gap", "2", "--dir", str(self.img_dir), "--no-identity")
+        self.assertEqual(r_g2.returncode, 0, r_g2.stderr + r_g2.stdout)
+        self.assertIn("#2/2", r_g2.stdout)
+        self.assertIn("tail (after p2 'Linux')", r_g2.stdout)
+
+        # Existing MAC27EFI/macOS refused
+        _build_mock_gpt_disk(self.disk, apfs_nxsb=self.nxsb)
+        r_dup = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r_dup.returncode, 0)
+        self.assertIn("already present", r_dup.stderr)
+
+        # 31 existing partitions + 2 > 32 refused
+        many = [(i, lin_type, 2048 + (i - 1) * 2048, 2048 + i * 2048 - 1, f"P{i}") for i in range(1, 32)]
+        self._build_custom_gpt_disk(self.disk, 2048 + 31 * 2048 + gap_secs + 2048, many)
+        r_32 = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity")
+        self.assertNotEqual(r_32.returncode, 0)
+        self.assertIn("limit is 32", r_32.stderr)
+
+        # CLI conflicts
+        self.assertEqual(self._run("--auto-partition", "--dir", str(self.img_dir)).returncode, 2)
+        self.assertEqual(
+            self._run("--auto-partition", "--disk", str(self.disk), "--esp-dev", str(self.esp_part), "--dir", str(self.img_dir)).returncode,
+            2,
+        )
+        self.assertEqual(
+            self._run("--disk", str(self.disk), "--esp-dev", str(self.esp_part), "--macos-dev", str(self.mac_part), "--dir", str(self.img_dir)).returncode,
+            2,
+        )
+
+    def test_bilingual_locale_auto_and_lang_override(self) -> None:
+        # 1. LC_ALL=zh_CN.UTF-8 auto-selects Chinese
+        r_zh_help = self._run("--help", extra_env={"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"})
+        self.assertEqual(r_zh_help.returncode, 0)
+        self.assertIn("默认运行在【只读预检模式】", r_zh_help.stdout)
+
+        r_zh_pre = self._run(
+            "--esp-dev", str(self.esp_part),
+            "--macos-dev", str(self.mac_part),
+            "--dir", str(self.img_dir),
+            "--no-identity",
+            extra_env={"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"},
+        )
+        self.assertEqual(r_zh_pre.returncode, 0, r_zh_pre.stderr + r_zh_pre.stdout)
+        self.assertIn("只读预检已通过", r_zh_pre.stdout)
+
+        # 2. --lang en overrides Chinese locale
+        r_en_ovr = self._run(
+            "--esp-dev", str(self.esp_part),
+            "--macos-dev", str(self.mac_part),
+            "--dir", str(self.img_dir),
+            "--no-identity",
+            "--lang", "en",
+            extra_env={"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"},
+        )
+        self.assertEqual(r_en_ovr.returncode, 0, r_en_ovr.stderr + r_en_ovr.stdout)
+        self.assertIn("Read-only check passed", r_en_ovr.stdout)
+
+        # 3. --lang zh overrides C locale
+        r_zh_ovr = self._run("--lang", "zh", "--help")
+        self.assertEqual(r_zh_ovr.returncode, 0)
+        self.assertIn("未分配空闲空间", r_zh_ovr.stdout)
 
 
 if __name__ == "__main__":

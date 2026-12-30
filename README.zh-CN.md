@@ -11,6 +11,18 @@
 - **完整开箱即用镜像包（OneDrive 网盘）**：**[gaokun3-macos](https://1drv.ms/f/c/ff4d884b3727a25f/IgAhRIXHimFdSImZo9s0NRxPAXo-RRgZsYwvMbfz1JMewUs?e=gWlAYa)** —— 包含 `MAC27EFI.img.zst`、2 GiB 分片 `Shared.raw.zst.part-*`、`flash-gaokun3.sh`、`identity.py`、`SHA256SUMS` 与 `README-FLASH.txt`。无需 Fork、无需 Mac，进入最新 `gaokun3-26C91-*` 目录将全部文件下载到平板 Linux 同一文件夹后即可直接刷入。
 - **纯 EFI + 驱动包（GitHub Actions）**：可在 [Actions](https://github.com/gaokun3/macos/actions/workflows/build-tablet-image.yml) 最新通过的构建底部直接下载 `gaokun3-26C91-esp-*`。
 
+### AI 助手一键引导提示词（刷机 / 构建复现）
+
+> 如果你在平板 Linux 或开发机上使用 AI 终端助手（Claude Code / Codex / Gemini / Antigravity），可直接复制下方提示词，让它严格按「先只读预检、确认后再写入」的安全流程带你完成分区刷机或自定义构建：
+
+```text
+请严格按照本仓库的 REPRODUCE.md 和 tools/flash-gaokun3.sh 帮我在华为 MateBook E Go（gaokun3）上安装或更新 macOS 27.3.1（26C91）：
+1. 先只读检查当前 NVMe 分区布局（lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,MOUNTPOINT 与 sudo sgdisk -p /dev/nvme0n1），确认磁盘任意位置（盘首/盘中/盘尾）是否存在 ≥ 65 GiB 未分配空间，或是否已有 MAC27EFI / macOS 分区；不要直接改动分区。
+2. 核对下载目录中的全部镜像与校验文件齐全后，先运行默认【只读预检模式】：首次安装使用 `sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir <目录>`，已有系统仅升级内核使用 `sudo ./flash-gaokun3.sh --esp-dev <EFI分区> --esp-only --dir <目录>`。
+3. 将完整的预检方案（保持不动的 Windows/Linux 分区、选中的空闲空间或目标分区、三码 IDENTITY.BIN 方案）展示给我，等待我明确确认后再加 `--yes` 执行实际分区与刷写。
+（如果我需要修改 build.env 并通过 GitHub Actions 或本地 Mac 复现构建，请直接按 REPRODUCE.md 逐步引导我完成。）
+```
+
 ## 默认开箱包含的功能
 
 所有已经过真机验证的硬件驱动和体验优化在 `dev` 分支均默认编译并启用，不再需要挑选历史变体，也不再需要手抄平板的 GPT `PARTUUID`：
@@ -31,7 +43,7 @@
 1. **按需修改 [`build.env`](build.env)**：先 Fork 本仓库（如果想直接通过 Actions Artifact 下载完整 `Shared.raw.zst`，请将 Fork 设为 **Private** 私有仓库；公开仓库只会产出开源的 EFI 与驱动包，或可通过 `rclone` 把系统镜像传到你自己的网盘）。打开根目录的 `build.env`，填好想要的 APFS 容器容量（默认 `64` GiB）、初始用户名和输出方式即可。管理员初始密码默认为 `0000`，只要在仓库 Secrets 里配置了 `MACOS_ADMIN_PASSWORD` 就会自动覆盖默认值；如果希望首次开机自己走设置助理建账号，把 `IMAGE_NO_USER` 改成 `true` 即可。
 2. **手动触发云端出包**：镜像构建**不会在 `push` 时自动触发**，需要出新包时手动通过 `workflow_dispatch`（Run workflow）触发即可；手动填写的非空参数优先级更高，留空或保持 `inherit` 的项自动继承 `build.env`。
 3. **云端流水线如何工作**：所有重编译任务——包括 AArch64 EFI 三件套、`AdspTrial.efi`、扬声器/麦克风 HAL、`ath11k` Wi-Fi 核心、Mesa 与 M9 GPU 插件、5 份内核旋转着色器、完整的 `26C91` XNU 内核以及最终的 1 GiB `MAC27EFI.img.zst`——全部跑在 **ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3** 上；`macos-15-intel` 节点仅做零编译的 `Shared.raw` APFS 组装，并**自动把 `GaokunAudio.driver`、`GaokunMic.driver` 和视频硬解固件 `qcvss8280.mbn` 预装进 `Data` 卷**。
-4. **在平板的 Linux 环境下刷入**：平板进入 Ubuntu ARM64 救援系统，提前划好一个恰好 1 GiB 的 FAT32 `MAC27EFI` 分区和一个与目标 GiB 等大的 `Apple_APFS` `macOS` 分区，核对完产物里的 `SHA256SUMS` 后，直接用随包附带的 `flash-gaokun3.sh` 先预演检查分区、确认无误后再带 `--yes` 一键写入。
+4. **在平板的 Linux 环境下自动分区并刷入**：平板进入 Ubuntu ARM64 系统，只要内置 NVMe 任意位置（盘首、盘中或盘尾均可）留有至少 `1 GiB + IMAGE_SIZE_GIB`（默认 65 GiB）的**未分配空闲空间**，运行 `sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .` 即可只读预检并自动规划分区（随系统语言自动显示中英文提示），确认不动 Windows/Linux 分区后加 `--yes` 一步完成分区、个性化三码与刷写校验；也继续支持手动建好分区（`--esp-dev`/`--macos-dev`）及仅更新内核的 `--esp-only`。
 5. **首次进入 macOS 即开箱即用**：开机进桌面后，扬声器、麦克风、Iris 视频硬解、M9 GPU、120 Hz 旋转、Wi-Fi、触屏与键盘盖全部自动生效，无需再手工拷贝任何驱动或固件；若沿用了默认密码 `0000`，进系统后记得及时修改。
 
 ### 方式二：本地构建（macOS 宿主机 / Linux 辅助）

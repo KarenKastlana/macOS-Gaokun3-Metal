@@ -6,6 +6,14 @@
 
 **直接下载开箱即用成品镜像（无需 Fork、无需 Mac）**：前往 **[gaokun3-macos (OneDrive)](https://1drv.ms/f/c/ff4d884b3727a25f/IgAhRIXHimFdSImZo9s0NRxPAXo-RRgZsYwvMbfz1JMewUs?e=gWlAYa)**，下载最新 `gaokun3-26C91-*` 目录下的全部文件，然后直接跳到下方 [第 2 节「在 Linux 下刷入平板」](#2-下载产物并在-linux-下刷入平板) 即可。
 
+> **AI 助手一键引导提示词（可直接复制给 Claude Code / Codex / Gemini / Antigravity）**
+>
+> ```text
+> 请阅读本仓库的 REPRODUCE.md、build.env 与 tools/flash-gaokun3.sh，按我的目标协助我完成华为 MateBook E Go（gaokun3）的 macOS 27.3.1（26C91）刷机或构建复现：
+> - 若我在平板 Linux 上刷机：先只读检查 `lsblk` 与 `sudo sgdisk -p /dev/nvme0n1`，确认硬盘任意位置（盘首/盘中/盘尾）是否有 ≥ 65 GiB 未分配空间（或已有 MAC27EFI / macOS 分区）；若空间不足，指导我如何安全收缩现有分区；随后先用 `flash-gaokun3.sh` 默认【只读预检模式】核验所有镜像与分区方案，展示给我并等待我明确确认后，再加 `--yes` 执行实际分区与写入。
+> - 若我要从零构建自定义镜像：根据我指定的容量/用户名修改 `build.env`（或本地 `build.local.env`），并按 REPRODUCE.md 的 GitHub Actions 云端流水线或本地 macOS 流程逐步执行与校验。
+> ```
+
 默认配置**开箱即用**，所有已验证功能直接内置启用，无需任何开关参数：默认即包含 **M9 GPU（GMEM + 私有 UBWC4 + 120 Hz 双 VIG 旋转）**、**Iris VideoToolbox 视频硬解**、**内置双扬声器 + 内置麦克风**、**8 核 Edge + EPSS 动态调频**、**合盖息屏**、**WCN6855 Wi-Fi**、**SPI6 触屏**、**磁吸键盘盖/触控板**、**USB-C C0 10 Gbps** 与 **内置便携式 GPT 识别**（无需手抄任何平板 `PARTUUID`）。
 
 ---
@@ -41,32 +49,39 @@
 - `Shared.raw.zst`（或其分片 `Shared.raw.zst.part-*`，仅 `private-artifact` / `rclone-remote` 模式产出）
 - `flash-gaokun3.sh` 与 `SHA256SUMS`
 
-在平板进入 Ubuntu ARM64 救援系统：
+在平板进入 Ubuntu ARM64 系统（`flash-gaokun3.sh` 会根据 `LC_ALL`/`LANG` 自动切换中英文提示，也可用 `--lang zh` 或 `--lang en` 手动指定；需要安装 `gdisk`、`zstd`、`mtools` 与 `parted`）：
 
-1. **核对并准备两个目标分区**（示例为 `p5` 与 `p6`，请以实际 `lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTUUID` 为准）：
-   - `MAC27EFI` 分区：大小 **正好 1 GiB（`1,073,741,824` 字节 / `2,097,152` 扇区）**，GPT 类型 `EFI System`（`EF00`）。
-   - `macOS` 分区：大小 **正好等于构建时的 `size_gib × 1,073,741,824` 字节**，GPT 类型设为 `Apple_APFS`（`7C3457EF-0000-11AA-AA11-00306543ECAC`）。
-   - 如在空闲空间新建分区，可用 `sgdisk`（示例创建 1 GiB `MAC27EFI` + 64 GiB `macOS`，操作前请先核对剩余空间与分区号）：
+把下载好的压缩包、分片（如有）、`layout.json`、`SHA256SUMS`、`Shared.raw.zst.sha256`、`identity.py` 与 `flash-gaokun3.sh` 放到同一目录。脚本**默认是只读预检**（不传 `--yes` 不会改表或写盘），会自动校验全部文件与分片 SHA-256、流式解压完整性、解压后精确容量、APFS `NXSB` 容器 UUID 与主/备 GPT CRC：
+
+1. **方式 A（推荐）：从未分配空闲空间自动分区并刷写（盘首 / 盘中 / 盘尾均可）**
+   - 只要内置 NVMe 的**任意位置**留出至少 `1 GiB + layout.json 容量`（默认 `65 GiB`）的**未分配空间**（例如在 Windows 磁盘管理中压缩卷，或在 Linux 救援盘用 GParted 收缩分区），**不需要手算扇区或手动建分区**；即使当前 Linux 根分区挂载在同一块 NVMe 上也可安全新增分区且**绝不触碰现有 Windows/Linux 分区**：
      ```bash
-     sudo sgdisk -n 0:0:+1G  -t 0:EF00                                  -c 0:MAC27EFI /dev/nvme0n1
-     sudo sgdisk -n 0:0:+64G -t 0:7C3457EF-0000-11AA-AA11-00306543ECAC  -c 0:macOS    /dev/nvme0n1
-     sudo partprobe /dev/nvme0n1
+     chmod +x flash-gaokun3.sh
+     # 1) 只读预检（默认，不改 GPT、不写盘；展示保持不动的现有分区与规划的新分区位置）
+     sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
+     # 2) 确认方案无误后显式加 --yes 执行自动分区、个性化三码、写入与回读校验
+     sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir . --yes
      ```
-2. 把下载好的压缩包、分片（如有）、`layout.json`、`SHA256SUMS`、`Shared.raw.zst.sha256` 与 `flash-gaokun3.sh` 放到同一目录。脚本**默认是只读预检**（不传 `--yes` 不会改表或写盘），会自动校验设备挂载状态、同盘无重叠 GPT、全部文件与分片 SHA-256、流式解压完整性、解压后精确容量与 APFS `NXSB` 容器 UUID：
-   ```bash
-   chmod +x flash-gaokun3.sh
-   # 1) 只读预检（默认，不写盘、不改 GPT）
-   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir .
-   # 2) 全部预检通过后显式确认写入（含写后回读校验）
-   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir . --yes
-   ```
-   - 仅更新内核/EFI（保留现有 `Data` 与 APFS 容器）时使用 `--esp-only`（脚本会先核对现有 APFS 容器 UUID 与大小并自动备份旧 `MAC27EFI`）：
+   - 若磁盘同时存在多段满足容量的未分配空间，脚本会列出所有可选区间并拒绝猜测，按提示加传 `--gap <编号>`（如 `--gap 2`）即可。
+   - 若选用的空闲空间大于 `65 GiB`（例如预留了 `128 GiB`），划分完 `1 GiB MAC27EFI + 64 GiB macOS` 后剩余空间会保持未分配状态紧邻 `macOS` 分区尾部，后续可随时在 macOS 终端或磁盘工具里按需扩容或新建数据分区。
+
+2. **方式 B：使用已手动建好的分区（或重刷已有 macOS 分区）**
+   - 目标分区需满足：`MAC27EFI` 恰好 `1 GiB`（`1,073,741,824` 字节，`EF00`），`macOS` 恰好等于 `layout.json` 的 `bytes`（默认 `64 GiB`，`AF0A` / `7C3457EF-0000-11AA-AA11-00306543ECAC`）：
+     ```bash
+     # 1) 只读预检（默认，不写盘、不改 GPT）
+     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir .
+     # 2) 全部预检通过后显式确认写入（如分区尚未设置 EF00/MAC27EFI 与 AF0A/macOS 标签可加 --relabel-gpt）
+     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir . --yes
+     ```
+
+3. **仅更新内核 / EFI（保留现有 `Data` 与 APFS 容器）**：
+   - 使用 `--esp-only`（脚本会先严格核对现有 APFS 容器与全部四卷 UUID，并自动备份旧 `MAC27EFI`）：
      ```bash
      sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir .
      sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir . --yes
      ```
    - **一机一码与升级继承（三码 / `IDENTITY.BIN`）**：云端 `MAC27EFI.img.zst` 保持通用占位（避免多人撞码）；首次刷入时，`flash-gaokun3.sh` 会自动调用同目录的 `identity.py` 为当前平板生成一套符合 Apple 2021+ 规范的 64 字节 `IDENTITY.BIN`（10 位大写序列号 + 17 位 MLB + 本地单播 ROM + 8 字节 ECID，兼容一加 `DRID` v2 格式），注入 `kernel-rw2.macho.adt`（含 V3 NVRAM `MLB`/`ROM`）并持久保存在 `MAC27EFI/EFI/UniXNU/IDENTITY.BIN`。后续 `--esp-only` 升级时会自动从旧 `MAC27EFI`（优先 `IDENTITY.BIN`，兼容读取旧版已个性化的 `.adt`）无损继承原有三码，不丢 Keychain / 登录状态；如需指定已有三码可加 `--identity <profile.bin>`。
-   - 如目标分区尚未设置 `EF00`/`MAC27EFI` 或 `AF0A`/`macOS` 标签，请先核对分区号再显式加 `--relabel-gpt` 授权 `sgdisk` 修改标签。
+   - 刷写完成后重启平板，按 **F12** 选择 **MAC27EFI** 启动项进入 UniXNU macOS 27.3.1。
 
 ### 3. 首次进入 macOS 说明（已预装，无需手工拷贝）
 

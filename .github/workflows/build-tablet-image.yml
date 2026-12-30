@@ -956,20 +956,26 @@ jobs:
           cat > .build/release-out/README-FLASH.txt <<'EOF'
           Gaokun3 macOS 27.3.1 (26C91) Ready-to-Flash Image Pack
           ======================================================
+          (flash-gaokun3.sh auto-selects Chinese/English output from LC_ALL/LANG; override with --lang zh|en)
 
           1. Put ALL downloaded files from this folder into one directory on Linux:
                MAC27EFI.img.zst, layout.json, manifest.json, SHA256SUMS,
                flash-gaokun3.sh, identity.py,
                Shared.raw.zst.sha256 + Shared.raw.zst.part-* (for full install).
 
-          2. Dry-run preflight (read-only, checks GPT, sizes, checksums, APFS NXSB):
-               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY
+          2A. Recommended first-time install from unallocated free space anywhere on disk
+              (start, middle, or tail; existing Windows/Linux partitions are untouched):
+               # Read-only preview first:
+               sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
+               # Confirm and execute (add --gap N if multiple free gaps are reported):
+               sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir . --yes
 
-          3. First-time full flash (writes ESP + APFS and generates unique per-device IDENTITY.BIN):
-               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY --relabel-gpt --yes
+          2B. Manual pre-created partitions (1 GiB MAC27EFI + exact layout.json macOS):
+               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY --dir .
+               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY --relabel-gpt --dir . --yes
 
-          4. Subsequent ESP-only upgrade (keeps macOS Data & automatically inherits IDENTITY.BIN):
-               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --esp-only --yes
+          3. Subsequent ESP-only upgrade (keeps macOS Data & automatically inherits IDENTITY.BIN):
+               sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --esp-only --dir . --yes
 
           Default login account (unless customized): username=gaokun, password=0000 (change after first login).
           EOF

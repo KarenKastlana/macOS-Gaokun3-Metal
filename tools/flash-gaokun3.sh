@@ -3,22 +3,31 @@
 # Safe Linux flashing helper for Huawei MateBook E Go (gaokun3) macOS 27.3.1 (26C91).
 #
 # By default this script runs in READ-ONLY PREFLIGHT mode and never modifies GPT
-# tables or writes to any disk. Pass --yes explicitly to perform flashing.
+# tables or writes to any disk. Pass --yes explicitly to perform partitioning/flashing.
 #
 # Examples:
-#   # 1. Read-only preflight (safe default, writes nothing):
+#   # 1. Auto-partition from unallocated free space anywhere on disk (read-only preview):
+#   sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
+#
+#   # 2. Auto-partition + full install (carves 1 GiB MAC27EFI + macOS from free space):
+#   sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir . --yes
+#
+#   # 3. Manual partitions (read-only preflight, writes nothing):
 #   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir .
 #
-#   # 2. Full first-time install (EFI + 4-volume APFS Shared.raw):
+#   # 4. Manual partitions full install:
 #   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir . --yes
 #
-#   # 3. Kernel/driver update only (verifies existing APFS container, backs up old EFI):
+#   # 5. Kernel/driver update only (verifies existing APFS container, backs up old EFI):
 #   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir . --yes
 
 set -euo pipefail
 
 ESP_DEV=""
 MACOS_DEV=""
+DISK_DEV=""
+AUTO_PARTITION=0
+GAP_CHOICE=""
 IMG_DIR="."
 ESP_ONLY=0
 DO_WRITE=0
@@ -28,117 +37,295 @@ BACKUP_DIR=""
 NO_BACKUP=0
 IDENTITY_FILE=""
 NO_IDENTITY=0
+FLASH_LANG_OPT="auto"
+FLASH_LANG="en"
+
+# Pre-scan for --lang so --help and argument errors respect it immediately.
+_prev=""
+for _arg in "$@"; do
+  if [ "$_prev" = "--lang" ]; then
+    FLASH_LANG_OPT="$_arg"
+    _prev=""
+  elif [ "$_arg" = "--lang" ]; then
+    _prev="--lang"
+  else
+    case "$_arg" in
+      --lang=*) FLASH_LANG_OPT="${_arg#--lang=}" ;;
+    esac
+    _prev=""
+  fi
+done
+unset _prev _arg
+
+detect_lang() {
+  case "$FLASH_LANG_OPT" in
+    zh|ZH|zh-CN|zh-cn|zh_CN|zh_cn) FLASH_LANG="zh"; return ;;
+    en|EN|en-US|en-us|en_US|en_us) FLASH_LANG="en"; return ;;
+    auto|AUTO|"") ;;
+    *)
+      echo "Error: invalid --lang value '$FLASH_LANG_OPT' (use auto, en, or zh)." >&2
+      exit 2
+      ;;
+  esac
+  local loc="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+  case "$loc" in
+    zh*|ZH*) FLASH_LANG="zh" ;;
+    *) FLASH_LANG="en" ;;
+  esac
+}
+detect_lang
+export FLASH_LANG
+
+msg() {
+  if [ "$FLASH_LANG" = "zh" ]; then
+    printf '%s\n' "$2"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+err() {
+  if [ "$FLASH_LANG" = "zh" ]; then
+    printf '错误: %s\n' "$2" >&2
+  else
+    printf 'Error: %s\n' "$1" >&2
+  fi
+}
 
 usage() {
-  cat <<'EOF'
+  if [ "$FLASH_LANG" = "zh" ]; then
+    cat <<'EOF'
+用法:
+  方式一（推荐，从未分配空闲空间自动分区并完整刷写，盘首/盘中/盘尾均可）:
+    sudo flash-gaokun3.sh --auto-partition --disk <整盘设备> [--gap <编号>] [选项]
+
+  方式二（使用已手动建好的分区）:
+    sudo flash-gaokun3.sh --esp-dev <EFI分区> [--macos-dev <APFS分区> | --esp-only] [选项]
+
+默认运行在【只读预检模式】（不会修改 GPT 分区表或写入任何磁盘）。确认方案无误后加 --yes 执行写入。
+
+选项:
+  --auto-partition                  在 --disk 的未分配空闲空间中自动划分 1 GiB MAC27EFI (EF00) 与 macOS (AF0A)
+                                    不触碰现有 Windows/Linux 分区，空闲空间位于盘首、盘中或盘尾均可
+  --disk <DEV>                      配合 --auto-partition 使用的目标整盘设备（例如 /dev/nvme0n1）
+  --gap <N>                         当磁盘存在多段可用空闲空间时，选择第 N 段（从 1 开始，按预检输出编号）
+  --esp-dev <DEV>, --esp <DEV>      手动指定目标 1 GiB FAT32 MAC27EFI 分区（例如 /dev/nvme0n1p5）
+  --macos-dev <DEV>, --macos <DEV>  手动指定目标 Apple_APFS macOS 分区（例如 /dev/nvme0n1p6）
+  --esp-only                        仅更新 MAC27EFI 内核/驱动（会先严格校验现有 APFS 容器与卷 UUID）
+  --dir <DIR>                       包含 MAC27EFI.img.zst、layout.json、SHA256SUMS 及 Shared.raw.zst* 的目录（默认: .）
+  --identity <FILE>                 指定已有 64 字节 IDENTITY.BIN v2（默认继承旧 ESP 身份，首次刷写自动生成）
+  --no-identity                     仅用于诊断：保留通用占位 ADT，不写入独立序列号/MLB/ROM/ECID
+  --yes                             全部预检通过后执行分区/写入
+  --dry-run                         显式只读预检（默认行为，不可与 --yes 同用）
+  --relabel-gpt                     手动模式下显式授权 sgdisk 修改目标分区的 EF00/MAC27EFI 和 AF0A/macOS 标签
+  --backup-dir <DIR>                --esp-only 模式下旧 MAC27EFI 备份目录（默认: ./esp-backup-<时间戳>）
+  --no-backup                       --esp-only 模式下跳过旧 MAC27EFI 备份
+  --lang <auto|en|zh>               界面语言（默认 auto，按 LC_ALL/LC_MESSAGES/LANG 自动切换中英文）
+  -h, --help                        显示此帮助信息
+EOF
+  else
+    cat <<'EOF'
 Usage:
-  sudo flash-gaokun3.sh --esp-dev <ESP_PART> [--macos-dev <APFS_PART> | --esp-only] [options]
+  Auto-partition from unallocated free space anywhere on disk (start, middle, or tail):
+    sudo flash-gaokun3.sh --auto-partition --disk <DISK_DEV> [--gap <N>] [options]
+
+  Manual pre-created partitions:
+    sudo flash-gaokun3.sh --esp-dev <ESP_PART> [--macos-dev <APFS_PART> | --esp-only] [options]
 
 Default mode is READ-ONLY PREFLIGHT (no disk or GPT changes). Pass --yes to write.
 
 Options:
+  --auto-partition                  Auto-carve 1 GiB MAC27EFI (EF00) + macOS (AF0A) from unallocated GPT free space
+                                    on --disk without touching existing partitions (start, middle, or tail of disk)
+  --disk <DEV>                      Target whole disk for --auto-partition (e.g. /dev/nvme0n1)
+  --gap <N>                         Select 1-indexed qualifying free gap when multiple gaps exist on --disk
   --esp-dev <DEV>, --esp <DEV>      Target 1 GiB FAT32 MAC27EFI partition (e.g. /dev/nvme0n1p5)
   --macos-dev <DEV>, --macos <DEV>  Target Apple_APFS macOS partition (e.g. /dev/nvme0n1p6)
   --esp-only                        Update MAC27EFI only (verifies existing APFS container first)
   --dir <DIR>                       Directory with MAC27EFI.img.zst, layout.json, SHA256SUMS, and Shared.raw.zst* (default: .)
   --identity <FILE>                 Use an existing 64-byte IDENTITY.BIN v2 (default: inherit from old ESP or generate once)
   --no-identity                     Diagnostic only: keep generic placeholder ADT without per-device Serial/MLB/ROM/ECID
-  --yes                             Confirm writing after all preflight checks pass
+  --yes                             Confirm partitioning/writing after all preflight checks pass
   --dry-run                         Explicit read-only preflight (default; conflicts with --yes)
   --relabel-gpt                     Explicitly allow sgdisk to set EF00/MAC27EFI and AF0A/macOS GPT metadata
   --backup-dir <DIR>                Directory for old MAC27EFI backup in --esp-only mode (default: ./esp-backup-<timestamp>)
   --no-backup                       Skip old MAC27EFI backup in --esp-only mode
+  --lang <auto|en|zh>               Output language (default: auto from LC_ALL/LC_MESSAGES/LANG)
   -h, --help                        Show this help
 EOF
+  fi
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --auto-partition) AUTO_PARTITION=1; shift ;;
+    --disk)
+      [ $# -ge 2 ] || { err "--disk requires a whole-disk device path." "--disk 需要指定整盘设备路径。"; exit 2; }
+      [ -z "$DISK_DEV" ] || { err "duplicate --disk option." "重复指定了 --disk 参数。"; exit 2; }
+      DISK_DEV="$2"; shift 2 ;;
+    --gap)
+      [ $# -ge 2 ] || { err "--gap requires a positive integer index." "--gap 需要指定一个正整数编号。"; exit 2; }
+      [ -z "$GAP_CHOICE" ] || { err "duplicate --gap option." "重复指定了 --gap 参数。"; exit 2; }
+      GAP_CHOICE="$2"; shift 2 ;;
     --esp|--esp-dev)
-      [ $# -ge 2 ] || { echo "Error: $1 requires a device path." >&2; exit 2; }
-      [ -z "$ESP_DEV" ] || { echo "Error: duplicate --esp/--esp-dev option." >&2; exit 2; }
+      [ $# -ge 2 ] || { err "$1 requires a device path." "$1 需要指定分区设备路径。"; exit 2; }
+      [ -z "$ESP_DEV" ] || { err "duplicate --esp/--esp-dev option." "重复指定了 --esp/--esp-dev 参数。"; exit 2; }
       ESP_DEV="$2"; shift 2 ;;
     --macos|--macos-dev)
-      [ $# -ge 2 ] || { echo "Error: $1 requires a device path." >&2; exit 2; }
-      [ -z "$MACOS_DEV" ] || { echo "Error: duplicate --macos/--macos-dev option." >&2; exit 2; }
+      [ $# -ge 2 ] || { err "$1 requires a device path." "$1 需要指定分区设备路径。"; exit 2; }
+      [ -z "$MACOS_DEV" ] || { err "duplicate --macos/--macos-dev option." "重复指定了 --macos/--macos-dev 参数。"; exit 2; }
       MACOS_DEV="$2"; shift 2 ;;
     --esp-only) ESP_ONLY=1; shift ;;
     --dir)
-      [ $# -ge 2 ] || { echo "Error: --dir requires a path." >&2; exit 2; }
+      [ $# -ge 2 ] || { err "--dir requires a path." "--dir 需要指定目录路径。"; exit 2; }
       IMG_DIR="$2"; shift 2 ;;
     --identity)
-      [ $# -ge 2 ] || { echo "Error: --identity requires a file path." >&2; exit 2; }
-      [ -z "$IDENTITY_FILE" ] || { echo "Error: duplicate --identity option." >&2; exit 2; }
+      [ $# -ge 2 ] || { err "--identity requires a file path." "--identity 需要指定文件路径。"; exit 2; }
+      [ -z "$IDENTITY_FILE" ] || { err "duplicate --identity option." "重复指定了 --identity 参数。"; exit 2; }
       IDENTITY_FILE="$2"; shift 2 ;;
     --no-identity) NO_IDENTITY=1; shift ;;
     --yes) DO_WRITE=1; shift ;;
     --dry-run) EXPLICIT_DRY_RUN=1; shift ;;
     --relabel-gpt) RELABEL_GPT=1; shift ;;
     --backup-dir)
-      [ $# -ge 2 ] || { echo "Error: --backup-dir requires a path." >&2; exit 2; }
+      [ $# -ge 2 ] || { err "--backup-dir requires a path." "--backup-dir 需要指定目录路径。"; exit 2; }
       BACKUP_DIR="$2"; shift 2 ;;
     --no-backup) NO_BACKUP=1; shift ;;
+    --lang)
+      [ $# -ge 2 ] || { err "--lang requires a value (auto, en, or zh)." "--lang 需要指定参数值（auto、en 或 zh）。"; exit 2; }
+      FLASH_LANG_OPT="$2"; detect_lang; export FLASH_LANG; shift 2 ;;
+    --lang=*)
+      FLASH_LANG_OPT="${1#--lang=}"; detect_lang; export FLASH_LANG; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "Error: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)
+      err "unknown option: $1" "未知选项: $1"
+      usage >&2
+      exit 2 ;;
   esac
 done
 
 if [ "$DO_WRITE" -eq 1 ] && [ "$EXPLICIT_DRY_RUN" -eq 1 ]; then
-  echo "Error: --yes and --dry-run cannot be used together." >&2
+  err "--yes and --dry-run cannot be used together." "--yes 与 --dry-run 不能同时使用。"
   exit 2
 fi
 if [ "$NO_IDENTITY" -eq 1 ] && [ -n "$IDENTITY_FILE" ]; then
-  echo "Error: --identity and --no-identity cannot be used together." >&2
+  err "--identity and --no-identity cannot be used together." "--identity 与 --no-identity 不能同时使用。"
   exit 2
 fi
-[ -n "$ESP_DEV" ] || { echo "Error: --esp-dev (or --esp) is required." >&2; usage >&2; exit 2; }
-if [ "$ESP_ONLY" -eq 0 ] && [ -z "$MACOS_DEV" ]; then
-  echo "Error: specify --macos-dev <DEV> (or --macos <DEV>) or pass --esp-only." >&2
-  usage >&2
-  exit 2
+if [ -n "$GAP_CHOICE" ]; then
+  case "$GAP_CHOICE" in
+    ""|*[!0-9]*|0)
+      err "--gap must be a positive integer (1, 2, ...), got '$GAP_CHOICE'." "--gap 必须为正整数（1、2、...），当前输入为 '$GAP_CHOICE'。"
+      exit 2 ;;
+  esac
 fi
+
+if [ "$AUTO_PARTITION" -eq 1 ]; then
+  if [ -z "$DISK_DEV" ]; then
+    err "--auto-partition requires --disk <DISK_DEV> (e.g. --disk /dev/nvme0n1)." "--auto-partition 必须配合 --disk <整盘设备> 使用（例如 --disk /dev/nvme0n1）。"
+    usage >&2
+    exit 2
+  fi
+  if [ -n "$ESP_DEV" ] || [ -n "$MACOS_DEV" ]; then
+    err "--auto-partition cannot be combined with --esp-dev or --macos-dev." "--auto-partition 不能与 --esp-dev 或 --macos-dev 同时使用。"
+    exit 2
+  fi
+  if [ "$ESP_ONLY" -eq 1 ]; then
+    err "--auto-partition cannot be combined with --esp-only." "--auto-partition 不能与 --esp-only 同时使用。"
+    exit 2
+  fi
+  if [ "$RELABEL_GPT" -eq 1 ]; then
+    err "--auto-partition cannot be combined with --relabel-gpt (new partitions are labeled automatically)." "--auto-partition 不能与 --relabel-gpt 同时使用（新建分区会自动设置正确的 GPT 类型与名称）。"
+    exit 2
+  fi
+else
+  if [ -n "$DISK_DEV" ] || [ -n "$GAP_CHOICE" ]; then
+    err "--disk and --gap are only valid together with --auto-partition." "--disk 和 --gap 仅在启用 --auto-partition 时有效。"
+    exit 2
+  fi
+  if [ -z "$ESP_DEV" ]; then
+    err "--esp-dev (or --esp) is required, or use --auto-partition --disk <DISK_DEV>." "必须指定 --esp-dev（或 --esp），或改用 --auto-partition --disk <整盘设备>。"
+    usage >&2
+    exit 2
+  fi
+  if [ "$ESP_ONLY" -eq 0 ] && [ -z "$MACOS_DEV" ]; then
+    err "specify --macos-dev <DEV> (or --macos <DEV>) or pass --esp-only." "请指定 --macos-dev <DEV>（或 --macos <DEV>），或传入 --esp-only。"
+    usage >&2
+    exit 2
+  fi
+fi
+
 if [ "$DO_WRITE" -eq 1 ] && [ "$(id -u)" -ne 0 ] && [ "${GK3_FLASH_ALLOW_NONROOT:-0}" != "1" ]; then
-  echo "Error: run as root (sudo) with --yes to write block devices." >&2
+  err "run as root (sudo) with --yes to write block devices." "使用 --yes 写入块设备时必须以 root（sudo）权限运行。"
   exit 1
 fi
 
 REQ_TOOLS=(python3 lsblk blockdev findmnt zstd dd sha256sum)
-if [ "$RELABEL_GPT" -eq 1 ]; then
+if [ "$RELABEL_GPT" -eq 1 ] || [ "$AUTO_PARTITION" -eq 1 ]; then
   REQ_TOOLS+=(sgdisk)
 fi
 for cmd in "${REQ_TOOLS[@]}"; do
-  command -v "$cmd" >/dev/null 2>&1 || { echo "Error: missing required tool '$cmd'" >&2; exit 1; }
+  command -v "$cmd" >/dev/null 2>&1 || {
+    err "missing required tool '$cmd'" "缺少必需工具 '$cmd'（请先安装对应软件包，如 gdisk / zstd / util-linux）。"
+    exit 1
+  }
 done
+
+check_whole_disk() {
+  local disk="$1"
+  if [ "${GK3_FLASH_TEST_MOCK_DEV:-0}" = "1" ]; then
+    [ -e "$disk" ] || { err "mock disk $disk does not exist." "模拟磁盘 $disk 不存在。"; exit 1; }
+  else
+    [ -b "$disk" ] || { err "$disk is not a block device." "$disk 不是块设备。"; exit 1; }
+  fi
+  local dtype
+  dtype="$(lsblk -ndo TYPE "$disk" 2>/dev/null | head -n 1 || true)"
+  if [ "$dtype" != "disk" ] && [ "$dtype" != "loop" ]; then
+    err "$disk must be a whole disk (lsblk TYPE='disk' or 'loop'), got '${dtype:-unknown}'." \
+        "$disk 必须是整盘设备（lsblk TYPE 应为 'disk' 或 'loop'），当前为 '${dtype:-unknown}'。"
+    exit 1
+  fi
+}
 
 check_block_and_unmounted() {
   local dev="$1"
   if [ "${GK3_FLASH_TEST_MOCK_DEV:-0}" = "1" ]; then
-    [ -e "$dev" ] || { echo "Error: mock target $dev does not exist." >&2; exit 1; }
+    [ -e "$dev" ] || { err "mock target $dev does not exist." "模拟目标设备 $dev 不存在。"; exit 1; }
   else
-    [ -b "$dev" ] || { echo "Error: $dev is not a block device." >&2; exit 1; }
+    [ -b "$dev" ] || { err "$dev is not a block device." "$dev 不是块设备。"; exit 1; }
   fi
   local dtype
   dtype="$(lsblk -ndo TYPE "$dev" 2>/dev/null | head -n 1 || true)"
   if [ "$dtype" != "part" ]; then
-    echo "Error: $dev must be a partition (lsblk TYPE='part'), got '${dtype:-unknown}'." >&2
+    err "$dev must be a partition (lsblk TYPE='part'), got '${dtype:-unknown}'." \
+        "$dev 必须是分区设备（lsblk TYPE='part'），当前为 '${dtype:-unknown}'。"
     exit 1
   fi
   local rc=0
   findmnt -rn -S "$dev" >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
-    echo "Error: $dev is currently mounted. Unmount it first." >&2
+    err "$dev is currently mounted. Unmount it first." "$dev 当前已挂载，请先卸载（umount）后再操作。"
     exit 1
   elif [ "$rc" -ne 1 ]; then
-    echo "Error: findmnt failed (exit $rc) checking $dev; refusing to continue." >&2
+    err "findmnt failed (exit $rc) checking $dev; refusing to continue." "findmnt 检查 $dev 失败（退出码 $rc），拒绝继续。"
     exit 1
   fi
+}
+
+part_dev_path() {
+  local disk="$1"
+  local num="$2"
+  case "$disk" in
+    *[0-9]) printf '%sp%s\n' "$disk" "$num" ;;
+    *)      printf '%s%s\n' "$disk" "$num" ;;
+  esac
 }
 
 part_parent_disk() {
   local dev="$1"
   local pk
   pk="$(lsblk -ndo PKNAME "$dev" 2>/dev/null | head -n 1 || true)"
-  [ -n "$pk" ] || { echo "Error: cannot resolve parent disk for $dev." >&2; exit 1; }
+  [ -n "$pk" ] || { err "cannot resolve parent disk for $dev." "无法解析 $dev 所属的父磁盘。"; exit 1; }
   if [ "${GK3_FLASH_TEST_MOCK_DEV:-0}" = "1" ] && [ -e "$pk" ]; then
     printf '%s\n' "$pk"
   else
@@ -154,7 +341,7 @@ part_number() {
   fi
   local pn
   pn="$(lsblk -ndo PARTN "$dev" 2>/dev/null | head -n 1 || true)"
-  [ -n "$pn" ] || { echo "Error: cannot determine GPT partition number for $dev." >&2; exit 1; }
+  [ -n "$pn" ] || { err "cannot determine GPT partition number for $dev." "无法确定 $dev 的 GPT 分区号。"; exit 1; }
   printf '%s\n' "$pn"
 }
 
@@ -171,9 +358,9 @@ elif [ -f "$SCRIPT_DIR/identity.py" ]; then
   IDENTITY_TOOL="$SCRIPT_DIR/identity.py"
 fi
 
-[ -f "$ESP_IMG" ] || { echo "Error: missing $ESP_IMG" >&2; exit 1; }
-[ -f "$LAYOUT_JSON" ] || { echo "Error: missing $LAYOUT_JSON" >&2; exit 1; }
-[ -f "$SUMS_FILE" ] || { echo "Error: missing $SUMS_FILE (required for integrity verification)." >&2; exit 1; }
+[ -f "$ESP_IMG" ] || { err "missing $ESP_IMG" "缺少文件 $ESP_IMG"; exit 1; }
+[ -f "$LAYOUT_JSON" ] || { err "missing $LAYOUT_JSON" "缺少文件 $LAYOUT_JSON"; exit 1; }
+[ -f "$SUMS_FILE" ] || { err "missing $SUMS_FILE (required for integrity verification)." "缺少文件 $SUMS_FILE（完整性校验必需）。"; exit 1; }
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/gk3-flash.XXXXXX")"
 
@@ -184,18 +371,18 @@ safe_umount() {
   if [ "$rc" -eq 1 ]; then
     return 0
   elif [ "$rc" -ne 0 ]; then
-    echo "Error: findmnt failed (exit $rc) checking $mnt; refusing to continue." >&2
+    err "findmnt failed (exit $rc) checking $mnt; refusing to continue." "findmnt 检查 $mnt 失败（退出码 $rc），拒绝继续。"
     return 1
   fi
   sync
   if ! umount "$mnt"; then
-    echo "Error: failed to unmount $mnt; refusing to continue or delete mount directory." >&2
+    err "failed to unmount $mnt; refusing to continue or delete mount directory." "无法卸载 $mnt，拒绝继续或删除挂载目录。"
     return 1
   fi
   rc=0
   findmnt -rn "$mnt" >/dev/null 2>&1 || rc=$?
   if [ "$rc" -ne 1 ]; then
-    echo "Error: $mnt is still mounted or mount state uncertain after umount (findmnt exit $rc)." >&2
+    err "$mnt is still mounted or mount state uncertain after umount (findmnt exit $rc)." "umount 后 $mnt 仍处于挂载状态或状态未知（findmnt 退出码 $rc）。"
     return 1
   fi
   return 0
@@ -361,7 +548,12 @@ PY
 
   local py_rc=0
   python3 - "$IDENTITY_TOOL" "$stage" "$out_id" "$require_pair" <<'PY' || py_rc=$?
-import importlib.util, pathlib, struct, sys
+import importlib.util, os, pathlib, struct, sys
+
+ZH = os.environ.get("FLASH_LANG") == "zh"
+def fail_id(en: str, zh: str) -> None:
+    print(f"错误: {zh}" if ZH else f"Error: {en}", file=sys.stderr)
+    sys.exit(2)
 
 id_path, stage, out_id = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 require_pair = sys.argv[4] == "1"
@@ -382,8 +574,10 @@ if bin_path.is_file():
         id_mod.unpack(raw_bin)
         bin_prof = raw_bin
     except Exception as exc:
-        print(f"Error: existing EFI/UniXNU/IDENTITY.BIN is corrupt ({exc}); refusing to silently overwrite. Pass --identity <file> or --no-identity explicitly.", file=sys.stderr)
-        sys.exit(2)
+        fail_id(
+            f"existing EFI/UniXNU/IDENTITY.BIN is corrupt ({exc}); refusing to silently overwrite. Pass --identity <file> or --no-identity explicitly.",
+            f"现有 EFI/UniXNU/IDENTITY.BIN 已损坏（{exc}），拒绝静默覆盖。请显式传入 --identity <文件> 或 --no-identity。",
+        )
 
 adt_prof = None
 adt_partial = False
@@ -401,93 +595,109 @@ if adt_path.is_file():
                 if ec and len(ec) == 8 and struct.unpack("<Q", ec)[0] not in (0, 1):
                     adt_ecid = ec
     except Exception as exc:
-        print(f"Error: failed to parse existing {adt_name} ({exc}); refusing to silently regenerate identity.", file=sys.stderr)
-        sys.exit(2)
+        fail_id(
+            f"failed to parse existing {adt_name} ({exc}); refusing to silently regenerate identity.",
+            f"解析现有 {adt_name} 失败（{exc}），拒绝静默重新生成设备身份。",
+        )
 
 if bin_prof is not None and adt_prof is not None:
     if bin_prof != adt_prof:
-        print(
-            f"Error: existing EFI/UniXNU/IDENTITY.BIN (fp={id_mod.fingerprint(bin_prof)}) conflicts with "
+        fail_id(
+            f"existing EFI/UniXNU/IDENTITY.BIN (fp={id_mod.fingerprint(bin_prof)}) conflicts with "
             f"{adt_name} (fp={id_mod.fingerprint(adt_prof)}); pass --identity <file> to choose explicitly.",
-            file=sys.stderr,
+            f"现有 EFI/UniXNU/IDENTITY.BIN（fp={id_mod.fingerprint(bin_prof)}）与 "
+            f"{adt_name}（fp={id_mod.fingerprint(adt_prof)}）冲突；请使用 --identity <文件> 显式指定。",
         )
-        sys.exit(2)
     id_mod.write_private_file(out_id, bin_prof)
     sys.exit(0)
 
 if bin_prof is not None:
     if require_pair:
-        print(
-            f"Error: input ESP image has EFI/UniXNU/IDENTITY.BIN but {adt_name} is not personalized to match it.",
-            file=sys.stderr,
+        fail_id(
+            f"input ESP image has EFI/UniXNU/IDENTITY.BIN but {adt_name} is not personalized to match it.",
+            f"输入 ESP 镜像包含 EFI/UniXNU/IDENTITY.BIN，但 {adt_name} 未与之匹配个性化。",
         )
-        sys.exit(2)
     if adt_ecid is not None and id_mod.unpack(bin_prof)[0] != adt_ecid:
-        print(
-            f"Error: existing EFI/UniXNU/IDENTITY.BIN ECID conflicts with {adt_name} unique-chip-id; "
+        fail_id(
+            f"existing EFI/UniXNU/IDENTITY.BIN ECID conflicts with {adt_name} unique-chip-id; "
             "pass --identity <file> to choose explicitly.",
-            file=sys.stderr,
+            f"现有 EFI/UniXNU/IDENTITY.BIN 的 ECID 与 {adt_name} 的 unique-chip-id 冲突；请使用 --identity <文件> 显式指定。",
         )
-        sys.exit(2)
     id_mod.write_private_file(out_id, bin_prof)
     sys.exit(0)
 
 if adt_prof is not None:
     if require_pair:
-        print(
-            f"Error: input ESP image has personalized {adt_name} without a matching EFI/UniXNU/IDENTITY.BIN.",
-            file=sys.stderr,
+        fail_id(
+            f"input ESP image has personalized {adt_name} without a matching EFI/UniXNU/IDENTITY.BIN.",
+            f"输入 ESP 镜像包含已个性化的 {adt_name}，但缺少匹配的 EFI/UniXNU/IDENTITY.BIN。",
         )
-        sys.exit(2)
     id_mod.write_private_file(out_id, adt_prof)
     sys.exit(0)
 
 if adt_partial:
-    print(
-        f"Error: existing {adt_name} carries a partial identity or device ECID without a full IDENTITY.BIN; "
+    fail_id(
+        f"existing {adt_name} carries a partial identity or device ECID without a full IDENTITY.BIN; "
         "refusing to silently regenerate and replace it. Pass --identity <file> or --no-identity explicitly.",
-        file=sys.stderr,
+        f"现有 {adt_name} 含有部分设备身份或 ECID 但缺少完整 IDENTITY.BIN，拒绝静默重置。请显式传入 --identity <文件> 或 --no-identity。",
     )
-    sys.exit(2)
 
 sys.exit(10)
 PY
   return "$py_rc"
 }
 
-echo "[preflight] Checking target devices and mount state..."
-check_block_and_unmounted "$ESP_DEV"
-ESP_DISK="$(part_parent_disk "$ESP_DEV")"
-ESP_NUM="$(part_number "$ESP_DEV")"
-ESP_BYTES="$(blockdev --getsize64 "$ESP_DEV")"
-if [ "$ESP_BYTES" -ne 1073741824 ]; then
-  echo "Error: $ESP_DEV size is $ESP_BYTES bytes; expected exactly 1073741824 bytes (1 GiB)." >&2
-  exit 1
-fi
+ESP_DISK=""
+ESP_NUM=""
+MACOS_NUM=""
+ESP_BYTES=1073741824
 
-if [ -n "$MACOS_DEV" ]; then
-  check_block_and_unmounted "$MACOS_DEV"
-  [ "$(readlink -f "$ESP_DEV")" != "$(readlink -f "$MACOS_DEV")" ] || {
-    echo "Error: --esp-dev and --macos-dev must be different partitions." >&2; exit 1;
-  }
-  MACOS_DISK="$(part_parent_disk "$MACOS_DEV")"
-  MACOS_NUM="$(part_number "$MACOS_DEV")"
-  if [ "$(readlink -f "$ESP_DISK")" != "$(readlink -f "$MACOS_DISK")" ]; then
-    echo "Error: --esp-dev ($ESP_DISK) and --macos-dev ($MACOS_DISK) must be on the same NVMe disk." >&2
+if [ "$AUTO_PARTITION" -eq 1 ]; then
+  msg "[preflight] Checking target whole disk $DISK_DEV for --auto-partition..." \
+      "[预检] 正在检查目标整盘 $DISK_DEV（自动分区模式）..."
+  check_whole_disk "$DISK_DEV"
+  ESP_DISK="$DISK_DEV"
+else
+  msg "[preflight] Checking target devices and mount state..." \
+      "[预检] 正在检查目标分区设备与挂载状态..."
+  check_block_and_unmounted "$ESP_DEV"
+  ESP_DISK="$(part_parent_disk "$ESP_DEV")"
+  ESP_NUM="$(part_number "$ESP_DEV")"
+  ESP_BYTES="$(blockdev --getsize64 "$ESP_DEV")"
+  if [ "$ESP_BYTES" -ne 1073741824 ]; then
+    err "$ESP_DEV size is $ESP_BYTES bytes; expected exactly 1073741824 bytes (1 GiB)." \
+        "$ESP_DEV 大小为 $ESP_BYTES 字节；必须恰好为 1073741824 字节（1 GiB）。"
     exit 1
+  fi
+
+  if [ -n "$MACOS_DEV" ]; then
+    check_block_and_unmounted "$MACOS_DEV"
+    [ "$(readlink -f "$ESP_DEV")" != "$(readlink -f "$MACOS_DEV")" ] || {
+      err "--esp-dev and --macos-dev must be different partitions." "--esp-dev 与 --macos-dev 必须是不同的分区。"
+      exit 1
+    }
+    MACOS_DISK="$(part_parent_disk "$MACOS_DEV")"
+    MACOS_NUM="$(part_number "$MACOS_DEV")"
+    if [ "$(readlink -f "$ESP_DISK")" != "$(readlink -f "$MACOS_DISK")" ]; then
+      err "--esp-dev ($ESP_DISK) and --macos-dev ($MACOS_DISK) must be on the same NVMe disk." \
+          "--esp-dev（$ESP_DISK）与 --macos-dev（$MACOS_DISK）必须位于同一块磁盘上。"
+      exit 1
+    fi
   fi
 fi
 
 # Run strict Python preflight for layout.json, SHA256SUMS, Shared.raw.zst.sha256,
 # split part sequence, zstd stream integrity, FAT32 BPB, APFS NXSB superblock,
-# and GPT non-overlap / type / label checks.
-echo "[preflight] Verifying checksums, compressed streams, APFS NXSB, and GPT metadata..."
-PREFLIGHT_INFO="$(python3 - "$IMG_DIR" "$ESP_DEV" "${MACOS_DEV:-}" "$ESP_DISK" "$ESP_NUM" "${MACOS_NUM:-}" "$ESP_ONLY" "$RELABEL_GPT" <<'PY'
+# and GPT non-overlap / free-gap planning / type / label checks.
+msg "[preflight] Verifying checksums, compressed streams, APFS NXSB, and GPT metadata..." \
+    "[预检] 正在校验 SHA-256、压缩镜像流、APFS NXSB 与 GPT 分区表..."
+PREFLIGHT_INFO="$(python3 - "$IMG_DIR" "${ESP_DEV:-}" "${MACOS_DEV:-}" "$ESP_DISK" "${ESP_NUM:-}" "${MACOS_NUM:-}" "$ESP_ONLY" "$RELABEL_GPT" "$AUTO_PARTITION" "${GAP_CHOICE:-}" <<'PY'
 from __future__ import annotations
 import hashlib
 import json
 import os
 import re
+import stat as _stat
 import struct
 import subprocess
 import sys
@@ -495,21 +705,36 @@ import uuid
 import zlib
 from pathlib import Path
 
+ZH = os.environ.get("FLASH_LANG") == "zh"
+
 img_dir = Path(sys.argv[1])
-esp_dev = Path(sys.argv[2])
+esp_dev = Path(sys.argv[2]) if sys.argv[2] else None
 macos_dev = Path(sys.argv[3]) if sys.argv[3] else None
 esp_disk = Path(sys.argv[4])
-esp_num = int(sys.argv[5])
+esp_num = int(sys.argv[5]) if sys.argv[5] else None
 macos_num = int(sys.argv[6]) if sys.argv[6] else None
 esp_only = sys.argv[7] == "1"
 relabel_gpt = sys.argv[8] == "1"
+auto_partition = sys.argv[9] == "1"
+gap_choice = int(sys.argv[10]) if sys.argv[10] else None
 
 ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 APFS_TYPE = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC").bytes_le
+ESP_BYTES = 1073741824
+ESP_SECTORS = ESP_BYTES // 512
+ALIGN_SECTORS = 2048  # 1 MiB alignment
 
-def fail(msg: str) -> None:
-    print(f"Error: {msg}", file=sys.stderr)
+def T(en: str, zh: str) -> str:
+    return zh if ZH else en
+
+def fail(en: str, zh: str | None = None) -> None:
+    text = zh if (ZH and zh is not None) else en
+    prefix = "错误: " if ZH else "Error: "
+    print(f"{prefix}{text}", file=sys.stderr)
     sys.exit(1)
+
+def fmt_gib(nbytes: int) -> str:
+    return f"{nbytes / (1 << 30):.2f} GiB"
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -526,15 +751,18 @@ def parse_sha256_file(path: Path) -> dict[str, str]:
             continue
         m = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", line)
         if not m:
-            fail(f"malformed checksum line {lineno} in {path}")
+            fail(f"malformed checksum line {lineno} in {path}", f"{path} 第 {lineno} 行校验格式无效")
         digest, name = m.group(1).lower(), m.group(2).strip()
         if "/" in name or "\\" in name:
-            fail(f"checksum file {path} line {lineno} contains unsafe path prefix: {name}")
+            fail(
+                f"checksum file {path} line {lineno} contains unsafe path prefix: {name}",
+                f"校验文件 {path} 第 {lineno} 行包含不安全路径前缀: {name}",
+            )
         if name in entries:
-            fail(f"duplicate entry '{name}' in {path}")
+            fail(f"duplicate entry '{name}' in {path}", f"{path} 中存在重复条目 '{name}'")
         entries[name] = digest
     if not entries:
-        fail(f"empty checksum file: {path}")
+        fail(f"empty checksum file: {path}", f"校验文件为空: {path}")
     return entries
 
 def apfs_fletcher64_ok(block: bytes) -> bool:
@@ -552,17 +780,26 @@ def apfs_fletcher64_ok(block: bytes) -> bool:
 
 def check_nxsb(block: bytes, expected_bytes: int, expected_container: str, label: str) -> None:
     if len(block) != 4096:
-        fail(f"{label}: could not read 4096-byte APFS superblock")
+        fail(f"{label}: could not read 4096-byte APFS superblock", f"{label}: 无法读取 4096 字节 APFS 超级块")
     if not apfs_fletcher64_ok(block):
-        fail(f"{label}: invalid APFS NXSB Fletcher-64 checksum")
+        fail(f"{label}: invalid APFS NXSB Fletcher-64 checksum", f"{label}: APFS NXSB Fletcher-64 校验无效")
     magic, blk_size, blk_count = struct.unpack_from("<4sIQ", block, 32)
     if magic != b"NXSB" or blk_size != 4096:
-        fail(f"{label}: missing APFS NXSB magic or wrong block size ({magic!r}, {blk_size})")
+        fail(
+            f"{label}: missing APFS NXSB magic or wrong block size ({magic!r}, {blk_size})",
+            f"{label}: 缺少 APFS NXSB 魔数或块大小错误 ({magic!r}, {blk_size})",
+        )
     if blk_count != expected_bytes // 4096:
-        fail(f"{label}: APFS container blocks {blk_count} != expected {expected_bytes // 4096}")
+        fail(
+            f"{label}: APFS container blocks {blk_count} != expected {expected_bytes // 4096}",
+            f"{label}: APFS 容器块数 {blk_count} 与预期 {expected_bytes // 4096} 不一致",
+        )
     got_uuid = str(uuid.UUID(bytes=block[72:88])).upper()
     if got_uuid != expected_container.upper():
-        fail(f"{label}: APFS container UUID {got_uuid} != layout.json {expected_container.upper()}")
+        fail(
+            f"{label}: APFS container UUID {got_uuid} != layout.json {expected_container.upper()}",
+            f"{label}: APFS 容器 UUID {got_uuid} 与 layout.json 中的 {expected_container.upper()} 不一致",
+        )
 
 def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, label: str) -> None:
     """Strictly verify all 4 APFS volume UUIDs (os, data, app, systemos) via container checkpoint + OMAP + APSB."""
@@ -576,12 +813,14 @@ def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, labe
 
         sb0 = read_blk(0)
         if len(sb0) != 4096 or not apfs_fletcher64_ok(sb0):
-            fail(f"{label}: invalid APFS NXSB block 0")
+            fail(f"{label}: invalid APFS NXSB block 0", f"{label}: APFS NXSB 块 0 无效")
         desc_blocks = struct.unpack_from("<I", sb0, 104)[0]
         desc_base = struct.unpack_from("<Q", sb0, 112)[0]
         if desc_base == 0 or desc_blocks == 0 or desc_blocks >= (1 << 31) or desc_base + desc_blocks > total_blocks:
-            fail(f"{label}: missing or unsupported APFS checkpoint descriptor area (base={desc_base}, blocks={desc_blocks})")
-        # Find latest valid checkpoint NXSB in descriptor area
+            fail(
+                f"{label}: missing or unsupported APFS checkpoint descriptor area (base={desc_base}, blocks={desc_blocks})",
+                f"{label}: 缺少或不支持的 APFS 检查点描述区 (base={desc_base}, blocks={desc_blocks})",
+            )
         best_sb = sb0
         best_xid = struct.unpack_from("<Q", sb0, 16)[0]
         for i in range(min(desc_blocks, 4096)):
@@ -596,11 +835,17 @@ def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, labe
         omap_oid = struct.unpack_from("<Q", best_sb, 160)[0]
         omap_blk = read_blk(omap_oid)
         if omap_oid == 0 or len(omap_blk) != 4096 or not apfs_fletcher64_ok(omap_blk):
-            fail(f"{label}: invalid or missing APFS container OMAP block (oid={omap_oid})")
+            fail(
+                f"{label}: invalid or missing APFS container OMAP block (oid={omap_oid})",
+                f"{label}: 缺少或无效的 APFS 容器 OMAP 块 (oid={omap_oid})",
+            )
         tree_oid = struct.unpack_from("<Q", omap_blk, 48)[0]
         fs_oids = [struct.unpack_from("<Q", best_sb, 184 + i * 8)[0] for i in range(4)]
         if not all(fs_oids):
-            fail(f"{label}: APFS container does not contain all 4 expected volumes (fs_oids={fs_oids})")
+            fail(
+                f"{label}: APFS container does not contain all 4 expected volumes (fs_oids={fs_oids})",
+                f"{label}: APFS 容器未包含全部 4 个预期卷 (fs_oids={fs_oids})",
+            )
 
         def omap_lookup(node_paddr: int, target_oid: int, depth: int = 0) -> int | None:
             if depth > 8:
@@ -638,14 +883,23 @@ def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, labe
         for role, foid in zip(roles, fs_oids):
             vpaddr = omap_lookup(tree_oid, foid)
             if vpaddr is None:
-                fail(f"{label}: could not resolve APFS volume '{role}' (oid={foid}) in container OMAP")
+                fail(
+                    f"{label}: could not resolve APFS volume '{role}' (oid={foid}) in container OMAP",
+                    f"{label}: 无法在容器 OMAP 中解析 APFS 卷 '{role}' (oid={foid})",
+                )
             apsb = read_blk(vpaddr)
             if len(apsb) != 4096 or not apfs_fletcher64_ok(apsb) or apsb[32:36] != b"APSB":
-                fail(f"{label}: invalid APSB superblock for volume '{role}'")
+                fail(
+                    f"{label}: invalid APSB superblock for volume '{role}'",
+                    f"{label}: 卷 '{role}' 的 APSB 超级块无效",
+                )
             got_vuuid = str(uuid.UUID(bytes=apsb[240:256])).upper()
             want_vuuid = layout_obj[role].upper()
             if got_vuuid != want_vuuid:
-                fail(f"{label}: existing APFS volume '{role}' UUID {got_vuuid} != layout.json {want_vuuid}")
+                fail(
+                    f"{label}: existing APFS volume '{role}' UUID {got_vuuid} != layout.json {want_vuuid}",
+                    f"{label}: 现有 APFS 卷 '{role}' 的 UUID {got_vuuid} 与 layout.json 中的 {want_vuuid} 不一致",
+                )
 
 def mtools_active_kernel_binding(img_path: Path) -> str | None:
     """Inspect active kernel inside a FAT32 ESP image/device for a GK3LAY01-<64hex> binding."""
@@ -692,37 +946,41 @@ def mtools_active_kernel_binding(img_path: Path) -> str | None:
 try:
     layout = json.loads((img_dir / "layout.json").read_text(encoding="utf-8"))
 except Exception as exc:
-    fail(f"invalid layout.json: {exc}")
+    fail(f"invalid layout.json: {exc}", f"layout.json 无效: {exc}")
 
 if layout.get("build", "26C91") != "26C91":
-    fail(f"layout.json build {layout.get('build')!r} is incompatible with this 26C91 flasher")
+    fail(
+        f"layout.json build {layout.get('build')!r} is incompatible with this 26C91 flasher",
+        f"layout.json 构建版本 {layout.get('build')!r} 与当前 26C91 刷写脚本不兼容",
+    )
 
 norm_layout: dict = {"build": "26C91"}
 seen_uuids: set[str] = set()
 for key in ("os", "data", "app", "systemos", "container", "esp_guid", "store_guid"):
     val = layout.get(key)
     if not isinstance(val, str):
-        fail(f"layout.json missing string field '{key}'")
+        fail(f"layout.json missing string field '{key}'", f"layout.json 缺少字符串字段 '{key}'")
     try:
         u = uuid.UUID(val)
     except ValueError:
-        fail(f"layout.json invalid UUID for '{key}': {val}")
+        fail(f"layout.json invalid UUID for '{key}': {val}", f"layout.json 字段 '{key}' 的 UUID 无效: {val}")
     if u.int == 0:
-        fail(f"layout.json zero UUID for '{key}'")
+        fail(f"layout.json zero UUID for '{key}'", f"layout.json 字段 '{key}' 不能为全零 UUID")
     up = str(u).upper()
     if up in seen_uuids:
-        fail(f"layout.json duplicate UUID for '{key}': {up}")
+        fail(f"layout.json duplicate UUID for '{key}': {up}", f"layout.json 字段 '{key}' 存在重复 UUID: {up}")
     seen_uuids.add(up)
     norm_layout[key] = up
 
 need_bytes = layout.get("bytes")
 if type(need_bytes) is not int or need_bytes <= 0 or need_bytes > (1 << 44) or need_bytes % 4096 != 0:
-    fail(f"layout.json invalid bytes value: {need_bytes!r}")
+    fail(f"layout.json invalid bytes value: {need_bytes!r}", f"layout.json bytes 字段无效: {need_bytes!r}")
 norm_layout["bytes"] = need_bytes
+macos_sectors = need_bytes // 512
 
 esp_serial_hex = layout.get("esp_serial")
 if not isinstance(esp_serial_hex, str) or not re.fullmatch(r"[0-9a-fA-F]{8}", esp_serial_hex) or int(esp_serial_hex, 16) == 0:
-    fail(f"layout.json invalid esp_serial: {esp_serial_hex!r}")
+    fail(f"layout.json invalid esp_serial: {esp_serial_hex!r}", f"layout.json esp_serial 无效: {esp_serial_hex!r}")
 esp_serial = int(esp_serial_hex, 16)
 norm_layout["esp_serial"] = esp_serial_hex.upper()
 expected_binding = "GK3LAY01-" + hashlib.sha256(
@@ -733,16 +991,19 @@ expected_binding = "GK3LAY01-" + hashlib.sha256(
 sums = parse_sha256_file(img_dir / "SHA256SUMS")
 for req_name in ("MAC27EFI.img.zst", "layout.json"):
     if req_name not in sums:
-        fail(f"SHA256SUMS is missing required entry '{req_name}'")
+        fail(f"SHA256SUMS is missing required entry '{req_name}'", f"SHA256SUMS 缺少必需条目 '{req_name}'")
 for name, expected in sums.items():
     target = img_dir / name
     if not target.is_file():
         if name in ("MAC27EFI.img.zst", "layout.json"):
-            fail(f"missing file referenced by SHA256SUMS: {target}")
+            fail(f"missing file referenced by SHA256SUMS: {target}", f"缺少 SHA256SUMS 引用的文件: {target}")
         continue
     actual = sha256_file(target)
     if actual != expected:
-        fail(f"SHA-256 mismatch for {name}: expected {expected}, got {actual}")
+        fail(
+            f"SHA-256 mismatch for {name}: expected {expected}, got {actual}",
+            f"{name} 的 SHA-256 校验不匹配: 预期 {expected}，实际 {actual}",
+        )
 
 # 3. Stream-verify MAC27EFI.img.zst decompression, exact 1 GiB size, and FAT32 BPB
 esp_img = img_dir / "MAC27EFI.img.zst"
@@ -758,41 +1019,54 @@ while chunk := p.stdout.read(1 << 20):
     esp_total += len(chunk)
 err_msg = p.stderr.read().decode("utf-8", "replace").strip()
 if p.wait() != 0:
-    fail(f"MAC27EFI.img.zst decompression failed: {err_msg}")
-if esp_total != 1073741824:
-    fail(f"decompressed MAC27EFI.img size is {esp_total} bytes; expected 1073741824 bytes")
+    fail(f"MAC27EFI.img.zst decompression failed: {err_msg}", f"MAC27EFI.img.zst 解压失败: {err_msg}")
+if esp_total != ESP_BYTES:
+    fail(
+        f"decompressed MAC27EFI.img size is {esp_total} bytes; expected {ESP_BYTES} bytes",
+        f"解压后的 MAC27EFI.img 大小为 {esp_total} 字节；必须为 {ESP_BYTES} 字节",
+    )
 if len(bpb) != 512 or bpb[510:512] != b"\x55\xaa" or bpb[71:90] != b"MAC27EFI   FAT32   ":
-    fail("decompressed MAC27EFI.img does not have a valid MAC27EFI FAT32 BPB")
+    fail(
+        "decompressed MAC27EFI.img does not have a valid MAC27EFI FAT32 BPB",
+        "解压后的 MAC27EFI.img 缺少有效的 MAC27EFI FAT32 BPB 引导头",
+    )
 if struct.unpack_from("<I", bpb, 67)[0] != esp_serial:
-    fail("decompressed MAC27EFI.img FAT serial does not match layout.json esp_serial")
+    fail(
+        "decompressed MAC27EFI.img FAT serial does not match layout.json esp_serial",
+        "解压后的 MAC27EFI.img FAT 卷序列号与 layout.json 的 esp_serial 不一致",
+    )
 esp_raw_sha = esp_hash.hexdigest()
 
 # 4. Strict GPT validation on parent disk (matches storage.gpt() and kernel GaokunNvmeGpt.h)
 if not esp_disk.exists():
-    fail(f"parent disk {esp_disk} does not exist")
+    fail(f"parent disk {esp_disk} does not exist", f"目标整盘 {esp_disk} 不存在")
 
-import stat as _stat
 disk_mode = esp_disk.stat().st_mode
 if _stat.S_ISBLK(disk_mode):
     disk_ss = int(subprocess.check_output(["blockdev", "--getss", str(esp_disk)], text=True).strip())
     if disk_ss != 512:
-        fail(f"unsupported logical sector size {disk_ss} on {esp_disk}; need 512-byte sectors")
+        fail(
+            f"unsupported logical sector size {disk_ss} on {esp_disk}; need 512-byte sectors",
+            f"{esp_disk} 逻辑扇区大小为 {disk_ss} 字节；仅支持 512 字节扇区",
+        )
     disk_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(esp_disk)], text=True).strip())
 else:
     disk_bytes = esp_disk.stat().st_size
 if disk_bytes < 68 * 512 or disk_bytes % 512 != 0:
-    fail(f"invalid parent disk size {disk_bytes} bytes on {esp_disk}")
+    fail(f"invalid parent disk size {disk_bytes} bytes on {esp_disk}", f"{esp_disk} 磁盘容量 {disk_bytes} 字节无效")
 disk_blocks = disk_bytes // 512
 
 gpt_needs_relabel = False
 discovered_macos_slot = None
+auto_plan: dict | None = None
+
 try:
     with esp_disk.open("rb") as f:
         def read_at(lba: int, size: int = 512) -> bytes:
             f.seek(lba * 512)
             data = f.read(size)
             if len(data) != size:
-                fail(f"short GPT read at LBA {lba} on {esp_disk}")
+                fail(f"short GPT read at LBA {lba} on {esp_disk}", f"读取 {esp_disk} LBA {lba} 处的 GPT 数据不完整")
             return data
 
         mbr = read_at(0)
@@ -801,43 +1075,52 @@ try:
             for i in range(446, 510, 16)
         )
         if not has_pmbr:
-            fail(f"missing or invalid protective MBR on {esp_disk}")
+            fail(f"missing or invalid protective MBR on {esp_disk}", f"{esp_disk} 缺少有效的保护性 MBR（非标准 GPT 磁盘）")
 
         def read_gpt_copy(cur_expected: int, alt_expected: int, label: str):
             head = bytearray(read_at(cur_expected))
             if head[:8] != b"EFI PART":
-                fail(f"missing {label} GPT signature on {esp_disk}")
+                fail(f"missing {label} GPT signature on {esp_disk}", f"{esp_disk} 缺少 {label} GPT 签名")
             hdr_size, hdr_crc = struct.unpack_from("<II", head, 12)
             if not (92 <= hdr_size <= 512):
-                fail(f"invalid {label} GPT header size {hdr_size} on {esp_disk}")
+                fail(f"invalid {label} GPT header size {hdr_size} on {esp_disk}", f"{esp_disk} 的 {label} GPT 头大小 {hdr_size} 无效")
             head[16:20] = b"\0\0\0\0"
             if (zlib.crc32(head[:hdr_size]) & 0xFFFFFFFF) != hdr_crc:
-                fail(f"corrupt {label} GPT header CRC on {esp_disk}")
+                fail(f"corrupt {label} GPT header CRC on {esp_disk}", f"{esp_disk} 的 {label} GPT 头 CRC 校验损坏")
             cur_lba, alt_lba, first, last, disk_guid, table_lba, count, stride, arr_crc = struct.unpack_from(
                 "<QQQQ16sQIII", head, 24
             )
             if (cur_lba, alt_lba) != (cur_expected, alt_expected):
-                fail(f"invalid {label} GPT header LBA pointers ({cur_lba}, {alt_lba}) on {esp_disk}")
+                fail(
+                    f"invalid {label} GPT header LBA pointers ({cur_lba}, {alt_lba}) on {esp_disk}",
+                    f"{esp_disk} 的 {label} GPT LBA 指针无效 ({cur_lba}, {alt_lba})",
+                )
             if not (0 < count <= 1024 and stride == 128):
-                fail(f"unsupported {label} GPT entry layout ({count} x {stride}) on {esp_disk}")
+                fail(
+                    f"unsupported {label} GPT entry layout ({count} x {stride}) on {esp_disk}",
+                    f"{esp_disk} 的 {label} GPT 分区表项布局不支持 ({count} x {stride})",
+                )
             sectors = (count * stride + 511) // 512
             if not (2 + sectors <= first <= last < disk_blocks - 1 - sectors):
-                fail(f"invalid {label} GPT usable LBA bounds ({first}..{last}) on {esp_disk}")
+                fail(
+                    f"invalid {label} GPT usable LBA bounds ({first}..{last}) on {esp_disk}",
+                    f"{esp_disk} 的 {label} GPT 可用 LBA 范围无效 ({first}..{last})",
+                )
             if cur_expected == 1:
                 if not (2 <= table_lba <= first - sectors):
-                    fail(f"invalid primary GPT array LBA {table_lba} on {esp_disk}")
+                    fail(f"invalid primary GPT array LBA {table_lba} on {esp_disk}", f"{esp_disk} 的主 GPT 分区数组位置无效 ({table_lba})")
             else:
                 if table_lba != disk_blocks - 1 - sectors:
-                    fail(f"invalid backup GPT array LBA {table_lba} on {esp_disk}")
+                    fail(f"invalid backup GPT array LBA {table_lba} on {esp_disk}", f"{esp_disk} 的备份 GPT 分区数组位置无效 ({table_lba})")
             entries = read_at(table_lba, count * stride)
             if (zlib.crc32(entries) & 0xFFFFFFFF) != arr_crc:
-                fail(f"corrupt {label} GPT partition array CRC on {esp_disk}")
+                fail(f"corrupt {label} GPT partition array CRC on {esp_disk}", f"{esp_disk} 的 {label} GPT 分区表数组 CRC 损坏")
             return hdr_size, first, last, disk_guid, count, entries
 
         primary = read_gpt_copy(1, disk_blocks - 1, "primary")
         backup = read_gpt_copy(disk_blocks - 1, 1, "backup")
         if primary != backup:
-            fail(f"primary and backup GPT copies disagree on {esp_disk}")
+            fail(f"primary and backup GPT copies disagree on {esp_disk}", f"{esp_disk} 的主/备 GPT 分区表不一致")
         _, first_usable, last_usable, _, part_count, entries = primary
 
         parts = []
@@ -851,9 +1134,15 @@ try:
             pguid = ent[16:32]
             lo, hi = struct.unpack_from("<QQ", ent, 32)
             if not (first_usable <= lo <= hi <= last_usable):
-                fail(f"GPT partition {idx + 1} bounds ({lo}..{hi}) outside usable range on {esp_disk}")
+                fail(
+                    f"GPT partition {idx + 1} bounds ({lo}..{hi}) outside usable range on {esp_disk}",
+                    f"{esp_disk} 的 GPT 分区 p{idx + 1} 范围 ({lo}..{hi}) 超出可用区域",
+                )
             if pguid == b"\0" * 16 or pguid in seen_pguids:
-                fail(f"duplicate or empty GPT partition GUID on slot {idx + 1} of {esp_disk}")
+                fail(
+                    f"duplicate or empty GPT partition GUID on slot {idx + 1} of {esp_disk}",
+                    f"{esp_disk} 分区槽位 {idx + 1} 的 GUID 为空或重复",
+                )
             seen_pguids.add(pguid)
             name = ent[56:128].decode("utf-16le", "ignore").rstrip("\0")
             slot = idx + 1
@@ -861,104 +1150,304 @@ try:
             by_slot[slot] = (lo, hi, ptype, name)
 
         if len(parts) > 32:
-            fail(f"too many GPT partitions ({len(parts)} > 32) on {esp_disk}")
+            fail(f"too many GPT partitions ({len(parts)} > 32) on {esp_disk}", f"{esp_disk} 分区数量过多 ({len(parts)} > 32)")
         parts_sorted = sorted(parts, key=lambda x: x[1])
         for a, b in zip(parts_sorted, parts_sorted[1:]):
             if a[2] >= b[1]:
-                fail(f"overlapping GPT partitions {a[0]} and {b[0]} on {esp_disk}")
+                fail(
+                    f"overlapping GPT partitions {a[0]} and {b[0]} on {esp_disk}",
+                    f"{esp_disk} 上的 GPT 分区 p{a[0]} 与 p{b[0]} 存在重叠",
+                )
 
-        if esp_num not in by_slot:
-            fail(f"ESP partition slot {esp_num} not found in GPT on {esp_disk}")
-        e_lo, e_hi, e_type, e_name = by_slot[esp_num]
-        if (e_hi - e_lo + 1) * 512 != 1073741824:
-            fail(f"GPT partition p{esp_num} size {(e_hi - e_lo + 1) * 512} B != 1073741824 B (1 GiB)")
-        if e_type != ESP_TYPE or e_name.upper() != "MAC27EFI":
-            gpt_needs_relabel = True
+        if auto_partition:
+            # Guard 1: Kernel portable GPT parser supports at most 32 partitions total.
+            if len(parts) + 2 > 32:
+                fail(
+                    f"cannot add 2 macOS partitions: {esp_disk} already has {len(parts)} partitions (kernel limit is 32)",
+                    f"无法再新增 2 个 macOS 分区: {esp_disk} 已有 {len(parts)} 个分区（内核上限为 32 个）",
+                )
+            # Guard 2: Refuse if MAC27EFI or macOS already exists on this disk.
+            existing_esp = [s for s, _, _, pt, nm in parts if pt == ESP_TYPE and nm.upper() == "MAC27EFI"]
+            existing_mac = [s for s, _, _, pt, nm in parts if pt == APFS_TYPE and nm == "macOS"]
+            if existing_esp or existing_mac:
+                fail(
+                    f"existing macOS partition(s) already present on {esp_disk} "
+                    f"(MAC27EFI slots={existing_esp}, macOS slots={existing_mac}); "
+                    "use --esp-dev/--macos-dev (or --esp-only) to update, or remove them first.",
+                    f"{esp_disk} 上已存在 macOS 分区（MAC27EFI 槽位={existing_esp}，macOS 槽位={existing_mac}）；"
+                    "若需重刷或更新内核请改用 --esp-dev/--macos-dev（或 --esp-only），或先手动删除旧分区。",
+                )
 
-        if macos_num is not None:
-            if macos_num not in by_slot:
-                fail(f"macOS partition slot {macos_num} not found in GPT on {esp_disk}")
-            m_lo, m_hi, m_type, m_name = by_slot[macos_num]
-            if (m_hi - m_lo + 1) * 512 != need_bytes:
-                fail(f"GPT partition p{macos_num} size {(m_hi - m_lo + 1) * 512} B != layout.json {need_bytes} B")
-            if m_type != APFS_TYPE or m_name != "macOS":
+            used_slots = {s for s, *_ in parts}
+            free_slots = [s for s in range(1, part_count + 1) if s not in used_slots]
+            if len(free_slots) < 2:
+                fail(
+                    f"fewer than 2 free GPT entry slots on {esp_disk}",
+                    f"{esp_disk} 剩余可用 GPT 分区槽位不足 2 个",
+                )
+            new_esp_slot, new_macos_slot = free_slots[0], free_slots[1]
+
+            # Enumerate all unallocated gaps anywhere on disk (start, middle, tail).
+            raw_gaps = []
+            cursor = first_usable
+            prev_p = None
+            for cur_p in parts_sorted:
+                if cursor < cur_p[1]:
+                    raw_gaps.append((cursor, cur_p[1] - 1, prev_p, cur_p))
+                cursor = cur_p[2] + 1
+                prev_p = cur_p
+            if cursor <= last_usable:
+                raw_gaps.append((cursor, last_usable, prev_p, None))
+
+            req_sectors = ESP_SECTORS + macos_sectors
+            req_bytes = ESP_BYTES + need_bytes
+            all_gaps = []
+            qualifying = []
+            for raw_lo, raw_hi, left_p, right_p in raw_gaps:
+                aligned_lo = ((raw_lo + ALIGN_SECTORS - 1) // ALIGN_SECTORS) * ALIGN_SECTORS
+                avail_secs = (raw_hi - aligned_lo + 1) if aligned_lo <= raw_hi else 0
+                avail_bytes = avail_secs * 512
+                if left_p is None and right_p is None:
+                    pos_en, pos_zh = "empty disk", "空盘"
+                elif left_p is None:
+                    pos_en = f"start (before p{right_p[0]} '{right_p[4] or 'unnamed'}')"
+                    pos_zh = f"盘首（位于 p{right_p[0]} '{right_p[4] or '未命名'}' 之前）"
+                elif right_p is None:
+                    pos_en = f"tail (after p{left_p[0]} '{left_p[4] or 'unnamed'}')"
+                    pos_zh = f"盘尾（位于 p{left_p[0]} '{left_p[4] or '未命名'}' 之后）"
+                else:
+                    pos_en = f"middle (between p{left_p[0]} and p{right_p[0]})"
+                    pos_zh = f"盘中（位于 p{left_p[0]} 与 p{right_p[0]} 之间）"
+                ginfo = {
+                    "raw_lo": raw_lo,
+                    "raw_hi": raw_hi,
+                    "aligned_lo": aligned_lo,
+                    "avail_secs": avail_secs,
+                    "avail_bytes": avail_bytes,
+                    "pos_en": pos_en,
+                    "pos_zh": pos_zh,
+                }
+                all_gaps.append(ginfo)
+                if avail_secs >= req_sectors:
+                    qualifying.append(ginfo)
+
+            if not qualifying:
+                max_avail = max((g["avail_bytes"] for g in all_gaps), default=0)
+                fail(
+                    f"no unallocated GPT gap on {esp_disk} can fit 1 GiB MAC27EFI + {fmt_gib(need_bytes)} macOS "
+                    f"(need {fmt_gib(req_bytes)} 1-MiB-aligned; largest free gap is {fmt_gib(max_avail)}). "
+                    "Shrink an existing partition first to leave unallocated space.",
+                    f"{esp_disk} 上没有足够大的未分配空间容纳 1 GiB MAC27EFI + {fmt_gib(need_bytes)} macOS"
+                    f"（需 {fmt_gib(req_bytes)} 1 MiB 对齐空间；当前最大可用未分配空间为 {fmt_gib(max_avail)}）。"
+                    "请先在 Windows 磁盘管理或 Linux GParted/resize2fs 中收缩现有分区，腾出未分配空间。",
+                )
+
+            if len(qualifying) > 1 and gap_choice is None:
+                lines = [
+                    T(
+                        f"multiple qualifying unallocated free gaps found on {esp_disk} (need {fmt_gib(req_bytes)}). "
+                        "Re-run with --gap <N> to select one:",
+                        f"{esp_disk} 上发现多段满足容量要求（需要 {fmt_gib(req_bytes)}）的未分配空间，"
+                        "请显式传入 --gap <编号> 选择要使用的区间:",
+                    )
+                ]
+                for i, g in enumerate(qualifying, 1):
+                    start_gib = (g["aligned_lo"] * 512) / (1 << 30)
+                    end_gib = ((g["raw_hi"] + 1) * 512) / (1 << 30)
+                    leftover = g["avail_bytes"] - req_bytes
+                    pos = g["pos_zh"] if ZH else g["pos_en"]
+                    lines.append(
+                        T(
+                            f"  --gap {i} : {pos} | {start_gib:.2f}..{end_gib:.2f} GiB "
+                            f"(size {fmt_gib(g['avail_bytes'])}, leftover after install {fmt_gib(leftover)})",
+                            f"  --gap {i} : {pos} | 位置 {start_gib:.2f}..{end_gib:.2f} GiB "
+                            f"（可用 {fmt_gib(g['avail_bytes'])}，划分后剩余 {fmt_gib(leftover)}）",
+                        )
+                    )
+                fail("\n".join(lines))
+
+            if gap_choice is not None:
+                if not (1 <= gap_choice <= len(qualifying)):
+                    fail(
+                        f"--gap {gap_choice} is out of range (found {len(qualifying)} qualifying gap(s): 1..{len(qualifying)})",
+                        f"--gap {gap_choice} 超出范围（共找到 {len(qualifying)} 段可用未分配空间，合法编号 1..{len(qualifying)}）",
+                    )
+                chosen = qualifying[gap_choice - 1]
+                chosen_idx = gap_choice
+            else:
+                chosen = qualifying[0]
+                chosen_idx = 1
+
+            new_esp_lo = chosen["aligned_lo"]
+            new_esp_hi = new_esp_lo + ESP_SECTORS - 1
+            new_macos_lo = new_esp_hi + 1
+            new_macos_hi = new_macos_lo + macos_sectors - 1
+            assert first_usable <= new_esp_lo <= new_esp_hi < new_macos_lo <= new_macos_hi <= last_usable
+            assert chosen["raw_lo"] <= new_esp_lo and new_macos_hi <= chosen["raw_hi"]
+            for s, lo, hi, _, _ in parts_sorted:
+                if not (new_macos_hi < lo or new_esp_lo > hi):
+                    fail(f"internal error: planned range overlaps existing p{s}")
+
+            existing_summary = [
+                {
+                    "slot": s,
+                    "lo": lo,
+                    "hi": hi,
+                    "bytes": (hi - lo + 1) * 512,
+                    "name": nm or "(unnamed)",
+                }
+                for s, lo, hi, _, nm in parts_sorted
+            ]
+            auto_plan = {
+                "disk_bytes": disk_bytes,
+                "existing_parts": existing_summary,
+                "gap_index": chosen_idx,
+                "gap_total_qualifying": len(qualifying),
+                "gap_pos": chosen["pos_zh"] if ZH else chosen["pos_en"],
+                "gap_raw_lo": chosen["raw_lo"],
+                "gap_raw_hi": chosen["raw_hi"],
+                "gap_avail_bytes": chosen["avail_bytes"],
+                "esp_slot": new_esp_slot,
+                "esp_lo": new_esp_lo,
+                "esp_hi": new_esp_hi,
+                "macos_slot": new_macos_slot,
+                "macos_lo": new_macos_lo,
+                "macos_hi": new_macos_hi,
+                "leftover_bytes": (chosen["raw_hi"] - new_macos_hi) * 512,
+            }
+        else:
+            assert esp_num is not None
+            if esp_num not in by_slot:
+                fail(f"ESP partition slot {esp_num} not found in GPT on {esp_disk}", f"{esp_disk} 的 GPT 中未找到 EFI 分区槽位 p{esp_num}")
+            e_lo, e_hi, e_type, e_name = by_slot[esp_num]
+            if (e_hi - e_lo + 1) * 512 != ESP_BYTES:
+                fail(
+                    f"GPT partition p{esp_num} size {(e_hi - e_lo + 1) * 512} B != {ESP_BYTES} B (1 GiB)",
+                    f"GPT 分区 p{esp_num} 大小为 {(e_hi - e_lo + 1) * 512} 字节，必须为 {ESP_BYTES} 字节（1 GiB）",
+                )
+            if e_type != ESP_TYPE or e_name.upper() != "MAC27EFI":
                 gpt_needs_relabel = True
 
-        # Enforce unique portable-GPT candidates (mirrors GaokunNvmeGpt.h layout-mismatch checks)
-        eff_esp = []
-        eff_apfs = []
-        for slot, lo, hi, pt, nm in parts:
-            eff_pt, eff_nm = pt, nm
-            if relabel_gpt:
-                if slot == esp_num:
-                    eff_pt, eff_nm = ESP_TYPE, "MAC27EFI"
-                elif macos_num is not None and slot == macos_num:
-                    eff_pt, eff_nm = APFS_TYPE, "macOS"
-            if eff_pt == ESP_TYPE and eff_nm.upper() == "MAC27EFI":
-                eff_esp.append(slot)
-            if eff_pt == APFS_TYPE and eff_nm == "macOS":
-                eff_apfs.append(slot)
+            if macos_num is not None:
+                if macos_num not in by_slot:
+                    fail(f"macOS partition slot {macos_num} not found in GPT on {esp_disk}", f"{esp_disk} 的 GPT 中未找到 macOS 分区槽位 p{macos_num}")
+                m_lo, m_hi, m_type, m_name = by_slot[macos_num]
+                if (m_hi - m_lo + 1) * 512 != need_bytes:
+                    fail(
+                        f"GPT partition p{macos_num} size {(m_hi - m_lo + 1) * 512} B != layout.json {need_bytes} B",
+                        f"GPT 分区 p{macos_num} 大小为 {(m_hi - m_lo + 1) * 512} 字节，与 layout.json 要求的 {need_bytes} 字节不符",
+                    )
+                if m_type != APFS_TYPE or m_name != "macOS":
+                    gpt_needs_relabel = True
 
-        if len(eff_esp) > 1:
-            fail(f"ambiguous GPT: multiple MAC27EFI EFI partitions found (slots {eff_esp}) on {esp_disk}")
-        if len(eff_apfs) > 1:
-            fail(f"ambiguous GPT: multiple Apple_APFS 'macOS' partitions found (slots {eff_apfs}) on {esp_disk}")
+            # Enforce unique portable-GPT candidates (mirrors GaokunNvmeGpt.h layout-mismatch checks)
+            eff_esp = []
+            eff_apfs = []
+            for slot, lo, hi, pt, nm in parts:
+                eff_pt, eff_nm = pt, nm
+                if relabel_gpt:
+                    if slot == esp_num:
+                        eff_pt, eff_nm = ESP_TYPE, "MAC27EFI"
+                    elif macos_num is not None and slot == macos_num:
+                        eff_pt, eff_nm = APFS_TYPE, "macOS"
+                if eff_pt == ESP_TYPE and eff_nm.upper() == "MAC27EFI":
+                    eff_esp.append(slot)
+                if eff_pt == APFS_TYPE and eff_nm == "macOS":
+                    eff_apfs.append(slot)
 
-        if esp_only and macos_num is None:
-            if len(eff_apfs) != 1:
+            if len(eff_esp) > 1:
                 fail(
-                    f"--esp-only expected 1 Apple_APFS 'macOS' partition on {esp_disk}, found {len(eff_apfs)}; "
-                    "pass --macos-dev <DEV> explicitly to verify the target APFS container"
+                    f"ambiguous GPT: multiple MAC27EFI EFI partitions found (slots {eff_esp}) on {esp_disk}",
+                    f"GPT 存在歧义: {esp_disk} 上找到多个 MAC27EFI 分区（槽位 {eff_esp}）",
                 )
-            discovered_macos_slot = eff_apfs[0]
-            m_lo, m_hi, _, _ = by_slot[discovered_macos_slot]
-            if (m_hi - m_lo + 1) * 512 != need_bytes:
+            if len(eff_apfs) > 1:
                 fail(
-                    f"existing macOS partition p{discovered_macos_slot} size {(m_hi - m_lo + 1) * 512} B "
-                    f"!= layout.json {need_bytes} B; refusing to overwrite EFI"
+                    f"ambiguous GPT: multiple Apple_APFS 'macOS' partitions found (slots {eff_apfs}) on {esp_disk}",
+                    f"GPT 存在歧义: {esp_disk} 上找到多个名为 'macOS' 的 Apple_APFS 分区（槽位 {eff_apfs}）",
                 )
-            f.seek(m_lo * 512)
-            check_nxsb(f.read(4096), need_bytes, norm_layout["container"], f"existing APFS p{discovered_macos_slot}")
-            check_apfs_volumes(esp_disk, m_lo * 512, norm_layout, f"existing APFS p{discovered_macos_slot}")
+
+            if esp_only and macos_num is None:
+                if len(eff_apfs) != 1:
+                    fail(
+                        f"--esp-only expected 1 Apple_APFS 'macOS' partition on {esp_disk}, found {len(eff_apfs)}; "
+                        "pass --macos-dev <DEV> explicitly to verify the target APFS container",
+                        f"--esp-only 预期在 {esp_disk} 上找到 1 个 Apple_APFS 'macOS' 分区，实际找到 {len(eff_apfs)} 个；"
+                        "请显式传入 --macos-dev <DEV> 以校验目标 APFS 容器",
+                    )
+                discovered_macos_slot = eff_apfs[0]
+                m_lo, m_hi, _, _ = by_slot[discovered_macos_slot]
+                if (m_hi - m_lo + 1) * 512 != need_bytes:
+                    fail(
+                        f"existing macOS partition p{discovered_macos_slot} size {(m_hi - m_lo + 1) * 512} B "
+                        f"!= layout.json {need_bytes} B; refusing to overwrite EFI",
+                        f"现有 macOS 分区 p{discovered_macos_slot} 大小为 {(m_hi - m_lo + 1) * 512} 字节，"
+                        f"与 layout.json 要求的 {need_bytes} 字节不符；拒绝覆盖 EFI",
+                    )
+                f.seek(m_lo * 512)
+                check_nxsb(f.read(4096), need_bytes, norm_layout["container"], f"existing APFS p{discovered_macos_slot}")
+                check_apfs_volumes(esp_disk, m_lo * 512, norm_layout, f"existing APFS p{discovered_macos_slot}")
 except PermissionError:
-    fail(f"cannot read GPT from {esp_disk} (run preflight with sudo to verify GPT & APFS headers)")
+    fail(
+        f"cannot read GPT from {esp_disk} (run preflight with sudo to verify GPT & APFS headers)",
+        f"无权读取 {esp_disk} 的 GPT（请使用 sudo 运行预检以校验 GPT 与 APFS 头）",
+    )
 
 if gpt_needs_relabel and not relabel_gpt:
     fail(
         "target GPT partition type/name does not match EF00/'MAC27EFI' and AF0A/'macOS'. "
-        "Re-run with --relabel-gpt to explicitly authorize sgdisk relabeling."
+        "Re-run with --relabel-gpt to explicitly authorize sgdisk relabeling.",
+        "目标 GPT 分区类型或名称与 EF00/'MAC27EFI'、AF0A/'macOS' 不符。"
+        "请加传 --relabel-gpt 显式授权 sgdisk 修改分区标签。",
     )
 
-# 5. Full-install vs --esp-only APFS & layout binding verification
+# 5. Full-install / auto-partition vs --esp-only APFS & layout binding verification
 shared_mode = "none"
 shared_parts: list[str] = []
 if esp_only:
+    assert esp_dev is not None
     if macos_dev is not None:
         got_size = int(subprocess.check_output(["blockdev", "--getsize64", str(macos_dev)], text=True).strip())
         if got_size != need_bytes:
-            fail(f"existing {macos_dev} size {got_size} B != layout.json {need_bytes} B; refusing to overwrite EFI")
+            fail(
+                f"existing {macos_dev} size {got_size} B != layout.json {need_bytes} B; refusing to overwrite EFI",
+                f"现有 {macos_dev} 大小为 {got_size} 字节，与 layout.json 要求的 {need_bytes} 字节不符；拒绝覆盖 EFI",
+            )
         with macos_dev.open("rb") as f:
             check_nxsb(f.read(4096), need_bytes, norm_layout["container"], f"existing {macos_dev}")
         check_apfs_volumes(macos_dev, 0, norm_layout, f"existing {macos_dev}")
     elif discovered_macos_slot is None:
-        fail("--esp-only could not verify existing APFS container; pass --macos-dev <DEV>")
+        fail(
+            "--esp-only could not verify existing APFS container; pass --macos-dev <DEV>",
+            "--esp-only 无法校验现有 APFS 容器；请显式传入 --macos-dev <DEV>",
+        )
     old_binding = mtools_active_kernel_binding(esp_dev)
     if old_binding is not None and old_binding != expected_binding:
         fail(
             f"--esp-only layout binding mismatch: existing ESP kernel has {old_binding}, "
-            f"new layout.json expects {expected_binding} (Data UUID, OS build, or volume set differs)"
+            f"new layout.json expects {expected_binding} (Data UUID, OS build, or volume set differs)",
+            f"--esp-only 布局绑定不匹配: 现有 ESP 内核为 {old_binding}，但新 layout.json 要求 {expected_binding}（Data UUID、系统版本或卷集合不同）",
         )
 else:
-    assert macos_dev is not None
-    got_size = int(subprocess.check_output(["blockdev", "--getsize64", str(macos_dev)], text=True).strip())
-    if got_size != need_bytes:
-        fail(f"{macos_dev} size is {got_size} bytes; layout.json requires exactly {need_bytes} bytes")
+    if not auto_partition:
+        assert macos_dev is not None
+        got_size = int(subprocess.check_output(["blockdev", "--getsize64", str(macos_dev)], text=True).strip())
+        if got_size != need_bytes:
+            fail(
+                f"{macos_dev} size is {got_size} bytes; layout.json requires exactly {need_bytes} bytes",
+                f"{macos_dev} 大小为 {got_size} 字节；layout.json 要求恰好 {need_bytes} 字节",
+            )
     shared_sums_path = img_dir / "Shared.raw.zst.sha256"
     if not shared_sums_path.is_file():
-        fail(f"missing {shared_sums_path} (required to verify Shared.raw.zst integrity)")
+        fail(
+            f"missing {shared_sums_path} (required to verify Shared.raw.zst integrity)",
+            f"缺少 {shared_sums_path}（校验 Shared.raw.zst 完整性必需）",
+        )
     shared_sums = parse_sha256_file(shared_sums_path)
     if "Shared.raw.zst" not in shared_sums:
-        fail("Shared.raw.zst.sha256 is missing the whole-stream 'Shared.raw.zst' checksum")
+        fail(
+            "Shared.raw.zst.sha256 is missing the whole-stream 'Shared.raw.zst' checksum",
+            "Shared.raw.zst.sha256 缺少完整流 'Shared.raw.zst' 的校验值",
+        )
     single = img_dir / "Shared.raw.zst"
     listed_parts = sorted(k for k in shared_sums if k.startswith("Shared.raw.zst.part-"))
     found_parts = sorted(p.name for p in img_dir.glob("Shared.raw.zst.part-*") if p.is_file())
@@ -966,17 +1455,25 @@ else:
         shared_mode = "single"
         actual = sha256_file(single)
         if actual != shared_sums["Shared.raw.zst"]:
-            fail(f"Shared.raw.zst SHA-256 mismatch: expected {shared_sums['Shared.raw.zst']}, got {actual}")
+            fail(
+                f"Shared.raw.zst SHA-256 mismatch: expected {shared_sums['Shared.raw.zst']}, got {actual}",
+                f"Shared.raw.zst 的 SHA-256 校验不匹配: 预期 {shared_sums['Shared.raw.zst']}，实际 {actual}",
+            )
         stream_paths = [single]
     elif found_parts or listed_parts:
         shared_mode = "split"
         if not listed_parts:
-            fail("Shared.raw.zst.sha256 lists no Shared.raw.zst.part-* entries for split archive")
+            fail(
+                "Shared.raw.zst.sha256 lists no Shared.raw.zst.part-* entries for split archive",
+                "Shared.raw.zst.sha256 中未列出分卷条目 Shared.raw.zst.part-*",
+            )
         if found_parts != listed_parts:
             missing = sorted(set(listed_parts) - set(found_parts))
             extra = sorted(set(found_parts) - set(listed_parts))
-            fail(f"split part mismatch (missing={missing}, extra={extra})")
-        # Ensure contiguous two-letter split suffixes (aa, ab, ac, ...)
+            fail(
+                f"split part mismatch (missing={missing}, extra={extra})",
+                f"分卷文件不匹配（缺失={missing}，多余={extra}）",
+            )
         def next_suffix(s: str) -> str:
             chars = list(s)
             i = len(chars) - 1
@@ -993,7 +1490,10 @@ else:
         for pname in listed_parts:
             sfx = pname.removeprefix("Shared.raw.zst.part-")
             if sfx != expected_sfx:
-                fail(f"non-contiguous split part sequence: expected part-{expected_sfx}, got {pname}")
+                fail(
+                    f"non-contiguous split part sequence: expected part-{expected_sfx}, got {pname}",
+                    f"分卷序号不连续: 预期 part-{expected_sfx}，实际遇到 {pname}",
+                )
             expected_sfx = next_suffix(expected_sfx)
             ppath = img_dir / pname
             ph = hashlib.sha256()
@@ -1002,13 +1502,22 @@ else:
                     ph.update(chunk)
                     whole_hash.update(chunk)
             if ph.hexdigest() != shared_sums[pname]:
-                fail(f"SHA-256 mismatch for {pname}: expected {shared_sums[pname]}, got {ph.hexdigest()}")
+                fail(
+                    f"SHA-256 mismatch for {pname}: expected {shared_sums[pname]}, got {ph.hexdigest()}",
+                    f"{pname} 的 SHA-256 校验不匹配: 预期 {shared_sums[pname]}，实际 {ph.hexdigest()}",
+                )
             stream_paths.append(ppath)
         if whole_hash.hexdigest() != shared_sums["Shared.raw.zst"]:
-            fail("concatenated split parts do not match Shared.raw.zst checksum")
+            fail(
+                "concatenated split parts do not match Shared.raw.zst checksum",
+                "合并后的分卷流与 Shared.raw.zst 总 SHA-256 校验不匹配",
+            )
         shared_parts = [str(p) for p in stream_paths]
     else:
-        fail(f"missing Shared.raw.zst or Shared.raw.zst.part-* in {img_dir}")
+        fail(
+            f"missing Shared.raw.zst or Shared.raw.zst.part-* in {img_dir}",
+            f"{img_dir} 中缺少 Shared.raw.zst 或 Shared.raw.zst.part-*",
+        )
 
     # Stream-decompress Shared.raw.zst* to verify full zstd integrity, exact length, and APFS NXSB
     zproc = subprocess.Popen(["zstd", "-dc"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1035,9 +1544,15 @@ else:
     t.join()
     zerr = zproc.stderr.read().decode("utf-8", "replace").strip()
     if feed_err or zproc.wait() != 0:
-        fail(f"Shared.raw.zst decompression failed: {zerr or feed_err[0]}")
+        fail(
+            f"Shared.raw.zst decompression failed: {zerr or feed_err[0]}",
+            f"Shared.raw.zst 流式解压失败: {zerr or feed_err[0]}",
+        )
     if apfs_total != need_bytes:
-        fail(f"decompressed Shared.raw size is {apfs_total} bytes; layout.json requires {need_bytes} bytes")
+        fail(
+            f"decompressed Shared.raw size is {apfs_total} bytes; layout.json requires {need_bytes} bytes",
+            f"解压后的 Shared.raw 大小为 {apfs_total} 字节；layout.json 要求 {need_bytes} 字节",
+        )
     check_nxsb(bytes(nxsb), need_bytes, norm_layout["container"], "decompressed Shared.raw")
 
 print(json.dumps({
@@ -1048,6 +1563,7 @@ print(json.dumps({
     "shared_mode": shared_mode,
     "shared_parts": shared_parts,
     "gpt_needs_relabel": gpt_needs_relabel,
+    "auto_plan": auto_plan,
 }))
 PY
 )"
@@ -1058,23 +1574,54 @@ EXPECTED_BINDING="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["
 ESP_RAW_SHA="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["esp_raw_sha"])' "$PREFLIGHT_INFO")"
 SHARED_MODE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["shared_mode"])' "$PREFLIGHT_INFO")"
 
+ESP_LO=""
+ESP_HI=""
+MACOS_LO=""
+MACOS_HI=""
+if [ "$AUTO_PARTITION" -eq 1 ]; then
+  ESP_NUM="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["esp_slot"])' "$PREFLIGHT_INFO")"
+  ESP_LO="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["esp_lo"])' "$PREFLIGHT_INFO")"
+  ESP_HI="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["esp_hi"])' "$PREFLIGHT_INFO")"
+  MACOS_NUM="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["macos_slot"])' "$PREFLIGHT_INFO")"
+  MACOS_LO="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["macos_lo"])' "$PREFLIGHT_INFO")"
+  MACOS_HI="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["macos_hi"])' "$PREFLIGHT_INFO")"
+  ESP_DEV="$(part_dev_path "$ESP_DISK" "$ESP_NUM")"
+  MACOS_DEV="$(part_dev_path "$ESP_DISK" "$MACOS_NUM")"
+fi
+
 RESOLVED_IDENTITY="$WORK_TMP/IDENTITY.BIN"
 IDENTITY_SUMMARY=""
 IDENTITY_SOURCE="none"
 if [ "$NO_IDENTITY" -eq 1 ]; then
-  IDENTITY_SUMMARY="disabled (--no-identity, generic placeholder ADT)"
+  if [ "$FLASH_LANG" = "zh" ]; then
+    IDENTITY_SUMMARY="已禁用（--no-identity，保留通用占位 ADT）"
+  else
+    IDENTITY_SUMMARY="disabled (--no-identity, generic placeholder ADT)"
+  fi
 else
   [ -n "$IDENTITY_TOOL" ] || {
-    echo "Error: missing identity.py alongside $IMG_DIR or $SCRIPT_DIR (pass --no-identity to skip per-device identity)." >&2
+    err "missing identity.py alongside $IMG_DIR or $SCRIPT_DIR (pass --no-identity to skip per-device identity)." \
+        "在 $IMG_DIR 或 $SCRIPT_DIR 中未找到 identity.py（如仅作诊断跳过，可传 --no-identity）。"
     exit 1
   }
   if [ -n "$IDENTITY_FILE" ]; then
-    [ -f "$IDENTITY_FILE" ] || { echo "Error: missing --identity file: $IDENTITY_FILE" >&2; exit 1; }
+    [ -f "$IDENTITY_FILE" ] || { err "missing --identity file: $IDENTITY_FILE" "缺少 --identity 指定的文件: $IDENTITY_FILE"; exit 1; }
     desc="$(python3 -B "$IDENTITY_TOOL" inspect --fingerprint-only "$IDENTITY_FILE")"
     cp "$IDENTITY_FILE" "$RESOLVED_IDENTITY"
     chmod 600 "$RESOLVED_IDENTITY"
     IDENTITY_SOURCE="explicit"
-    IDENTITY_SUMMARY="provided $IDENTITY_FILE ($desc)"
+    if [ "$FLASH_LANG" = "zh" ]; then
+      IDENTITY_SUMMARY="使用指定文件 $IDENTITY_FILE ($desc)"
+    else
+      IDENTITY_SUMMARY="provided $IDENTITY_FILE ($desc)"
+    fi
+  elif [ "$AUTO_PARTITION" -eq 1 ]; then
+    IDENTITY_SOURCE="fresh"
+    if [ "$FLASH_LANG" = "zh" ]; then
+      IDENTITY_SUMMARY="写入时将生成新的设备专属 IDENTITY.BIN"
+    else
+      IDENTITY_SUMMARY="will generate fresh per-device IDENTITY.BIN on write"
+    fi
   else
     probe_rc=0
     probe_existing_identity "$ESP_DEV" "$RESOLVED_IDENTITY" || probe_rc=$?
@@ -1082,11 +1629,19 @@ else
       chmod 600 "$RESOLVED_IDENTITY"
       desc="$(python3 -B "$IDENTITY_TOOL" inspect --fingerprint-only "$RESOLVED_IDENTITY")"
       IDENTITY_SOURCE="inherited"
-      IDENTITY_SUMMARY="inherit existing tablet identity ($desc)"
+      if [ "$FLASH_LANG" = "zh" ]; then
+        IDENTITY_SUMMARY="继承平板现有设备身份 ($desc)"
+      else
+        IDENTITY_SUMMARY="inherit existing tablet identity ($desc)"
+      fi
     elif [ "$probe_rc" -eq 10 ]; then
       rm -f "$RESOLVED_IDENTITY"
       IDENTITY_SOURCE="fresh"
-      IDENTITY_SUMMARY="will generate fresh per-device IDENTITY.BIN on write"
+      if [ "$FLASH_LANG" = "zh" ]; then
+        IDENTITY_SUMMARY="写入时将生成新的设备专属 IDENTITY.BIN"
+      else
+        IDENTITY_SUMMARY="will generate fresh per-device IDENTITY.BIN on write"
+      fi
     else
       exit 1
     fi
@@ -1155,7 +1710,8 @@ if command -v mcopy >/dev/null 2>&1; then
   zstd -dc "$ESP_IMG" > "$PATCHED_ESP"
   # Verify new ESP's kernel layout binding if a kernel with GK3LAY01 is present
   python3 - "$PATCHED_ESP" "$EXPECTED_BINDING" <<'PY'
-import pathlib, re, subprocess, sys, tempfile
+import os, pathlib, re, subprocess, sys, tempfile
+ZH = os.environ.get("FLASH_LANG") == "zh"
 img, want = pathlib.Path(sys.argv[1]), sys.argv[2]
 with tempfile.TemporaryDirectory(prefix="gk3-new-bind-") as td:
     td_p = pathlib.Path(td)
@@ -1188,7 +1744,11 @@ with tempfile.TemporaryDirectory(prefix="gk3-new-bind-") as td:
         if r.returncode == 0 and kp.is_file():
             m = re.search(rb"GK3LAY01-[0-9a-f]{64}", kp.read_bytes())
             if m and m.group(0).decode("ascii") != want:
-                print(f"Error: new ESP {cand} layout binding {m.group(0).decode()} != layout.json {want}", file=sys.stderr)
+                got = m.group(0).decode("ascii")
+                if ZH:
+                    print(f"错误: 新 ESP 中 {cand} 的布局绑定 {got} != layout.json {want}", file=sys.stderr)
+                else:
+                    print(f"Error: new ESP {cand} layout binding {got} != layout.json {want}", file=sys.stderr)
                 sys.exit(1)
             break
 PY
@@ -1201,29 +1761,98 @@ PY
       chmod 600 "$RESOLVED_IDENTITY"
       desc="$(python3 -B "$IDENTITY_TOOL" inspect --fingerprint-only "$RESOLVED_IDENTITY")"
       IDENTITY_SOURCE="pre-personalized"
-      IDENTITY_SUMMARY="preserve pre-personalized input ESP identity ($desc)"
+      if [ "$FLASH_LANG" = "zh" ]; then
+        IDENTITY_SUMMARY="保留输入 ESP 镜像内已预置的设备身份 ($desc)"
+      else
+        IDENTITY_SUMMARY="preserve pre-personalized input ESP identity ($desc)"
+      fi
     elif [ "$img_id_rc" -ne 10 ]; then
       exit 1
     fi
   fi
 fi
 
-echo "Preflight summary (ALL CHECKS PASSED):"
-echo "  MAC27EFI  : $ESP_DEV ($ESP_BYTES bytes) <- $ESP_IMG"
-if [ "$ESP_ONLY" -eq 0 ]; then
-  echo "  macOS     : $MACOS_DEV ($NEED_BYTES bytes, container $CONTAINER_UUID) <- $IMG_DIR/Shared.raw.zst* ($SHARED_MODE)"
-else
-  echo "  macOS     : preserved (verified container $CONTAINER_UUID, $NEED_BYTES bytes)"
-fi
-echo "  Identity  : $IDENTITY_SUMMARY"
-if [ "$RELABEL_GPT" -eq 1 ]; then
-  echo "  GPT edit  : authorized (--relabel-gpt)"
-else
-  echo "  GPT edit  : none (existing partition types/names already match)"
-fi
+# Print bilingual preflight summary
+python3 - "$PREFLIGHT_INFO" "$ESP_DISK" "$ESP_DEV" "${MACOS_DEV:-}" "$ESP_IMG" "$IMG_DIR" "$ESP_ONLY" "$RELABEL_GPT" "$AUTO_PARTITION" "$IDENTITY_SUMMARY" <<'PY'
+import json, os, sys
+ZH = os.environ.get("FLASH_LANG") == "zh"
+info = json.loads(sys.argv[1])
+esp_disk, esp_dev, macos_dev, esp_img, img_dir = sys.argv[2:7]
+esp_only = sys.argv[7] == "1"
+relabel_gpt = sys.argv[8] == "1"
+auto_partition = sys.argv[9] == "1"
+id_summary = sys.argv[10]
+
+need_bytes = info["need_bytes"]
+container = info["container"]
+shared_mode = info["shared_mode"]
+ap = info.get("auto_plan")
+
+def gib(b: int) -> str:
+    return f"{b / (1 << 30):.2f} GiB"
+
+print("预检汇总（所有校验均已通过）:" if ZH else "Preflight summary (ALL CHECKS PASSED):")
+if auto_partition and ap is not None:
+    if ZH:
+        print(f"  目标整盘  : {esp_disk}（总容量 {gib(ap['disk_bytes'])}）")
+        if ap["existing_parts"]:
+            print("  现有分区  : 以下分区将保持原样、不会被触碰:")
+            for ep in ap["existing_parts"]:
+                print(f"              - p{ep['slot']} '{ep['name']}' | LBA {ep['lo']}..{ep['hi']} ({gib(ep['bytes'])})")
+        else:
+            print("  现有分区  : 无（空 GPT 磁盘）")
+        print(
+            f"  选用空闲区: 第 {ap['gap_index']}/{ap['gap_total_qualifying']} 段 — {ap['gap_pos']} "
+            f"| 可用 {gib(ap['gap_avail_bytes'])}，划分后剩余未分配 {gib(ap['leftover_bytes'])}"
+        )
+        print(f"  新建 EFI  : {esp_dev} (槽位 p{ap['esp_slot']}, EF00/'MAC27EFI', LBA {ap['esp_lo']}..{ap['esp_hi']}, 1.00 GiB) <- {esp_img}")
+        print(f"  新建 macOS: {macos_dev} (槽位 p{ap['macos_slot']}, AF0A/'macOS', LBA {ap['macos_lo']}..{ap['macos_hi']}, {gib(need_bytes)}, 容器 {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
+        print(f"  设备身份  : {id_summary}")
+        print("  GPT 修改  : 将在未分配空间中自动创建上述 2 个分区（仅在加传 --yes 时执行）")
+    else:
+        print(f"  Disk      : {esp_disk} ({gib(ap['disk_bytes'])})")
+        if ap["existing_parts"]:
+            print("  Untouched : existing partitions preserved as-is:")
+            for ep in ap["existing_parts"]:
+                print(f"              - p{ep['slot']} '{ep['name']}' | LBA {ep['lo']}..{ep['hi']} ({gib(ep['bytes'])})")
+        else:
+            print("  Untouched : none (empty GPT disk)")
+        print(
+            f"  Free gap  : #{ap['gap_index']}/{ap['gap_total_qualifying']} — {ap['gap_pos']} "
+            f"(available {gib(ap['gap_avail_bytes'])}, leftover after install {gib(ap['leftover_bytes'])})"
+        )
+        print(f"  MAC27EFI  : {esp_dev} (NEW slot p{ap['esp_slot']}, EF00/'MAC27EFI', LBA {ap['esp_lo']}..{ap['esp_hi']}, 1073741824 bytes) <- {esp_img}")
+        print(f"  macOS     : {macos_dev} (NEW slot p{ap['macos_slot']}, AF0A/'macOS', LBA {ap['macos_lo']}..{ap['macos_hi']}, {need_bytes} bytes, container {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
+        print(f"  Identity  : {id_summary}")
+        print("  GPT edit  : auto-create 2 partitions in unallocated space (on --yes)")
+else:
+    if ZH:
+        print(f"  MAC27EFI  : {esp_dev} (1073741824 字节) <- {esp_img}")
+        if not esp_only:
+            print(f"  macOS     : {macos_dev} ({need_bytes} 字节, 容器 {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
+        else:
+            print(f"  macOS     : 保持不变（已校验容器 {container}, {need_bytes} 字节）")
+        print(f"  设备身份  : {id_summary}")
+        if relabel_gpt:
+            print("  GPT 修改  : 已授权（--relabel-gpt）")
+        else:
+            print("  GPT 修改  : 无（现有分区类型与名称均已匹配）")
+    else:
+        print(f"  MAC27EFI  : {esp_dev} (1073741824 bytes) <- {esp_img}")
+        if not esp_only:
+            print(f"  macOS     : {macos_dev} ({need_bytes} bytes, container {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
+        else:
+            print(f"  macOS     : preserved (verified container {container}, {need_bytes} bytes)")
+        print(f"  Identity  : {id_summary}")
+        if relabel_gpt:
+            print("  GPT edit  : authorized (--relabel-gpt)")
+        else:
+            print("  GPT edit  : none (existing partition types/names already match)")
+PY
 
 if [ "$DO_WRITE" -eq 0 ]; then
-  echo "[preflight] Read-only check passed. No disk or GPT changes were made. Re-run with --yes to flash."
+  msg "[preflight] Read-only check passed. No disk or GPT changes were made. Re-run with --yes to flash." \
+      "[预检] 只读预检已通过，未对磁盘或 GPT 做任何修改。确认无误后请加传 --yes 执行刷写。"
   exit 0
 fi
 
@@ -1234,7 +1863,8 @@ fi
 
 if [ "$NO_IDENTITY" -eq 0 ] && [ -n "$PATCHED_ESP" ]; then
   if [ "$IDENTITY_SOURCE" != "pre-personalized" ]; then
-    echo "[identity] Personalizing MAC27EFI.img offline with per-device IDENTITY.BIN..."
+    msg "[identity] Personalizing MAC27EFI.img offline with per-device IDENTITY.BIN..." \
+        "[设备身份] 正在离线向 MAC27EFI.img 写入专属 IDENTITY.BIN 与 ADT..."
     mcopy -n -i "$PATCHED_ESP" "::/EFI/UniXNU/unixnu.toml" "$WORK_TMP/new_unixnu.toml" >/dev/null 2>&1 || true
     ADT_REL=""
     while IFS= read -r cand; do
@@ -1254,7 +1884,8 @@ if [ "$NO_IDENTITY" -eq 0 ] && [ -n "$PATCHED_ESP" ]; then
       fi
     fi
     if [ -z "$ADT_REL" ]; then
-      echo "Error: no kernel ADT found inside $ESP_IMG; refusing to write an unbootable or unpersonalized ESP." >&2
+      err "no kernel ADT found inside $ESP_IMG; refusing to write an unbootable or unpersonalized ESP." \
+          "在 $ESP_IMG 中未找到内核 ADT；拒绝写入无法启动或未个性化的 ESP。"
       exit 1
     fi
     python3 -B "$IDENTITY_TOOL" patch-adt --fingerprint-only \
@@ -1270,47 +1901,173 @@ if [ "$NO_IDENTITY" -eq 0 ] && [ -n "$PATCHED_ESP" ]; then
     # Verify offline personalization round-trip before touching the target disk
     mcopy -o -i "$PATCHED_ESP" "::/$ADT_REL" "$WORK_TMP/readback.adt" >/dev/null 2>&1
     python3 -B "$IDENTITY_TOOL" extract-adt --fingerprint-only --adt "$WORK_TMP/readback.adt" --out "$WORK_TMP/verify.id" >/dev/null
-    cmp -s "$RESOLVED_IDENTITY" "$WORK_TMP/verify.id" || { echo "Error: offline ADT identity readback failed" >&2; exit 1; }
+    cmp -s "$RESOLVED_IDENTITY" "$WORK_TMP/verify.id" || {
+      err "offline ADT identity readback failed" "离线 ADT 设备身份回读校验失败"
+      exit 1
+    }
     ESP_RAW_SHA="$(sha256sum "$PATCHED_ESP" | awk '{print $1}')"
   fi
+fi
+
+# Auto-partition: create both partitions atomically in the verified unallocated gap.
+reload_partition_table() {
+  local disk="$1"
+  if command -v partprobe >/dev/null 2>&1; then
+    partprobe "$disk" >/dev/null 2>&1 || true
+  fi
+  if [ "${GK3_FLASH_TEST_MOCK_DEV:-0}" != "1" ]; then
+    if [ ! -b "$ESP_DEV" ] || [ ! -b "$MACOS_DEV" ]; then
+      if command -v partx >/dev/null 2>&1; then
+        partx -u "$disk" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [ ! -b "$ESP_DEV" ] || [ ! -b "$MACOS_DEV" ]; then
+      blockdev --rereadpt "$disk" >/dev/null 2>&1 || true
+    fi
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm settle --timeout=10 >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+wait_for_new_partition() {
+  local dev="$1"
+  local expected_bytes="$2"
+  local tries=0
+  while [ "$tries" -lt 40 ]; do
+    if [ "${GK3_FLASH_TEST_MOCK_DEV:-0}" = "1" ]; then
+      [ -e "$dev" ] && break
+    else
+      [ -b "$dev" ] && break
+    fi
+    sleep 0.25
+    tries=$((tries + 1))
+  done
+  check_block_and_unmounted "$dev"
+  local got_bytes
+  got_bytes="$(blockdev --getsize64 "$dev")"
+  if [ "$got_bytes" -ne "$expected_bytes" ]; then
+    err "newly created partition $dev size is $got_bytes bytes; expected $expected_bytes bytes." \
+        "新创建的分区 $dev 大小为 $got_bytes 字节；预期为 $expected_bytes 字节。"
+    exit 1
+  fi
+}
+
+if [ "$AUTO_PARTITION" -eq 1 ]; then
+  msg "[gpt] Creating MAC27EFI (p${ESP_NUM}, LBA ${ESP_LO}..${ESP_HI}) and macOS (p${MACOS_NUM}, LBA ${MACOS_LO}..${MACOS_HI}) on $ESP_DISK..." \
+      "[GPT] 正在 $ESP_DISK 的未分配空间中创建 MAC27EFI（p${ESP_NUM}, LBA ${ESP_LO}..${ESP_HI}）与 macOS（p${MACOS_NUM}, LBA ${MACOS_LO}..${MACOS_HI}）..."
+  sgdisk \
+    -n "${ESP_NUM}:${ESP_LO}:${ESP_HI}" -t "${ESP_NUM}:ef00" -c "${ESP_NUM}:MAC27EFI" \
+    -n "${MACOS_NUM}:${MACOS_LO}:${MACOS_HI}" -t "${MACOS_NUM}:af0a" -c "${MACOS_NUM}:macOS" \
+    "$ESP_DISK" >/dev/null
+  reload_partition_table "$ESP_DISK"
+  wait_for_new_partition "$ESP_DEV" 1073741824
+  wait_for_new_partition "$MACOS_DEV" "$NEED_BYTES"
+
+  # Re-verify primary & backup GPT CRCs and exact newly created slots before writing data
+  python3 - "$ESP_DISK" "$ESP_NUM" "$ESP_LO" "$ESP_HI" "$MACOS_NUM" "$MACOS_LO" "$MACOS_HI" <<'PY'
+import os, stat, struct, subprocess, sys, uuid, zlib
+from pathlib import Path
+ZH = os.environ.get("FLASH_LANG") == "zh"
+def fail(en: str, zh: str) -> None:
+    print(f"错误: {zh}" if ZH else f"Error: {en}", file=sys.stderr)
+    sys.exit(1)
+
+disk = Path(sys.argv[1])
+e_slot, e_lo, e_hi = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+m_slot, m_lo, m_hi = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
+APFS_TYPE = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC").bytes_le
+
+if stat.S_ISBLK(disk.stat().st_mode):
+    dbytes = int(subprocess.check_output(["blockdev", "--getsize64", str(disk)], text=True).strip())
+else:
+    dbytes = disk.stat().st_size
+dblocks = dbytes // 512
+
+with disk.open("rb") as f:
+    def read_copy(cur_lba: int, alt_lba: int):
+        f.seek(cur_lba * 512)
+        h = bytearray(f.read(512))
+        if h[:8] != b"EFI PART":
+            fail("post-sgdisk GPT signature missing", "分区后 GPT 签名丢失")
+        hsz, hcrc = struct.unpack_from("<II", h, 12)
+        h[16:20] = b"\0\0\0\0"
+        if (zlib.crc32(h[:hsz]) & 0xFFFFFFFF) != hcrc:
+            fail("post-sgdisk GPT header CRC corrupt", "分区后 GPT 头 CRC 校验失败")
+        cl, al, _, _, _, tbl, cnt, stride, acrc = struct.unpack_from("<QQQQ16sQIII", h, 24)
+        if (cl, al) != (cur_lba, alt_lba):
+            fail("post-sgdisk GPT LBA pointers mismatch", "分区后 GPT LBA 指针不匹配")
+        f.seek(tbl * 512)
+        ents = f.read(cnt * stride)
+        if (zlib.crc32(ents) & 0xFFFFFFFF) != acrc:
+            fail("post-sgdisk GPT array CRC corrupt", "分区后 GPT 分区数组 CRC 校验失败")
+        return ents
+    p_ents = read_copy(1, dblocks - 1)
+    b_ents = read_copy(dblocks - 1, 1)
+    if p_ents != b_ents:
+        fail("post-sgdisk primary and backup GPT copies disagree", "分区后主/备 GPT 不一致")
+
+    def check_slot(slot: int, want_lo: int, want_hi: int, want_type: bytes, want_name: str, case_insensitive: bool = False):
+        ent = p_ents[(slot - 1) * 128 : slot * 128]
+        pt = ent[:16]
+        lo, hi = struct.unpack_from("<QQ", ent, 32)
+        nm = ent[56:128].decode("utf-16le", "ignore").rstrip("\0")
+        ok_name = (nm.upper() == want_name.upper()) if case_insensitive else (nm == want_name)
+        if pt != want_type or lo != want_lo or hi != want_hi or not ok_name:
+            fail(
+                f"post-sgdisk slot p{slot} mismatch (got {lo}..{hi} '{nm}')",
+                f"分区后槽位 p{slot} 校验不匹配（实际为 {lo}..{hi} '{nm}'）",
+            )
+    check_slot(e_slot, e_lo, e_hi, ESP_TYPE, "MAC27EFI", case_insensitive=True)
+    check_slot(m_slot, m_lo, m_hi, APFS_TYPE, "macOS", case_insensitive=False)
+PY
 fi
 
 # Backup existing MAC27EFI before overwriting in --esp-only mode
 if [ "$ESP_ONLY" -eq 1 ] && [ "$NO_BACKUP" -eq 0 ]; then
   BACKUP_DIR="${BACKUP_DIR:-./esp-backup-$(date +%Y%m%d-%H%M%S)}"
   mkdir -p "$BACKUP_DIR"
-  echo "[backup] Saving current $ESP_DEV -> $BACKUP_DIR/MAC27EFI.backup.img.zst..."
+  msg "[backup] Saving current $ESP_DEV -> $BACKUP_DIR/MAC27EFI.backup.img.zst..." \
+      "[备份] 正在备份当前 $ESP_DEV -> $BACKUP_DIR/MAC27EFI.backup.img.zst..."
   dd if="$ESP_DEV" bs=4M count=256 status=none | zstd -T0 -3 -o "$BACKUP_DIR/MAC27EFI.backup.img.zst"
 fi
 
 # Optional explicit GPT relabeling (only when user passed --relabel-gpt)
 if [ "$RELABEL_GPT" -eq 1 ]; then
-  echo "[gpt] Labeling $ESP_DEV as MAC27EFI (type EF00)..."
+  msg "[gpt] Labeling $ESP_DEV as MAC27EFI (type EF00)..." \
+      "[GPT] 正在将 $ESP_DEV 标记为 MAC27EFI（类型 EF00）..."
   sgdisk -t "${ESP_NUM}:ef00" -c "${ESP_NUM}:MAC27EFI" "$ESP_DISK" >/dev/null
   if [ "$ESP_ONLY" -eq 0 ]; then
-    echo "[gpt] Labeling $MACOS_DEV as macOS (type AF0A / Apple_APFS)..."
+    msg "[gpt] Labeling $MACOS_DEV as macOS (type AF0A / Apple_APFS)..." \
+        "[GPT] 正在将 $MACOS_DEV 标记为 macOS（类型 AF0A / Apple_APFS）..."
     sgdisk -t "${MACOS_NUM}:af0a" -c "${MACOS_NUM}:macOS" "$ESP_DISK" >/dev/null
   fi
   partprobe "$ESP_DISK" 2>/dev/null || true
 fi
 
 if [ "$NO_IDENTITY" -eq 0 ] && [ -n "$PATCHED_ESP" ]; then
-  echo "[flash] Writing personalized MAC27EFI -> $ESP_DEV..."
+  msg "[flash] Writing personalized MAC27EFI -> $ESP_DEV..." \
+      "[刷写] 正在写入已个性化的 MAC27EFI -> $ESP_DEV..."
   dd if="$PATCHED_ESP" of="$ESP_DEV" bs=4M conv=fsync status=progress
 else
-  echo "[flash] Writing $ESP_IMG -> $ESP_DEV..."
+  msg "[flash] Writing $ESP_IMG -> $ESP_DEV..." \
+      "[刷写] 正在写入 $ESP_IMG -> $ESP_DEV..."
   zstd -dc "$ESP_IMG" | dd of="$ESP_DEV" bs=4M conv=fsync status=progress
 fi
 
-echo "[verify] Read-back verifying $ESP_DEV..."
+msg "[verify] Read-back verifying $ESP_DEV..." \
+    "[校验] 正在回读校验 $ESP_DEV..."
 READBACK_ESP_SHA="$(dd if="$ESP_DEV" bs=4M count=256 status=none | sha256sum | awk '{print $1}')"
 if [ "$READBACK_ESP_SHA" != "$ESP_RAW_SHA" ]; then
-  echo "Error: post-write readback SHA-256 mismatch on $ESP_DEV (expected $ESP_RAW_SHA, got $READBACK_ESP_SHA)!" >&2
+  err "post-write readback SHA-256 mismatch on $ESP_DEV (expected $ESP_RAW_SHA, got $READBACK_ESP_SHA)!" \
+      "$ESP_DEV 写入后回读 SHA-256 不匹配（预期 $ESP_RAW_SHA，实际 $READBACK_ESP_SHA）！"
   exit 1
 fi
 
 if [ "$NO_IDENTITY" -eq 0 ] && ! command -v mcopy >/dev/null 2>&1; then
-  echo "[identity] Personalizing mounted $ESP_DEV with per-device IDENTITY.BIN..."
+  msg "[identity] Personalizing mounted $ESP_DEV with per-device IDENTITY.BIN..." \
+      "[设备身份] 正在挂载 $ESP_DEV 并写入专属 IDENTITY.BIN..."
   mkdir -p "$WORK_TMP/mnt"
   mount -t vfat "$ESP_DEV" "$WORK_TMP/mnt"
   ADT_REL=""
@@ -1323,7 +2080,7 @@ if [ "$NO_IDENTITY" -eq 0 ] && ! command -v mcopy >/dev/null 2>&1; then
   done <<< "$(resolve_esp_adt_rel "$WORK_TMP/mnt/EFI/UniXNU/unixnu.toml")"
   if [ -z "$ADT_REL" ]; then
     safe_umount "$WORK_TMP/mnt" || true
-    echo "Error: no kernel ADT found on mounted $ESP_DEV" >&2
+    err "no kernel ADT found on mounted $ESP_DEV" "挂载的 $ESP_DEV 中未找到内核 ADT"
     exit 1
   fi
   ADT_PATH="$WORK_TMP/mnt/$ADT_REL"
@@ -1338,22 +2095,25 @@ if [ "$NO_IDENTITY" -eq 0 ] && ! command -v mcopy >/dev/null 2>&1; then
   python3 -B "$IDENTITY_TOOL" extract-adt --fingerprint-only --adt "$ADT_PATH" --out "$WORK_TMP/verify.id" >/dev/null
   cmp -s "$RESOLVED_IDENTITY" "$WORK_TMP/verify.id" || {
     safe_umount "$WORK_TMP/mnt" || true
-    echo "Error: post-mount ADT identity readback failed" >&2
+    err "post-mount ADT identity readback failed" "挂载写入后 ADT 设备身份回读校验失败"
     exit 1
   }
   safe_umount "$WORK_TMP/mnt" || exit 1
 fi
 
 if [ "$ESP_ONLY" -eq 0 ]; then
-  echo "[flash] Writing Shared.raw -> $MACOS_DEV..."
+  msg "[flash] Writing Shared.raw -> $MACOS_DEV..." \
+      "[刷写] 正在流式解压并写入 Shared.raw -> $MACOS_DEV..."
   if [ "$SHARED_MODE" = "single" ]; then
     zstd -dc "$IMG_DIR/Shared.raw.zst" | dd of="$MACOS_DEV" bs=4M conv=fsync status=progress
   else
     cat "$IMG_DIR"/Shared.raw.zst.part-* | zstd -dc | dd of="$MACOS_DEV" bs=4M conv=fsync status=progress
   fi
-  echo "[verify] Read-back verifying APFS NXSB superblock on $MACOS_DEV..."
+  msg "[verify] Read-back verifying APFS NXSB superblock on $MACOS_DEV..." \
+      "[校验] 正在回读校验 $MACOS_DEV 的 APFS NXSB 超级块..."
   python3 - "$MACOS_DEV" "$NEED_BYTES" "$CONTAINER_UUID" <<'PY'
-import struct, sys, uuid
+import os, struct, sys, uuid
+ZH = os.environ.get("FLASH_LANG") == "zh"
 dev, need_bytes, want = sys.argv[1], int(sys.argv[2]), sys.argv[3].upper()
 with open(dev, "rb") as f:
     b = f.read(4096)
@@ -1365,11 +2125,16 @@ m = 0xFFFFFFFF; lo = m - (a + c) % m; hi = m - (a + lo) % m
 magic, bs, cnt = struct.unpack_from("<4sIQ", b, 32)
 got = str(uuid.UUID(bytes=b[72:88])).upper()
 if (c1, c2) != (lo, hi) or magic != b"NXSB" or bs != 4096 or cnt != need_bytes // 4096 or got != want:
-    print(f"Error: post-write APFS NXSB verification failed on {dev} (got uuid={got}, blocks={cnt})", file=sys.stderr)
+    if ZH:
+        print(f"错误: {dev} 写入后 APFS NXSB 校验失败（实际 uuid={got}, blocks={cnt}）", file=sys.stderr)
+    else:
+        print(f"Error: post-write APFS NXSB verification failed on {dev} (got uuid={got}, blocks={cnt})", file=sys.stderr)
     sys.exit(1)
 PY
 fi
 
 sync
-echo "[done] Flashing and read-back verification succeeded!"
-echo "       Reboot and choose the UniXNU macOS 27.3.1 entry (speakers, mic, and Iris video decode are pre-installed)."
+msg "[done] Flashing and read-back verification succeeded!" \
+    "[完成] 分区、刷写与回读校验全部成功！"
+msg "       Reboot, press F12 to choose the MAC27EFI boot entry, and pick UniXNU macOS 27.3.1 (speakers, mic, and Iris video decode are pre-installed)." \
+    "       重启平板后按 F12 选择 MAC27EFI 启动项，进入 UniXNU macOS 27.3.1（扬声器、麦克风与 Iris 硬解均已内置）。"
