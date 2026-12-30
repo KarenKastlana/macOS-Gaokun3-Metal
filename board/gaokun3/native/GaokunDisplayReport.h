@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure, host-testable contract and monotonic 32->64 swap counter for
 // GaokunDisplayReport (IOReport "DCP" / "swap" / 'IOMFBU00' / "subframes(0)").
+// Metric semantics: this channel publishes the IOMobileFramebuffer completed
+// swap count (committed presentation rate, which drops to 0 on static frames
+// under ca-free-wakeup=1), NOT the raw hardware panel refresh frequency
+// (kern.gaokun_hz / hw.unixnu_panel_hz).
 // Header-only and free of XNU headers so host ASan/UBSan/TSan suites compile it
 // directly alongside the kernel IOKit service.
 #pragma once

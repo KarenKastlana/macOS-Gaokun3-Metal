@@ -4,10 +4,13 @@
 //     an IOSimpleReporter legend under group "DCP", subgroup "swap", channel ID
 //     'IOMFBU00' (0x494f4d4642553030), name "subframes(0)", unit Events,
 //     IOReportLegendPublic = true.
-//   - Lazily reads the real IOMFB completed swap counter
-//     (native_legacy_retirement_calls) inside updateReport(), widening uint32_t
-//     wraparounds monotonically to 64-bit with zero locks or extra instructions on
-//     the display flip hot path and zero synthetic VSync ticks (0 FPS when idle).
+//   - Lazily reads the real IOMobileFramebuffer completed swap retirement
+//     counter (native_legacy_retirement_calls) inside updateReport(), widening
+//     uint32_t wraparounds monotonically to 64-bit with zero locks or extra
+//     instructions on the display flip hot path and zero synthetic VSync ticks.
+//   - Metric semantics: DCP/swap ("subframes(0)") reports the IOMFB completed
+//     swap count/rate (dropping to 0 on static screens under ca-free-wakeup=1),
+//     NOT the raw hardware panel refresh rate (kern.gaokun_hz / hw.unixnu_panel_hz).
 //   - Default-on (0 B daily boot-args), kill-switchable via gk-disp-rep=0.
 #include "GaokunDisplayReport.h"
 #include <IOKit/IOKernelReportStructs.h>

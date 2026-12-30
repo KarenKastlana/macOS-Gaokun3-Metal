@@ -898,6 +898,37 @@ int main() {
     def test_gaokun_display_report_tsan(self):
         self._run_compiled_harness(["-fsanitize=thread"])
 
+    def test_packaging_option_and_install_capability_check(self):
+        import sys
+        from unittest import mock
+
+        lib_dir = str(ROOT / "tools/_lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        import device_package
+
+        self.assertEqual(device_package.DISP_REP, "gk-disp-rep")
+        self.assertIn(device_package.DISP_REP, device_package.EXPERIMENTS)
+        for value in ("0", "1"):
+            self.assertEqual(device_package.options(f"gk-disp-rep={value}")["gk-disp-rep"], value)
+        for bad in ("gk-disp-rep=2", "gk-disp-rep=yes", "gk-disp-rep=0 gk-disp-rep=1"):
+            with self.assertRaises(ValueError):
+                device_package.options(bad)
+
+        kernel = mock.Mock()
+        kernel.read_bytes.return_value = b"old-kernel-without-display-report"
+        for value in ("0", "1"):
+            with self.assertRaises(ValueError):
+                device_package.validate_gpu_options({"gk-disp-rep": value}, kernel)
+        kernel.read_bytes.return_value = b"gk-disp-rep\0GaokunDisplayReport\0"
+        for value in ("0", "1"):
+            device_package.validate_gpu_options({"gk-disp-rep": value}, kernel)
+
+        install_text = (ROOT / "tools/_lib/device_install.py").read_text()
+        self.assertIn("DISP_REP", install_text)
+        self.assertIn('b"gk-disp-rep\\0"', install_text)
+        self.assertIn('b"GaokunDisplayReport\\0"', install_text)
+
 
 if __name__ == "__main__":
     unittest.main()
