@@ -1,6 +1,6 @@
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -44,6 +44,14 @@
+@@ -44,6 +44,15 @@
  extern "C" void vc_progress_set(boolean_t enable,uint32_t vc_delay);   // osfmk/console/video_console.h
  extern "C" __attribute__((weak)) IOReturn gaokun_dpu_set_color_matrix(const void *,uint32_t,uint32_t) {return kIOReturnSuccess;}
  extern "C" __attribute__((weak)) IOReturn gaokun_dpu_set_display_matrix(uint32_t,const void *) {return kIOReturnUnsupported;}
@@ -12,10 +12,11 @@
 +extern "C" __attribute__((weak)) void gaokun_hw_cursor_hide(void) {}
 +extern "C" __attribute__((weak)) void gaokun_hw_cursor_stage_hide(void) {}
 +extern "C" __attribute__((weak)) void gaokun_hw_cursor_flush_pending(void) {}
++extern "C" __attribute__((weak)) void gaokun_hw_cursor_note_diag(uint32_t) {}
  #endif
  extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
  extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
-@@ -1505,6 +1513,9 @@
+@@ -1505,6 +1514,9 @@
              auto *d=static_cast<NativeLegacyDisplay *>(owner);
              d->dispatchSwap.cancel();
              d->disarmFenceWatch();
@@ -25,7 +26,7 @@
              d->directToBoot();
              if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
              d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
-@@ -1547,6 +1558,9 @@
+@@ -1547,6 +1559,9 @@
      bool start(IOService *provider) override {
          unsigned observe=0;
          phase1=PE_parse_boot_argn("phase1-obs",&observe,sizeof observe) && observe==1;
@@ -35,7 +36,7 @@
          if(!startDisplay(provider))return false;
          if(phase1) {
              if(!gPhase1LatchLock) gPhase1LatchLock = IOLockAlloc();
-@@ -1571,8 +1585,13 @@
+@@ -1571,8 +1586,13 @@
      // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
      // scaler, which does not exist here (backboardd aborts: "Failed to create IOSurfaceAccelerator"). This display scans out one layer.
      void publishOneLayer() {
@@ -50,7 +51,7 @@
          if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
          OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
      }
-@@ -1607,6 +1626,9 @@
+@@ -1607,6 +1627,9 @@
      IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
          if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
          if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
@@ -60,7 +61,7 @@
          native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
          IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
          native_legacy_pm_observed(4,status,ordinal);return status;
-@@ -1685,6 +1707,91 @@
+@@ -1685,6 +1708,158 @@
          memcpy(src,b+kRequestRect0,sizeof(src));memcpy(dst,b+kRequestRect1,sizeof(dst));
          return gkpanel::swapRects(src,dst,width,height,sr,dr,ratio);
      }
@@ -112,6 +113,13 @@
 +        memcpy(r1d,bytes+kRequestRect1+16,sizeof(r1d));
 +        // Completely clipped off-screen by IOMobileFramebuffer kern_SwapSetLayer: detach DMA2/3.
 +        if(r1s[2]==0U || r1s[3]==0U || r1d[2]<=0 || r1d[3]<=0) {
++            gaokun_hw_cursor_note_diag(2U);
++            static uint32_t cropZeroLogs=0U;
++            if(cropZeroLogs<4U) {
++                ++cropZeroLogs;
++                IOLog("GaokunDpuCursor: cropZero r1s=%u,%u,%u,%u r1d=%d,%d,%d,%d\n",
++                      r1s[0],r1s[1],r1s[2],r1s[3],r1d[0],r1d[1],r1d[2],r1d[3]);
++            }
 +            if(stageOnly)gaokun_hw_cursor_stage_hide();
 +            else gaokun_hw_cursor_hide();
 +            return true;
@@ -125,13 +133,66 @@
 +        // Surface pixel (0, 0) lands at (dstX - srcX, dstY - srcY) even when edge-clipped.
 +        const int32_t panelX=r1d[0]-int32_t(r1s[0]);
 +        const int32_t panelY=r1d[1]-int32_t(r1s[1]);
-+        IOMemoryMap *map=mem->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++        // Prepare the cursor IOSurface (matching NativeGopDisplay / L0 noteSurface) and map
++        // in its native cache mode FIRST (kIOMapAnywhere|kIOMapReadOnly), falling back to
++        // kIOMapCopybackCache only if null.
++        IODirection prepDir=kIODirectionNone;
++        unsigned prepState=0U;
++        if(mem->prepare(kIODirectionNone)==kIOReturnSuccess) {
++            prepState=1U;
++        } else if(mem->prepare(kIODirectionOut)==kIOReturnSuccess) {
++            prepDir=kIODirectionOut;
++            prepState=2U;
++        }
++        struct CursorPrepGuard {
++            IOMemoryDescriptor *d;
++            IODirection dir;
++            bool active;
++            ~CursorPrepGuard() {if(active && d)(void)d->complete(dir);}
++        } prepGuard{mem,prepDir,prepState!=0U};
++        const IOOptionBits access=kIOMapAnywhere|kIOMapReadOnly;
++        IOMemoryMap *map=mem->map(access);
++        bool usedCopybackFallback=false;
++        if(!map) {
++            map=mem->map(access|kIOMapCopybackCache);
++            usedCopybackFallback=(map!=nullptr);
++        }
 +        if(!map || !map->getVirtualAddress() || map->getLength()<need || alloc<need) {
++            gaokun_hw_cursor_note_diag(1U);
++            static uint32_t mapFailLogs=0U;
++            if(mapFailLogs<4U) {
++                ++mapFailLogs;
++                IOLog("GaokunDpuCursor: mapFail prep=%u map=%u opts=%x mapLen=%llu need=%llu alloc=%llu r1s=%u,%u,%u,%u r1d=%d,%d,%d,%d\n",
++                      prepState,map?1U:0U,map?unsigned(map->getMapOptions()):0U,
++                      map?(unsigned long long)map->getLength():0ULL,
++                      (unsigned long long)need,(unsigned long long)alloc,
++                      r1s[0],r1s[1],r1s[2],r1s[3],r1d[0],r1d[1],r1d[2],r1d[3]);
++            }
 +            OSSafeReleaseNULL(map);
 +            return false;
 +        }
 +        const addr64_t va=map->getVirtualAddress();
-+        flush_dcache64(va,unsigned(need),false);
++        const IOOptionBits mapOpts=map->getMapOptions();
++        const IOOptionBits cacheMode=mapOpts & kIOMapCacheMask;
++        const bool mappedCached=usedCopybackFallback ||
++            (cacheMode!=kIOMapInhibitCache && cacheMode!=kIOMapWriteCombineCache);
++        if(mappedCached)flush_dcache64(va,unsigned(need),false);
++        else __asm__ volatile("dsb ld" ::: "memory");
++        static uint32_t firstCallLogs=0U;
++        bool doFirstLog=false;
++        uint32_t firstNz=0U,nzCount=0U;
++        if(firstCallLogs<4U) {
++            ++firstCallLogs;
++            doFirstLog=true;
++            const auto *pxBase=reinterpret_cast<const uint8_t *>(va);
++            for(uint64_t py=0ULL;py<h;++py) {
++                const uint8_t *row=pxBase+py*stride;
++                for(uint64_t px=0ULL;px<w;++px) {
++                    uint32_t v=0U;memcpy(&v,row+px*4ULL,4);
++                    if(v!=0U) {if(firstNz==0U)firstNz=v;++nzCount;}
++                }
++            }
++        }
 +        const bool ok=stageOnly ?
 +            gaokun_hw_cursor_stage(surfaces[1],reinterpret_cast<const void *>(va),
 +                                   need,stride,uint32_t(w),uint32_t(h),
@@ -139,6 +200,13 @@
 +            gaokun_hw_cursor_update(surfaces[1],reinterpret_cast<const void *>(va),
 +                                    need,stride,uint32_t(w),uint32_t(h),
 +                                    r1s[0],r1s[1],r1s[2],r1s[3],panelX,panelY);
++        if(doFirstLog) {
++            IOLog("GaokunDpuCursor: firstCall prep=%u fb=%u opts=%x cached=%u mapLen=%llu need=%llu r1s=%u,%u,%u,%u r1d=%d,%d,%d,%d nz=%u firstNz=%08x ok=%u\n",
++                  prepState,usedCopybackFallback?1U:0U,unsigned(mapOpts),mappedCached?1U:0U,
++                  (unsigned long long)map->getLength(),(unsigned long long)need,
++                  r1s[0],r1s[1],r1s[2],r1s[3],r1d[0],r1d[1],r1d[2],r1d[3],
++                  nzCount,firstNz,ok?1U:0U);
++        }
 +        map->release();
 +        return ok;
 +    }
@@ -152,7 +220,7 @@
      void kickOnce() {
          unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
          stat(1);
-@@ -1699,6 +1806,16 @@
+@@ -1699,6 +1874,16 @@
          const OriginalLegacySwapRequest *request=pendingSwapRequest();
          if(!request || !isValidated(request)){stat(4);return;}
          if(presentNotDue(request))return;
@@ -169,7 +237,7 @@
          // This bounded first-frame transfer preserves the original queue's
          // resource ownership. Separately gated retirement follows the copy;
          // neither path signals a hardware fence, announces a vblank or
-@@ -1709,6 +1826,15 @@
+@@ -1709,6 +1894,15 @@
          OSObject *surface=nullptr;
          memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
          if(!surface) {
@@ -185,7 +253,7 @@
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
              uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
-@@ -1727,6 +1853,11 @@
+@@ -1727,6 +1921,11 @@
                  native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
              }
              __asm__ volatile("dsb sy" ::: "memory");
@@ -197,7 +265,7 @@
              shadowValid=false;
              transferred=true;
              native_legacy_frame_observed(1,0,0,0,0,0);
-@@ -1904,6 +2035,16 @@
+@@ -1904,6 +2103,16 @@
              memory->getLength()==allocation && srcSize==allocation && !(srcBase&0x3fff);
          if(!deferFlush && !view)maintainSource();
          else __asm__ volatile("dsb sy" ::: "memory");
@@ -214,7 +282,7 @@
          if(ratio==2 || landscapeGop(video)) {
              auto dst=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
              auto src=reinterpret_cast<const void *>(source->getVirtualAddress());
-@@ -2112,6 +2253,9 @@
+@@ -2112,6 +2321,9 @@
          native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
          dispatchSwap.cancel();
          disarmFenceWatch();
@@ -224,7 +292,7 @@
          if(fenceTimer)fenceTimer->cancelTimeout();
          if(latchTimer)latchTimer->cancelTimeout();
          if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-@@ -2166,7 +2310,8 @@
+@@ -2166,7 +2378,8 @@
          const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));
          uint32_t dropped=0;
          if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);
@@ -234,7 +302,7 @@
          if(swapID && legacyRelbufInfoEnabled()) {
              const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();
              (void)native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);
-@@ -2285,16 +2430,32 @@
+@@ -2285,16 +2498,32 @@
          if(enabled==1 && logicalPM && primary && bootMapping && request) {
              reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
              uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -270,7 +338,7 @@
                          ++rej3Log;
                          uint32_t rs[4]={},rd[4]={};
                          memcpy(rs,bytes+kRequestRect0,sizeof(rs));memcpy(rd,bytes+kRequestRect1,sizeof(rd));
-@@ -2325,7 +2486,35 @@
+@@ -2325,7 +2554,35 @@
                      }
                  }
              }
@@ -307,7 +375,7 @@
          if(!accepted && reason==2 && !surface && enabled==1) {
              // No surface in any slot and every updated layer disabled over black: present a blank screen.
              OSObject *none[4]={};memcpy(none,bytes+kRequestSurfaces,sizeof(none));
-@@ -2336,6 +2525,7 @@
+@@ -2336,6 +2593,7 @@
                  reason=5;accepted=true;
              }
          }
@@ -315,7 +383,7 @@
          if(accepted){
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
              handOffConsole();
-@@ -2460,7 +2650,7 @@
+@@ -2460,7 +2718,7 @@
          }
          OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
          OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
@@ -324,7 +392,7 @@
          OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
          bool done=false;
          do {
-@@ -2498,9 +2688,44 @@
+@@ -2498,9 +2756,44 @@
                     !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
              }
              if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;

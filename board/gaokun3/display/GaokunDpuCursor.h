@@ -311,24 +311,28 @@ inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t backg
     }
 
     // Surface pointer consistency checks.
+    // Note: AppleParavirtDisplay / WindowServer may hide Layer 1 either via
+    // disabled bit 1 OR via updated bit 1 with a null Layer-1 surface pointer;
+    // treat both cleanly as Layer-1 hide so set_cursor_surface never fails.
     if (l0Show && !hasSurf0) return SwapKind::Reject;
     if (l0Dis && hasSurf0) return SwapKind::Reject;
     if (!l0Upd && hasSurf0) return SwapKind::Reject;
-    if (l1Show && !hasSurf1) return SwapKind::Reject;
     if (l1Dis && hasSurf1) return SwapKind::Reject;
     if (!l1Upd && hasSurf1) return SwapKind::Reject;
+    const bool l1EffHide = l1Dis || (l1Upd && !hasSurf1);
+    const bool l1EffShow = l1Upd && !l1EffHide;
 
     if (l0Show) {
-        if (l1Show) return SwapKind::Layer0AndCursorShow;
-        if (l1Dis)  return SwapKind::Layer0AndCursorHide;
+        if (l1EffShow) return SwapKind::Layer0AndCursorShow;
+        if (l1EffHide) return SwapKind::Layer0AndCursorHide;
         return SwapKind::Layer0Only;
     }
     if (l0Dis) {
-        return l1Show ? SwapKind::BlankAndCursorShow : SwapKind::Blank;
+        return l1EffShow ? SwapKind::BlankAndCursorShow : SwapKind::Blank;
     }
     // Layer 0 was not updated.
-    if (l1Show) return SwapKind::CursorOnlyShow;
-    if (l1Dis)  return SwapKind::CursorOnlyHide;
+    if (l1EffShow) return SwapKind::CursorOnlyShow;
+    if (l1EffHide) return SwapKind::CursorOnlyHide;
     // Background-only blank (e.g. updated==disabled==0x80000000).
     if (((updated & 0xfU) == 0U) && ((updated & 0x80000000U) != 0U) && updated == disabled) {
         return SwapKind::Blank;
@@ -820,6 +824,9 @@ struct Controller {
     uint32_t coalesced = 0U;
     uint32_t fallbacks = 0U;
     uint32_t errs = 0U;
+    uint32_t mapFails = 0U;
+    uint32_t emptyGlyphs = 0U;
+    uint32_t cropZeros = 0U;
     int32_t  lastPanelX = 0;
     int32_t  lastPanelY = 0;
     uint32_t lastRotUs = 0U;
@@ -948,6 +955,7 @@ struct Controller {
         }
 
         if (cropW == 0U || cropH == 0U) {
+            ++cropZeros;
             lastPanelX = panelX;
             lastPanelY = panelY;
             return hide(dpu, deferFlush);
@@ -961,6 +969,7 @@ struct Controller {
 
         // Completely transparent cursor surface -> cleanly detach DMA2/3.
         if (gb.empty()) {
+            ++emptyGlyphs;
             return hide(dpu, deferFlush);
         }
 
@@ -1026,6 +1035,7 @@ struct Controller {
                                                  dirtyPixels);
         if (!next.visible()) {
             // Completely clipped outside [0, 2560) x [0, 1600) or crop rect: detach DMA2/3.
+            ++cropZeros;
             lastPanelX = panelX;
             lastPanelY = panelY;
             return hide(dpu, deferFlush);

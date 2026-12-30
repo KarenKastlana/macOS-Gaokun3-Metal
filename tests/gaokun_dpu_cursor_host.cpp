@@ -469,7 +469,13 @@ static void testSwapClassifierAndLayer1Validation() {
     assert(cur::classifySwap(0x80000003U, 0x80000000U, 0xff000000U, true, true, false, false, true) == SK::Layer0AndCursorShow);
     assert(cur::classifySwap(0x80000003U, 0x80000000U, 0xff112233U, true, true, false, false, true) == SK::Reject);
     assert(cur::classifySwap(7U, 0U, 0U, true, true, true, false, true) == SK::Reject);
-    assert(cur::classifySwap(2U, 0U, 0U, false, false, false, false, true) == SK::Reject); // missing cursor surface
+    // AppleParavirtDisplay / WindowServer null Layer-1 surface hide (updated bit 1, !hasSurf1):
+    assert(cur::classifySwap(2U, 0U, 0U, false, false, false, false, true) == SK::CursorOnlyHide);
+    assert(cur::classifySwap(3U, 0U, 0U, true, false, false, false, true) == SK::Layer0AndCursorHide);
+    assert(cur::classifySwap(3U, 1U, 0U, false, false, false, false, true) == SK::Blank);
+    // Surface pointer inconsistencies remain rejected:
+    assert(cur::classifySwap(2U, 2U, 0U, false, true, false, false, true) == SK::Reject);
+    assert(cur::classifySwap(1U, 0U, 0U, true, true, false, false, true) == SK::Reject);
 
     // Layer 1 surface & geometry validation (srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH).
     // 1. Fully clipped off-screen cursor (kern_SwapSetLayer zeroes r1s and r1d) -> accepted (hides).
@@ -571,14 +577,22 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
     assert(ctrl.pendingFlush == 0U && ctrl.coalesced == 1U);
     dpu.simulateVsyncLatch();
 
-    // 3. Zeroed off-screen crop (cropW==0, cropH==0) with deferFlush=true stages hide cleanly.
+    // 3. Zeroed off-screen crop (cropW==0, cropH==0) with deferFlush=true stages hide cleanly
+    //    and records cropZeros diagnostic counter.
     assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
                               128U, 128U, 0U, 0U, 0U, 0U, -200, -200, /*deferFlush=*/true));
-    assert(ctrl.hides == 1U && !ctrl.current.visible());
+    assert(ctrl.hides == 1U && ctrl.cropZeros == 1U && !ctrl.current.visible());
     assert(ctrl.pendingFlush == cur::kStageFlush[1]);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == 0U);
     const uint32_t hideCoal = ctrl.takePendingFlush();
     assert(hideCoal == cur::kStageFlush[1] && ctrl.coalesced == 2U);
+
+    // 4. All-transparent surface (alpha=0 everywhere) records emptyGlyphs and hides cleanly.
+    std::vector<uint32_t> emptySurf(128U * 128U, 0x00123456U);
+    int emptyTok = 8;
+    assert(ctrl.updateCropped(dpu, slots, &emptyTok, emptySurf.data(), emptySurf.size() * 4ULL, 128U * 4ULL,
+                              128U, 128U, 0U, 0U, 128U, 128U, 100, 200, /*deferFlush=*/false));
+    assert(ctrl.emptyGlyphs == 1U && !ctrl.current.visible());
     assert(dpu.deniedWrites == 0U);
 }
 

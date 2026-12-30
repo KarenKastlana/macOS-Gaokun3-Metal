@@ -231,6 +231,7 @@ void gaokun_hw_cursor_hide(void);
 void gaokun_hw_cursor_stage_hide(void);
 uint32_t gaokun_hw_cursor_take_pending_flush(void);
 void gaokun_hw_cursor_flush_pending(void);
+void gaokun_hw_cursor_note_diag(uint32_t);
 }
 
 int main(int argc, char **argv) {
@@ -312,20 +313,39 @@ int main(int argc, char **argv) {
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == (kPipeFlushBit[0] | kPipeFlushBit[1]));
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
 
-        char sbuf[320]{};
+        char sbuf[384]{};
         sysctl_req req{sbuf, sizeof(sbuf), 0};
         assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
         assert(strstr(sbuf, "en=1 ok=1 rc=0 vis=1 flt=0") != nullptr);
         assert(strstr(sbuf, "shows=1 hides=0 moves=3 rots=1 splits=4 coal=1") != nullptr);
+        assert(strstr(sbuf, "mf=0 eg=0 cz=0") != nullptr);
         assert(strstr(sbuf, "glyph=24x32") != nullptr);
 
-        // Staged hide + coalesced take -> detaches DMA2/DMA3 cleanly.
+        // Diagnostic counters (mapFail, cropZero, emptyGlyph) surface in sysctl & IORegistry.
+        gaokun_hw_cursor_note_diag(1U);
+        gaokun_hw_cursor_note_diag(2U);
+        std::vector<uint32_t> emptyGlyph(64U * 64U, 0U);
+        int emptyTok = 99;
+        assert(gaokun_hw_cursor_update(&emptyTok, emptyGlyph.data(), emptyGlyph.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
+        assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
+        memset(sbuf, 0, sizeof(sbuf));
+        req = sysctl_req{sbuf, sizeof(sbuf), 0};
+        assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
+        assert(strstr(sbuf, "mf=1 eg=1 cz=1") != nullptr);
+        assert(gPropCursor.find("mf=1 eg=1 cz=1") != std::string::npos);
+
+        // Re-show glyph, then staged hide + coalesced take -> detaches DMA2/DMA3 cleanly.
+        assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
         gaokun_hw_cursor_stage_hide();
         assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == 0U);
         assert(gaokun_hw_cursor_take_pending_flush() == kAllowedFlushMask);
         assert(gPropCursor.find("vis=0") != std::string::npos);
-        assert(gPropCursor.find("hides=1") != std::string::npos);
+        assert(gPropCursor.find("hides=2") != std::string::npos);
 
         // Runtime topology fault -> latches fault and flips enabled() to false!
         gDpuMem[(kCtl0Base + kCtlIntfActiveOff) / 4U] = 0U;
@@ -448,6 +468,13 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "gaokun_hw_cursor_hide",
                 "gaokun_hw_cursor_stage_hide",
                 "gaokun_hw_cursor_flush_pending",
+                "gaokun_hw_cursor_note_diag",
+                "mem->prepare(kIODirectionNone)",
+                "mem->map(access)",
+                "usedCopybackFallback",
+                "GaokunDpuCursor: firstCall",
+                "GaokunDpuCursor: mapFail",
+                "GaokunDpuCursor: cropZero",
                 'setProperty("CursorPlane",1ULL,32)',
                 "IOMFBRGBSupportsCursorOnSCLregionKey",
                 "IOMFBRGBMultiPlaneSupportKey",

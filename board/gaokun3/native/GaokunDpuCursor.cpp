@@ -76,6 +76,7 @@ void gaokun_hw_cursor_hide(void);
 void gaokun_hw_cursor_stage_hide(void);
 uint32_t gaokun_hw_cursor_take_pending_flush(void);
 void gaokun_hw_cursor_flush_pending(void);
+void gaokun_hw_cursor_note_diag(uint32_t kind);
 }
 
 namespace {
@@ -179,6 +180,7 @@ ScopedCarveout gSlots{};   // protected by gLock
 ProbeSnapshot gProbe{};    // protected by gLock
 Controller gCtrl{};        // protected by gLock
 uint32_t gFaultLogs = 0U;  // protected by gLock
+uint32_t gEmptyLogs = 0U;  // protected by gLock
 uint32_t gPublishSkip = 0U;
 
 void formatSummaryLocked(char *buf, size_t cap) {
@@ -188,7 +190,7 @@ void formatSummaryLocked(char *buf, size_t cap) {
     snprintf(buf, cap,
              "en=%u ok=%u rc=%u vis=%u flt=%u hw=%x ctl=%x/%x/%x "
              "shows=%u hides=%u moves=%u rots=%u splits=%u coal=%u noop=%u fb=%u err=%u "
-             "slot=%u pos=%d,%d glyph=%ux%u rotUs=%u/%u",
+             "mf=%u eg=%u cz=%u slot=%u pos=%d,%d glyph=%ux%u rotUs=%u/%u",
              ready,
              gProbe.capable ? 1U : 0U,
              reason,
@@ -198,6 +200,7 @@ void formatSummaryLocked(char *buf, size_t cap) {
              gProbe.ctlIntfActive, gProbe.ctlDscActive, gProbe.ctlFetchPipe,
              gCtrl.shows, gCtrl.hides, gCtrl.moves, gCtrl.rots,
              gCtrl.splitHits, gCtrl.coalesced, gCtrl.noOps, gCtrl.fallbacks, gCtrl.errs,
+             gCtrl.mapFails, gCtrl.emptyGlyphs, gCtrl.cropZeros,
              unsigned(gCtrl.queuedSlot),
              int(gCtrl.lastPanelX), int(gCtrl.lastPanelY),
              unsigned(gCtrl.cachedGlyph.w), unsigned(gCtrl.cachedGlyph.h),
@@ -207,7 +210,7 @@ void formatSummaryLocked(char *buf, size_t cap) {
 __attribute__((noinline)) void publishLocked() {
     IOService *plat = IOService::getPlatform();
     if (!plat) return;
-    char buf[288];
+    char buf[384];
     formatSummaryLocked(buf, sizeof(buf));
     if (OSString *s = OSString::withCString(buf)) {
         plat->setProperty("GaokunDpuCursor", s);
@@ -216,7 +219,7 @@ __attribute__((noinline)) void publishLocked() {
 }
 
 int sysctlHwCursor(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    char buf[288];
+    char buf[384];
     if (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) != 2U || !gLock) {
         snprintf(buf, sizeof(buf), "en=0 ok=0 rc=%u vis=0 flt=0",
                  __atomic_load_n(&gBootReason, __ATOMIC_RELAXED));
@@ -287,6 +290,7 @@ extern "C" bool gaokun_hw_cursor_init(void) {
     gCtrl = Controller{};
     gProbe = ProbeSnapshot{};
     gFaultLogs = 0U;
+    gEmptyLogs = 0U;
     gPublishSkip = 0U;
 
     const bool mapped = gMdss.open(kMdss0Base, kMdss0Len, false) &&
@@ -352,12 +356,15 @@ static bool updateImpl(const void *surfaceId, const void *srcPixels,
     const uint64_t t0 = mach_absolute_time();
     bool ok = false;
     bool logFault = false;
+    bool logEmpty = false;
     uint32_t faultErrs = 0U, faultFb = 0U;
 
     IOLockLock(gLock);
     const uint32_t prevRots = gCtrl.rots;
     const uint32_t prevShows = gCtrl.shows;
     const uint32_t prevHides = gCtrl.hides;
+    const uint32_t prevEmpty = gCtrl.emptyGlyphs;
+    const uint32_t prevCrop = gCtrl.cropZeros;
     ok = gCtrl.updateCropped(gDpu, gSlots.slotVa, surfaceId, srcPixels, srcBytes, srcStride,
                              srcW, srcH, cropX, cropY, cropW, cropH, panelX, panelY, deferFlush);
     __atomic_store_n(&gPendingFlush, gCtrl.pendingFlush, __ATOMIC_RELEASE);
@@ -367,6 +374,10 @@ static bool updateImpl(const void *surfaceId, const void *srcPixels,
         const uint32_t us = uint32_t(ns / 1000ULL);
         gCtrl.lastRotUs = us;
         if (us > gCtrl.maxRotUs) gCtrl.maxRotUs = us;
+    }
+    if (gCtrl.emptyGlyphs != prevEmpty && gEmptyLogs < 4U) {
+        ++gEmptyLogs;
+        logEmpty = true;
     }
     if (gCtrl.faultLatched) {
         __atomic_store_n(&gFaultLatched, 1U, __ATOMIC_RELEASE);
@@ -378,11 +389,19 @@ static bool updateImpl(const void *surfaceId, const void *srcPixels,
         }
         publishLocked();
     } else if (gCtrl.shows != prevShows || gCtrl.hides != prevHides ||
-               gCtrl.rots != prevRots || (++gPublishSkip & 63U) == 0U) {
+               gCtrl.rots != prevRots ||
+               (gCtrl.emptyGlyphs != prevEmpty && gCtrl.emptyGlyphs <= 4U) ||
+               (gCtrl.cropZeros != prevCrop && gCtrl.cropZeros <= 4U) ||
+               (++gPublishSkip & 63U) == 0U) {
         publishLocked();
     }
     IOLockUnlock(gLock);
 
+    if (logEmpty) {
+        IOLog("GaokunDpuCursor: emptyGlyph w=%u h=%u stride=%llu crop=%u,%u,%u,%u pos=%d,%d\n",
+              srcW, srcH, (unsigned long long)srcStride,
+              cropX, cropY, cropW, cropH, int(panelX), int(panelY));
+    }
     if (logFault) {
         IOLog("GaokunDpuCursor: runtime topology fault latched (err=%u fb=%u); falling back to SW\n",
               faultErrs, faultFb);
@@ -456,6 +475,18 @@ extern "C" void gaokun_hw_cursor_flush_pending(void) {
     __atomic_store_n(&gPendingFlush, gCtrl.pendingFlush, __ATOMIC_RELEASE);
     if (gCtrl.faultLatched) {
         __atomic_store_n(&gFaultLatched, 1U, __ATOMIC_RELEASE);
+        publishLocked();
+    }
+    IOLockUnlock(gLock);
+}
+
+extern "C" void gaokun_hw_cursor_note_diag(uint32_t kind) {
+    if (__atomic_load_n(&gReady, __ATOMIC_ACQUIRE) == 0U || !gLock) return;
+    IOLockLock(gLock);
+    uint32_t n = 0U;
+    if (kind == 1U) n = ++gCtrl.mapFails;
+    else if (kind == 2U) n = ++gCtrl.cropZeros;
+    if (n > 0U && (n <= 4U || (n & 63U) == 0U)) {
         publishLocked();
     }
     IOLockUnlock(gLock);
