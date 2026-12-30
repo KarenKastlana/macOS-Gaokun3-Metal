@@ -690,7 +690,8 @@ def validate_gpu_options(selected, kernel):
     gmu_bw = GMU_BW in selected
     wifi_ps = WIFI_PS in selected
     llcc = LLCC in selected
-    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst and not uncore and not gmu_bw and not wifi_ps and not llcc:
+    hw_cursor = HW_CURSOR in selected
+    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst and not uncore and not gmu_bw and not wifi_ps and not llcc and not hw_cursor:
         return
     image = kernel.read_bytes()
     if scan:
@@ -724,6 +725,9 @@ def validate_gpu_options(selected, kernel):
     if llcc:
         require(b"gk-llcc\0" in image and b"gaokun_llcc\0" in image,
                 "selected image lacks SC8280XP LLCC/GBIF activation support")
+    if hw_cursor:
+        require(b"gk-hw-cursor\0" in image and b"GaokunDpuCursor\0" in image,
+                "selected image lacks DPU hardware cursor overlay support")
 
 
 def requires_mp_probe(selected):
