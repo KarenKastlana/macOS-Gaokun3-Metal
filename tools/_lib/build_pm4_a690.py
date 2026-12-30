@@ -463,6 +463,17 @@ def stage_and_patch(stage_dir: Path) -> None:
     ib_cpp_path = stage_dir / "src/ib_writer.cpp"
     ib_cpp = ib_cpp_path.read_text(encoding="utf-8")
 
+    # The two barrier emitters update process-wide counters solely for stderr.
+    # Keep the packet and dirty-domain logic intact. In normal operation avoid
+    # up to four contended atomic RMWs per barrier and the two milestone prints.
+    tick = "g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u"
+    ib_cpp = must_replace(
+        ib_cpp, tick, f"log_fast_sync_enabled() ? {tick} : 0u", "FastSync log index", 2
+    )
+    for counter, count in (("cs_buf_only", 2), ("wfi_saved", 4), ("ccu_saved", 4)):
+        bump = f"g_fs_{counter}.fetch_add(1u, std::memory_order_relaxed);"
+        ib_cpp = must_replace(ib_cpp, bump, f"if (b_idx) {bump}", f"FastSync {counter}", count)
+
     # Cap bindless restore loops at 5 slots (A6XX hardware limit) and mask SP_UPDATE_CNTL to 0x1Fu.
     ib_cpp = must_replace(
         ib_cpp,
