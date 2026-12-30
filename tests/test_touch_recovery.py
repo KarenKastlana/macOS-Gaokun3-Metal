@@ -352,12 +352,21 @@ inline bool nearby = false;
 inline bool idleHold = false;
 inline bool cascadeIdle = false;
 inline bool sawCascadeIdle = false;
+inline bool stylusNoiseHigh = false;
+inline unsigned stylusNoiseSetCalls = 0u;
+inline unsigned stylusNoiseClearCalls = 0u;
 inline unsigned forgetCalls = 0u;
 inline bool palmActive() { return nearby; }
 inline bool recentForIdleHold() { return idleHold; }
 inline void setCascadeIdle(bool idle) {
     cascadeIdle = idle;
     if (idle) sawCascadeIdle = true;
+}
+#define EGO_PEN_HAS_STYLUS_NOISE_GATE 1
+inline void setStylusNoiseHigh(bool high) {
+    stylusNoiseHigh = high;
+    if (high) ++stylusNoiseSetCalls;
+    else ++stylusNoiseClearCalls;
 }
 inline void forgetSlaveFrames() { ++forgetCalls; }
 inline void start() {}
@@ -651,6 +660,11 @@ enum class Scenario {
     IdleDisabledRollback,
     IdleMailboxLockedNoSpam,
     IdleRateSwitchEarlyWake,
+    ActiveRateSwitchNoExitIdle,
+    StylusNoiseGateForwardAndClear,
+    ChargerNoiseFreqHopAndAck,
+    FreqHopClearRetryAllowsIdle,
+    FreqHopDisabledRollback,
 };
 
 struct HarnessState {
@@ -665,15 +679,23 @@ struct HarnessState {
     unsigned sleepCalls = 0;
     unsigned sleep4Calls = 0;
     unsigned enterIdleCalls = 0;
+    unsigned exitIdleCalls = 0;
+    bool exitIdleBeforeRefresh = false;
+    unsigned freqHopCalls = 0;
+    uint8_t lastFreqHopTarget = 0xffu;
+    unsigned clearStatusCalls = 0;
+    uint8_t lastClearMask = 0u;
     unsigned reportsBeforeStop = 0;
     unsigned reportsAfterStop = 0;
     unsigned reportSpiAfterStop = 0;
     uint64_t nowNs = 1000000ULL;
     bool bootTouchIdleDisable = false;
+    bool bootTouchFhopDisable = false;
     bool bootLiveRate = false;
     bool mockFrameIdle = false;
     bool mockFrameQuiet = true;
     bool mockPendingEdge = false;
+    gaokun::GeniFrameMeta mockMeta{};
     bool sawIdleOn = false;
     unsigned blankEdges = 0;
     unsigned sampleCallsDuringSilence = 0;
@@ -681,9 +703,10 @@ struct HarnessState {
     bool inSilenceWindow = false;
     unsigned refreshIdleCalls = 0;
     bool cascadeIdleInsideRefresh = true;
-    bool switchDown = false, silentSwitch = false;
+    bool switchDown = false, silentSwitch = false, failExitIdle = false;
     unsigned afterSwitchWait = 0;
     unsigned waitingScans = 0;
+    bool stylusNoiseInsideRefresh = true;
     bool didReprobe = false;
     std::vector<std::vector<uint8_t>> sentReports;
     bool failResyncOpen = false;
@@ -717,8 +740,10 @@ static void triggerStop() {
 
 void gaokun_refresh_idle(bool (*fn)(void *), void *arg) {
     ++gH.refreshIdleCalls;
-    // Verify cascadeIdle was already cleared BEFORE touching the master IC!
+    // Verify cascadeIdle and stylusNoiseHigh were already cleared BEFORE touching the master IC!
     gH.cascadeIdleInsideRefresh = ego_pen::cascadeIdle;
+    gH.stylusNoiseInsideRefresh = ego_pen::stylusNoiseHigh;
+    if (gH.exitIdleCalls > 0u) gH.exitIdleBeforeRefresh = true;
     const unsigned target = gRuntimeRate.claim();
     // The real restoreOnTouchLoss path never calls postScan at 60 Hz.
     const bool ok = target==60u || !fn || fn(arg);
@@ -757,6 +782,10 @@ IOReturn IOHIDDevice::handleReport(IOMemoryDescriptor *desc, IOHIDReportType, IO
 extern "C" bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     if (!out || len < 4) return false;
     if (!strcmp(arg, "gk-touch-idle") && gH.bootTouchIdleDisable) {
+        *static_cast<uint32_t *>(out) = 0u;
+        return true;
+    }
+    if (!strcmp(arg, "gk-touch-fhop") && gH.bootTouchFhopDisable) {
         *static_cast<uint32_t *>(out) = 0u;
         return true;
     }
@@ -844,6 +873,38 @@ void IOSleep(unsigned ms) {
         }
         return;
     }
+    if (gH.scenario == Scenario::ActiveRateSwitchNoExitIdle) {
+        if (gH.refreshIdleCalls == 0u && gH.sampleCalls >= 1u && !gRuntimeRate.pending()) {
+            assert(gRuntimeRate.request(120u));
+            return;
+        }
+        if (gH.refreshIdleCalls >= 1u && !gH.stopped) triggerStop();
+        return;
+    }
+    if (gH.scenario == Scenario::StylusNoiseGateForwardAndClear) {
+        if (gH.sampleCalls >= 4u && !gH.stopped) triggerStop();
+        return;
+    }
+    if (gH.scenario == Scenario::ChargerNoiseFreqHopAndAck) {
+        if (gH.clearStatusCalls >= 1u && !gH.stopped) triggerStop();
+        return;
+    }
+    if (gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
+        // Advance 20 ms per sleep slice (12 slices/poll = 252 ms/poll) while active
+        // so 3x spaced 100 ms clear retries complete and HxIdleController reaches
+        // Asked well inside the 10 s cooldown; once idleFrames>=1, stop cleanly!
+        if (gH.freqHopCalls >= 1u && gH.enterIdleCalls == 0u) gH.nowNs += 20ULL * 1000000ULL;
+        if (gH.enterIdleCalls >= 1u && GaokunTouchStats::get(gTouch.idleFrames) >= 1u && !gH.stopped) {
+            triggerStop();
+            return;
+        }
+        if (gH.enterIdleCalls >= 1u && ms == 4u) gH.mockPendingEdge = true;
+        return;
+    }
+    if (gH.scenario == Scenario::FreqHopDisabledRollback) {
+        if (gH.sampleCalls >= 65u && !gH.stopped) triggerStop();
+        return;
+    }
     if (gH.scenario == Scenario::PenProximity && gH.sampleCalls >= 3u) {
         triggerStop();
     } else if (gH.scenario == Scenario::StopWithActiveContact && gH.reportsBeforeStop >= 1 && !gH.stopped) {
@@ -874,6 +935,7 @@ bool geniIrqLatched() { return false; }
 bool geniStartingContact() { return false; }
 bool geniFrameIdle() { return gH.mockFrameIdle; }
 bool geniFrameQuiet() { return gH.mockFrameQuiet; }
+GeniFrameMeta geniFrameMeta() { return gH.mockMeta; }
 int requestEnterIdle() {
     ++gH.enterIdleCalls;
     if (gH.scenario == Scenario::IdleMailboxLockedNoSpam) {
@@ -886,6 +948,31 @@ int requestEnterIdle() {
         return 1;
     }
     gH.mockFrameIdle = true;
+    return 1;
+}
+int requestExitIdle() {
+    ++gH.exitIdleCalls;
+    if (gH.failExitIdle) return -1; // ScanMailbox::Uncertain -> transportLocked!
+    gH.mockFrameIdle = false;
+    return 1;
+}
+int requestFreqPoint(uint8_t slot) {
+    ++gH.freqHopCalls;
+    gH.lastFreqHopTarget = slot;
+    // Simulate IC switching to requested slot with sticky freqShiftDone=true!
+    gH.mockMeta.freqSlot = slot;
+    gH.mockMeta.freqShiftDone = true;
+    gH.mockMeta.noiseF0 = 200u;
+    gH.mockMeta.noiseF1 = 150u;
+    return 1;
+}
+int requestClearStatus(uint8_t mask) {
+    ++gH.clearStatusCalls;
+    gH.lastClearMask = mask;
+    if (gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
+        return 0; // Persistent SendRetry with sticky freqShiftDone!
+    }
+    if (mask & geni_frame::kClearStatusFreqShift) gH.mockMeta.freqShiftDone = false;
     return 1;
 }
 bool requestScan120() { return false; }
@@ -909,7 +996,12 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]) {
     if (gH.scenario == Scenario::IdleEnter6sSilenceAndWake ||
         gH.scenario == Scenario::IdleDisabledRollback ||
         gH.scenario == Scenario::IdleMailboxLockedNoSpam ||
-        gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
+        gH.scenario == Scenario::IdleRateSwitchEarlyWake ||
+        gH.scenario == Scenario::ActiveRateSwitchNoExitIdle ||
+        gH.scenario == Scenario::StylusNoiseGateForwardAndClear ||
+        gH.scenario == Scenario::ChargerNoiseFreqHopAndAck ||
+        gH.scenario == Scenario::FreqHopClearRetryAllowsIdle ||
+        gH.scenario == Scenario::FreqHopDisabledRollback) {
         return 0; // boot idle with zero contacts
     }
     if (gH.offlineRecoverNext) {
@@ -958,7 +1050,51 @@ int sampleSpi(GkContact contacts[10], bool) {
     }
     if (gH.scenario == Scenario::IdleDisabledRollback ||
         gH.scenario == Scenario::IdleMailboxLockedNoSpam ||
-        gH.scenario == Scenario::IdleRateSwitchEarlyWake) {
+        gH.scenario == Scenario::IdleRateSwitchEarlyWake ||
+        gH.scenario == Scenario::ActiveRateSwitchNoExitIdle) {
+        return 0;
+    }
+    if (gH.scenario == Scenario::StylusNoiseGateForwardAndClear) {
+        // Sample 1: high stylus noise (3200 >= 3000) -> gate set!
+        // Sample 2: below threshold (2999) -> gate cleared!
+        // Sample 3: high stylus noise (4100) while frameIdle=true -> gate stays clear!
+        if (gH.sampleCalls == 1u) {
+            gH.mockMeta.stylusNoise = 3200u;
+            gH.mockFrameIdle = false;
+        } else if (gH.sampleCalls == 2u) {
+            assert(ego_pen::stylusNoiseHigh);
+            gH.mockMeta.stylusNoise = 2999u;
+            gH.mockFrameIdle = false;
+        } else {
+            assert(!ego_pen::stylusNoiseHigh);
+            gH.mockMeta.stylusNoise = 4100u;
+            gH.mockFrameIdle = true;
+        }
+        return 0;
+    }
+    if (gH.scenario == Scenario::ChargerNoiseFreqHopAndAck ||
+        gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
+        // Keep noisy frames on slot 0 until 0x0c switches mockMeta to slot 1!
+        if (gH.freqHopCalls == 0u) {
+            gH.mockMeta.freqSlot = 0u;
+            gH.mockMeta.freqShiftDone = false;
+            gH.mockMeta.noiseF0 = 1800u;
+            gH.mockMeta.noiseF1 = 300u;
+        } else if (gH.scenario == Scenario::FreqHopClearRetryAllowsIdle) {
+            // Keep sticky freqShiftDone=true and noisy slot 1 to verify cooldown + IDLE!
+            gH.mockPendingEdge = false;
+            gH.mockMeta.freqSlot = 1u;
+            gH.mockMeta.freqShiftDone = true;
+            gH.mockMeta.noiseF0 = 1800u;
+            gH.mockMeta.noiseF1 = 300u;
+        }
+        return 0;
+    }
+    if (gH.scenario == Scenario::FreqHopDisabledRollback) {
+        gH.mockMeta.freqSlot = 0u;
+        gH.mockMeta.freqShiftDone = false;
+        gH.mockMeta.noiseF0 = 2200u;
+        gH.mockMeta.noiseF1 = 100u;
         return 0;
     }
     if (gH.scenario == Scenario::PenProximity) {
@@ -998,6 +1134,9 @@ static void resetAll(Scenario sc) {
     ego_pen::idleHold = false;
     ego_pen::cascadeIdle = false;
     ego_pen::sawCascadeIdle = false;
+    ego_pen::stylusNoiseHigh = false;
+    ego_pen::stylusNoiseSetCalls = 0u;
+    ego_pen::stylusNoiseClearCalls = 0u;
     ego_pen::forgetCalls = 0u;
     gTouch = GaokunTouchStats{};
     g_i2c = MockI2cBus{};
@@ -1103,15 +1242,18 @@ int main() {
     assert(!gH.spiOpen && gH.closeCalls == 1u);
 
     // Scenario H: Display 60->120 Hz rate switch during IDLE extended wait wakes
-    // within 4 ms, clears cascadeIdle BEFORE gaokun_refresh_idle(), and calls
-    // forgetSlaveFrames() when reprobeScan120() restarts the master IC!
+    // within 4 ms, sends 0x0b ForceExitIdle BEFORE gaokun_refresh_idle(), clears
+    // cascadeIdle & stylusNoiseHigh, and calls forgetSlaveFrames() on reprobeScan120().
     resetAll(Scenario::IdleRateSwitchEarlyWake);
     gH.bootLiveRate = true;
     gRuntimeRate.enable();
     assert(runSpi());
     assert(gH.enterIdleCalls == 1u);
+    assert(gH.exitIdleCalls == 1u && gH.exitIdleBeforeRefresh);
+    assert(GaokunTouchStats::get(gTouch.idleExitCmds) == 1u);
     assert(gH.refreshIdleCalls == 1u);
     assert(!gH.cascadeIdleInsideRefresh); // MUST already be false inside gaokun_refresh_idle!
+    assert(!gH.stylusNoiseInsideRefresh);
     assert(gH.didReprobe);
     assert(ego_pen::forgetCalls >= 2u); // once on reprobeScan120 + once on closeSpi
     assert(GaokunTouchStats::get(gTouch.idleState) == 0u);
@@ -1124,6 +1266,23 @@ int main() {
     gH.silentSwitch=true;
     gRuntimeRate.enable();
     assert(runSpi());
+    assert(gH.exitIdleCalls==1u && gH.exitIdleBeforeRefresh);
+    assert(GaokunTouchStats::get(gTouch.idleExitCmds)==1u);
+    assert(gH.afterSwitchWait==gaokun::HxIdleController::kIcIdleGuardMs);
+    assert(gH.didReprobe && gRuntimeRate.hz()==120 && gH.refreshIdleCalls==1);
+    assert(!GaokunTouchStats::get(gTouch.recoveries));
+
+    // Even if 0x0b ForceExitIdle fails (-1 -> transportLocked), wasSlow MUST still
+    // protect the bounded slow-handoff wait and reprobeScan120() recovery!
+    resetAll(Scenario::IdleRateSwitchEarlyWake);
+    gH.bootLiveRate=true;
+    gH.silentSwitch=true;
+    gH.failExitIdle=true;
+    gRuntimeRate.enable();
+    assert(runSpi());
+    assert(gH.exitIdleCalls==1u && gH.exitIdleBeforeRefresh);
+    assert(GaokunTouchStats::get(gTouch.idleExitCmds)==0u);
+    assert(GaokunTouchStats::get(gTouch.idleCmdErrors)==1u);
     assert(gH.afterSwitchWait==gaokun::HxIdleController::kIcIdleGuardMs);
     assert(gH.didReprobe && gRuntimeRate.hz()==120 && gH.refreshIdleCalls==1);
     assert(!GaokunTouchStats::get(gTouch.recoveries));
@@ -1133,10 +1292,76 @@ int main() {
     gH.switchDown=true;
     gRuntimeRate.complete(120U,0);
     assert(runSpi());
-    assert(gH.enterIdleCalls==1 && gH.refreshIdleCalls==1 && gH.waitingScans==1);
+    assert(gH.enterIdleCalls==1 && gH.exitIdleCalls==1u && gH.refreshIdleCalls==1 && gH.waitingScans==1);
     assert(gRuntimeRate.hz()==60 && !gH.didReprobe);
     assert(!GaokunTouchStats::get(gTouch.recoveries));
-    puts("PASS real GaokunTouch.cpp runSpi() stop/fault/resync/pen + HX83121A 6s-IDLE, rollback, mailbox-lock & rate-switch (ASan/UBSan)");
+
+    // Scenario H2: Active-panel 60->120 Hz rate switch (NOT in IDLE) does NOT send 0x0b!
+    resetAll(Scenario::ActiveRateSwitchNoExitIdle);
+    gH.bootLiveRate = true;
+    gH.bootTouchIdleDisable = true;
+    gRuntimeRate.enable();
+    assert(runSpi());
+    assert(gH.refreshIdleCalls == 1u);
+    assert(gH.exitIdleCalls == 0u);
+    assert(GaokunTouchStats::get(gTouch.idleExitCmds) == 0u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario I: Master suffix[24] >= 3000 forwards stylus noise gate and clears on < 3000 & IDLE!
+    resetAll(Scenario::StylusNoiseGateForwardAndClear);
+    gH.bootTouchIdleDisable = true;
+    assert(runSpi());
+    assert(ego_pen::stylusNoiseSetCalls == 1u);
+    assert(!ego_pen::stylusNoiseHigh); // cleared on < 3000, IDLE, and shutdown!
+    assert(GaokunTouchStats::get(gTouch.stylusNoiseHits) >= 2u);
+    assert(GaokunTouchStats::get(gTouch.stylusNoisePeak) == 4100u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario J: Sustained charger noise (> 1499 for 60 quiet frames) issues 0x0c (slot 1)
+    // and clears sticky suffix[2] via 0x06 ClearStatus(0x04)!
+    resetAll(Scenario::ChargerNoiseFreqHopAndAck);
+    gH.bootTouchIdleDisable = true;
+    assert(runSpi());
+    assert(gH.freqHopCalls == 1u && gH.lastFreqHopTarget == 1u);
+    assert(gH.clearStatusCalls == 1u && gH.lastClearMask == gaokun::geni_frame::kClearStatusFreqShift);
+    assert(GaokunTouchStats::get(gTouch.fhopEnabled) == 1u);
+    assert(GaokunTouchStats::get(gTouch.fhopCmds) == 1u);
+    assert(GaokunTouchStats::get(gTouch.fhopAcks) == 1u);
+    assert(GaokunTouchStats::get(gTouch.fhopErrors) == 0u);
+    assert(GaokunTouchStats::get(gTouch.scanFreq) == 113u);
+    assert(GaokunTouchStats::get(gTouch.chargerNoiseFrames) >= 60u);
+    assert(GaokunTouchStats::get(gTouch.noisePeak) == 1800u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario J2 (PR #136 review): sticky freqShiftDone + persistent 0x06 SendRetry
+    // caps retries at kMaxClearAttempts (3), exits inFlight, preserves 10 s cooldown,
+    // and allows HxIdleController to enter Asked/On cleanly!
+    resetAll(Scenario::FreqHopClearRetryAllowsIdle);
+    assert(runSpi());
+    assert(gH.freqHopCalls == 1u); // cooldown preserved despite sustained noise!
+    assert(gH.clearStatusCalls == gaokun::HxFreqHopController::kMaxClearAttempts);
+    assert(GaokunTouchStats::get(gTouch.fhopCmds) == 1u);
+    assert(GaokunTouchStats::get(gTouch.fhopAcks) == 0u);
+    assert(GaokunTouchStats::get(gTouch.fhopErrors) == gaokun::HxFreqHopController::kMaxClearAttempts);
+    assert(gH.enterIdleCalls == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleCmds) == 1u);
+    assert(GaokunTouchStats::get(gTouch.idleFrames) >= 1u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    // Scenario K: gk-touch-fhop=0 rollback disables 0x0c/0x06 while keeping telemetry live!
+    resetAll(Scenario::FreqHopDisabledRollback);
+    gH.bootTouchIdleDisable = true;
+    gH.bootTouchFhopDisable = true;
+    assert(runSpi());
+    assert(gH.freqHopCalls == 0u && gH.clearStatusCalls == 0u);
+    assert(GaokunTouchStats::get(gTouch.fhopEnabled) == 0u);
+    assert(GaokunTouchStats::get(gTouch.fhopCmds) == 0u);
+    assert(GaokunTouchStats::get(gTouch.scanFreq) == 75u);
+    assert(GaokunTouchStats::get(gTouch.chargerNoiseFrames) >= 65u);
+    assert(GaokunTouchStats::get(gTouch.noisePeak) == 2200u);
+    assert(!gH.spiOpen && gH.closeCalls == 1u);
+
+    puts("PASS real GaokunTouch.cpp runSpi() stop/fault/resync/pen + HX83121A IDLE/0x0b/wasSlow/stylus-noise/0x0c+0x06 fhop (ASan/UBSan)");
     return 0;
 }
 """
@@ -1184,18 +1409,20 @@ int main() {
                 "import device_package as dp\n"
                 "from pathlib import Path\n"
                 "assert dp.TOUCH_IDLE == 'gk-touch-idle'\n"
+                "assert dp.TOUCH_FHOP == 'gk-touch-fhop'\n"
                 "daily = (Path('board/gaokun3/configs/rework-daily.args')).read_text().strip()\n"
                 "assert 'gk-touch-idle' not in daily\n"
-                "for v in ('0', '1'):\n"
-                "    assert dp.effective(f'gk-touch-idle={v}').get('gk-touch-idle') == v\n"
-                "for bad in ('gk-touch-idle=2', 'gk-touch-idle=-1', 'gk-touch-idle=abc', "
-                "            'gk-touch-idle=0 gk-touch-idle=1'):\n"
-                "    try:\n"
-                "        dp.effective(bad)\n"
-                "    except ValueError:\n"
-                "        pass\n"
-                "    else:\n"
-                "        raise AssertionError(f'expected rejection for {bad}')\n",
+                "assert 'gk-touch-fhop' not in daily\n"
+                "for key in ('gk-touch-idle', 'gk-touch-fhop'):\n"
+                "    for v in ('0', '1'):\n"
+                "        assert dp.effective(f'{key}={v}').get(key) == v\n"
+                "    for bad in (f'{key}=2', f'{key}=-1', f'{key}=abc', f'{key}=0 {key}=1'):\n"
+                "        try:\n"
+                "            dp.effective(bad)\n"
+                "        except ValueError:\n"
+                "            pass\n"
+                "        else:\n"
+                "            raise AssertionError(f'expected rejection for {bad}')\n",
             ],
             cwd=ROOT,
             env=env,

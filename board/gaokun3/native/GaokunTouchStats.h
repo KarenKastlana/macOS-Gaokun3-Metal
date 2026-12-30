@@ -78,6 +78,10 @@ struct GaokunTouchStats {
     uint32_t missingHeader,torn,realigned,guardReads,recoveries,dupes,irqLatch;
     uint32_t offlineRecoveries,prio;
     uint32_t idleEnabled,idleState,idleCmds,idleFrames,idleCmdErrors,idleMisses,idleFallbacks;
+    uint32_t idleExitCmds,resetDrained;
+    uint32_t stylusNoiseHits,stylusNoisePeak;
+    uint32_t scanFreq,chargerNoiseFrames,noisePeak;
+    uint32_t fhopEnabled,fhopCmds,fhopAcks,fhopErrors;
     uint32_t filterHz,timedScans;
     uint32_t noHdrZero,noHdrOnes,noHdrShifted,noHdrOther,lastBadHdr,lastShiftOff;
     uint32_t rateCmd,rateOk,rateZero,rateHeader,rateTorn,rateError;

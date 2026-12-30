@@ -484,7 +484,11 @@ bool geniIrqLatched() { return false; }
 bool geniStartingContact() { return false; }
 bool geniFrameIdle() { return false; }
 bool geniFrameQuiet() { return false; }
+GeniFrameMeta geniFrameMeta() { return {}; }
 int requestEnterIdle() { return 0; }
+int requestExitIdle() { return 0; }
+int requestFreqPoint(uint8_t) { return 0; }
+int requestClearStatus(uint8_t) { return 0; }
 bool requestScan120() { return false; }
 bool reprobeScan120() { return false; }
 bool armRawScan120() { return false; }

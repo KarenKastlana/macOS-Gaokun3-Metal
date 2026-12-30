@@ -102,6 +102,7 @@ struct Spi {
     bool claimed;
 #if GK3_MAIN
     bool useGeni, chunked, singleScan, timedFilter, rawChanged, irqLatch, hasLastHash, lastFrameIdle;
+    GeniFrameMeta frameMeta;
     uint64_t lastContact, lastFrameHash;
     unsigned geniErrLogs, dupeStreak;
     GeniMmioBus gcc, voteBus, wrapper, se;
@@ -305,6 +306,8 @@ struct Spi {
 #if GK3_MAIN
         irqLatch=false;
         hasLastHash=false;
+        lastFrameIdle=false;
+        frameMeta={};
         dupeStreak=0;
 #endif
         for(unsigned i=0;i<6;++i) {
@@ -341,7 +344,13 @@ int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2], bool dedupe = fal
     absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
     GaokunTouchStats::set(gTouch.rawUs,unsigned(ns/1000));
     if(rc==-10)GaokunTouchStats::bump(gTouch.ioErrors);
-    if(rc)return rc;
+    if(rc) {
+#if GK3_MAIN
+        bus.lastFrameIdle=false;
+        bus.frameMeta={};
+#endif
+        return rc;
+    }
     if(hdr){hdr[0]=bus.wire[0];hdr[1]=bus.wire[1];}
 #if GK3_MAIN
     uint64_t frameHash=0;
@@ -392,7 +401,17 @@ int readAndDecodeOnce(GkContact contacts[10], uint16_t hdr[2], bool dedupe = fal
             bus.dupeStreak=0;
         }
     }
-    bus.lastFrameIdle=(bus.useGeni && rc>=0 && bus.wire[geni_frame::kStatusIdleWordIdx]==1U);
+    if(bus.useGeni && rc>=0) {
+        bus.lastFrameIdle=(bus.wire[geni_frame::kStatusIdleWordIdx]==1U);
+        bus.frameMeta.stylusNoise=bus.wire[geni_frame::kStatusStylusNoiseWordIdx];
+        bus.frameMeta.noiseF0=bus.wire[geni_frame::kStatusNoiseF0WordIdx];
+        bus.frameMeta.noiseF1=bus.wire[geni_frame::kStatusNoiseF1WordIdx];
+        bus.frameMeta.freqSlot=bus.wire[geni_frame::kStatusFreqSlotWordIdx];
+        bus.frameMeta.freqShiftDone=(bus.wire[geni_frame::kStatusFreqShiftDoneWordIdx]!=0U);
+    } else {
+        bus.lastFrameIdle=false;
+        bus.frameMeta={};
+    }
     // Do not consume an interval for a rejected or torn frame. A real UP
     // ends the series so a long idle never changes the next DOWN.
     if(bus.useGeni && bus.timedFilter && rc>=0) {
@@ -422,16 +441,54 @@ bool geniIrqLatched() {return bus.useGeni && bus.irqLatch;}
 bool geniStartingContact() {return bus.useGeni && gk_hx_starting(bus.solver);}
 bool geniFrameIdle() {return bus.useGeni && bus.lastFrameIdle;}
 bool geniFrameQuiet() {return bus.useGeni && bus.solver && gk_hx_frame_quiet(bus.solver);}
-int requestEnterIdle() {
+GeniFrameMeta geniFrameMeta() {return bus.useGeni ? bus.frameMeta : GeniFrameMeta{};}
+static bool mailboxReady() {
+    return bus.claimed && bus.useGeni && bus.singleScan && bus.solver &&
+        bus.dev.ic_id==HIMAX_IC_ID && !geniStartingContact() &&
+        !(bus.se.read(GaokunGeniSpi::kGeniStatus)&GaokunGeniSpi::kStatusMActive);
+}
+static int sendMailboxCmd(uint8_t cmd, uint8_t param) {
     using Mailbox=geni_frame::ScanMailbox;
-    if(!bus.claimed || !bus.useGeni || !bus.singleScan || !bus.solver ||
-       bus.dev.ic_id!=HIMAX_IC_ID || geniStartingContact() ||
-       (bus.se.read(GaokunGeniSpi::kGeniStatus)&GaokunGeniSpi::kStatusMActive))
-        return 0;
-    const auto result=bus.mailbox.enterIdle(
+    if(!mailboxReady()) return 0;
+    const auto result=bus.mailbox.send(
+        cmd, param,
         [](uint32_t reg,const uint8_t *p,size_t len){return !himax_reg_write(&bus.dev,reg,p,len);},
         [](uint32_t reg,uint8_t *p,size_t len){return !himax_reg_read(&bus.dev,reg,p,len);});
     return result==Mailbox::Sent ? 1 : -1;
+}
+int requestEnterIdle() {
+    return sendMailboxCmd(geni_frame::ScanMailbox::kCmdEnterIdle, 0U);
+}
+int requestExitIdle() {
+    return sendMailboxCmd(geni_frame::ScanMailbox::kCmdForceExitIdle, 0U);
+}
+int requestFreqPoint(uint8_t slot) {
+    if(slot>=2U) return 0;
+    return sendMailboxCmd(geni_frame::ScanMailbox::kCmdForceFreqPoint, slot);
+}
+int requestClearStatus(uint8_t statusMask) {
+    if(statusMask==0U) return 0;
+    return sendMailboxCmd(geni_frame::ScanMailbox::kCmdClearStatus, statusMask);
+}
+// Discard up to 3 stale/transient buffered frames after HX83121A hard or warm
+// reset without feeding hx-algo or HID (matches EGoTouchRev HimaxChipLifecycle.cpp).
+static void drainResetFrames() {
+    if(!bus.claimed || !bus.useGeni) return;
+    const unsigned drained=drainPostResetFrames(
+        3U, 20U,
+        []{return geniPending();},
+        []{
+            geniAckPending();
+            if(bus.chunked) return bus.readTrunks()!=-10;
+            return himax_read_frame(&bus.dev,reinterpret_cast<uint8_t *>(bus.wire))==0;
+        },
+        [](unsigned ms){IOSleep(ms);});
+    if(drained) __atomic_fetch_add(&gTouch.resetDrained, drained, __ATOMIC_RELAXED);
+    memset(bus.wire, 0, sizeof(bus.wire));
+    bus.hasLastHash=false;
+    bus.lastFrameIdle=false;
+    bus.frameMeta={};
+    bus.dupeStreak=0;
 }
 bool requestScan120() {
     using Mailbox=geni_frame::ScanMailbox;
@@ -467,9 +524,11 @@ static bool restartRaw(bool report) {
     bus.lastContact=0;
     bus.hasLastHash=false;
     bus.lastFrameIdle=false;
+    bus.frameMeta={};
     bus.dupeStreak=0;
     gk_hx_begin(bus.solver);
     IOSleep(25);
+    drainResetFrames();
     return true;
 }
 bool reprobeScan120() {
@@ -583,6 +642,7 @@ bool openSpi() {
     bus.lastContact=0;
     bus.hasLastHash=false;
     bus.lastFrameIdle=false;
+    bus.frameMeta={};
     bus.dupeStreak=0;
     bus.irqLatch=false;
     bus.timedFilter=bus.singleScan && GK_BOOT_ARG("gaokun-touch-sync",&timed,sizeof(timed))
@@ -627,6 +687,7 @@ bool openSpi() {
                 GaokunTouchStats::set(gTouch.spiSclkHz,bus.geni.sclkHz);
                 GaokunTouchStats::set(gTouch.spiClkCfg,clkCfg);
                 IOSleep(25);
+                drainResetFrames();
                 GaokunTouchStats::set(gTouch.bus,3);
                 return true;
             }
