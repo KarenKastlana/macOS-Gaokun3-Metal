@@ -1055,7 +1055,7 @@ def check_adsp_trial(image, old, new, paths, removed, added):
         test = entries[0]
         require(test["type"] == "efi" and test["path"] == "Payloads/AdspTrial.efi"
                 and set(test) == {"id", "title", "type", "path", "args"}
-                and not any(x in test["args"] for x in ("gk-adsp-pre", "gaokun-bt-", "gaokun-video=")),
+                and not any(x in test["args"] for x in ("gk-adsp-pre", "gk-slpi-pre", "gk-nsp0-pre", "gaokun-bt-", "gaokun-video=")),
                 "invalid ADSP trial menu")
 
 
