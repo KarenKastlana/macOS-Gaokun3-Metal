@@ -169,7 +169,20 @@ def encoder_guest(client, upstream):
             appendRawPara(msg,cc(",fpr"),cc("=pls"),array,length);
         } else if (forceKey) {""")
     body+="""
-    if (testFault==6) {
+    if (testFault==7) {
+        sendEfrm(1,500,true);
+        g.waitCondition([&]{return g.eemtCount>=1;});
+        sendEfrm(2,500,false);
+        // Neither Eemt is acknowledged. Keep the guest alive until the
+        // worker has released the media session. Close must not repeat END.
+        for (int j=0;j<500 && __atomic_load_n(&gk_avc_stats[GkAvcClosed],__ATOMIC_ACQUIRE)==0;++j)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(__atomic_load_n(&gk_avc_stats[GkAvcClosed],__ATOMIC_ACQUIRE)==1);
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.empty() && gIovaMap.empty() && !gk_avc_stats[GkAvcSlots]);
+        IOLockUnlock(&gDeviceLock);
+        return;
+    } else if (testFault==6) {
         for (int fid=1;fid<=90;fid++) sendEfrm(fid,500,false);
         g.waitCondition([&]{return g.eemtCount>=90;});
         CHECK(!g.lastEemtErr && g.efdsCount==1 && g.eemtCount==90);
@@ -207,11 +220,22 @@ def encoder_guest(client, upstream):
 """
     finish=upstream[upstream.index("    /* Drain with efin",start):upstream.index("int main(void)",start)]
     body+=finish.replace("&& err == 0);","&& err == (testFault==5 ? -12911 : 0));",1)
+    client=edit(client,'if (needReply) {','if (needReply && !(testFault==7 && h.type==cc("Eemt"))) {')
     client=client.replace("int main(int argc",body+"int main(int argc")
     client=client.replace("if (it->second.requirePort) return kIOReturnNotPermitted;",
                           "if (it->second.requirePort) return id==500 ? kIOReturnBadArgument : kIOReturnNotPermitted;")
     return edit(client,"    CHECK(g.host!=nullptr);","""
     CHECK(g.host!=nullptr);
+    if (argc>1 && !strcmp(argv[1],"no-reply")) {
+        testFault=7;
+        testVtEncode(g,cc("hvc1"),2560,400,cc("efin"),true);
+        vt_host_client_close(g.host);
+        CHECK(vt_host_error_stage==83 && vt_host_errors==1 && gk_avc_stats[GkAvcErrors]==1);
+        CHECK(gk_avc_stats[GkAvcClosed]==1 && gFwSessions.empty() && gIovaMap.empty());
+        CHECK(!gk_avc_stats[GkAvcSlots] && g.eemtCount==2);
+        puts("PASS lost Eemt reply releases encoder, DMA and ARP before guest close");
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"encode-pressure")) {
         testFault=6;
         testVtEncode(g,cc("hvc1"),512,256,cc("efin"),false);
@@ -326,6 +350,9 @@ bool testVp9Description(const uint8_t *data,uint32_t bytes) {
         if avc and name=="IOKit/IOLib.h":
             stub+='\n#define kIOReturnNotReady ((IOReturn)0xe00002d8u)\n'
         if name == "IOKit/IOLocks.h":
+            if avc:
+                stub=edit(stub,'static inline void IOLockLock(',
+                          'static inline bool IOLockTryLock(IOLock *l) { vt_stub_lock_init(l); return pthread_mutex_trylock(&l->mu)==0; }\nstatic inline void IOLockLock(')
             stub = edit(stub, 'static inline int IOLockSleep(IOLock *l, void *, int) {',
                         'extern "C" void observeIrisSleep();\nstatic inline int IOLockSleep(IOLock *l, void *, int) {\n    observeIrisSleep();')
         if name == "IOKit/IOMemoryDescriptor.h":
@@ -418,7 +445,7 @@ struct PinnedDma {
             sp.run([vt/name,"pll-lock"],check=True,timeout=45)
         if name=="host":
             if avc:
-                for case in ("encode","encode-sync-fail","encode-pressure"):
+                for case in ("encode","encode-sync-fail","encode-pressure","no-reply"):
                     sp.run([vt/name,case],check=True,timeout=45)
             for mode in ("avc-only","default","1","2","3","4"):
                 sp.run([vt/name,mode],check=True,timeout=45)
