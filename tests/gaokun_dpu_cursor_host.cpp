@@ -383,7 +383,7 @@ static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
 
     // 1. Show in top-left landscape (100, 100) -> pair-global px=1468 (LM_1 half!), symmetric LM_0/LM_1 EXT2!
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                       64U, 64U, 100, 100));
+                       64U, 64U, 100, 100) == cur::UpdateStatus::Ok);
     assert(dpu.deniedWrites == 0U);
     assert(ctrl.shows == 1U && ctrl.rots == 1U && ctrl.moves == 0U && ctrl.queuedSlot == 0U);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == (0x30000U | cur::kCursorFetchBit));
@@ -410,7 +410,7 @@ static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
     // 2. Pure move -> ZERO re-rotation, ONLY OUT_XY + SSPP_DMA3 pipe flush (no LM/CTL flush!).
     dpu.writes.clear();
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                       64U, 64U, 200, 120));
+                       64U, 64U, 200, 120) == cur::UpdateStatus::Ok);
     assert(ctrl.rots == 1U && ctrl.moves == 1U && ctrl.queuedSlot == 0U);
     assert(dpu.read(cur::kCursorPipeBase + cur::kSsppOutXyOff) == ((200U << 16) | 1448U));
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit);
@@ -420,7 +420,7 @@ static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
     // 3. Move across center seam (panelY = 785 -> px in [783, 815)): STILL ONLY OUT_XY + pipe flush!
     dpu.writes.clear();
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                       64U, 64U, 200, 785));
+                       64U, 64U, 200, 785) == cur::UpdateStatus::Ok);
     assert(ctrl.splitHits == 1U && ctrl.rots == 1U);
     assert(dpu.read(cur::kCursorPipeBase + cur::kSsppOutXyOff) == ((200U << 16) | 783U));
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == 0x30008U);
@@ -446,20 +446,25 @@ static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
     // 5. In-place glyph redraw into SAME surface pointer after VSync latched -> switches slot 0 -> slot 1!
     arrow[10U * 64U + 5U] = 0xff00ff00U;
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                       64U, 64U, 200, 785));
-    assert(ctrl.rots == 2U && ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U);
+                       64U, 64U, 200, 785) == cur::UpdateStatus::Ok);
+    assert(ctrl.rots == 2U && ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U && ctrl.slotInFlight);
     assert(dpu.read(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff) == cur::kSlotPa[1]);
-    // CTL_FLUSH still pending (NOT latched yet!) -> another glyph change MUST stay on slot 1!
+    // CTL_FLUSH still pending with scannedSlot=0 AND queuedSlot=1 -> BOTH slots busy!
+    // MUST return DeferredBusy without overwriting either slot or hiding the cursor!
+    const auto slot0Snap = slot0;
+    const auto slot1Snap = slot1;
     arrow[10U * 64U + 6U] = 0xffff0000U;
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                       64U, 64U, 200, 785));
-    assert(ctrl.rots == 3U && ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U);
+                       64U, 64U, 200, 785) == cur::UpdateStatus::DeferredBusy);
+    assert(ctrl.rots == 2U && ctrl.busyDefers == 1U && ctrl.current.visible());
+    assert(ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U && ctrl.slotInFlight);
+    assert(slot0 == slot0Snap && slot1 == slot1Snap);
     // Simulate VSync latch -> next glyph change advances scannedSlot=1 and writes slot 0!
     dpu.simulateVsyncLatch();
     arrow[10U * 64U + 7U] = 0xff0000ffU;
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                       64U, 64U, 200, 785));
-    assert(ctrl.rots == 4U && ctrl.scannedSlot == 1U && ctrl.queuedSlot == 0U);
+                       64U, 64U, 200, 785) == cur::UpdateStatus::Ok);
+    assert(ctrl.rots == 3U && ctrl.scannedSlot == 1U && ctrl.queuedSlot == 0U);
     assert(dpu.read(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff) == cur::kSlotPa[0]);
     dpu.simulateVsyncLatch();
 
@@ -480,16 +485,16 @@ static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
 
     // 7. Re-show same glyph after hide -> zero re-rotation, re-attaches cleanly.
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                       64U, 64U, 100, 1400));
-    assert(ctrl.rots == 4U && ctrl.shows == 2U);
+                       64U, 64U, 100, 1400) == cur::UpdateStatus::Ok);
+    assert(ctrl.rots == 3U && ctrl.shows == 2U);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == 0x30008U);
     dpu.simulateVsyncLatch();
 
     // 8. Fail-safe INTF_2 underrun guard (MDP_INTR_STATUS BIT(28)): MUST auto-detach DMA3,
     //    restore UEFI BLEND4 + EXT2 + FETCH_PIPE_ACTIVE, flush kStageFlush, and latch faultLatched!
     dpu.regs[cur::kMdpIntrStatusOff] |= (1U << 28);
-    assert(!ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                        64U, 64U, 150, 1400));
+    assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
+                       64U, 64U, 150, 1400) == cur::UpdateStatus::Failed);
     assert(ctrl.faultLatched && ctrl.underrunFaults == 1U && ctrl.errs == 1U && ctrl.fallbacks == 1U);
     assert((ctrl.lastUnderrunIntr & (1U << 28)) != 0U);
     assert(!ctrl.current.visible());
@@ -499,11 +504,13 @@ static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
     assert(dpu.read(cur::kLmBase[0] + cur::kLmBlendOpOff) == cur::kBlendOpOpaqueBoot);
     assert(dpu.read(cur::kLmBase[1] + cur::kLmBlendOpOff) == cur::kBlendOpOpaqueBoot);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kStageFlush);
-    // Subsequent calls remain latched with zero MMIO writes.
+    // Subsequent update remains latched with zero MMIO writes; post-fault hide is idempotent no-op.
     dpu.writes.clear();
-    assert(!ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                        64U, 64U, 160, 1400));
-    assert(dpu.writes.empty() && dpu.deniedWrites == 0U);
+    assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
+                       64U, 64U, 160, 1400) == cur::UpdateStatus::Failed);
+    const uint32_t fbBeforeHide = ctrl.fallbacks;
+    assert(ctrl.hide(dpu));
+    assert(ctrl.fallbacks == fbBeforeHide && dpu.writes.empty() && dpu.deniedWrites == 0U);
 
     // 9. Runtime topology fault latch: corrupt CTL_INTF_ACTIVE -> refuses writes cleanly.
     dpu.resetBoot();
@@ -512,8 +519,8 @@ static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
     ctrl2.defaults = snap.defaults;
     dpu.writes.clear();
     dpu.regs[cur::kCtl0Base + cur::kCtlIntfActiveOff] = 0U;
-    assert(!ctrl2.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
-                         64U, 64U, 150, 1400));
+    assert(ctrl2.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
+                        64U, 64U, 150, 1400) == cur::UpdateStatus::Failed);
     assert(ctrl2.faultLatched && ctrl2.errs == 1U && ctrl2.fallbacks == 1U && dpu.writes.empty());
 }
 
@@ -618,7 +625,8 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
     // 1. Edge-clipped cursor at left edge: surface (0,0) at panel (-10, 20),
     //    kern_SwapSetLayer passes r1s=(10,0,118,128), r1d=(0,20,118,128).
     assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
-                              128U, 128U, 10U, 0U, 118U, 128U, -10, 20, /*deferFlush=*/true));
+                              128U, 128U, 10U, 0U, 118U, 128U, -10, 20, /*deferFlush=*/true) ==
+           cur::UpdateStatus::Ok);
     assert(ctrl.rots == 1U && ctrl.shows == 1U);
     // Deferred flush: SSPP_DMA3 programmed, NO CTL_FLUSH written yet!
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == 0U);
@@ -638,7 +646,8 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
     // 2. Move along screen edge with same glyph -> zero re-rotation!
     dpu.writes.clear();
     assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
-                              128U, 128U, 0U, 0U, 128U, 128U, 100, 200, /*deferFlush=*/true));
+                              128U, 128U, 0U, 0U, 128U, 128U, 100, 200, /*deferFlush=*/true) ==
+           cur::UpdateStatus::Ok);
     assert(ctrl.rots == 1U && ctrl.moves == 1U);
     assert(ctrl.pendingFlush == cur::kPipeFlushBit);
     assert(ctrl.flushPending(dpu));
@@ -648,7 +657,8 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
 
     // 3. Zeroed off-screen crop (cropW==0, cropH==0) with deferFlush=true stages hide cleanly.
     assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
-                              128U, 128U, 0U, 0U, 0U, 0U, -200, -200, /*deferFlush=*/true));
+                              128U, 128U, 0U, 0U, 0U, 0U, -200, -200, /*deferFlush=*/true) ==
+           cur::UpdateStatus::Ok);
     assert(ctrl.hides == 1U && ctrl.cropZeros == 1U && !ctrl.current.visible());
     assert(ctrl.pendingFlush == cur::kStageFlush);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == 0U);
@@ -659,9 +669,189 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
     std::vector<uint32_t> emptySurf(128U * 128U, 0x00123456U);
     int emptyTok = 8;
     assert(ctrl.updateCropped(dpu, slots, &emptyTok, emptySurf.data(), emptySurf.size() * 4ULL, 128U * 4ULL,
-                              128U, 128U, 0U, 0U, 128U, 128U, 100, 200, /*deferFlush=*/false));
+                              128U, 128U, 0U, 0U, 128U, 128U, 100, 200, /*deferFlush=*/false) ==
+           cur::UpdateStatus::Ok);
     assert(ctrl.emptyGlyphs == 1U && !ctrl.current.visible());
     assert(dpu.deniedWrites == 0U);
+}
+
+static void testDoubleBufferSlotInFlightAndBusyDefer() {
+    auto makeGlyph = [](uint32_t color) {
+        std::vector<uint32_t> g(64U * 64U, 0U);
+        for (uint32_t y = 4U; y < 24U; ++y)
+            for (uint32_t x = 4U; x < 24U; ++x)
+                g[y * 64U + x] = color;
+        return g;
+    };
+    const auto glyphA = makeGlyph(0xff112233U);
+    const auto glyphB = makeGlyph(0xff445566U);
+    const auto glyphC = makeGlyph(0xff778899U);
+    const auto glyphD = makeGlyph(0xffaabbccU);
+    int tokA = 1, tokB = 2, tokC = 3, tokD = 4;
+
+    // Part 1: Direct CTL_FLUSH path (exact P1 #1 sequence: A -> latch 0 -> B -> latch 1 ->
+    // Move B (no VSync!) -> C before VSync -> D before VSync -> VSync -> D).
+    {
+        FakeMdss mdss;
+        FakeDpu dpu;
+        cur::ProbeSnapshot snap{};
+        assert(cur::probeHardware(mdss, dpu, snap) && snap.capable);
+        cur::Controller ctrl{};
+        ctrl.defaults = snap.defaults;
+        std::vector<uint8_t> slot0(cur::kSlotBytes, 0U), slot1(cur::kSlotBytes, 0U);
+        volatile void *slots[2] = {slot0.data(), slot1.data()};
+
+        // Show A -> lands in slot[0], latch at VSync.
+        assert(ctrl.update(dpu, slots, &tokA, glyphA.data(), glyphA.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 100, 200) == cur::UpdateStatus::Ok);
+        assert(ctrl.queuedSlot == 0U && ctrl.scannedSlot == 0U && ctrl.slotInFlight);
+        dpu.simulateVsyncLatch();
+
+        // Glyph B -> lands in slot[1], latch at VSync (HW now actively scans slot[1]!).
+        assert(ctrl.update(dpu, slots, &tokB, glyphB.data(), glyphB.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 100, 200) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U && ctrl.slotInFlight);
+        assert(dpu.read(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff) == cur::kSlotPa[1]);
+        const auto slot1GlyphB = slot1;
+        dpu.simulateVsyncLatch();
+
+        // Move B once (sameGlyph=true, NO VSync after -> CTL_FLUSH stays 0x02000000!).
+        // syncSlotState MUST advance scannedSlot to 1 BEFORE arming CTL_FLUSH!
+        assert(ctrl.update(dpu, slots, &tokB, glyphB.data(), glyphB.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 120, 210) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 1U && ctrl.queuedSlot == 1U && ctrl.slotInFlight);
+        assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit);
+
+        // Glyph C BEFORE VSync -> MUST land in slot[0], keeping active slot[1] bit-identical to B!
+        assert(ctrl.update(dpu, slots, &tokC, glyphC.data(), glyphC.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 120, 210) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 1U && ctrl.queuedSlot == 0U && ctrl.slotInFlight);
+        assert(dpu.read(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff) == cur::kSlotPa[0]);
+        assert(slot1 == slot1GlyphB); // Active scanning slot[1] NEVER corrupted!
+        const auto slot0GlyphC = slot0;
+
+        // Glyph D BEFORE VSync -> BOTH slot[1] (scanning B) and slot[0] (queued C) are busy!
+        // MUST return DeferredBusy with ZERO slot writes, ZERO MMIO writes, cursor still visible!
+        dpu.writes.clear();
+        assert(ctrl.update(dpu, slots, &tokD, glyphD.data(), glyphD.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 120, 210) == cur::UpdateStatus::DeferredBusy);
+        assert(ctrl.busyDefers == 1U && ctrl.current.visible());
+        assert(ctrl.scannedSlot == 1U && ctrl.queuedSlot == 0U && ctrl.slotInFlight);
+        assert(ctrl.cachedSurface == &tokC);
+        assert(slot0 == slot0GlyphC && slot1 == slot1GlyphB);
+        assert(dpu.writes.empty());
+
+        // VSync clears CTL_FLUSH (HW now scans slot[0] = C) -> D now lands cleanly in slot[1]!
+        dpu.simulateVsyncLatch();
+        assert(ctrl.update(dpu, slots, &tokD, glyphD.data(), glyphD.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 120, 210) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U && ctrl.slotInFlight);
+        assert(dpu.read(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff) == cur::kSlotPa[1]);
+        assert(slot0 == slot0GlyphC); // Active scanning slot[0] stays bit-identical to C!
+        assert(slot1 != slot1GlyphB); // slot[1] now holds D!
+        assert(dpu.deniedWrites == 0U);
+    }
+
+    // Part 2: Coalesced stage (deferFlush=true) + takePendingFlush / flushPending path!
+    {
+        FakeMdss mdss;
+        FakeDpu dpu;
+        cur::ProbeSnapshot snap{};
+        assert(cur::probeHardware(mdss, dpu, snap) && snap.capable);
+        cur::Controller ctrl{};
+        ctrl.defaults = snap.defaults;
+        std::vector<uint8_t> slot0(cur::kSlotBytes, 0U), slot1(cur::kSlotBytes, 0U);
+        volatile void *slots[2] = {slot0.data(), slot1.data()};
+
+        // Stage A -> takePendingFlush -> Layer-0 writes CTL_FLUSH -> VSync latches slot[0].
+        assert(ctrl.update(dpu, slots, &tokA, glyphA.data(), glyphA.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 100, 200, /*deferFlush=*/true) == cur::UpdateStatus::Ok);
+        const uint32_t m0 = ctrl.takePendingFlush();
+        assert(m0 == cur::kStageFlush && ctrl.slotInFlight);
+        dpu.write(cur::kCtl0Base + cur::kCtlFlushOff, m0);
+        dpu.simulateVsyncLatch();
+
+        // Stage B -> lands in slot[1], pendingFlush armed (NOT yet written to CTL_FLUSH!).
+        assert(ctrl.update(dpu, slots, &tokB, glyphB.data(), glyphB.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 100, 200, /*deferFlush=*/true) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U && ctrl.slotInFlight);
+        assert(ctrl.pendingFlush == cur::kPipeFlushBit);
+        const auto slot0GlyphA = slot0;
+        const auto slot1GlyphB = slot1;
+
+        // Stage C BEFORE takePendingFlush -> pendingFlush protects both slots -> DeferredBusy!
+        assert(ctrl.update(dpu, slots, &tokC, glyphC.data(), glyphC.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 100, 200, /*deferFlush=*/true) == cur::UpdateStatus::DeferredBusy);
+        assert(ctrl.busyDefers == 1U && ctrl.pendingFlush == cur::kPipeFlushBit);
+        assert(slot0 == slot0GlyphA && slot1 == slot1GlyphB);
+
+        // Coalesced takePendingFlush -> Layer-0 writes CTL_FLUSH -> BEFORE VSync, still DeferredBusy!
+        const uint32_t m1 = ctrl.takePendingFlush();
+        assert(m1 == cur::kPipeFlushBit && ctrl.slotInFlight);
+        dpu.write(cur::kCtl0Base + cur::kCtlFlushOff, m1);
+        assert(ctrl.update(dpu, slots, &tokC, glyphC.data(), glyphC.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 100, 200, /*deferFlush=*/true) == cur::UpdateStatus::DeferredBusy);
+        assert(ctrl.busyDefers == 2U && slot0 == slot0GlyphA && slot1 == slot1GlyphB);
+
+        // VSync latches B (slot[1] active) -> Stage Move B (advances scannedSlot=1 BEFORE pendingFlush!)
+        dpu.simulateVsyncLatch();
+        assert(ctrl.update(dpu, slots, &tokB, glyphB.data(), glyphB.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 140, 220, /*deferFlush=*/true) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 1U && ctrl.queuedSlot == 1U && ctrl.slotInFlight);
+        assert(ctrl.pendingFlush == cur::kPipeFlushBit);
+
+        // Stage C while Move B's pendingFlush is still un-taken -> slot[0] is FREE, slot[1] untouched!
+        assert(ctrl.update(dpu, slots, &tokC, glyphC.data(), glyphC.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 140, 220, /*deferFlush=*/true) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 1U && ctrl.queuedSlot == 0U && ctrl.slotInFlight);
+        assert(slot1 == slot1GlyphB);
+        const auto slot0GlyphC = slot0;
+
+        // Stage D before flushPending -> DeferredBusy!
+        assert(ctrl.update(dpu, slots, &tokD, glyphD.data(), glyphD.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 140, 220, /*deferFlush=*/true) == cur::UpdateStatus::DeferredBusy);
+        assert(ctrl.busyDefers == 3U && slot0 == slot0GlyphC && slot1 == slot1GlyphB);
+
+        // flushPending writes CTL_FLUSH while preserving slotInFlight; VSync clears -> D lands in slot[1]!
+        assert(ctrl.flushPending(dpu));
+        assert(ctrl.slotInFlight && dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit);
+        dpu.simulateVsyncLatch();
+        assert(ctrl.update(dpu, slots, &tokD, glyphD.data(), glyphD.size() * 4ULL, 64U * 4ULL,
+                           64U, 64U, 140, 220, /*deferFlush=*/false) == cur::UpdateStatus::Ok);
+        assert(ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U && slot0 == slot0GlyphC);
+        assert(dpu.deniedWrites == 0U);
+    }
+}
+
+static void testPostFaultClosedLoopClassification() {
+    using SK = cur::SwapKind;
+
+    // Regime 1: Never published at boot (hwCursorEnabled=false, cursorPublished=false) -> strict legacy 1-layer.
+    assert(cur::classifySwap(2U, 2U, 0U, false, false, false, false, false, false, false) == SK::Reject);
+    assert(cur::classifySwap(3U, 0U, 0U, true, true, false, false, false, false, true) == SK::Reject);
+    assert(!cur::isPostFaultL0L1ProbeReject(3U, 0U, 0U, true, true, false, false, false, false));
+
+    // Regime 2: Published at boot, NOW FAULT-LATCHED (hwCursorEnabled=false, cursorPublished=true):
+    //   - Layer0Only, Layer0AndCursorHide, CursorOnlyHide, Blank MUST be accepted!
+    assert(cur::classifySwap(1U, 0U, 0U, true, false, false, false, false, true, false) == SK::Layer0Only);
+    assert(cur::classifySwap(3U, 2U, 0U, true, false, false, false, false, true, false) == SK::Layer0AndCursorHide);
+    assert(cur::classifySwap(3U, 0U, 0U, true, false, false, false, false, true, false) == SK::Layer0AndCursorHide);
+    assert(cur::classifySwap(2U, 2U, 0U, false, false, false, false, false, true, false) == SK::CursorOnlyHide);
+    assert(cur::classifySwap(2U, 0U, 0U, false, false, false, false, false, true, false) == SK::CursorOnlyHide);
+    assert(cur::classifySwap(1U, 1U, 0U, false, false, false, false, false, true, false) == SK::Blank);
+    assert(cur::classifySwap(3U, 3U, 0U, false, false, false, false, false, true, false) == SK::Blank);
+    //   - CursorOnlyShow & BlankAndCursorShow are ALWAYS rejected (drives WindowServer to SW cursor)!
+    assert(cur::classifySwap(2U, 0U, 0U, false, true, false, false, false, true, false) == SK::Reject);
+    assert(cur::classifySwap(2U, 0U, 0U, false, true, false, false, false, true, true) == SK::Reject);
+    assert(cur::classifySwap(3U, 1U, 0U, false, true, false, false, false, true, false) == SK::Reject);
+    assert(cur::classifySwap(3U, 1U, 0U, false, true, false, false, false, true, true) == SK::Reject);
+    //   - Layer0AndCursorShow: rejected during initial probe (allowPostFaultL0Downgrade=false) to
+    //     force SW cursor takeover even during video/animation, then safely downgraded to
+    //     Layer0AndCursorHide (allowPostFaultL0Downgrade=true) so desktop Layer-0 can never stall!
+    assert(cur::classifySwap(3U, 0U, 0U, true, true, false, false, false, true, false) == SK::Reject);
+    assert(cur::isPostFaultL0L1ProbeReject(3U, 0U, 0U, true, true, false, false, false, true));
+    assert(!cur::isPostFaultL0L1ProbeReject(2U, 0U, 0U, false, true, false, false, false, true));
+    assert(cur::classifySwap(3U, 0U, 0U, true, true, false, false, false, true, true) == SK::Layer0AndCursorHide);
 }
 
 struct FakeVbifRo {
@@ -782,6 +972,8 @@ int main() {
     testControllerLifecycleDoubleBufferUnderrunAndCoexistence();
     testSwapClassifierAndLayer1Validation();
     testEdgeCroppedAndSameVblankCoalescing();
+    testDoubleBufferSlotInFlightAndBusyDefer();
+    testPostFaultClosedLoopClassification();
     testReadOnlyDiagProbeAndFormat();
     printf("PASS gaokun_dpu_cursor_host\n");
     return 0;

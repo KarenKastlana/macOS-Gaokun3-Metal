@@ -241,9 +241,13 @@ extern "C" int PE_parse_boot_argn(const char *name, void *val, int max_len) {
 }
 
 static IOService gPlatform;
+static std::atomic<int> gPublishCalls{0};
 IOService *IOService::getPlatform() { return &gPlatform; }
 void IOService::setProperty(const char *k, OSString *v) {
-    if (k && v && strcmp(k, "GaokunDpuCursor") == 0) gPropCursor = v->val;
+    if (k && v && strcmp(k, "GaokunDpuCursor") == 0) {
+        gPublishCalls.fetch_add(1, std::memory_order_relaxed);
+        gPropCursor = v->val;
+    }
 }
 
 void IOMemoryMap::release() { --gLiveMaps; delete this; }
@@ -279,12 +283,14 @@ void IODeviceMemory::release() { delete this; }
 extern "C" {
 bool gaokun_hw_cursor_init(void);
 bool gaokun_hw_cursor_enabled(void);
-bool gaokun_hw_cursor_update(const void *, const void *, uint64_t, uint64_t,
-                             uint32_t, uint32_t, uint32_t, uint32_t,
-                             uint32_t, uint32_t, int32_t, int32_t);
-bool gaokun_hw_cursor_stage(const void *, const void *, uint64_t, uint64_t,
-                            uint32_t, uint32_t, uint32_t, uint32_t,
-                            uint32_t, uint32_t, int32_t, int32_t);
+bool gaokun_hw_cursor_was_published(void);
+bool gaokun_hw_cursor_faulted(void);
+uint8_t gaokun_hw_cursor_update(const void *, const void *, uint64_t, uint64_t,
+                                uint32_t, uint32_t, uint32_t, uint32_t,
+                                uint32_t, uint32_t, int32_t, int32_t);
+uint8_t gaokun_hw_cursor_stage(const void *, const void *, uint64_t, uint64_t,
+                               uint32_t, uint32_t, uint32_t, uint32_t,
+                               uint32_t, uint32_t, int32_t, int32_t);
 void gaokun_hw_cursor_hide(void);
 void gaokun_hw_cursor_stage_hide(void);
 uint32_t gaokun_hw_cursor_take_pending_flush(void);
@@ -335,6 +341,8 @@ int main(int argc, char **argv) {
         gBootArgs["gaokun-landscape"] = 1U; // NOTE: NO gk-hw-cursor boot-arg -> default ON!
         assert(gaokun_hw_cursor_init());
         assert(gaokun_hw_cursor_enabled());
+        assert(gaokun_hw_cursor_was_published());
+        assert(!gaokun_hw_cursor_faulted());
         assert(gLiveMaps == 3); // MDSS0 + DPU0 + 2-slot WC carveout
 
         // Build a 64x64 cursor glyph and place it straddling the center seam ly=800 (px=800).
@@ -344,7 +352,7 @@ int main(int argc, char **argv) {
                 glyph[y * 64U + x] = 0xff224466U;
         int tok = 42;
         assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                       64U, 64U, 0U, 0U, 64U, 64U, 300, 780));
+                                       64U, 64U, 0U, 0U, 64U, 64U, 300, 780) == uint8_t(UpdateStatus::Ok));
         assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30008U);
         assert((gDpuMem[(kCtl0Base + kCtlLayerExt2Off[0]) / 4U] & kCtlExt2Mask) == 0x60U);
         assert((gDpuMem[(kCtl0Base + kCtlLayerExt2Off[1]) / 4U] & kCtlExt2Mask) == 0x60U);
@@ -359,13 +367,13 @@ int main(int argc, char **argv) {
 
         // Pure move -> 0 extra rotations, SSPP_DMA3 pipe flush only.
         assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                       64U, 64U, 0U, 0U, 64U, 64U, 320, 780));
+                                       64U, 64U, 0U, 0U, 64U, 64U, 320, 780) == uint8_t(UpdateStatus::Ok));
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == kPipeFlushBit);
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
 
         // Same-VBlank coalesced stage -> 0 CTL_FLUSH written until Layer 0 takes pending bits!
         assert(gaokun_hw_cursor_stage(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                      64U, 64U, 0U, 0U, 64U, 64U, 340, 780));
+                                      64U, 64U, 0U, 0U, 64U, 64U, 340, 780) == uint8_t(UpdateStatus::Ok));
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == 0U);
         const uint32_t coal = gaokun_hw_cursor_take_pending_flush();
         assert(coal == kPipeFlushBit);
@@ -374,20 +382,52 @@ int main(int argc, char **argv) {
 
         // Fallback flush path: stage without Layer-0 take -> flush_pending writes CTL_FLUSH.
         assert(gaokun_hw_cursor_stage(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                      64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
+                                      64U, 64U, 0U, 0U, 64U, 64U, 360, 780) == uint8_t(UpdateStatus::Ok));
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == 0U);
         gaokun_hw_cursor_flush_pending();
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == kPipeFlushBit);
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
 
-        char sbuf[384]{};
+        char sbuf[448]{};
         sysctl_req req{sbuf, sizeof(sbuf), 0};
         assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
         assert(strstr(sbuf, "en=1 ok=1 rc=0 vis=1 flt=0") != nullptr);
-        assert(strstr(sbuf, "shows=1 hides=0 moves=3 rots=1 splits=4 coal=1") != nullptr);
+        assert(strstr(sbuf, "shows=1 hides=0 moves=3 rots=1 splits=4 coal=1 bdef=0") != nullptr);
         assert(strstr(sbuf, "uflt=0 mf=0 eg=0 cz=0") != nullptr);
         assert(strstr(sbuf, "d3=784,364") != nullptr);
         assert(strstr(sbuf, "glyph=24x32") != nullptr);
+
+        // P1 #1 bridge check: glyph B (latch slot 1) -> move B (no VSync!) -> glyph C (slot 0) ->
+        // glyph D before VSync MUST return DeferredBusy with bdef=1 and BOTH slots intact!
+        std::vector<uint32_t> glyphB = glyph, glyphC = glyph, glyphD = glyph;
+        glyphB[10U * 64U + 10U] = 0xff446688U;
+        glyphC[10U * 64U + 10U] = 0xff88aaccU;
+        glyphD[10U * 64U + 10U] = 0xffcceeffU;
+        int tokB = 43, tokC = 44, tokD = 45;
+        assert(gaokun_hw_cursor_update(&tokB, glyphB.data(), glyphB.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780) == uint8_t(UpdateStatus::Ok));
+        assert(gDpuMem[(kCursorPipeBase + kSsppSrc0AddrOff) / 4U] == kSlotPa[1]);
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U; // VSync latches slot[1] = B
+        const std::vector<uint8_t> slot1SnapB(gCarveoutMem.begin() + kSlotBytes, gCarveoutMem.end());
+        assert(gaokun_hw_cursor_update(&tokB, glyphB.data(), glyphB.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 370, 780) == uint8_t(UpdateStatus::Ok));
+        assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == kPipeFlushBit); // NO VSync yet!
+        assert(gaokun_hw_cursor_update(&tokC, glyphC.data(), glyphC.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 370, 780) == uint8_t(UpdateStatus::Ok));
+        assert(gDpuMem[(kCursorPipeBase + kSsppSrc0AddrOff) / 4U] == kSlotPa[0]);
+        assert(std::equal(slot1SnapB.begin(), slot1SnapB.end(), gCarveoutMem.begin() + kSlotBytes));
+        const std::vector<uint8_t> slot0SnapC(gCarveoutMem.begin(), gCarveoutMem.begin() + kSlotBytes);
+        assert(gaokun_hw_cursor_update(&tokD, glyphD.data(), glyphD.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 370, 780) == uint8_t(UpdateStatus::DeferredBusy));
+        assert(std::equal(slot0SnapC.begin(), slot0SnapC.end(), gCarveoutMem.begin()));
+        assert(std::equal(slot1SnapB.begin(), slot1SnapB.end(), gCarveoutMem.begin() + kSlotBytes));
+        assert(gPropCursor.find("bdef=1") != std::string::npos);
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U; // VSync clears -> D lands in slot[1]
+        assert(gaokun_hw_cursor_update(&tokD, glyphD.data(), glyphD.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 370, 780) == uint8_t(UpdateStatus::Ok));
+        assert(gDpuMem[(kCursorPipeBase + kSsppSrc0AddrOff) / 4U] == kSlotPa[1]);
+        assert(std::equal(slot0SnapC.begin(), slot0SnapC.end(), gCarveoutMem.begin()));
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
 
         // Diagnostic counters (mapFail, cropZero, emptyGlyph) surface in sysctl & IORegistry.
         gaokun_hw_cursor_note_diag(1U);
@@ -395,7 +435,7 @@ int main(int argc, char **argv) {
         std::vector<uint32_t> emptyGlyph(64U * 64U, 0U);
         int emptyTok = 99;
         assert(gaokun_hw_cursor_update(&emptyTok, emptyGlyph.data(), emptyGlyph.size() * 4ULL, 64U * 4ULL,
-                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
+                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780) == uint8_t(UpdateStatus::Ok));
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
         assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
         assert(gDpuMem[(kLmBase[0] + kLmBlendOpOff) / 4U] == kBlendOpOpaqueBoot);
@@ -408,7 +448,7 @@ int main(int argc, char **argv) {
 
         // Re-show glyph, then staged hide + coalesced take -> detaches SSPP_DMA3 cleanly.
         assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
+                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780) == uint8_t(UpdateStatus::Ok));
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
         gaokun_hw_cursor_stage_hide();
         assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
@@ -419,12 +459,14 @@ int main(int argc, char **argv) {
 
         // Re-show, then inject INTF_1 underrun (BIT 26) -> auto-detaches DMA3 and latches fault!
         assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                       64U, 64U, 0U, 0U, 64U, 64U, 320, 100));
+                                       64U, 64U, 0U, 0U, 64U, 64U, 320, 100) == uint8_t(UpdateStatus::Ok));
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
         gDpuMem[kMdpIntrStatusOff / 4U] |= (1U << 26);
-        assert(!gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                        64U, 64U, 0U, 0U, 64U, 64U, 325, 100));
+        assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 325, 100) == uint8_t(UpdateStatus::Failed));
         assert(!gaokun_hw_cursor_enabled());
+        assert(gaokun_hw_cursor_was_published());
+        assert(gaokun_hw_cursor_faulted());
         assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
         assert(gDpuMem[(kCtl0Base + kCtlLayerExt2Off[0]) / 4U] == 0U);
         assert(gDpuMem[(kCtl0Base + kCtlLayerExt2Off[1]) / 4U] == 0U);
@@ -433,6 +475,16 @@ int main(int argc, char **argv) {
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == kStageFlush);
         assert(gPropCursor.find("flt=1") != std::string::npos);
         assert(gPropCursor.find("uflt=1") != std::string::npos);
+        // Post-fault teardown hide is a lock-free zero-MMIO, zero-IORegistry-churn no-op!
+        const auto dpuAfterFault = gDpuMem;
+        const int pubAfterFault = gPublishCalls.load(std::memory_order_relaxed);
+        for (int i = 0; i < 8; ++i) {
+            gaokun_hw_cursor_hide();
+            gaokun_hw_cursor_stage_hide();
+        }
+        assert(gDpuMem == dpuAfterFault);
+        assert(gPublishCalls.load(std::memory_order_relaxed) == pubAfterFault);
+        assert(gaokun_hw_cursor_was_published() && gaokun_hw_cursor_faulted());
         return 0;
     }
 
@@ -609,6 +661,8 @@ class DpuCursorIntegrationTest(unittest.TestCase):
             for marker in (
                 "gaokun_hw_cursor_init",
                 "gaokun_hw_cursor_enabled",
+                "gaokun_hw_cursor_was_published",
+                "gaokun_hw_cursor_faulted",
                 "gaokun_hw_cursor_update",
                 "gaokun_hw_cursor_stage",
                 "gaokun_hw_cursor_hide",
@@ -616,6 +670,19 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "gaokun_hw_cursor_flush_pending",
                 "gaokun_hw_cursor_note_diag",
                 "uint8_t validatedKind[8];",
+                "uint8_t cursorBusyRetries;",
+                "uint8_t postFaultL0L1Rejects;",
+                "bool cursorFaultSynced;",
+                "syncCursorFaultState()",
+                'removeProperty("CursorPlane")',
+                "UpdateStatus::DeferredBusy",
+                "if(cursorBusyRetries && timedKickDeferred && vsyncArmed)return;",
+                "cursorBusyRetries<3U",
+                "timedKickDeferred=true;",
+                "timedKickDeferred=false;",
+                "kMaxPostFaultL0L1Rejects",
+                "isPostFaultL0L1ProbeReject",
+                "kind==gaokun::dpu_cursor::SwapKind::Layer0AndCursorHide && !surfaces[1]",
                 "validatedKindOf(request)",
                 "addValidated(request,uint8_t(validatedSwapKind))",
                 "mem->prepare(kIODirectionNone)",
@@ -636,26 +703,27 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "8192ULL*4096ULL",
                 "layer0RectSafeForCursorMode",
                 "swapIsBlank(swapKind)",
-                "const uint32_t fatalDrop=gaokun_hw_cursor_enabled()?(dropped & ~8U):dropped;",
+                "const uint32_t fatalDrop=gaokun_hw_cursor_was_published()?(dropped & ~8U):dropped;",
                 "if(!swap || fatalDrop)return kIOReturnUnsupported;",
             ):
                 self.assertIn(marker, nld)
             # Verify post-fence paths NEVER re-read mutated request[+1148] (transaction->completed):
             # no classifySwapRequest helper, and programCursorLayer never touches kRequestMasks.
             self.assertNotIn("classifySwapRequest", nld)
-            pcl_pos = nld.index("static bool programCursorLayer(")
-            acl_pos = nld.index("static bool applyCursorLayer(", pcl_pos)
+            pcl_pos = nld.index("static gaokun::dpu_cursor::UpdateStatus programCursorLayer(")
+            acl_pos = nld.index("static gaokun::dpu_cursor::UpdateStatus applyCursorLayer(", pcl_pos)
             pcl_code = "\n".join(
                 ln for ln in nld[pcl_pos:acl_pos].splitlines()
                 if not ln.lstrip().startswith("//")
             )
             self.assertNotIn("kRequestMasks", pcl_code)
             # Verify collectCompletionReports() masks kRequestDropReasons bit 3 (0x8)
-            # when hw-cursor is enabled so relbufinfo & swap_info notifications are not dropped.
+            # whenever 2-layer cursor contract was published at boot (even after fault latch)
+            # so in-flight & teardown swaps never fail completion reports.
             ccr_pos = nld.index("IOReturn collectCompletionReports(")
-            fd_pos = nld.index("const uint32_t fatalDrop=gaokun_hw_cursor_enabled()?(dropped & ~8U):dropped;")
+            fd_pos = nld.index("const uint32_t fatalDrop=gaokun_hw_cursor_was_published()?(dropped & ~8U):dropped;")
             self.assertGreater(fd_pos, ccr_pos)
-            self.assertLess(fd_pos - ccr_pos, 400)
+            self.assertLess(fd_pos - ccr_pos, 420)
             # Verify CursorPlane & IOMFBNumLayers are published inside publishDisplayAttributes()
             # (before registerService() runs).
             pub_pos = nld.index("bool publishDisplayAttributes(")

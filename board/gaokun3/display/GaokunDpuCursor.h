@@ -337,9 +337,12 @@ inline bool validBackgroundState(uint32_t updated, uint32_t disabled, uint32_t b
     return background == 0U;
 }
 
+constexpr uint8_t kMaxPostFaultL0L1Rejects = 2U;
+
 inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t background,
                              bool hasSurf0, bool hasSurf1, bool hasSurf2, bool hasSurf3,
-                             bool hwCursorEnabled) {
+                             bool hwCursorEnabled, bool cursorPublished = false,
+                             bool allowPostFaultL0Downgrade = false) {
     constexpr uint32_t kKnown = 0x8000000fU;
     if (((updated | disabled) & ~kKnown) != 0U) return SwapKind::Reject;
     if ((disabled & ~updated) != 0U) return SwapKind::Reject;
@@ -356,9 +359,9 @@ inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t backg
     const bool l1Dis  = (disabled & 2U) != 0U;
     const bool l1Show = l1Upd && !l1Dis;
 
-    // Legacy single-layer mode when HW cursor is disabled (100% identical to original contract,
-    // except Layer-1-only disable is NEVER misclassified as full-screen Layer-0 Blank).
-    if (!hwCursorEnabled) {
+    // Legacy single-layer mode when HW cursor was never published at boot (100% identical
+    // to original contract, except Layer-1-only disable is NEVER misclassified as Blank).
+    if (!hwCursorEnabled && !cursorPublished) {
         if (hasSurf1 || l1Show) return SwapKind::Reject;
         if (hasSurf0 && active == 1U) return SwapKind::Layer0Only;
         if (!hasSurf0 && updated != 0U && updated == disabled &&
@@ -368,7 +371,8 @@ inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t backg
         return SwapKind::Reject;
     }
 
-    // Surface pointer consistency checks.
+    // Surface pointer consistency checks (shared by active 2-layer mode and post-fault
+    // teardown/recovery when 2-layer cursor contract was published at boot).
     // Note: AppleParavirtDisplay / WindowServer may hide Layer 1 either via
     // disabled bit 1 OR via updated bit 1 with a null Layer-1 surface pointer;
     // treat both cleanly as Layer-1 hide so set_cursor_surface never fails.
@@ -379,6 +383,34 @@ inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t backg
     if (!l1Upd && hasSurf1) return SwapKind::Reject;
     const bool l1EffHide = l1Dis || (l1Upd && !hasSurf1);
     const bool l1EffShow = l1Upd && !l1EffHide;
+
+    // Runtime fault latched after boot published CursorPlane=1 / MaxNumLayers=2:
+    //   - Always accept Layer0Only, Layer0AndCursorHide, CursorOnlyHide, and Blank so
+    //     in-flight teardown and WindowServer's SW-composited desktop frames never stall.
+    //   - Always reject CursorOnlyShow and BlankAndCursorShow to drive WindowServer back
+    //     to software cursor compositing (CGCursorIsDrawnInFramebuffer=True).
+    //   - Reject the first kMaxPostFaultL0L1Rejects Layer0AndCursorShow swaps to force
+    //     immediate SW-cursor takeover even during continuous L0+L1 animation/video; if
+    //     the compositor still submits L0+L1 beyond that bound, downgrade to
+    //     Layer0AndCursorHide so Layer-0 desktop frames can never freeze.
+    if (!hwCursorEnabled && cursorPublished) {
+        if (l0Show) {
+            if (l1EffShow) {
+                return allowPostFaultL0Downgrade ? SwapKind::Layer0AndCursorHide : SwapKind::Reject;
+            }
+            if (l1EffHide) return SwapKind::Layer0AndCursorHide;
+            return SwapKind::Layer0Only;
+        }
+        if (l0Dis) {
+            return l1EffShow ? SwapKind::Reject : SwapKind::Blank;
+        }
+        if (l1EffShow) return SwapKind::Reject;
+        if (l1EffHide) return SwapKind::CursorOnlyHide;
+        if (((updated & 0xfU) == 0U) && ((updated & 0x80000000U) != 0U) && updated == disabled) {
+            return SwapKind::Blank;
+        }
+        return SwapKind::Reject;
+    }
 
     if (l0Show) {
         if (l1EffShow) return SwapKind::Layer0AndCursorShow;
@@ -396,6 +428,14 @@ inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t backg
         return SwapKind::Blank;
     }
     return SwapKind::Reject;
+}
+
+inline bool isPostFaultL0L1ProbeReject(uint32_t updated, uint32_t disabled, uint32_t background,
+                                       bool hasSurf0, bool hasSurf1, bool hasSurf2, bool hasSurf3,
+                                       bool hwCursorEnabled, bool cursorPublished) {
+    return !hwCursorEnabled && cursorPublished &&
+           classifySwap(updated, disabled, background, hasSurf0, hasSurf1, hasSurf2, hasSurf3,
+                        true, true, false) == SwapKind::Layer0AndCursorShow;
 }
 
 inline bool swapTouchesLayer0(SwapKind k) {
@@ -1093,6 +1133,15 @@ inline void program(DpuBus &dpu, const Target &prev, bool prevValid,
     }
 }
 
+// Result of a cursor update/stage attempt. DeferredBusy preserves both WC slots
+// and cursor visibility when scannedSlot is actively scanning out AND queuedSlot
+// (!= scannedSlot) still has an unlatched SSPP_DMA3 flush in flight.
+enum class UpdateStatus : uint8_t {
+    Ok = 0,
+    DeferredBusy = 1,
+    Failed = 2,
+};
+
 // Stateful single-lock cursor controller managing glyph cache, double-buffer slot
 // selection, live topology & INTF underrun validation, and telemetry counters.
 struct Controller {
@@ -1101,11 +1150,19 @@ struct Controller {
     bool currentValid = false;
     bool faultLatched = false;
 
-    // Double-buffer slot tracking: never overwrite scannedSlot while a prior
-    // SSPP_DMA3 pipe flush is still pending in CTL_FLUSH.
+    // Double-buffer slot tracking:
+    //   - scannedSlot: slot currently scanned by hardware SSPP_DMA3.
+    //   - queuedSlot:  slot programmed into SSPP_DMA3 SRC0_ADDR (latched or armed).
+    //   - slotInFlight: true while an SSPP_DMA3 flush (CTL_FLUSH or pendingFlush)
+    //                   has been armed since the last observed flush-bit clear.
+    // syncSlotState(dpu) runs before every flush write / pendingFlush arm so
+    // scannedSlot never goes stale across move-only (sameGlyph) or hide calls,
+    // and two-slots-busy (slotValid && slotInFlight && queuedSlot != scannedSlot)
+    // returns UpdateStatus::DeferredBusy instead of overwriting either slot.
     uint8_t scannedSlot = 0U;
     uint8_t queuedSlot = 0U;
     bool slotValid = false;
+    bool slotInFlight = false;
 
     // Cached rotated glyph identity (enables zero-copy move-only fast path).
     const void *cachedSurface = nullptr;
@@ -1127,6 +1184,7 @@ struct Controller {
     uint32_t splitHits = 0U; // cursor straddling px=800 source-split seam
     uint32_t noOps = 0U;
     uint32_t coalesced = 0U;
+    uint32_t busyDefers = 0U; // two-slots-busy deferrals preventing mid-scanout overwrite
     uint32_t fallbacks = 0U;
     uint32_t errs = 0U;
     uint32_t underrunFaults = 0U;
@@ -1175,6 +1233,7 @@ struct Controller {
             ++fallbacks;
             faultLatched = true;
             pendingFlush = 0U;
+            slotInFlight = false;
             if (intr != UINT32_MAX) {
                 program(dpu, current, true, Target{}, defaults);
                 dpu.barrier();
@@ -1187,8 +1246,32 @@ struct Controller {
         return true;
     }
 
+    // Synchronize scannedSlot / slotInFlight against live CTL_FLUSH and pendingFlush.
+    // Must be called BEFORE arming any new CTL_FLUSH write or pendingFlush bit so
+    // a VSync latch that occurred prior to a move-only or hide update is never lost.
     template <typename DpuBus>
-    bool commitTarget(DpuBus &dpu, const Target &next, bool deferFlush = false) {
+    bool syncSlotState(DpuBus &dpu) {
+        const uint32_t fl = dpu.read(kCtl0Base + kCtlFlushOff);
+        if (fl == UINT32_MAX) {
+            ++errs;
+            ++fallbacks;
+            faultLatched = true;
+            pendingFlush = 0U;
+            slotInFlight = false;
+            current = Target{};
+            currentValid = true;
+            return false;
+        }
+        if (((fl | pendingFlush) & kPipeFlushBit) == 0U) {
+            if (slotValid) scannedSlot = queuedSlot;
+            slotInFlight = false;
+        }
+        return true;
+    }
+
+    template <typename DpuBus>
+    bool commitTarget(DpuBus &dpu, const Target &next, bool deferFlush = false,
+                      bool alreadySynced = false) {
         if (faultLatched) {
             ++fallbacks;
             return false;
@@ -1198,9 +1281,15 @@ struct Controller {
             ++fallbacks;
             faultLatched = true;
             pendingFlush = 0U;
+            slotInFlight = false;
+            current = Target{};
+            currentValid = true;
             return false;
         }
         if (!checkUnderrunAndDetach(dpu)) {
+            return false;
+        }
+        if (!alreadySynced && !syncSlotState(dpu)) {
             return false;
         }
         const uint32_t stepMask = flushMask(current, currentValid, next) & kAllowedFlushMask;
@@ -1208,6 +1297,7 @@ struct Controller {
             if (!deferFlush && pendingFlush != 0U) {
                 const uint32_t fl = pendingFlush & kAllowedFlushMask;
                 pendingFlush = 0U;
+                if ((fl & kPipeFlushBit) != 0U) slotInFlight = true;
                 dpu.barrier();
                 dpu.write(kCtl0Base + kCtlFlushOff, fl);
                 dpu.barrier();
@@ -1219,6 +1309,7 @@ struct Controller {
         program(dpu, current, currentValid, next, defaults);
         dpu.barrier();
         const uint32_t combined = (pendingFlush | stepMask) & kAllowedFlushMask;
+        if ((combined & kPipeFlushBit) != 0U) slotInFlight = true;
         if (deferFlush) {
             pendingFlush = combined;
         } else {
@@ -1234,10 +1325,12 @@ struct Controller {
     }
 
     // Consume staged cursor CTL_FLUSH bits to OR atomically into a Layer-0 VIG0/1
-    // CTL_FLUSH write (single VBlank latch for desktop + cursor).
+    // CTL_FLUSH write (single VBlank latch for desktop + cursor). Leaves slotInFlight
+    // armed until the hardware CTL_FLUSH pipe bit actually clears at VSync.
     uint32_t takePendingFlush() {
         const uint32_t mask = pendingFlush & kAllowedFlushMask;
         pendingFlush = 0U;
+        if ((mask & kPipeFlushBit) != 0U) slotInFlight = true;
         if (mask != 0U) ++coalesced;
         return mask;
     }
@@ -1247,17 +1340,31 @@ struct Controller {
     bool flushPending(DpuBus &dpu) {
         const uint32_t mask = pendingFlush & kAllowedFlushMask;
         if (mask == 0U) return true;
-        pendingFlush = 0U;
-        if (faultLatched) return false;
+        if (faultLatched) {
+            pendingFlush = 0U;
+            slotInFlight = false;
+            return false;
+        }
         if (!runtimeTopologyOk(dpu)) {
             ++errs;
             ++fallbacks;
             faultLatched = true;
+            pendingFlush = 0U;
+            slotInFlight = false;
+            current = Target{};
+            currentValid = true;
             return false;
         }
         if (!checkUnderrunAndDetach(dpu)) {
             return false;
         }
+        // Keep pendingFlush set during syncSlotState so an un-written staged flush
+        // never prematurely advances scannedSlot before CTL_FLUSH receives it.
+        if (!syncSlotState(dpu)) {
+            return false;
+        }
+        pendingFlush = 0U;
+        if ((mask & kPipeFlushBit) != 0U) slotInFlight = true;
         dpu.barrier();
         dpu.write(kCtl0Base + kCtlFlushOff, mask);
         dpu.barrier();
@@ -1265,14 +1372,23 @@ struct Controller {
     }
 
     template <typename DpuBus>
-    bool hide(DpuBus &dpu, bool deferFlush = false) {
+    bool hide(DpuBus &dpu, bool deferFlush = false, bool alreadySynced = false) {
+        if (faultLatched) {
+            // Post-fault hide/teardown is an idempotent no-op without touching faulted MMIO.
+            pendingFlush = 0U;
+            slotInFlight = false;
+            current = Target{};
+            currentValid = true;
+            return true;
+        }
         if (!currentValid || !current.visible()) {
             current = Target{};
             currentValid = true;
             if (!deferFlush) (void)flushPending(dpu);
+            else if (!alreadySynced) (void)syncSlotState(dpu);
             return true;
         }
-        const bool ok = commitTarget(dpu, Target{}, deferFlush);
+        const bool ok = commitTarget(dpu, Target{}, deferFlush, alreadySynced);
         if (ok) ++hides;
         return ok;
     }
@@ -1283,36 +1399,55 @@ struct Controller {
     // panelX/panelY is the landscape coordinate where surface pixel (0, 0) lands
     // (i.e. dstX - srcX, dstY - srcY for edge-clipped swaps).
     template <typename DpuBus>
-    bool updateCropped(DpuBus &dpu, volatile void *slotVa[2],
-                       const void *surfaceId, const void *srcPixels,
-                       uint64_t srcBytes, uint64_t srcStride,
-                       uint32_t srcW, uint32_t srcH,
-                       uint32_t cropX, uint32_t cropY,
-                       uint32_t cropW, uint32_t cropH,
-                       int32_t panelX, int32_t panelY,
-                       bool deferFlush = false) {
+    UpdateStatus updateCropped(DpuBus &dpu, volatile void *slotVa[2],
+                               const void *surfaceId, const void *srcPixels,
+                               uint64_t srcBytes, uint64_t srcStride,
+                               uint32_t srcW, uint32_t srcH,
+                               uint32_t cropX, uint32_t cropY,
+                               uint32_t cropW, uint32_t cropH,
+                               int32_t panelX, int32_t panelY,
+                               bool deferFlush = false) {
         if (faultLatched || !slotVa || !slotVa[0] || !slotVa[1]) {
             ++fallbacks;
-            return false;
+            return UpdateStatus::Failed;
         }
 
         if (cropW == 0U || cropH == 0U) {
             ++cropZeros;
             lastPanelX = panelX;
             lastPanelY = panelY;
-            return hide(dpu, deferFlush);
+            return hide(dpu, deferFlush) ? UpdateStatus::Ok : UpdateStatus::Failed;
         }
 
         GlyphBounds gb{};
         if (!scanGlyphAndHash(srcPixels, srcBytes, srcStride, srcW, srcH, gb)) {
             ++fallbacks;
-            return false;
+            return UpdateStatus::Failed;
         }
 
         // Completely transparent cursor surface -> cleanly detach SSPP_DMA3.
         if (gb.empty()) {
             ++emptyGlyphs;
-            return hide(dpu, deferFlush);
+            return hide(dpu, deferFlush) ? UpdateStatus::Ok : UpdateStatus::Failed;
+        }
+
+        if (!runtimeTopologyOk(dpu)) {
+            ++errs;
+            ++fallbacks;
+            faultLatched = true;
+            pendingFlush = 0U;
+            slotInFlight = false;
+            current = Target{};
+            currentValid = true;
+            return UpdateStatus::Failed;
+        }
+        if (!checkUnderrunAndDetach(dpu)) {
+            return UpdateStatus::Failed;
+        }
+        // Always sync scannedSlot / slotInFlight BEFORE sameGlyph moves or glyph
+        // uploads so a VSync clear before a move-only call is never lost.
+        if (!syncSlotState(dpu)) {
+            return UpdateStatus::Failed;
         }
 
         const bool sameGlyph = slotValid &&
@@ -1325,85 +1460,84 @@ struct Controller {
                                cachedGlyph.w == gb.w && cachedGlyph.h == gb.h &&
                                cachedRotStride != 0U;
 
+        const bool wasVisible = currentValid && current.visible();
         uint8_t useSlot = queuedSlot;
         uint32_t rotStride = cachedRotStride;
         bool dirtyPixels = false;
 
         if (!sameGlyph) {
-            if (!runtimeTopologyOk(dpu)) {
-                ++errs;
-                ++fallbacks;
-                faultLatched = true;
-                pendingFlush = 0U;
-                return false;
-            }
-            if (!checkUnderrunAndDetach(dpu)) {
-                return false;
-            }
-            const uint32_t fl = dpu.read(kCtl0Base + kCtlFlushOff);
-            if (fl == UINT32_MAX) {
-                ++errs;
-                ++fallbacks;
-                faultLatched = true;
-                pendingFlush = 0U;
-                return false;
-            }
-            if (((fl | pendingFlush) & kPipeFlushBit) == 0U) {
-                scannedSlot = queuedSlot;
-            }
             useSlot = slotValid ? uint8_t(scannedSlot ^ 1U) : 0U;
-
-            if (!rotate90CwBgra(slotVa[useSlot], kSlotBytes, rotStride,
-                                srcPixels, srcBytes, srcStride, srcW, srcH,
-                                gb.x, gb.y, gb.w, gb.h)) {
-                ++fallbacks;
-                return false;
-            }
-            dpu.barrier();
-            cachedSurface = surfaceId;
-            cachedSrcW = srcW;
-            cachedSrcH = srcH;
-            cachedStride = srcStride;
-            cachedGlyph = gb;
-            cachedRotStride = rotStride;
-            queuedSlot = useSlot;
-            slotValid = true;
+            rotStride = alignStride(gb.h);
             dirtyPixels = true;
-            ++rots;
         }
 
-        const bool wasVisible = currentValid && current.visible();
         const Target next = planLandscapeCropped(kSlotPa[useSlot], rotStride,
                                                  panelX, panelY,
                                                  gb.x, gb.y, gb.w, gb.h,
                                                  cropX, cropY, cropW, cropH,
                                                  dirtyPixels);
         if (!next.visible()) {
-            // Completely clipped outside [0, 2560) x [0, 1600) or crop rect: detach SSPP_DMA3.
+            // Completely clipped outside [0, 2560) x [0, 1600) or crop rect: detach SSPP_DMA3
+            // without touching either WC slot or cachedGlyph.
             ++cropZeros;
             lastPanelX = panelX;
             lastPanelY = panelY;
-            return hide(dpu, deferFlush);
+            return hide(dpu, deferFlush, /*alreadySynced=*/true)
+                ? UpdateStatus::Ok
+                : UpdateStatus::Failed;
         }
 
-        const bool ok = commitTarget(dpu, next, deferFlush);
-        if (ok) {
-            lastPanelX = panelX;
-            lastPanelY = panelY;
-            if (!wasVisible) ++shows;
-            else ++moves;
-            if (next.crossesSeam()) ++splitHits;
+        if (!sameGlyph) {
+            // Both WC slots are occupied when scannedSlot is actively scanning out AND
+            // queuedSlot (!= scannedSlot) still has an unlatched pipe flush in flight.
+            // Defer cleanly instead of overwriting either slot or hiding the cursor.
+            if (slotValid && slotInFlight && queuedSlot != scannedSlot) {
+                ++busyDefers;
+                return UpdateStatus::DeferredBusy;
+            }
+            uint32_t actualRotStride = 0U;
+            if (!rotate90CwBgra(slotVa[useSlot], kSlotBytes, actualRotStride,
+                                srcPixels, srcBytes, srcStride, srcW, srcH,
+                                gb.x, gb.y, gb.w, gb.h) ||
+                actualRotStride != rotStride) {
+                ++fallbacks;
+                return UpdateStatus::Failed;
+            }
+            dpu.barrier();
         }
-        return ok;
+
+        const bool ok = commitTarget(dpu, next, deferFlush, /*alreadySynced=*/true);
+        if (!ok) {
+            return UpdateStatus::Failed;
+        }
+
+        if (!sameGlyph) {
+            cachedSurface = surfaceId;
+            cachedSrcW = srcW;
+            cachedSrcH = srcH;
+            cachedStride = srcStride;
+            cachedGlyph = gb;
+            cachedRotStride = rotStride;
+            if (!slotValid) scannedSlot = useSlot;
+            queuedSlot = useSlot;
+            slotValid = true;
+            ++rots;
+        }
+        lastPanelX = panelX;
+        lastPanelY = panelY;
+        if (!wasVisible) ++shows;
+        else ++moves;
+        if (next.crossesSeam()) ++splitHits;
+        return UpdateStatus::Ok;
     }
 
     template <typename DpuBus>
-    bool update(DpuBus &dpu, volatile void *slotVa[2],
-                const void *surfaceId, const void *srcPixels,
-                uint64_t srcBytes, uint64_t srcStride,
-                uint32_t srcW, uint32_t srcH,
-                int32_t panelX, int32_t panelY,
-                bool deferFlush = false) {
+    UpdateStatus update(DpuBus &dpu, volatile void *slotVa[2],
+                        const void *surfaceId, const void *srcPixels,
+                        uint64_t srcBytes, uint64_t srcStride,
+                        uint32_t srcW, uint32_t srcH,
+                        int32_t panelX, int32_t panelY,
+                        bool deferFlush = false) {
         return updateCropped(dpu, slotVa, surfaceId, srcPixels, srcBytes, srcStride,
                              srcW, srcH, 0U, 0U, srcW, srcH, panelX, panelY, deferFlush);
     }
