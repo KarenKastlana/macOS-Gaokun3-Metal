@@ -360,10 +360,13 @@ inline bool swapIsBlank(SwapKind k) {
     return k == SwapKind::Blank || k == SwapKind::BlankAndCursorShow;
 }
 
-// Validate Layer 1 surface properties and optional 1:1 uncropped source/dest rectangles.
-// Rejects non-BGRA, planar, >512x512, excessive stride, non-zero source crop origin,
-// cropped source extents, negative dest extents, or scaled cursors so WindowServer
-// composites them in SW.
+// Validate Layer 1 surface properties and 1:1 unscaled source/dest rectangles.
+// Accepts:
+//   - Completely off-screen clipped cursor (kern_SwapSetLayer zeroes both r1s and r1d),
+//   - Full or edge-clipped / sub-rect 1:1 unscaled BGRA cursor (srcW==dstW && srcH==dstH)
+//     strictly inside [0, surfW] x [0, surfH].
+// Rejects non-BGRA, planar, >512x512, excessive stride, out-of-bounds crop, negative
+// extents, or scaled cursors (DMA2/3 has no scaler) so WindowServer composites them in SW.
 inline bool validateLayer1Geometry(uint64_t surfW, uint64_t surfH, uint64_t stride,
                                    uint64_t allocBytes, uint64_t descBytes,
                                    uint32_t format, uint32_t planes,
@@ -377,13 +380,33 @@ inline bool validateLayer1Geometry(uint64_t surfW, uint64_t surfH, uint64_t stri
     if ((stride & 3U) != 0U || stride < surfW * 4ULL || stride > kMaxSrcStride) return false;
     const uint64_t need = stride * surfH;
     if (allocBytes < need || descBytes < allocBytes) return false;
-    if (srcX != 0U || srcY != 0U) return false;
-    if (srcW != 0U && uint64_t(srcW) != surfW) return false;
-    if (srcH != 0U && uint64_t(srcH) != surfH) return false;
     if (dstX < -16384 || dstX > 16384 || dstY < -16384 || dstY > 16384) return false;
     if (dstW < 0 || dstH < 0) return false;
-    if (dstW != 0 && uint64_t(dstW) != surfW) return false;
-    if (dstH != 0 && uint64_t(dstH) != surfH) return false;
+    // Completely clipped off-screen by IOMobileFramebuffer kern_SwapSetLayer (zeroed rects):
+    // accepted so applyCursorLayer() cleanly hides DMA2/3 instead of rejecting the swap.
+    if (srcW == 0U && srcH == 0U && dstW == 0 && dstH == 0) {
+        return srcX == 0U && srcY == 0U;
+    }
+    if (srcW == 0U || srcH == 0U || dstW <= 0 || dstH <= 0) return false;
+    // Require strict 1:1 unscaled mapping (SSPP_DMA2/3 has no QSEED scaler).
+    if (uint64_t(srcW) != uint64_t(dstW) || uint64_t(srcH) != uint64_t(dstH)) return false;
+    if (uint64_t(srcX) + uint64_t(srcW) > surfW || uint64_t(srcY) + uint64_t(srcH) > surfH) {
+        return false;
+    }
+    return true;
+}
+
+// Hard safety invariant for Layer 0 when 2-layer HW cursor mode is active:
+// never let a small cursor-sized (<=512x512) or tiny sub-rect non-full-screen
+// surface on Layer 0 fall through into gaokunLandscapeScaled() and blank the desktop.
+constexpr bool layer0RectSafeForCursorMode(uint32_t srW, uint32_t srH,
+                                           uint32_t drW, uint32_t drH,
+                                           uint32_t dispW, uint32_t dispH,
+                                           unsigned ratio) {
+    if (ratio != 0U) return true; // exact 1x or 2x full-screen desktop swap
+    if (dispW == 0U || dispH == 0U) return false;
+    if (srW <= kMaxDim && srH <= kMaxDim) return false;
+    if (drW < dispW / 2U && drH < dispH / 2U) return false;
     return true;
 }
 
@@ -513,25 +536,43 @@ struct Target {
     bool sameGeometry(const Target &o) const { return half[0] == o.half[0] && half[1] == o.half[1]; }
 };
 
-// Clip landscape glyph [panelX+gx, panelX+gx+gw) x [panelY+gy, panelY+gy+gh) to
-// [0, 2560) x [0, 1600), transform via (px, py) = (1599 - ly, lx) to portrait
+// Clip landscape glyph [panelX+gx, panelX+gx+gw) x [panelY+gy, panelY+gy+gh),
+// optionally intersected with source crop [cropX, cropX+cropW) x [cropY, cropY+cropH),
+// to [0, 2560) x [0, 1600), transform via (px, py) = (1599 - ly, lx) to portrait
 // [0, 1600) x [0, 2560), and split across seam px = 800 into DMA2 (LM_0) and DMA3 (LM_1).
-// The rotated slot buffer holds the unclipped glyph (rotW = gh, rotH = gw).
-inline Target planLandscape(uint32_t slotPa, uint32_t rotStride,
-                            int32_t panelX, int32_t panelY,
-                            uint32_t gx, uint32_t gy, uint32_t gw, uint32_t gh,
-                            bool dirtyPixels = false) {
+// The rotated slot buffer always holds the full unclipped glyph (rotW = gh, rotH = gw).
+inline Target planLandscapeCropped(uint32_t slotPa, uint32_t rotStride,
+                                   int32_t panelX, int32_t panelY,
+                                   uint32_t gx, uint32_t gy, uint32_t gw, uint32_t gh,
+                                   uint32_t cropX, uint32_t cropY,
+                                   uint32_t cropW, uint32_t cropH,
+                                   bool dirtyPixels = false) {
     Target out{};
     if ((slotPa != kSlotPa[0] && slotPa != kSlotPa[1]) ||
         rotStride == 0U || rotStride > kMaxStride || (rotStride & 3U) != 0U ||
-        gw == 0U || gh == 0U || gw > kMaxDim || gh > kMaxDim) {
+        gw == 0U || gh == 0U || gw > kMaxDim || gh > kMaxDim ||
+        cropW == 0U || cropH == 0U) {
         return out;
     }
 
-    const int64_t rawLx0 = int64_t(panelX) + int64_t(gx);
-    const int64_t rawLy0 = int64_t(panelY) + int64_t(gy);
-    const int64_t rawLx1 = rawLx0 + int64_t(gw);
-    const int64_t rawLy1 = rawLy0 + int64_t(gh);
+    // Intersect tight glyph rect with IOMFB source crop rect in surface coordinates.
+    const uint64_t visX0 = gx > cropX ? uint64_t(gx) : uint64_t(cropX);
+    const uint64_t visY0 = gy > cropY ? uint64_t(gy) : uint64_t(cropY);
+    const uint64_t gX1   = uint64_t(gx) + uint64_t(gw);
+    const uint64_t gY1   = uint64_t(gy) + uint64_t(gh);
+    const uint64_t cX1   = uint64_t(cropX) + uint64_t(cropW);
+    const uint64_t cY1   = uint64_t(cropY) + uint64_t(cropH);
+    const uint64_t visX1 = gX1 < cX1 ? gX1 : cX1;
+    const uint64_t visY1 = gY1 < cY1 ? gY1 : cY1;
+    if (visX0 >= visX1 || visY0 >= visY1) return out;
+
+    const int64_t rawGlyphLx0 = int64_t(panelX) + int64_t(gx);
+    const int64_t rawGlyphLy1 = int64_t(panelY) + int64_t(gY1);
+
+    const int64_t rawLx0 = int64_t(panelX) + int64_t(visX0);
+    const int64_t rawLy0 = int64_t(panelY) + int64_t(visY0);
+    const int64_t rawLx1 = int64_t(panelX) + int64_t(visX1);
+    const int64_t rawLy1 = int64_t(panelY) + int64_t(visY1);
 
     const int64_t lx0 = rawLx0 < 0 ? 0 : rawLx0;
     const int64_t ly0 = rawLy0 < 0 ? 0 : rawLy0;
@@ -540,10 +581,10 @@ inline Target planLandscape(uint32_t slotPa, uint32_t rotStride,
     if (lx0 >= lx1 || ly0 >= ly1) return out;
 
     // Portrait unclipped origin of rotated glyph pixel (rx=0, ry=0):
-    //   rx=0 corresponds to dy = gh - 1 -> ly = rawLy1 - 1 -> px = 1600 - rawLy1.
-    //   ry=0 corresponds to dx = 0      -> lx = rawLx0     -> py = rawLx0.
-    const int64_t rawPx0 = int64_t(kPanelWidth) - rawLy1;
-    const int64_t rawPy0 = rawLx0;
+    //   rx=0 corresponds to dy = gh - 1 -> ly = rawGlyphLy1 - 1 -> px = 1600 - rawGlyphLy1.
+    //   ry=0 corresponds to dx = 0      -> lx = rawGlyphLx0     -> py = rawGlyphLx0.
+    const int64_t rawPx0 = int64_t(kPanelWidth) - rawGlyphLy1;
+    const int64_t rawPy0 = rawGlyphLx0;
 
     // Portrait clipped bounding box [px0, px1) x [py0, py1).
     const int64_t px0 = int64_t(kPanelWidth) - ly1;
@@ -584,6 +625,14 @@ inline Target planLandscape(uint32_t slotPa, uint32_t rotStride,
 
     out.dirtyPixels = dirtyPixels && out.visible();
     return out;
+}
+
+inline Target planLandscape(uint32_t slotPa, uint32_t rotStride,
+                            int32_t panelX, int32_t panelY,
+                            uint32_t gx, uint32_t gy, uint32_t gw, uint32_t gh,
+                            bool dirtyPixels = false) {
+    return planLandscapeCropped(slotPa, rotStride, panelX, panelY,
+                                gx, gy, gw, gh, gx, gy, gw, gh, dirtyPixels);
 }
 
 inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next) {
@@ -757,6 +806,10 @@ struct Controller {
     GlyphBounds cachedGlyph{};
     uint32_t cachedRotStride = 0U;
 
+    // Staged cursor CTL_FLUSH bits waiting to coalesce into a same-VBlank
+    // Layer-0 VIG0/VIG1 CTL_FLUSH (or flushed explicitly on CPU fallback).
+    uint32_t pendingFlush = 0U;
+
     // Telemetry counters.
     uint32_t shows = 0U;
     uint32_t hides = 0U;
@@ -764,6 +817,7 @@ struct Controller {
     uint32_t rots = 0U;
     uint32_t splitHits = 0U;
     uint32_t noOps = 0U;
+    uint32_t coalesced = 0U;
     uint32_t fallbacks = 0U;
     uint32_t errs = 0U;
     int32_t  lastPanelX = 0;
@@ -791,7 +845,7 @@ struct Controller {
     }
 
     template <typename DpuBus>
-    bool commitTarget(DpuBus &dpu, const Target &next) {
+    bool commitTarget(DpuBus &dpu, const Target &next, bool deferFlush = false) {
         if (faultLatched) {
             ++fallbacks;
             return false;
@@ -800,47 +854,103 @@ struct Controller {
             ++errs;
             ++fallbacks;
             faultLatched = true;
+            pendingFlush = 0U;
             return false;
         }
-        const uint32_t mask = flushMask(current, currentValid, next);
-        if (mask == 0U && currentValid && current.sameGeometry(next)) {
-            ++noOps;
+        const uint32_t stepMask = flushMask(current, currentValid, next) & kAllowedFlushMask;
+        if (stepMask == 0U && currentValid && current.sameGeometry(next)) {
+            if (!deferFlush && pendingFlush != 0U) {
+                const uint32_t fl = pendingFlush & kAllowedFlushMask;
+                pendingFlush = 0U;
+                dpu.barrier();
+                dpu.write(kCtl0Base + kCtlFlushOff, fl);
+                dpu.barrier();
+            } else {
+                ++noOps;
+            }
             return true;
         }
         program(dpu, current, currentValid, next, defaults);
         dpu.barrier();
-        if (mask != 0U) {
-            dpu.write(kCtl0Base + kCtlFlushOff, mask);
-            dpu.barrier();
+        const uint32_t combined = (pendingFlush | stepMask) & kAllowedFlushMask;
+        if (deferFlush) {
+            pendingFlush = combined;
+        } else {
+            pendingFlush = 0U;
+            if (combined != 0U) {
+                dpu.write(kCtl0Base + kCtlFlushOff, combined);
+                dpu.barrier();
+            }
         }
         current = next;
         currentValid = true;
         return true;
     }
 
+    // Consume staged cursor CTL_FLUSH bits to OR atomically into a Layer-0 VIG0/1
+    // CTL_FLUSH write (single VBlank latch for desktop + cursor).
+    uint32_t takePendingFlush() {
+        const uint32_t mask = pendingFlush & kAllowedFlushMask;
+        pendingFlush = 0U;
+        if (mask != 0U) ++coalesced;
+        return mask;
+    }
+
+    // Flush any remaining staged cursor bits if Layer-0 took a CPU fallback or dropped.
     template <typename DpuBus>
-    bool hide(DpuBus &dpu) {
+    bool flushPending(DpuBus &dpu) {
+        const uint32_t mask = pendingFlush & kAllowedFlushMask;
+        if (mask == 0U) return true;
+        pendingFlush = 0U;
+        if (faultLatched) return false;
+        if (!runtimeTopologyOk(dpu)) {
+            ++errs;
+            ++fallbacks;
+            faultLatched = true;
+            return false;
+        }
+        dpu.barrier();
+        dpu.write(kCtl0Base + kCtlFlushOff, mask);
+        dpu.barrier();
+        return true;
+    }
+
+    template <typename DpuBus>
+    bool hide(DpuBus &dpu, bool deferFlush = false) {
         if (!currentValid || !current.visible()) {
             current = Target{};
             currentValid = true;
+            if (!deferFlush) (void)flushPending(dpu);
             return true;
         }
-        const bool ok = commitTarget(dpu, Target{});
+        const bool ok = commitTarget(dpu, Target{}, deferFlush);
         if (ok) ++hides;
         return ok;
     }
 
-    // Update cursor from a mapped BGRA8888 surface. Caller provides the two WC slot
+    // Update cursor from a mapped BGRA8888 surface with optional IOMFB source crop
+    // [cropX, cropX+cropW) x [cropY, cropY+cropH). Caller provides the two WC slot
     // virtual pointers slotVa[0..1] (each kSlotBytes bytes).
+    // panelX/panelY is the landscape coordinate where surface pixel (0, 0) lands
+    // (i.e. dstX - srcX, dstY - srcY for edge-clipped swaps).
     template <typename DpuBus>
-    bool update(DpuBus &dpu, volatile void *slotVa[2],
-                const void *surfaceId, const void *srcPixels,
-                uint64_t srcBytes, uint64_t srcStride,
-                uint32_t srcW, uint32_t srcH,
-                int32_t panelX, int32_t panelY) {
+    bool updateCropped(DpuBus &dpu, volatile void *slotVa[2],
+                       const void *surfaceId, const void *srcPixels,
+                       uint64_t srcBytes, uint64_t srcStride,
+                       uint32_t srcW, uint32_t srcH,
+                       uint32_t cropX, uint32_t cropY,
+                       uint32_t cropW, uint32_t cropH,
+                       int32_t panelX, int32_t panelY,
+                       bool deferFlush = false) {
         if (faultLatched || !slotVa || !slotVa[0] || !slotVa[1]) {
             ++fallbacks;
             return false;
+        }
+
+        if (cropW == 0U || cropH == 0U) {
+            lastPanelX = panelX;
+            lastPanelY = panelY;
+            return hide(dpu, deferFlush);
         }
 
         GlyphBounds gb{};
@@ -851,7 +961,7 @@ struct Controller {
 
         // Completely transparent cursor surface -> cleanly detach DMA2/3.
         if (gb.empty()) {
-            return hide(dpu);
+            return hide(dpu, deferFlush);
         }
 
         const bool sameGlyph = slotValid &&
@@ -873,6 +983,7 @@ struct Controller {
                 ++errs;
                 ++fallbacks;
                 faultLatched = true;
+                pendingFlush = 0U;
                 return false;
             }
             const uint32_t fl = dpu.read(kCtl0Base + kCtlFlushOff);
@@ -880,9 +991,10 @@ struct Controller {
                 ++errs;
                 ++fallbacks;
                 faultLatched = true;
+                pendingFlush = 0U;
                 return false;
             }
-            if ((fl & kAnyPipeFlushMask) == 0U) {
+            if (((fl | pendingFlush) & kAnyPipeFlushMask) == 0U) {
                 scannedSlot = queuedSlot;
             }
             useSlot = slotValid ? uint8_t(scannedSlot ^ 1U) : 0U;
@@ -907,18 +1019,19 @@ struct Controller {
         }
 
         const bool wasVisible = currentValid && current.visible();
-        const Target next = planLandscape(kSlotPa[useSlot], rotStride,
-                                          panelX, panelY,
-                                          gb.x, gb.y, gb.w, gb.h,
-                                          dirtyPixels);
+        const Target next = planLandscapeCropped(kSlotPa[useSlot], rotStride,
+                                                 panelX, panelY,
+                                                 gb.x, gb.y, gb.w, gb.h,
+                                                 cropX, cropY, cropW, cropH,
+                                                 dirtyPixels);
         if (!next.visible()) {
-            // Completely clipped outside [0, 2560) x [0, 1600): detach DMA2/3.
+            // Completely clipped outside [0, 2560) x [0, 1600) or crop rect: detach DMA2/3.
             lastPanelX = panelX;
             lastPanelY = panelY;
-            return hide(dpu);
+            return hide(dpu, deferFlush);
         }
 
-        const bool ok = commitTarget(dpu, next);
+        const bool ok = commitTarget(dpu, next, deferFlush);
         if (ok) {
             lastPanelX = panelX;
             lastPanelY = panelY;
@@ -927,6 +1040,17 @@ struct Controller {
             if (next.split()) ++splitHits;
         }
         return ok;
+    }
+
+    template <typename DpuBus>
+    bool update(DpuBus &dpu, volatile void *slotVa[2],
+                const void *surfaceId, const void *srcPixels,
+                uint64_t srcBytes, uint64_t srcStride,
+                uint32_t srcW, uint32_t srcH,
+                int32_t panelX, int32_t panelY,
+                bool deferFlush = false) {
+        return updateCropped(dpu, slotVa, surfaceId, srcPixels, srcBytes, srcStride,
+                             srcW, srcH, 0U, 0U, srcW, srcH, panelX, panelY, deferFlush);
     }
 };
 

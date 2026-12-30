@@ -54,6 +54,8 @@ static_assert(gaokun::dpu_cursor::kSlotPa[1] + gaokun::dpu_cursor::kSlotBytes <=
               "cursor carveout exceeds UEFI 36 MiB Display Reserved carveout");
 static_assert((gaokun::dpu_cursor::kAllowedFlushMask & gaokun::dpu_pcc::kCtlFlushDsppBit) == 0U,
               "cursor flush mask overlaps DSPP PCC flush bit");
+static_assert(gaokun::dpu_cursor::kAllowedFlushMask == 0x030200c0U,
+              "cursor flush mask must match GaokunPackedBus coalescing mask");
 
 extern "C" {
 bool gaokun_hw_cursor_init(void);
@@ -61,8 +63,19 @@ bool gaokun_hw_cursor_enabled(void);
 bool gaokun_hw_cursor_update(const void *surfaceId, const void *srcPixels,
                              uint64_t srcBytes, uint64_t srcStride,
                              uint32_t srcW, uint32_t srcH,
+                             uint32_t cropX, uint32_t cropY,
+                             uint32_t cropW, uint32_t cropH,
                              int32_t panelX, int32_t panelY);
+bool gaokun_hw_cursor_stage(const void *surfaceId, const void *srcPixels,
+                            uint64_t srcBytes, uint64_t srcStride,
+                            uint32_t srcW, uint32_t srcH,
+                            uint32_t cropX, uint32_t cropY,
+                            uint32_t cropW, uint32_t cropH,
+                            int32_t panelX, int32_t panelY);
 void gaokun_hw_cursor_hide(void);
+void gaokun_hw_cursor_stage_hide(void);
+uint32_t gaokun_hw_cursor_take_pending_flush(void);
+void gaokun_hw_cursor_flush_pending(void);
 }
 
 namespace {
@@ -158,6 +171,7 @@ volatile uint32_t gInitState = 0U;   // 0=uninit, 1=in-progress, 2=done
 volatile uint32_t gReady = 0U;       // 1 iff enabled & hardware capable
 volatile uint32_t gFaultLatched = 0U;
 volatile uint32_t gBootReason = 0U;  // 0=ok, 1=killswitch, 2=non-landscape, 3=lock, 4=map, 5=topo
+volatile uint32_t gPendingFlush = 0U; // fast-path mirror of gCtrl.pendingFlush (lock-free 0 check)
 
 ScopedMmio gMdss{};        // protected by gLock
 ScopedMmio gDpu{};         // protected by gLock
@@ -173,7 +187,7 @@ void formatSummaryLocked(char *buf, size_t cap) {
     const bool vis = gCtrl.currentValid && gCtrl.current.visible();
     snprintf(buf, cap,
              "en=%u ok=%u rc=%u vis=%u flt=%u hw=%x ctl=%x/%x/%x "
-             "shows=%u hides=%u moves=%u rots=%u splits=%u noop=%u fb=%u err=%u "
+             "shows=%u hides=%u moves=%u rots=%u splits=%u coal=%u noop=%u fb=%u err=%u "
              "slot=%u pos=%d,%d glyph=%ux%u rotUs=%u/%u",
              ready,
              gProbe.capable ? 1U : 0U,
@@ -183,7 +197,7 @@ void formatSummaryLocked(char *buf, size_t cap) {
              gProbe.mdssHwVer,
              gProbe.ctlIntfActive, gProbe.ctlDscActive, gProbe.ctlFetchPipe,
              gCtrl.shows, gCtrl.hides, gCtrl.moves, gCtrl.rots,
-             gCtrl.splitHits, gCtrl.noOps, gCtrl.fallbacks, gCtrl.errs,
+             gCtrl.splitHits, gCtrl.coalesced, gCtrl.noOps, gCtrl.fallbacks, gCtrl.errs,
              unsigned(gCtrl.queuedSlot),
              int(gCtrl.lastPanelX), int(gCtrl.lastPanelY),
              unsigned(gCtrl.cachedGlyph.w), unsigned(gCtrl.cachedGlyph.h),
@@ -322,10 +336,13 @@ extern "C" bool gaokun_hw_cursor_enabled(void) {
            __atomic_load_n(&gFaultLatched, __ATOMIC_ACQUIRE) == 0U;
 }
 
-extern "C" bool gaokun_hw_cursor_update(const void *surfaceId, const void *srcPixels,
-                                        uint64_t srcBytes, uint64_t srcStride,
-                                        uint32_t srcW, uint32_t srcH,
-                                        int32_t panelX, int32_t panelY) {
+static bool updateImpl(const void *surfaceId, const void *srcPixels,
+                       uint64_t srcBytes, uint64_t srcStride,
+                       uint32_t srcW, uint32_t srcH,
+                       uint32_t cropX, uint32_t cropY,
+                       uint32_t cropW, uint32_t cropH,
+                       int32_t panelX, int32_t panelY,
+                       bool deferFlush) {
     if (__atomic_load_n(&gReady, __ATOMIC_ACQUIRE) == 0U ||
         __atomic_load_n(&gFaultLatched, __ATOMIC_ACQUIRE) != 0U ||
         !gLock || !srcPixels) {
@@ -341,8 +358,9 @@ extern "C" bool gaokun_hw_cursor_update(const void *surfaceId, const void *srcPi
     const uint32_t prevRots = gCtrl.rots;
     const uint32_t prevShows = gCtrl.shows;
     const uint32_t prevHides = gCtrl.hides;
-    ok = gCtrl.update(gDpu, gSlots.slotVa, surfaceId, srcPixels, srcBytes, srcStride,
-                      srcW, srcH, panelX, panelY);
+    ok = gCtrl.updateCropped(gDpu, gSlots.slotVa, surfaceId, srcPixels, srcBytes, srcStride,
+                             srcW, srcH, cropX, cropY, cropW, cropH, panelX, panelY, deferFlush);
+    __atomic_store_n(&gPendingFlush, gCtrl.pendingFlush, __ATOMIC_RELEASE);
     if (gCtrl.rots != prevRots) {
         uint64_t ns = 0ULL;
         absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -372,16 +390,72 @@ extern "C" bool gaokun_hw_cursor_update(const void *surfaceId, const void *srcPi
     return ok;
 }
 
-extern "C" void gaokun_hw_cursor_hide(void) {
+static void hideImpl(bool deferFlush) {
     if (__atomic_load_n(&gReady, __ATOMIC_ACQUIRE) == 0U || !gLock) return;
 
     IOLockLock(gLock);
     const uint32_t prevHides = gCtrl.hides;
-    (void)gCtrl.hide(gDpu);
+    (void)gCtrl.hide(gDpu, deferFlush);
+    __atomic_store_n(&gPendingFlush, gCtrl.pendingFlush, __ATOMIC_RELEASE);
     if (gCtrl.faultLatched) {
         __atomic_store_n(&gFaultLatched, 1U, __ATOMIC_RELEASE);
     }
     if (gCtrl.hides != prevHides || gCtrl.faultLatched) {
+        publishLocked();
+    }
+    IOLockUnlock(gLock);
+}
+
+extern "C" bool gaokun_hw_cursor_update(const void *surfaceId, const void *srcPixels,
+                                        uint64_t srcBytes, uint64_t srcStride,
+                                        uint32_t srcW, uint32_t srcH,
+                                        uint32_t cropX, uint32_t cropY,
+                                        uint32_t cropW, uint32_t cropH,
+                                        int32_t panelX, int32_t panelY) {
+    return updateImpl(surfaceId, srcPixels, srcBytes, srcStride, srcW, srcH,
+                      cropX, cropY, cropW, cropH, panelX, panelY, false);
+}
+
+extern "C" bool gaokun_hw_cursor_stage(const void *surfaceId, const void *srcPixels,
+                                       uint64_t srcBytes, uint64_t srcStride,
+                                       uint32_t srcW, uint32_t srcH,
+                                       uint32_t cropX, uint32_t cropY,
+                                       uint32_t cropW, uint32_t cropH,
+                                       int32_t panelX, int32_t panelY) {
+    return updateImpl(surfaceId, srcPixels, srcBytes, srcStride, srcW, srcH,
+                      cropX, cropY, cropW, cropH, panelX, panelY, true);
+}
+
+extern "C" void gaokun_hw_cursor_hide(void) {
+    hideImpl(false);
+}
+
+extern "C" void gaokun_hw_cursor_stage_hide(void) {
+    hideImpl(true);
+}
+
+extern "C" uint32_t gaokun_hw_cursor_take_pending_flush(void) {
+    if (__atomic_load_n(&gPendingFlush, __ATOMIC_ACQUIRE) == 0U ||
+        __atomic_load_n(&gReady, __ATOMIC_ACQUIRE) == 0U || !gLock) {
+        return 0U;
+    }
+    IOLockLock(gLock);
+    const uint32_t mask = gCtrl.takePendingFlush();
+    __atomic_store_n(&gPendingFlush, gCtrl.pendingFlush, __ATOMIC_RELEASE);
+    IOLockUnlock(gLock);
+    return mask;
+}
+
+extern "C" void gaokun_hw_cursor_flush_pending(void) {
+    if (__atomic_load_n(&gPendingFlush, __ATOMIC_ACQUIRE) == 0U ||
+        __atomic_load_n(&gReady, __ATOMIC_ACQUIRE) == 0U || !gLock) {
+        return;
+    }
+    IOLockLock(gLock);
+    (void)gCtrl.flushPending(gDpu);
+    __atomic_store_n(&gPendingFlush, gCtrl.pendingFlush, __ATOMIC_RELEASE);
+    if (gCtrl.faultLatched) {
+        __atomic_store_n(&gFaultLatched, 1U, __ATOMIC_RELEASE);
         publishLocked();
     }
     IOLockUnlock(gLock);

@@ -472,39 +472,114 @@ static void testSwapClassifierAndLayer1Validation() {
     assert(cur::classifySwap(2U, 0U, 0U, false, false, false, false, true) == SK::Reject); // missing cursor surface
 
     // Layer 1 surface & geometry validation (srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH).
+    // 1. Fully clipped off-screen cursor (kern_SwapSetLayer zeroes r1s and r1d) -> accepted (hides).
     assert(cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                        0, 0, 0, 0, -12, -8, 0, 0));
+    // 2. Full 512x512 1:1 unscaled cursor -> accepted.
     assert(cur::validateLayer1Geometry(512, 512, 2048, 1048576, 1048576, cur::kFourccBgra, 0,
                                        0, 0, 512, 512, 100, 200, 512, 512));
+    // 3. Edge-clipped 1:1 cursor (kern_SwapSetLayer clips left/top/right/bottom screen edges) -> accepted!
+    assert(cur::validateLayer1Geometry(128, 128, 512, 65536, 65536, cur::kFourccBgra, 0,
+                                       10, 0, 118, 128, 0, 20, 118, 128));
+    assert(cur::validateLayer1Geometry(128, 128, 512, 65536, 65536, cur::kFourccBgra, 0,
+                                       0, 16, 128, 112, 200, 0, 128, 112));
+    assert(cur::validateLayer1Geometry(128, 128, 512, 65536, 65536, cur::kFourccBgra, 0,
+                                       0, 0, 48, 60, 2512, 1540, 48, 60));
+    // 4. Reject >512, non-BGRA, planar, scaled, out-of-bounds crop, negative extents, excessive stride.
     assert(!cur::validateLayer1Geometry(513, 64, 513 * 4, 513 * 4 * 64, 513 * 4 * 64, cur::kFourccBgra, 0,
                                         0, 0, 0, 0, 0, 0, 0, 0)); // >512
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x52476841U, 0,
-                                        0, 0, 0, 0, 0, 0, 0, 0)); // RGhA rejected
+                                        0, 0, 64, 64, 0, 0, 64, 64)); // RGhA rejected
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x26424741U, 1,
-                                        0, 0, 0, 0, 0, 0, 0, 0)); // &BGA rejected
+                                        0, 0, 64, 64, 0, 0, 64, 64)); // &BGA rejected
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 1,
-                                        0, 0, 0, 0, 0, 0, 0, 0)); // planar rejected
+                                        0, 0, 64, 64, 0, 0, 64, 64)); // planar rejected
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                         0, 0, 64, 64, 0, 0, 128, 128)); // scaled rejected
     assert(!cur::validateLayer1Geometry(64, 64, 65536, 65536ULL * 64, 65536ULL * 64, cur::kFourccBgra, 0,
-                                        0, 0, 0, 0, 0, 0, 0, 0)); // >32KiB stride
-    // #806 Blocker #2 regressions: non-zero srcX/Y, cropped srcW/H, negative dstW/H, mismatched dstW/H.
+                                        0, 0, 64, 64, 0, 0, 64, 64)); // >32KiB stride
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
-                                        1, 0, 64, 64, 0, 0, 64, 64)); // non-zero srcX
+                                        1, 0, 64, 64, 0, 0, 64, 64)); // srcX+srcW > surfW
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
-                                        0, 4, 64, 64, 0, 0, 64, 64)); // non-zero srcY
-    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
-                                        0, 0, 32, 64, 0, 0, 32, 64)); // cropped srcW
-    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
-                                        0, 0, 64, 32, 0, 0, 64, 32)); // cropped srcH
+                                        0, 4, 64, 64, 0, 0, 64, 64)); // srcY+srcH > surfH
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                         0, 0, 0, 0, 0, 0, -64, 64)); // negative dstW
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                         0, 0, 0, 0, 0, 0, 64, -1)); // negative dstH
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
-                                        0, 0, 0, 0, 0, 0, 128, 64)); // dstW != surfW with srcW=0
+                                        0, 0, 0, 0, 0, 0, 64, 64)); // srcW=0 with dstW!=0
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
-                                        0, 0, 0, 0, 0, 0, 64, 32)); // dstH != surfH with srcH=0
+                                        0, 0, 32, 64, 0, 0, 64, 64)); // mismatched srcW/dstW
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        1, 0, 0, 0, 0, 0, 0, 0)); // non-zero origin on zeroed rect
+
+    // Batch 72a hard safety invariant: never let a small cursor-sized Layer-0 surface
+    // fall through to gaokunLandscapeScaled() and blank the 2560x1600 desktop!
+    assert(!cur::layer0RectSafeForCursorMode(128, 128, 128, 128, 2560, 1600, 0));
+    assert(!cur::layer0RectSafeForCursorMode(512, 512, 512, 512, 2560, 1600, 0));
+    assert(!cur::layer0RectSafeForCursorMode(640, 480, 640, 480, 2560, 1600, 0));
+    // Legitimate full-screen 1x/2x and scaled/letterboxed desktop modes stay allowed:
+    assert(cur::layer0RectSafeForCursorMode(2560, 1600, 2560, 1600, 2560, 1600, 1));
+    assert(cur::layer0RectSafeForCursorMode(5120, 3200, 2560, 1600, 2560, 1600, 2));
+    assert(cur::layer0RectSafeForCursorMode(1920, 1200, 2560, 1600, 2560, 1600, 0));
+    assert(cur::layer0RectSafeForCursorMode(1920, 1080, 2560, 1440, 2560, 1600, 0));
+}
+
+static void testEdgeCroppedAndSameVblankCoalescing() {
+    FakeDpu dpu;
+    cur::Controller ctrl;
+    std::vector<uint8_t> slot0(cur::kSlotBytes, 0U), slot1(cur::kSlotBytes, 0U);
+    volatile void *slots[2] = {slot0.data(), slot1.data()};
+
+    // 128x128 surface with opaque glyph in [4, 24) x [6, 36).
+    std::vector<uint32_t> surf(128U * 128U, 0U);
+    for (uint32_t y = 6U; y < 36U; ++y)
+        for (uint32_t x = 4U; x < 24U; ++x)
+            surf[y * 128U + x] = (0xffU << 24) | ((y & 0xffU) << 16) | ((x & 0xffU) << 8) | 0x5aU;
+    int tok = 7;
+
+    // 1. Edge-clipped cursor at left edge: surface (0,0) at panel (-10, 20),
+    //    kern_SwapSetLayer passes r1s=(10,0,118,128), r1d=(0,20,118,128).
+    assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
+                              128U, 128U, 10U, 0U, 118U, 128U, -10, 20, /*deferFlush=*/true));
+    assert(ctrl.rots == 1U && ctrl.shows == 1U);
+    // Deferred flush: DMA2/3 programmed, NO CTL_FLUSH written yet!
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == 0U);
+    assert(ctrl.pendingFlush == cur::kStageFlush[1]); // ly in [26, 56) -> px in [1544, 1574) -> LM_1 (DMA3)
+    assert(!ctrl.current.half[0].active && ctrl.current.half[1].active);
+    assert(ctrl.current.half[1].outX == 1544U - 800U && ctrl.current.half[1].outY == 0U);
+    assert(ctrl.current.half[1].w == 30U && ctrl.current.half[1].h == 14U);
+    assert(ctrl.current.half[1].srcX == 0U && ctrl.current.half[1].srcY == 6U);
+
+    // Layer 0 takes pending cursor flush and coalesces into ONE single CTL_FLUSH = 0x3 | curMask!
+    const uint32_t coalMask = ctrl.takePendingFlush();
+    assert(coalMask == cur::kStageFlush[1] && ctrl.pendingFlush == 0U && ctrl.coalesced == 1U);
+    // flushPending() is now a 0-MMIO no-op.
+    dpu.writes.clear();
+    assert(ctrl.flushPending(dpu));
+    assert(dpu.writes.empty());
+
+    // 2. Move along screen edge with same glyph -> zero re-rotation!
+    dpu.writes.clear();
+    assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
+                              128U, 128U, 0U, 0U, 128U, 128U, 100, 200, /*deferFlush=*/true));
+    assert(ctrl.rots == 1U && ctrl.moves == 1U);
+    assert(ctrl.pendingFlush == cur::kPipeFlushBit[1]);
+    // CPU fallback path (Layer 0 did NOT call takePendingFlush): flushPending() flushes it!
+    assert(ctrl.flushPending(dpu));
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit[1]);
+    assert(ctrl.pendingFlush == 0U && ctrl.coalesced == 1U);
+    dpu.simulateVsyncLatch();
+
+    // 3. Zeroed off-screen crop (cropW==0, cropH==0) with deferFlush=true stages hide cleanly.
+    assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
+                              128U, 128U, 0U, 0U, 0U, 0U, -200, -200, /*deferFlush=*/true));
+    assert(ctrl.hides == 1U && !ctrl.current.visible());
+    assert(ctrl.pendingFlush == cur::kStageFlush[1]);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == 0U);
+    const uint32_t hideCoal = ctrl.takePendingFlush();
+    assert(hideCoal == cur::kStageFlush[1] && ctrl.coalesced == 2U);
+    assert(dpu.deniedWrites == 0U);
 }
 
 int main() {
@@ -514,6 +589,7 @@ int main() {
     testAllowlistAndDpu8Registers();
     testControllerLifecycleDoubleBufferAndCoexistence();
     testSwapClassifierAndLayer1Validation();
+    testEdgeCroppedAndSameVblankCoalescing();
     printf("PASS gaokun_dpu_cursor_host\n");
     return 0;
 }
