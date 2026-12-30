@@ -601,6 +601,8 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     shutil.copyfile(ROOT / "gpu/native/GaokunAirCache.h", mm_path.parent / "GaokunAirCache.h")
     mm_txt = stage_air_cache(mm_txt)
     mm_txt = stage_memoryless(mm_txt)
+    import nm_counters_a690
+    mm_txt = nm_counters_a690.stage(mm_txt)
     mm_txt = must_replace(
         mm_txt,
         """        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
