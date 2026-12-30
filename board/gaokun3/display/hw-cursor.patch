@@ -376,7 +376,7 @@
 +            syncCursorFaultState();
 +            transferred=true;
 +            native_legacy_transfer_observed(kIOReturnSuccess,request,0);
-+            finishTransfer(request,false,mach_absolute_time());
++            finishTransfer(request,false,mach_absolute_time(),swapKind==gaokun::dpu_cursor::SwapKind::CursorOnlyShow ? 1u : 2u);
 +            return;
 +        }
 +#endif
@@ -392,7 +392,7 @@
 +                gaokun_hw_cursor_hide();
 +                transferred=true;
 +                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
-+                finishTransfer(request,false,mach_absolute_time());
++                finishTransfer(request,false,mach_absolute_time(),2u);
 +                return;
 +            }
 +#endif
