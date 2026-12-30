@@ -596,6 +596,130 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
     assert(dpu.deniedWrites == 0U);
 }
 
+struct FakeVbifRo {
+    std::map<uint32_t, uint32_t> regs;
+    uint32_t read(uint32_t off) const {
+        assert((off & 3U) == 0U && off + 4U <= cur::kVbifRtLen);
+        auto it = regs.find(off);
+        return it == regs.end() ? 0U : it->second;
+    }
+};
+
+static void testReadOnlyDiagProbeAndFormat() {
+    FakeMdss mdss{};
+    FakeDpu dpu{};
+    FakeVbifRo vbif{};
+
+    // Populate CTL_0, MDP_TOP, INTF_1/2, VIG0/1, DMA2/3, LM_0/1 boot regs.
+    dpu.regs[cur::kCtl0Base + cur::kCtlTopOff]         = 0x00000010U;
+    dpu.regs[cur::kCtl0Base + cur::kCtlLayer0Off]      = 0x01000005U;
+    dpu.regs[cur::kCtl0Base + cur::kCtlLayer1Off]      = 0x01000028U;
+    dpu.regs[cur::kCtl0Base + cur::kCtlLayerExtOff[0]] = 0x00000000U;
+    dpu.regs[cur::kCtl0Base + cur::kCtlLayerExtOff[1]] = 0x00000000U;
+    dpu.regs[cur::kCtl0Base + cur::kCtlFlushOff]       = 0x20000000U;
+
+    dpu.regs[cur::kMdpSplitDispEnOff]    = 0x00000001U;
+    dpu.regs[cur::kMdpClkCtrlOffs[0]]    = 0x00000001U;
+    dpu.regs[cur::kMdpClkCtrlOffs[1]]    = 0x00000001U;
+    dpu.regs[cur::kMdpClkCtrlOffs[2]]    = 0x00000100U;
+    dpu.regs[cur::kMdpClkCtrlOffs[3]]    = 0x00000000U;
+    dpu.regs[cur::kMdpDangerStatusOff]   = 0x000000f0U;
+    dpu.regs[cur::kMdpSafeStatusOff]     = 0x00000050U;
+    dpu.regs[cur::kMdpIntrStatusOff]     = 0x14000000U; // INTF_1 (26) + INTF_2 (28) underrun bits
+    dpu.regs[cur::kMdpIntr2StatusOff]    = 0x00000200U;
+    dpu.regs[cur::kIntfIntrStatusOff[0]] = 0x00000004U;
+    dpu.regs[cur::kIntfIntrStatusOff[1]] = 0x00000008U;
+
+    // Distinct VIG0 vs DMA2/3 regs to verify exact per-pipe readout.
+    dpu.regs[cur::kVig0Base + cur::kSsppUbwcStaticOff] = 0x00000401U;
+    dpu.regs[cur::kVig0Base + cur::kSsppDangerLutOff]  = 0x0000ffffU;
+    dpu.regs[cur::kVig0Base + cur::kSsppSafeLutOff]    = 0x0000fe00U;
+    dpu.regs[cur::kVig0Base + cur::kSsppCreqLut0Off]   = 0x11223344U;
+    dpu.regs[cur::kVig0Base + cur::kSsppCreqLut1Off]   = 0x55667788U;
+    dpu.regs[cur::kVig0Base + cur::kSsppCdpCntlOff]    = 0x00000009U;
+    dpu.regs[cur::kPipeBase[0] + cur::kSsppExclRecCtlOff] = 0x00000001U;
+    dpu.regs[cur::kPipeBase[0] + cur::kSsppDecimCfgOff]   = 0x00000202U;
+    dpu.regs[cur::kPipeBase[1] + cur::kSsppMultirectOff]  = 0x00000003U;
+
+    // LM_0/1 border + BLEND3..6.
+    dpu.regs[cur::kLmBase[0] + cur::kLmBorder0Off] = 0x00000000U;
+    dpu.regs[cur::kLmBase[0] + cur::kLmBorder1Off] = 0x0fff0000U;
+    dpu.regs[cur::kLmBase[0] + cur::kLmDiagBlendOffs[0]]      = 0x00000100U;
+    dpu.regs[cur::kLmBase[0] + cur::kLmDiagBlendOffs[0] + 4U] = 0x00ff0000U;
+    dpu.regs[cur::kLmBase[1] + cur::kLmDiagBlendOffs[3]]      = 0x00000602U;
+    dpu.regs[cur::kLmBase[1] + cur::kLmDiagBlendOffs[3] + 4U] = 0x00ff0000U;
+
+    // VBIF_RT regs: amemtype=3 for VIG0/1 (xin 0,4), 0 for DMA2/3 (xin 9,13),
+    // sdm845_rt_pri_lvl={3,3,4,4,5,5,6,6} programmed only on xin 0 & 4.
+    vbif.regs[cur::kVbifVerOff]         = 0x50000000U;
+    vbif.regs[cur::kVbifAmemtypeOff[0]] = 0x00030003U;
+    vbif.regs[cur::kVbifAmemtypeOff[1]] = 0x00000000U;
+    vbif.regs[cur::kVbifInRdLim0Off + 0U]  = 0x00000020U;
+    vbif.regs[cur::kVbifInRdLim0Off + 4U]  = 0x00000020U;
+    vbif.regs[cur::kVbifInRdLim0Off + 8U]  = 0x00000000U;
+    vbif.regs[cur::kVbifInRdLim0Off + 12U] = 0x00000000U;
+    vbif.regs[cur::kVbifXinHaltOff[0]]  = 0x00002200U; // hypothetical DMA2/3 halted bits
+    vbif.regs[cur::kVbifXinHaltOff[1]]  = 0x00002200U;
+    vbif.regs[cur::kVbifXinPndErrOff]   = 0x00000000U;
+    vbif.regs[cur::kVbifXinSrcErrOff]   = 0x00000000U;
+    static constexpr uint32_t kPri[8] = {3, 3, 4, 4, 5, 5, 6, 6};
+    for (uint32_t lvl = 0U; lvl < 8U; ++lvl) {
+        const uint32_t word = (kPri[lvl] << 0) | (kPri[lvl] << 16); // xin 0 & xin 4
+        vbif.regs[cur::kVbifQosRpBaseOff + lvl * 8U]  = word;
+        vbif.regs[cur::kVbifQosLvlBaseOff + lvl * 8U] = word;
+    }
+
+    cur::DiagSnapshot diag{};
+    assert(cur::probeDiag(mdss, dpu, &vbif, diag));
+    // Strictly read-only: ZERO DPU writes or barriers!
+    assert(dpu.writes.empty() && dpu.barriers == 0U && dpu.deniedWrites == 0U);
+    assert(diag.valid && diag.capable);
+    assert(diag.ctlTop == 0x10U && diag.ctlLayer[0] == 0x01000005U && diag.ctlLayer[1] == 0x01000028U);
+    assert(diag.ctlFlush == 0x20000000U && diag.splitDispEn == 1U);
+    assert(diag.clkCtrl[2] == 0x100U && diag.intrStatus == 0x14000000U);
+    assert(diag.intfIntr[0] == 4U && diag.intfIntr[1] == 8U);
+    assert(diag.pipe[0].ubwcStatic == 0x401U && diag.pipe[0].creqLut0 == 0x11223344U);
+    assert(diag.pipe[2].exclRec == 1U && diag.pipe[2].decim == 0x202U);
+    assert(diag.pipe[3].multirect == 3U);
+    assert(diag.lm[0].border1 == 0x0fff0000U && diag.lm[0].blendOp[0] == 0x100U);
+    assert(diag.lm[1].blendOp[3] == 0x602U);
+    assert(diag.vbif.valid && diag.vbif.version == 0x50000000U);
+    assert(diag.vbif.amemtype[0] == 0x30003U && diag.vbif.halt[0] == 0x2200U);
+    assert(diag.vbif.qosRp[0] == 0x66554433U && diag.vbif.qosRp[1] == 0x66554433U);
+    assert(diag.vbif.qosRp[2] == 0x00000000U && diag.vbif.qosRp[3] == 0x00000000U);
+    assert(diag.vbif.qosLvl[0] == 0x66554433U && diag.vbif.qosLvl[3] == 0x00000000U);
+
+    char out[2048]{};
+    const size_t n = cur::formatDiagSummary(
+        diag,
+        "DPU5 end=stable hit=f dup=0 tr=f bp=0 ft=0 s1=f s2=0 share=0 banks=1",
+        "DPU5B end=ready cb=12 s2=255 va=1/0 s1m=1 st=0 tcr=1/2 fsr=0 tt0=1 s2m=0/0",
+        out, sizeof(out));
+    assert(n > 0U && n < sizeof(out) - 1U);
+    assert(strstr(out, "en=0 ok=0 rc=6 mode=diag hw=80000000 cap=1 valid=1") != nullptr);
+    assert(strstr(out, "CTL top=10 l=1000005/1000028") != nullptr);
+    assert(strstr(out, "TOP split=1 clk=1/1/100/0 dng=f0 safe=50 intr=14000000/200 intf=4/8") != nullptr);
+    assert(strstr(out, "VIG0 ") != nullptr && strstr(out, "VIG1 ") != nullptr);
+    assert(strstr(out, "DMA2 ") != nullptr && strstr(out, "DMA3 ") != nullptr);
+    assert(strstr(out, "LM0 ") != nullptr && strstr(out, "LM1 ") != nullptr);
+    assert(strstr(out, "VBIF ok=1 ver=50000000 am=30003/0") != nullptr);
+    assert(strstr(out, "rp=66554433/66554433/0/0 lv=66554433/66554433/0/0") != nullptr);
+    assert(strstr(out, "SMMU DPU5 end=stable") != nullptr && strstr(out, "DPU5B end=ready cb=12") != nullptr);
+
+    // Optional null VBIF still captures all DPU registers cleanly with VBIF ok=0.
+    cur::DiagSnapshot noVbif{};
+    assert(cur::probeDiag(mdss, dpu, static_cast<const FakeVbifRo *>(nullptr), noVbif));
+    assert(noVbif.valid && !noVbif.vbif.valid);
+    (void)cur::formatDiagSummary(noVbif, "", "", out, sizeof(out));
+    assert(strstr(out, "VBIF ok=0") != nullptr);
+
+    // Wrong MDSS version fails closed without touching DPU/VBIF.
+    mdss.hwVer = 0x70000000U;
+    cur::DiagSnapshot badVer{};
+    assert(!cur::probeDiag(mdss, dpu, &vbif, badVer));
+    assert(!badVer.valid && badVer.mdssHwVer == 0x70000000U);
+}
+
 int main() {
     testRotationAndPixelExactness();
     testScanGlyphAndTransparentHide();
@@ -604,6 +728,7 @@ int main() {
     testControllerLifecycleDoubleBufferAndCoexistence();
     testSwapClassifierAndLayer1Validation();
     testEdgeCroppedAndSameVblankCoalescing();
+    testReadOnlyDiagProbeAndFormat();
     printf("PASS gaokun_dpu_cursor_host\n");
     return 0;
 }

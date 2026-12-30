@@ -4,6 +4,10 @@
 // Default-ON on GK3_MAIN (0 B added to daily boot-args / GaokunProfile.def):
 //   - Emergency kill-switch: `gk-hw-cursor=0` disables completely before mapping
 //     any MMIO or carveout so NativeLegacyDisplay stays strictly 1-layer.
+//   - Strictly read-only diagnostic mode: `gk-hw-cursor=2` maps MDSS0, DPU0,
+//     VBIF_RT, and apps_smmu with `kIOMapReadOnly` only, performs zero MMIO
+//     writes, never publishes CursorPlane (MaxNumLayers=1), immediately unmaps
+//     all windows, and exposes the register + SMMU readout via `kern.gaokun_hw_cursor`.
 //   - Requires `gaokun-landscape=1` and exact SC8280XP DPU 8.0 dual-LM topology;
 //     fails closed to 1-layer on any mismatch or runtime topology fault.
 //   - Pure integer 90 deg CW glyph rotation (-mgeneral-regs-only, zero FP/NEON)
@@ -12,6 +16,7 @@
 //     `kern.gaokun_hw_cursor`.
 #include "GaokunDpuCursor.h"
 #include "GaokunDpuProbe.h"
+#include "GaokunDpuRoute.h"
 #include "GaokunDsiProbe.h"
 #include "GaokunDpuPacked.h"
 #include "GaokunDpuUbwcRot.h"
@@ -134,6 +139,51 @@ struct ScopedMmio {
     }
 };
 
+// Strictly read-only RAII MMIO window for `gk-hw-cursor=2` diagnostic probe.
+// Has no write() method and refuses any mapping without kIOMapReadOnly.
+struct ScopedRoBus {
+    IOMemoryMap *window = nullptr;
+    uint32_t len = 0U;
+
+    ScopedRoBus() = default;
+    ScopedRoBus(const ScopedRoBus &) = delete;
+    ScopedRoBus &operator=(const ScopedRoBus &) = delete;
+    ~ScopedRoBus() { close(); }
+
+    bool map(uint32_t phys, uint32_t bytes) {
+        close();
+        IODeviceMemory *mem = IODeviceMemory::withRange(phys, bytes);
+        if (!mem) return false;
+        IOMemoryMap *m = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+        mem->release();
+        if (!m || !m->getVirtualAddress() || m->getPhysicalAddress() != phys ||
+            m->getLength() != bytes ||
+            (m->getMapOptions() & kIOMapCacheMask) != kIOMapInhibitCache ||
+            !(m->getMapOptions() & kIOMapReadOnly)) {
+            if (m) m->release();
+            return false;
+        }
+        window = m;
+        len = bytes;
+        return true;
+    }
+
+    void close() {
+        if (window) {
+            window->release();
+            window = nullptr;
+        }
+        len = 0U;
+    }
+
+    uint32_t read(uint32_t off) const {
+        if (!window || (off & 3U) != 0U || uint64_t(off) + 4ULL > len) return UINT32_MAX;
+        const uint32_t v = reinterpret_cast<volatile const uint32_t *>(window->getVirtualAddress())[off / 4U];
+        __asm__ volatile("dsb ld" ::: "memory");
+        return v;
+    }
+};
+
 struct ScopedCarveout {
     IOMemoryMap *map = nullptr;
     volatile void *slotVa[2]{nullptr, nullptr};
@@ -170,8 +220,9 @@ struct ScopedCarveout {
 IOLock *gLock = nullptr;
 volatile uint32_t gInitState = 0U;   // 0=uninit, 1=in-progress, 2=done
 volatile uint32_t gReady = 0U;       // 1 iff enabled & hardware capable
+volatile uint32_t gDiagMode = 0U;    // 1 iff gk-hw-cursor=2 strictly RO probe
 volatile uint32_t gFaultLatched = 0U;
-volatile uint32_t gBootReason = 0U;  // 0=ok, 1=killswitch, 2=non-landscape, 3=lock, 4=map, 5=topo
+volatile uint32_t gBootReason = 0U;  // 0=ok, 1=killswitch, 2=non-landscape, 3=lock, 4=map, 5=topo, 6=diag-ro
 volatile uint32_t gPendingFlush = 0U; // fast-path mirror of gCtrl.pendingFlush (lock-free 0 check)
 
 ScopedMmio gMdss{};        // protected by gLock
@@ -182,6 +233,75 @@ Controller gCtrl{};        // protected by gLock
 uint32_t gFaultLogs = 0U;  // protected by gLock
 uint32_t gEmptyLogs = 0U;  // protected by gLock
 uint32_t gPublishSkip = 0U;
+char gDiagText[2048]{};    // protected by gLock
+uint64_t gDiagLastNs = 0ULL; // protected by gLock (monotonic ns of last RO diag capture)
+DiagSnapshot gDiagSnap{};  // protected by gLock
+gaokun::mdss::Snapshot gSmmuSnap{}; // protected by gLock (off-stack: ~2.7 KiB)
+
+static uint64_t monotonicNowNs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+void publishStringLocked(const char *str) {
+    IOService *plat = IOService::getPlatform();
+    if (!plat || !str) return;
+    if (OSString *s = OSString::withCString(str)) {
+        plat->setProperty("GaokunDpuCursor", s);
+        s->release();
+    }
+}
+
+__attribute__((noinline)) void captureDiagLocked() {
+    gDiagSnap = DiagSnapshot{};
+    char smmuLine[128]{};
+    char bankLine[128]{};
+
+    {
+        ScopedRoBus mdss{};
+        ScopedRoBus dpu{};
+        ScopedRoBus vbif{};
+        if (mdss.map(kMdss0Base, kMdss0Len)) {
+            const uint32_t ver = mdss.read(kMdssHwVerOff);
+            gDiagSnap.mdssHwVer = ver;
+            if (ver == kExpectedMdssVer && dpu.map(kDpu0Base, kDpu0CursorLen)) {
+                const bool vbifOk = vbif.map(kVbifRtBase, kVbifRtLen);
+                (void)probeDiag(mdss, dpu, vbifOk ? &vbif : nullptr, gDiagSnap);
+
+                gaokun::mdss::Report smmuRep{};
+                ScopedRoBus gr{}, cb1{}, cb2{};
+                const char *sState = gSmmuSnap.capture(gr, smmuRep);
+                smmuRep.format(sState, smmuLine, sizeof(smmuLine));
+                if (strcmp(sState, "stable") == 0) {
+                    gaokun::mdss::BankReport bankRep{};
+                    const char *bState = gSmmuSnap.inspectBank(gr, cb1, cb2, smmuRep, bankRep);
+                    bankRep.format(bState, bankLine, sizeof(bankLine));
+                }
+            }
+        }
+    } // All ScopedRoBus mappings released before formatting or returning.
+
+    (void)formatDiagSummary(gDiagSnap, smmuLine, bankLine, gDiagText, sizeof(gDiagText));
+    gDiagLastNs = monotonicNowNs();
+    publishStringLocked(gDiagText);
+}
+
+void logDiagLines(const char *text) {
+    if (!text) return;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        const size_t n = nl ? size_t(nl - p) : strlen(p);
+        char line[240];
+        const size_t copy = n < sizeof(line) - 1U ? n : sizeof(line) - 1U;
+        memcpy(line, p, copy);
+        line[copy] = '\0';
+        IOLog("GaokunDpuCursor: %s\n", line);
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
 
 void formatSummaryLocked(char *buf, size_t cap) {
     const uint32_t ready = __atomic_load_n(&gReady, __ATOMIC_ACQUIRE);
@@ -208,26 +328,38 @@ void formatSummaryLocked(char *buf, size_t cap) {
 }
 
 __attribute__((noinline)) void publishLocked() {
-    IOService *plat = IOService::getPlatform();
-    if (!plat) return;
     char buf[384];
     formatSummaryLocked(buf, sizeof(buf));
-    if (OSString *s = OSString::withCString(buf)) {
-        plat->setProperty("GaokunDpuCursor", s);
-        s->release();
-    }
+    publishStringLocked(buf);
 }
 
 int sysctlHwCursor(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    char buf[384];
     if (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) != 2U || !gLock) {
+        char buf[128];
         snprintf(buf, sizeof(buf), "en=0 ok=0 rc=%u vis=0 flt=0",
                  __atomic_load_n(&gBootReason, __ATOMIC_RELAXED));
-    } else {
-        IOLockLock(gLock);
-        formatSummaryLocked(buf, sizeof(buf));
-        IOLockUnlock(gLock);
+        return SYSCTL_OUT(req, buf, strlen(buf) + 1U);
     }
+    if (__atomic_load_n(&gDiagMode, __ATOMIC_ACQUIRE) != 0U) {
+        // Refresh RO snapshot at most once per 50 ms so two-pass sysctl(3)
+        // (size probe followed immediately by read) always sees identical length.
+        constexpr uint64_t kDiagMinRefreshNs = 50000000ULL;
+        char local[sizeof(gDiagText)];
+        IOLockLock(gLock);
+        const uint64_t nowNs = monotonicNowNs();
+        if (gDiagText[0] == '\0' || nowNs < gDiagLastNs ||
+            (nowNs - gDiagLastNs) >= kDiagMinRefreshNs) {
+            captureDiagLocked();
+        }
+        const size_t n = strlen(gDiagText);
+        memcpy(local, gDiagText, n + 1U);
+        IOLockUnlock(gLock);
+        return SYSCTL_OUT(req, local, n + 1U);
+    }
+    char buf[384];
+    IOLockLock(gLock);
+    formatSummaryLocked(buf, sizeof(buf));
+    IOLockUnlock(gLock);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1U);
 }
 
@@ -261,7 +393,7 @@ extern "C" bool gaokun_hw_cursor_init(void) {
         return false;
     }
 
-    unsigned arg = 1U; // Default-ON on GK3_MAIN (0 B daily boot-args delta); gk-hw-cursor=0 disables.
+    unsigned arg = 1U; // Default-ON on GK3_MAIN (0 B daily boot-args delta); 0=off, 2=RO diag.
     (void)GK_BOOT_ARG("gk-hw-cursor", &arg, sizeof(arg));
     unsigned land = 0U;
     (void)GK_BOOT_ARG("gaokun-landscape", &land, sizeof(land));
@@ -270,6 +402,28 @@ extern "C" bool gaokun_hw_cursor_init(void) {
         __atomic_store_n(&gBootReason, 1U, __ATOMIC_RELEASE);
         __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
         IOLog("GaokunDpuCursor: disabled via gk-hw-cursor=0\n");
+        return false;
+    }
+    if (arg == 2U) {
+        gLock = IOLockAlloc();
+        if (!gLock) {
+            __atomic_store_n(&gBootReason, 3U, __ATOMIC_RELEASE);
+            __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+            return false;
+        }
+        IOLockLock(gLock);
+        __atomic_store_n(&gBootReason, 6U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDiagMode, 1U, __ATOMIC_RELEASE);
+        captureDiagLocked();
+        logDiagLines(gDiagText);
+        IOLockUnlock(gLock);
+        __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+        return false; // Strictly read-only: never publish CursorPlane (MaxNumLayers=1).
+    }
+    if (arg != 1U) {
+        __atomic_store_n(&gBootReason, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+        IOLog("GaokunDpuCursor: disabled via unknown gk-hw-cursor=%u\n", arg);
         return false;
     }
     if (land != 1U) {

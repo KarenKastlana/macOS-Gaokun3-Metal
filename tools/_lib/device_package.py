@@ -237,6 +237,7 @@ def options(raw):
                 or token == USB_STORE + "=2"
                 or token == DPU_PCC + "=2"
                 or token in (LLCC + "=2", LLCC + "=3")
+                or token == HW_CURSOR + "=2"
                 or (key == USB_SS_MASK and v in ("2", "3"))
                 or token == GPU_TTBR + "=2"
                 or token == GPU_CACHE + "=2"
@@ -728,6 +729,9 @@ def validate_gpu_options(selected, kernel):
     if hw_cursor:
         require(b"gk-hw-cursor\0" in image and b"GaokunDpuCursor\0" in image,
                 "selected image lacks DPU hardware cursor overlay support")
+        if selected.get(HW_CURSOR) == "2":
+            require(b"mode=diag" in image and b"VBIF ok=%u" in image,
+                    "selected image lacks DPU hardware cursor read-only diagnostic mode")
 
 
 def requires_mp_probe(selected):

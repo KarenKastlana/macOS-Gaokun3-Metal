@@ -950,8 +950,12 @@ def macos_plan(nm_test=None, *, controls=None, identity_hash=None):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-llcc\0", b"gaokun_llcc\0")),
                 "kernel lacks SC8280XP LLCC/GBIF activation support")
     if HW_CURSOR in effective(flags):
-        require(all(m in paths[newslot].read_bytes() for m in (b"gk-hw-cursor\0", b"GaokunDpuCursor\0")),
+        image = paths[newslot].read_bytes()
+        require(all(m in image for m in (b"gk-hw-cursor\0", b"GaokunDpuCursor\0")),
                 "kernel lacks DPU hardware cursor overlay support")
+        if effective(flags).get(HW_CURSOR) == "2":
+            require(b"mode=diag" in image and b"VBIF ok=%u" in image,
+                    "kernel lacks DPU hardware cursor read-only diagnostic mode")
     if PRESENT_KEEP in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gkp\0", b" keep=%u parks=%u")),
                 "kernel lacks the persistent post-submit handoff")

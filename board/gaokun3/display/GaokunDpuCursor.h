@@ -32,6 +32,11 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#if defined(KERNEL) || defined(GK3_MAIN)
+#include <sys/systm.h>
+#else
+#include <stdio.h>
+#endif
 
 namespace gaokun::dpu_cursor {
 
@@ -43,6 +48,10 @@ constexpr uint32_t kExpectedMdssVer    = 0x80000000U; // SC8280XP DPU 8.0
 
 constexpr uint32_t kDpu0Base           = 0x0ae01000U;
 constexpr uint32_t kDpu0CursorLen      = 0x00046000U; // covers LM_1 [0x45000, 0x45400)
+
+// VBIF_RT real-time AXI interface (sc8280xp.dtsi: reg <0 0x0aeb0000 0 0x3000>, read-only probe only).
+constexpr uint32_t kVbifRtBase         = 0x0aeb0000U;
+constexpr uint32_t kVbifRtLen          = 0x00001000U; // covers VBIF_VERSION..QOS_LVL_REMAP (<=0x5cc)
 
 // Display Reserved 36 MiB UEFI carveout: [0xc6200000, 0xc8600000).
 // UBWC4 Slot 0 occupies [0xc6200000, 0xc71b4000); Slot 1 occupies [0xc7200000, 0xc81b4000).
@@ -75,15 +84,28 @@ static_assert(kSlotPa[1] + kSlotBytes == 0xc8400000U && 0xc8400000U < 0xc8600000
               "cursor carveout must stay below UEFI 36 MiB Display Reserved end");
 
 // SC8280XP DPU 8.0 sub-block bases (relative to kDpu0Base = 0x0ae01000).
-constexpr uint32_t kVig0Base           = 0x04000U; // read-only for boot FETCH_CONFIG/QOS_CTRL
+constexpr uint32_t kVig0Base           = 0x04000U; // read-only for boot FETCH_CONFIG/QOS_CTRL & diag
+constexpr uint32_t kVig1Base           = 0x06000U; // read-only for diag
 constexpr uint32_t kCtl0Base           = 0x15000U;
 constexpr uint32_t kPipeBase[2]        = {0x28000U, 0x2a000U}; // SSPP_DMA2 (LM_0), SSPP_DMA3 (LM_1)
 constexpr uint32_t kLmBase[2]          = {0x44000U, 0x45000U}; // LM_0, LM_1
+constexpr uint32_t kDiagPipeBases[4]   = {kVig0Base, kVig1Base, kPipeBase[0], kPipeBase[1]};
+
+// MDP_TOP & INTF_1/2 read-only diagnostic offsets (dpu_hwio.h, dpu_8_0_sc8280xp.h, dpu_hw_interrupts.c).
+constexpr uint32_t kMdpIntr2StatusOff  = 0x000cU; // INTR2_STATUS
+constexpr uint32_t kMdpIntrStatusOff   = 0x0014U; // INTR_STATUS (INTF_1 underrun=BIT(26), INTF_2=BIT(28))
+constexpr uint32_t kMdpClkCtrlOffs[4]  = {0x02acU, 0x02b4U, 0x02bcU, 0x02c4U}; // VIG0/DMA0, VIG1/DMA1, VIG2/DMA2, VIG3/DMA3
+constexpr uint32_t kMdpSplitDispEnOff  = 0x02f4U; // SPLIT_DISPLAY_EN
+constexpr uint32_t kMdpDangerStatusOff = 0x0360U; // DANGER_STATUS
+constexpr uint32_t kMdpSafeStatusOff   = 0x0364U; // SAFE_STATUS
+constexpr uint32_t kIntfIntrStatusOff[2] = {0x351c4U, 0x361c4U}; // MDP_INTF_REV_7xxx_INTR_STATUS(1/2)
 
 // CTL_0 register offsets (DPU 8.0).
 constexpr uint32_t kCtlLayer0Off       = 0x000U;
 constexpr uint32_t kCtlLayer1Off       = 0x004U;
+constexpr uint32_t kCtlTopOff          = 0x014U;
 constexpr uint32_t kCtlFlushOff        = 0x018U;
+constexpr uint32_t kCtlLayerExtOff[2]  = {0x040U, 0x044U}; // LM_0, LM_1
 constexpr uint32_t kCtlLayerExt2Off[2] = {0x070U, 0x074U}; // LM_0, LM_1
 constexpr uint32_t kCtlDscActiveOff    = 0x0e8U;
 constexpr uint32_t kCtlIntfActiveOff   = 0x0f4U;
@@ -119,8 +141,11 @@ constexpr uint32_t kCtlExt2Mask[2]     = {0xfU << 0, 0xfU << 4};
 // LM_0 / LM_1 register offsets & DPU 8.0 straight-alpha coverage blend values.
 constexpr uint32_t kLmOpModeOff        = 0x000U;
 constexpr uint32_t kLmOutSizeOff       = 0x004U;
+constexpr uint32_t kLmBorder0Off       = 0x008U;
+constexpr uint32_t kLmBorder1Off       = 0x010U;
 constexpr uint32_t kLmSplitRightBit    = 1U << 31; // SPLIT_LEFT_RIGHT (0 on LM_0, 1 on LM_1)
 constexpr uint32_t kLmColor3StageBit   = 1U << kStage; // BIT(7) for DPU_STAGE_6 on DPU < 12
+constexpr uint32_t kLmDiagBlendOffs[4] = {0x068U, 0x080U, 0x098U, 0x0b0U}; // BLEND3..BLEND6
 constexpr uint32_t kLmBlendStageOff    = 0x0b0U;
 constexpr uint32_t kLmBlendOpOff       = kLmBlendStageOff + 0x00U;
 constexpr uint32_t kLmBlendConstOff    = kLmBlendStageOff + 0x04U; // DPU 4..11 8-bit combined alpha
@@ -145,16 +170,38 @@ constexpr uint32_t kSsppSrcFmtOff      = 0x030U;
 constexpr uint32_t kSsppUnpackOff      = 0x034U;
 constexpr uint32_t kSsppOpModeOff      = 0x038U;
 constexpr uint32_t kSsppConstColorOff  = 0x03cU;
+constexpr uint32_t kSsppExclRecCtlOff  = 0x040U;
+constexpr uint32_t kSsppUbwcStaticOff  = 0x044U;
 constexpr uint32_t kSsppFetchCfgOff    = 0x048U;
 constexpr uint32_t kSsppDangerLutOff   = 0x060U;
 constexpr uint32_t kSsppSafeLutOff     = 0x064U;
 constexpr uint32_t kSsppQosCtrlOff     = 0x06cU;
 constexpr uint32_t kSsppCreqLut0Off    = 0x074U;
 constexpr uint32_t kSsppCreqLut1Off    = 0x078U;
+constexpr uint32_t kSsppDecimCfgOff    = 0x0b4U;
 constexpr uint32_t kSsppPixExtBases[3] = {0x100U, 0x110U, 0x120U}; // C0, C1/C2, C3
 constexpr uint32_t kSsppCdpCntlOff     = 0x134U;
 constexpr uint32_t kSsppUbwcErrOff     = 0x138U;
 constexpr uint32_t kSsppMultirectOff   = 0x170U;
+
+// VBIF_RT read-only diagnostic offsets (dpu_hw_vbif.c, sdm845_vbif in dpu_hw_catalog.c).
+constexpr uint32_t kVbifVerOff         = 0x000U;
+constexpr uint32_t kVbifInRdLim0Off    = 0x0b0U; // CONF0..3 at +0x0b0..+0x0bc
+constexpr uint32_t kVbifAmemtypeOff[2] = {0x160U, 0x164U}; // xin 0..7, xin 8..15
+constexpr uint32_t kVbifXinPndErrOff   = 0x190U;
+constexpr uint32_t kVbifXinSrcErrOff   = 0x194U;
+constexpr uint32_t kVbifXinHaltOff[2]  = {0x200U, 0x204U};
+constexpr uint32_t kVbifQosRpBaseOff   = 0x550U; // VBIF_XINL_QOS_RP_REMAP_000
+constexpr uint32_t kVbifQosLvlBaseOff  = 0x590U; // + qos_rp_remap_size (0x40)
+constexpr uint32_t kVbifQosLevels      = 8U;     // ARRAY_SIZE(sdm845_rt_pri_lvl)
+constexpr uint32_t kDiagXins[4]        = {0U, 4U, 9U, 13U}; // VIG0, VIG1, DMA2, DMA3
+
+static_assert(kVbifQosLvlBaseOff + 4U + (kVbifQosLevels - 1U) * 8U + 4U <= kVbifRtLen,
+              "VBIF QoS remap registers must fit within kVbifRtLen");
+static_assert(kLmBase[1] + kLmDiagBlendOffs[3] + 8U <= kDpu0CursorLen,
+              "LM_1 blend stage registers must fit within kDpu0CursorLen");
+static_assert(kIntfIntrStatusOff[1] + 4U <= kDpu0CursorLen,
+              "INTF_2 interrupt status register must fit within kDpu0CursorLen");
 
 // SSPP linear BGRA8888 + SC8280XP linear QoS defaults.
 constexpr uint32_t kFormatBgra         = 0x000237ffU; // linear BGRA8888 with SRCC3_EN (alpha)
@@ -709,6 +756,253 @@ inline bool probeHardware(const MdssBus &mdss, const DpuBus &dpu, ProbeSnapshot 
 
     out.capable = ctlOk && ext2Free && lmOk;
     return out.capable;
+}
+
+// -----------------------------------------------------------------------------
+// Strictly read-only hardware diagnostic probe (`gk-hw-cursor=2`)
+// Zero MMIO writes (enforced by const bus references); zero raw TTBR/PA fields.
+// -----------------------------------------------------------------------------
+struct PipeDiag {
+    uint32_t outXy = 0U;
+    uint32_t fmt = 0U;
+    uint32_t opMode = 0U;
+    uint32_t exclRec = 0U;
+    uint32_t ubwcStatic = 0U;
+    uint32_t ubwcErr = 0U;
+    uint32_t fetchCfg = 0U;
+    uint32_t dangerLut = 0U;
+    uint32_t safeLut = 0U;
+    uint32_t qosCtrl = 0U;
+    uint32_t creqLut0 = 0U;
+    uint32_t creqLut1 = 0U;
+    uint32_t decim = 0U;
+    uint32_t cdpCntl = 0U;
+    uint32_t multirect = 0U;
+};
+
+struct LmDiag {
+    uint32_t opMode = 0U;
+    uint32_t outSize = 0U;
+    uint32_t border0 = 0U;
+    uint32_t border1 = 0U;
+    uint32_t blendOp[4]{};    // BLEND3..6 OP (+0x68, +0x80, +0x98, +0xb0)
+    uint32_t blendAlpha[4]{}; // BLEND3..6 CONST_ALPHA (+0x6c, +0x84, +0x9c, +0xb4)
+};
+
+struct VbifDiag {
+    bool valid = false;
+    uint32_t version = 0U;
+    uint32_t amemtype[2]{}; // 0x160, 0x164
+    uint32_t inRdLim[4]{};  // 0x0b0..0x0bc
+    uint32_t halt[2]{};     // 0x200, 0x204
+    uint32_t pndErr = 0U;   // 0x190
+    uint32_t srcErr = 0U;   // 0x194
+    uint32_t qosRp[4]{};    // packed 8-level RP remap for xin 0, 4, 9, 13
+    uint32_t qosLvl[4]{};   // packed 8-level LVL remap for xin 0, 4, 9, 13
+};
+
+struct DiagSnapshot {
+    bool valid = false;
+    bool capable = false;
+    uint32_t mdssHwVer = 0U;
+    // CTL_0
+    uint32_t ctlTop = 0U;
+    uint32_t ctlLayer[2]{};
+    uint32_t ctlLayerExt[2]{};
+    uint32_t ctlLayerExt2[2]{};
+    uint32_t ctlFlush = 0U;
+    uint32_t ctlIntfActive = 0U;
+    uint32_t ctlDscActive = 0U;
+    uint32_t ctlFetchPipe = 0U;
+    // MDP_TOP + INTF_1/2
+    uint32_t splitDispEn = 0U;
+    uint32_t clkCtrl[4]{};
+    uint32_t dangerStatus = 0U;
+    uint32_t safeStatus = 0U;
+    uint32_t intrStatus = 0U;
+    uint32_t intr2Status = 0U;
+    uint32_t intfIntr[2]{};
+    // SSPP: [0]=VIG0, [1]=VIG1, [2]=DMA2, [3]=DMA3
+    PipeDiag pipe[4]{};
+    // LM_0, LM_1
+    LmDiag lm[2]{};
+    // VBIF_RT
+    VbifDiag vbif{};
+};
+
+template <typename VbifRo>
+inline uint32_t readVbifQosPacked(const VbifRo &vbif, uint32_t baseOff, uint32_t xinId) {
+    uint32_t packed = 0U;
+    const uint32_t regWordOff = ((xinId & 8U) >> 3) * 4U;
+    const uint32_t shift = (xinId & 7U) * 4U;
+    for (uint32_t lvl = 0U; lvl < kVbifQosLevels; ++lvl) {
+        const uint32_t v = vbif.read(baseOff + regWordOff + lvl * 8U);
+        const uint32_t nib = (v >> shift) & 0xfU;
+        packed |= nib << (lvl * 4U);
+    }
+    return packed;
+}
+
+template <typename MdssRo, typename DpuRo, typename VbifRo>
+inline bool probeDiag(const MdssRo &mdss, const DpuRo &dpu, const VbifRo *vbif,
+                      DiagSnapshot &out) {
+    out = DiagSnapshot{};
+    out.mdssHwVer = mdss.read(kMdssHwVerOff);
+    if (out.mdssHwVer != kExpectedMdssVer) return false;
+
+    // CTL_0
+    out.ctlTop          = dpu.read(kCtl0Base + kCtlTopOff);
+    out.ctlLayer[0]     = dpu.read(kCtl0Base + kCtlLayer0Off);
+    out.ctlLayer[1]     = dpu.read(kCtl0Base + kCtlLayer1Off);
+    out.ctlLayerExt[0]  = dpu.read(kCtl0Base + kCtlLayerExtOff[0]);
+    out.ctlLayerExt[1]  = dpu.read(kCtl0Base + kCtlLayerExtOff[1]);
+    out.ctlLayerExt2[0] = dpu.read(kCtl0Base + kCtlLayerExt2Off[0]);
+    out.ctlLayerExt2[1] = dpu.read(kCtl0Base + kCtlLayerExt2Off[1]);
+    out.ctlFlush        = dpu.read(kCtl0Base + kCtlFlushOff);
+    out.ctlIntfActive   = dpu.read(kCtl0Base + kCtlIntfActiveOff);
+    out.ctlDscActive    = dpu.read(kCtl0Base + kCtlDscActiveOff);
+    out.ctlFetchPipe    = dpu.read(kCtl0Base + kCtlFetchPipeOff);
+
+    // MDP_TOP + INTF_1/2
+    out.splitDispEn  = dpu.read(kMdpSplitDispEnOff);
+    for (unsigned i = 0U; i < 4U; ++i) out.clkCtrl[i] = dpu.read(kMdpClkCtrlOffs[i]);
+    out.dangerStatus = dpu.read(kMdpDangerStatusOff);
+    out.safeStatus   = dpu.read(kMdpSafeStatusOff);
+    out.intrStatus   = dpu.read(kMdpIntrStatusOff);
+    out.intr2Status  = dpu.read(kMdpIntr2StatusOff);
+    out.intfIntr[0]  = dpu.read(kIntfIntrStatusOff[0]);
+    out.intfIntr[1]  = dpu.read(kIntfIntrStatusOff[1]);
+
+    // VIG0, VIG1, DMA2, DMA3
+    for (unsigned i = 0U; i < 4U; ++i) {
+        const uint32_t b = kDiagPipeBases[i];
+        PipeDiag &p = out.pipe[i];
+        p.outXy      = dpu.read(b + kSsppOutXyOff);
+        p.fmt        = dpu.read(b + kSsppSrcFmtOff);
+        p.opMode     = dpu.read(b + kSsppOpModeOff);
+        p.exclRec    = dpu.read(b + kSsppExclRecCtlOff);
+        p.ubwcStatic = dpu.read(b + kSsppUbwcStaticOff);
+        p.ubwcErr    = dpu.read(b + kSsppUbwcErrOff);
+        p.fetchCfg   = dpu.read(b + kSsppFetchCfgOff);
+        p.dangerLut  = dpu.read(b + kSsppDangerLutOff);
+        p.safeLut    = dpu.read(b + kSsppSafeLutOff);
+        p.qosCtrl    = dpu.read(b + kSsppQosCtrlOff);
+        p.creqLut0   = dpu.read(b + kSsppCreqLut0Off);
+        p.creqLut1   = dpu.read(b + kSsppCreqLut1Off);
+        p.decim      = dpu.read(b + kSsppDecimCfgOff);
+        p.cdpCntl    = dpu.read(b + kSsppCdpCntlOff);
+        p.multirect  = dpu.read(b + kSsppMultirectOff);
+    }
+
+    // LM_0, LM_1
+    for (unsigned s = 0U; s < 2U; ++s) {
+        const uint32_t b = kLmBase[s];
+        LmDiag &l = out.lm[s];
+        l.opMode  = dpu.read(b + kLmOpModeOff);
+        l.outSize = dpu.read(b + kLmOutSizeOff);
+        l.border0 = dpu.read(b + kLmBorder0Off);
+        l.border1 = dpu.read(b + kLmBorder1Off);
+        for (unsigned j = 0U; j < 4U; ++j) {
+            l.blendOp[j]    = dpu.read(b + kLmDiagBlendOffs[j]);
+            l.blendAlpha[j] = dpu.read(b + kLmDiagBlendOffs[j] + 4U);
+        }
+    }
+
+    // VBIF_RT (optional if caller could not map)
+    if (vbif) {
+        out.vbif.version     = vbif->read(kVbifVerOff);
+        out.vbif.amemtype[0] = vbif->read(kVbifAmemtypeOff[0]);
+        out.vbif.amemtype[1] = vbif->read(kVbifAmemtypeOff[1]);
+        for (unsigned i = 0U; i < 4U; ++i) {
+            out.vbif.inRdLim[i] = vbif->read(kVbifInRdLim0Off + i * 4U);
+        }
+        out.vbif.halt[0] = vbif->read(kVbifXinHaltOff[0]);
+        out.vbif.halt[1] = vbif->read(kVbifXinHaltOff[1]);
+        out.vbif.pndErr  = vbif->read(kVbifXinPndErrOff);
+        out.vbif.srcErr  = vbif->read(kVbifXinSrcErrOff);
+        for (unsigned i = 0U; i < 4U; ++i) {
+            out.vbif.qosRp[i]  = readVbifQosPacked(*vbif, kVbifQosRpBaseOff, kDiagXins[i]);
+            out.vbif.qosLvl[i] = readVbifQosPacked(*vbif, kVbifQosLvlBaseOff, kDiagXins[i]);
+        }
+        out.vbif.valid = (out.vbif.version != UINT32_MAX);
+    }
+
+    const bool ctlOk = out.ctlIntfActive == kExpectedIntfActive &&
+                       out.ctlDscActive == kExpectedDscActive &&
+                       out.ctlFetchPipe == kExpectedVigFetch;
+    const bool ext2Free = ((out.ctlLayerExt2[0] & kCtlExt2Mask[0]) == 0U) &&
+                          ((out.ctlLayerExt2[1] & kCtlExt2Mask[1]) == 0U);
+    const bool lmOk = out.lm[0].outSize == kExpectedLmOutSize &&
+                      out.lm[1].outSize == kExpectedLmOutSize &&
+                      out.lm[0].opMode != UINT32_MAX && out.lm[1].opMode != UINT32_MAX &&
+                      ((out.lm[0].opMode & kLmSplitRightBit) == 0U) &&
+                      ((out.lm[1].opMode & kLmSplitRightBit) != 0U);
+    out.capable = ctlOk && ext2Free && lmOk;
+    out.valid = true;
+    return true;
+}
+
+inline size_t formatDiagSummary(const DiagSnapshot &d, const char *smmuLine, const char *bankLine,
+                                char *buf, size_t cap) {
+    if (!buf || cap == 0U) return 0U;
+    buf[0] = '\0';
+    size_t pos = 0U;
+    auto append = [&](int n) {
+        if (n <= 0) return;
+        if (size_t(n) >= cap - pos) pos = cap - 1U;
+        else pos += size_t(n);
+    };
+    append(snprintf(buf + pos, cap - pos,
+                    "en=0 ok=0 rc=6 mode=diag hw=%x cap=%u valid=%u",
+                    d.mdssHwVer, d.capable ? 1U : 0U, d.valid ? 1U : 0U));
+    if (!d.valid) return pos;
+
+    append(snprintf(buf + pos, cap - pos,
+                    "\nCTL top=%x l=%x/%x ext=%x/%x ext2=%x/%x fl=%x intf=%x dsc=%x fp=%x",
+                    d.ctlTop, d.ctlLayer[0], d.ctlLayer[1],
+                    d.ctlLayerExt[0], d.ctlLayerExt[1],
+                    d.ctlLayerExt2[0], d.ctlLayerExt2[1],
+                    d.ctlFlush, d.ctlIntfActive, d.ctlDscActive, d.ctlFetchPipe));
+    append(snprintf(buf + pos, cap - pos,
+                    "\nTOP split=%x clk=%x/%x/%x/%x dng=%x safe=%x intr=%x/%x intf=%x/%x",
+                    d.splitDispEn,
+                    d.clkCtrl[0], d.clkCtrl[1], d.clkCtrl[2], d.clkCtrl[3],
+                    d.dangerStatus, d.safeStatus, d.intrStatus, d.intr2Status,
+                    d.intfIntr[0], d.intfIntr[1]));
+
+    static constexpr const char *kPipeNames[4] = {"VIG0", "VIG1", "DMA2", "DMA3"};
+    for (unsigned i = 0U; i < 4U; ++i) {
+        const PipeDiag &p = d.pipe[i];
+        append(snprintf(buf + pos, cap - pos,
+                        "\n%s xy=%x fmt=%x op=%x ex=%x ub=%x ube=%x fc=%x dl=%x sl=%x qos=%x cq=%x/%x dec=%x cdp=%x mr=%x",
+                        kPipeNames[i], p.outXy, p.fmt, p.opMode, p.exclRec,
+                        p.ubwcStatic, p.ubwcErr, p.fetchCfg, p.dangerLut, p.safeLut,
+                        p.qosCtrl, p.creqLut0, p.creqLut1, p.decim, p.cdpCntl, p.multirect));
+    }
+    for (unsigned s = 0U; s < 2U; ++s) {
+        const LmDiag &l = d.lm[s];
+        append(snprintf(buf + pos, cap - pos,
+                        "\nLM%u op=%x out=%x b=%x/%x s3=%x/%x s4=%x/%x s5=%x/%x s6=%x/%x",
+                        s, l.opMode, l.outSize, l.border0, l.border1,
+                        l.blendOp[0], l.blendAlpha[0], l.blendOp[1], l.blendAlpha[1],
+                        l.blendOp[2], l.blendAlpha[2], l.blendOp[3], l.blendAlpha[3]));
+    }
+    append(snprintf(buf + pos, cap - pos,
+                    "\nVBIF ok=%u ver=%x am=%x/%x rd=%x/%x/%x/%x h=%x/%x err=%x/%x rp=%x/%x/%x/%x lv=%x/%x/%x/%x",
+                    d.vbif.valid ? 1U : 0U, d.vbif.version,
+                    d.vbif.amemtype[0], d.vbif.amemtype[1],
+                    d.vbif.inRdLim[0], d.vbif.inRdLim[1], d.vbif.inRdLim[2], d.vbif.inRdLim[3],
+                    d.vbif.halt[0], d.vbif.halt[1],
+                    d.vbif.pndErr, d.vbif.srcErr,
+                    d.vbif.qosRp[0], d.vbif.qosRp[1], d.vbif.qosRp[2], d.vbif.qosRp[3],
+                    d.vbif.qosLvl[0], d.vbif.qosLvl[1], d.vbif.qosLvl[2], d.vbif.qosLvl[3]));
+    if (smmuLine && smmuLine[0]) {
+        append(snprintf(buf + pos, cap - pos, "\nSMMU %s", smmuLine));
+        if (bankLine && bankLine[0]) {
+            append(snprintf(buf + pos, cap - pos, " | %s", bankLine));
+        }
+    }
+    return pos;
 }
 
 // Program SSPP_DMA2/3, LM_0/1 stage 6 blend/color3, and CTL_0 EXT2/FETCH_PIPE_ACTIVE.

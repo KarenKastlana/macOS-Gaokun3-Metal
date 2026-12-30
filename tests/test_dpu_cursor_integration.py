@@ -139,11 +139,13 @@ HARNESS_CPP = r"""
 #include <sys/sysctl.h>
 
 #include "GaokunDpuCursor.h"
+#include "GaokunDpuRoute.h"
 
 static std::map<std::string, unsigned> gBootArgs;
 static std::string gPropCursor;
 static std::atomic<int> gLiveMaps{0};
 static std::atomic<int> gMapCalls{0};
+static std::atomic<int> gNonRoMapCalls{0};
 static std::atomic<bool> gStallInitOnFirstMap{false};
 static std::atomic<bool> gEnteredFirstMap{false};
 static std::atomic<bool> gReleaseFirstMap{false};
@@ -152,23 +154,60 @@ static uint64_t gTick = 1000000ULL;
 
 static std::vector<uint32_t> gMdssMem(gaokun::dpu_cursor::kMdss0Len / 4U, 0U);
 static std::vector<uint32_t> gDpuMem(gaokun::dpu_cursor::kDpu0CursorLen / 4U, 0U);
+static std::vector<uint32_t> gVbifMem(gaokun::dpu_cursor::kVbifRtLen / 4U, 0U);
+static std::vector<uint32_t> gSmmuGrMem(0x2000U / 4U, 0U);
+static std::vector<uint32_t> gSmmuCbMem(0x100U / 4U, 0U);
 static std::vector<uint8_t> gCarveoutMem(gaokun::dpu_cursor::kCarveoutSpanBytes, 0U);
+static constexpr unsigned kTestSmmuCb = 12U;
 
 static void resetHw(uint32_t mdssVer = gaokun::dpu_cursor::kExpectedMdssVer) {
     using namespace gaokun::dpu_cursor;
     std::fill(gMdssMem.begin(), gMdssMem.end(), 0U);
     std::fill(gDpuMem.begin(), gDpuMem.end(), 0U);
+    std::fill(gVbifMem.begin(), gVbifMem.end(), 0U);
+    std::fill(gSmmuGrMem.begin(), gSmmuGrMem.end(), 0U);
+    std::fill(gSmmuCbMem.begin(), gSmmuCbMem.end(), 0U);
     std::fill(gCarveoutMem.begin(), gCarveoutMem.end(), 0U);
     gMdssMem[0] = mdssVer;
+    gDpuMem[(kCtl0Base + kCtlTopOff) / 4U]        = 0x00000010U;
+    gDpuMem[(kCtl0Base + kCtlLayer0Off) / 4U]     = 0x01000005U;
+    gDpuMem[(kCtl0Base + kCtlLayer1Off) / 4U]     = 0x01000028U;
     gDpuMem[(kCtl0Base + kCtlIntfActiveOff) / 4U] = kExpectedIntfActive;
     gDpuMem[(kCtl0Base + kCtlDscActiveOff) / 4U]  = kExpectedDscActive;
     gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U]  = kExpectedVigFetch;
+    gDpuMem[(kMdpSplitDispEnOff) / 4U]            = 0x00000001U;
+    gDpuMem[(kMdpDangerStatusOff) / 4U]           = 0x000000a0U;
     gDpuMem[(kLmBase[0] + kLmOpModeOff) / 4U]     = 0x00000002U;
     gDpuMem[(kLmBase[1] + kLmOpModeOff) / 4U]     = 0x80000002U;
     gDpuMem[(kLmBase[0] + kLmOutSizeOff) / 4U]    = kExpectedLmOutSize;
     gDpuMem[(kLmBase[1] + kLmOutSizeOff) / 4U]    = kExpectedLmOutSize;
     gDpuMem[(kVig0Base + kSsppFetchCfgOff) / 4U]  = 0x00000087U;
     gDpuMem[(kVig0Base + kSsppQosCtrlOff) / 4U]   = 0x00000001U;
+
+    // VBIF_RT boot state.
+    gVbifMem[kVbifVerOff / 4U]         = 0x50000000U;
+    gVbifMem[kVbifAmemtypeOff[0] / 4U] = 0x00030003U;
+    gVbifMem[kVbifAmemtypeOff[1] / 4U] = 0x00000000U;
+    gVbifMem[kVbifInRdLim0Off / 4U]    = 0x00000010U;
+    for (uint32_t lvl = 0U; lvl < kVbifQosLevels; ++lvl) {
+        gVbifMem[(kVbifQosRpBaseOff + lvl * 8U) / 4U]  = 0x00030003U;
+        gVbifMem[(kVbifQosLvlBaseOff + lvl * 8U) / 4U] = 0x00030003U;
+    }
+
+    // apps_smmu GR0/GR1 + exclusive MDSS0 CB12 (with sentinel TTBR0 that must NEVER be logged).
+    gSmmuGrMem[0x20U / 4U] = 0x7c017ed4U; // IDR0
+    gSmmuGrMem[0x24U / 4U] = 0x6000007fU; // IDR1
+    gSmmuGrMem[0x28U / 4U] = 0x5111U;     // IDR2
+    gSmmuGrMem[0x800U / 4U] = (1U << 31) | (gaokun::mdss::kMask << 16) | gaokun::mdss::kId;
+    gSmmuGrMem[0xc00U / 4U] = kTestSmmuCb; // S2CR translation -> CB12
+    gSmmuGrMem[(0x1000U + 4U * kTestSmmuCb) / 4U] = (1U << 16); // CBAR TYPE=1 (S1 bypass S2)
+    gSmmuGrMem[(0x1800U + 4U * kTestSmmuCb) / 4U] = 1U;         // CBA2R VA64=1
+    gSmmuCbMem[0x000U / 4U] = 1U;          // SCTLR.M=1
+    gSmmuCbMem[0x010U / 4U] = 0x00000020U; // TCR2
+    gSmmuCbMem[0x020U / 4U] = 0xdeadbeefU; // TTBR0 low sentinel (MUST NOT leak!)
+    gSmmuCbMem[0x024U / 4U] = 0x00000001U; // TTBR0 high sentinel
+    gSmmuCbMem[0x030U / 4U] = 0x00000019U; // TCR
+    gSmmuCbMem[0x058U / 4U] = 0x00000000U; // FSR
 }
 
 extern "C" void IOLog(const char *, ...) {}
@@ -208,9 +247,16 @@ IOMemoryMap *IODeviceMemory::map(IOOptionBits opts) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    if (!(opts & kIOMapReadOnly) || (opts & kIOMapCacheMask) != kIOMapInhibitCache) {
+        gNonRoMapCalls.fetch_add(1, std::memory_order_relaxed);
+    }
     void *va = nullptr;
     if (pa == kMdss0Base && len == kMdss0Len) va = gMdssMem.data();
     else if (pa == kDpu0Base && len == kDpu0CursorLen) va = gDpuMem.data();
+    else if (pa == kVbifRtBase && len == kVbifRtLen) va = gVbifMem.data();
+    else if (pa == gaokun::mdss::kAppsBase && len == 0x2000U) va = gSmmuGrMem.data();
+    else if (pa == gaokun::mdss::kAppsBase + gaokun::mdss::kCbSpaceOff + kTestSmmuCb * gaokun::mdss::kCbStride &&
+             len == 0x100U) va = gSmmuCbMem.data();
     else if (pa == kCarveoutSpanPa && len == kCarveoutSpanBytes) va = gCarveoutMem.data();
     if (!va) return nullptr;
     gLiveMaps.fetch_add(1, std::memory_order_relaxed);
@@ -383,6 +429,72 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (mode == "diag_ro") {
+        resetHw();
+        gBootArgs["gaokun-landscape"] = 1U;
+        gBootArgs["gk-hw-cursor"] = 2U;
+
+        const auto mdssSnap = gMdssMem;
+        const auto dpuSnap  = gDpuMem;
+        const auto vbifSnap = gVbifMem;
+        const auto grSnap   = gSmmuGrMem;
+        const auto cbSnap   = gSmmuCbMem;
+        const auto carvSnap = gCarveoutMem;
+
+        // Must return false (CursorPlane NOT published, MaxNumLayers=1),
+        // map strictly kIOMapReadOnly|kIOMapInhibitCache, unmap everything, and perform 0 writes.
+        assert(!gaokun_hw_cursor_init());
+        assert(!gaokun_hw_cursor_enabled());
+        assert(gLiveMaps == 0);
+        assert(gNonRoMapCalls == 0);
+        assert(gMapCalls > 0);
+        assert(gMdssMem == mdssSnap && gDpuMem == dpuSnap && gVbifMem == vbifSnap);
+        assert(gSmmuGrMem == grSnap && gSmmuCbMem == cbSnap && gCarveoutMem == carvSnap);
+
+        // IORegistry property has full RO readout and zero TTBR sentinel leaks.
+        assert(gPropCursor.find("en=0 ok=0 rc=6 mode=diag hw=80000000 cap=1 valid=1") != std::string::npos);
+        assert(gPropCursor.find("CTL top=10 l=1000005/1000028") != std::string::npos);
+        assert(gPropCursor.find("TOP split=1") != std::string::npos);
+        assert(gPropCursor.find("VIG0 ") != std::string::npos && gPropCursor.find("DMA2 ") != std::string::npos);
+        assert(gPropCursor.find("DMA3 ") != std::string::npos && gPropCursor.find("LM0 ") != std::string::npos);
+        assert(gPropCursor.find("VBIF ok=1 ver=50000000 am=30003/0") != std::string::npos);
+        assert(gPropCursor.find("SMMU DPU5 end=stable") != std::string::npos);
+        assert(gPropCursor.find("DPU5B end=ready cb=12") != std::string::npos);
+        assert(gPropCursor.find("deadbeef") == std::string::npos);
+
+        // Rapid two-pass sysctl (< 50 ms) reuses exact snapshot without extra MMIO maps.
+        const int mapsAfterBoot = gMapCalls.load();
+        char sbuf1[2048]{};
+        sysctl_req req1{sbuf1, sizeof(sbuf1), 0};
+        assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req1) == 0);
+        assert(gMapCalls.load() == mapsAfterBoot);
+        assert(strcmp(sbuf1, gPropCursor.c_str()) == 0);
+
+        // Live desktop register update + >50 ms elapsed triggers fresh RO capture with 0 writes.
+        gDpuMem[kMdpDangerStatusOff / 4U] = 0x12345678U;
+        const auto dpuSnap2 = gDpuMem;
+        gTick += 2000000ULL; // +82 ms
+        char sbuf2[2048]{};
+        sysctl_req req2{sbuf2, sizeof(sbuf2), 0};
+        assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req2) == 0);
+        assert(gMapCalls.load() > mapsAfterBoot);
+        assert(gLiveMaps == 0 && gNonRoMapCalls == 0);
+        assert(gDpuMem == dpuSnap2 && gVbifMem == vbifSnap && gSmmuGrMem == grSnap && gSmmuCbMem == cbSnap);
+        assert(strstr(sbuf2, "dng=12345678") != nullptr);
+        assert(strstr(sbuf2, "deadbeef") == nullptr);
+        return 0;
+    }
+
+    if (mode == "unknown_arg") {
+        resetHw();
+        gBootArgs["gaokun-landscape"] = 1U;
+        gBootArgs["gk-hw-cursor"] = 3U;
+        assert(!gaokun_hw_cursor_init());
+        assert(!gaokun_hw_cursor_enabled());
+        assert(gMapCalls == 0 && gLiveMaps == 0);
+        return 0;
+    }
+
     return 2;
 }
 """
@@ -428,7 +540,7 @@ class DpuCursorIntegrationTest(unittest.TestCase):
             r = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, msg=f"Compile failed:\n{r.stderr}\n{r.stdout}")
 
-            for mode in ("killswitch", "non_landscape", "bad_topo", "active", "concurrent_init"):
+            for mode in ("killswitch", "non_landscape", "bad_topo", "active", "concurrent_init", "diag_ro", "unknown_arg"):
                 run = subprocess.run([str(exe), mode], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, msg=f"Mode {mode} failed:\n{run.stderr}\n{run.stdout}")
 
@@ -524,6 +636,9 @@ class DpuCursorIntegrationTest(unittest.TestCase):
         self.assertIn("gk-hw-cursor", device_package.EXPERIMENTS)
         self.assertEqual(device_package.options("gk-hw-cursor=0"), {"gk-hw-cursor": "0"})
         self.assertEqual(device_package.options("gk-hw-cursor=1"), {"gk-hw-cursor": "1"})
+        self.assertEqual(device_package.options("gk-hw-cursor=2"), {"gk-hw-cursor": "2"})
+        with self.assertRaises(ValueError):
+            device_package.options("gk-hw-cursor=3")
         daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text()
         self.assertNotIn("gk-hw-cursor", daily)
         profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
