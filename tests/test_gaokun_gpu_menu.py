@@ -285,6 +285,17 @@ class TestGpuMenu(unittest.TestCase):
         kernel.read_bytes.return_value = scan + cpu
         package.validate_gpu_options(package.effective(M9 + " gpu-ttbr=1"), kernel)
 
+    def test_import_unlock_rollback_switch(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-import-unlock", self.arguments(daily))
+        self.assertNotIn("gk-import-unlock", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{daily} gk-import-unlock={value}")["gk-import-unlock"], value)
+            self.assertEqual(self.arguments(f"{UBWC} gk-import-unlock={value}")["gk-import-unlock"], value)
+        for bad in ("gk-import-unlock=2", "gk-import-unlock=yes", "gk-import-unlock=0 gk-import-unlock=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
     def test_par_perproc_rollback_switch(self):
         daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
         self.assertNotIn("gk-par-perproc", self.arguments(daily))
@@ -322,7 +333,6 @@ class TestGpuMenu(unittest.TestCase):
                     package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
             kernel.read_bytes.return_value = b"gk-disp-rep\0GaokunDisplayReport\0"
             package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
-
 
 if __name__ == "__main__":
     unittest.main()
