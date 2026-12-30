@@ -115,11 +115,13 @@ template<class F> void until(F done) {
 }
 namespace gaokun::video::runtime {
 static std::atomic<int> nextStart{0};
+static bool proveShutdown=false;
 static std::atomic<unsigned> starts{0};
 int cycle(bool &thermalHold) {
     ++starts;
     const int refused=nextStart.exchange(0);
-    thermalHold=refused==1;
+    thermalHold=refused==1 || refused==3;
+    if (refused==3) return kVideoBudgetHold;
     if (refused) return kVideoThermalHold;
     qcom_iris_vpu_io io{nullptr,fakeRead,fakeWrite,delay};
     memset(bytes,0,sizeof(bytes));
@@ -140,6 +142,7 @@ int cycle(bool &thermalHold) {
         result=pump(chip);
     }
     assert(reclaim());
+    if (proveShutdown) confirmColdShutdown();
     ++reclaimed;
     return result;
 }
@@ -161,6 +164,37 @@ int main(int argc, char **argv) {
     using namespace gaokun::video::runtime;
     using namespace gaokun::video;
     assert(!published() && !QcomIrisDeviceReady());
+    if (argc>1 && (!strcmp(argv[1],"flush") || !strcmp(argv[1],"no-proof"))) {
+        proveShutdown=!strcmp(argv[1],"flush");
+        assert(!publishAtBoot(false));
+        auto *lock=QcomIrisDeviceLock();
+        auto *core=QcomIrisDeviceCore();
+        IOLockLock(lock);
+        assert(!qcom_iris_core_get(core));
+        gk_iris_quarantine(nullptr,HFI_MSG_SESSION_FLUSH);
+        assert(!QcomIrisDeviceReady());
+        until([]{return !owner.running && !owner.winding;});
+        assert(owner.fault==HFI_MSG_SESSION_FLUSH);
+        if (proveShutdown) {
+            assert(QcomIrisDeviceReady() && qcom_iris_core_get(core)==-EAGAIN);
+            owner.retryAt=0;
+            assert(qcom_iris_core_get(core)==-EAGAIN); // existing usage
+            qcom_iris_core_put(core);
+            qcom_iris_session prev{};
+            core->sessions[0]=&prev;
+            assert(qcom_iris_core_get(core)==-EAGAIN);
+            core->sessions[0]=nullptr;
+            assert(!qcom_iris_core_get(core) && !owner.fault && owner.flushRestarts==1);
+            qcom_iris_core_put(core);
+            until([]{return !owner.running && !owner.winding;});
+        } else {
+            qcom_iris_core_put(core);
+            assert(!QcomIrisDeviceReady() && qcom_iris_core_get(core)==-ENODEV);
+        }
+        IOLockUnlock(lock);
+        puts("PASS lost FLUSH rearm only after cold teardown, no clients and no leases");
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"thermal")) {
         constexpr int missing=gaokun::thermal::kInvalidDeciC;
         static_assert(!canStartVideo(0xfe,500,true,490,0) && !canStartVideo(0xff,0,true,490,0));
@@ -190,15 +224,21 @@ int main(int argc, char **argv) {
         for(unsigned n=0;n<12;++n)assert(qcom_iris_core_get(core)==-EAGAIN);
         assert(starts==1 && owner.cycles==0);
         until([]{return mach_absolute_time()>=owner.retryAt;});
-        assert(starts==1 && !qcom_iris_core_get(core));
-        assert(starts==2 && owner.cycles==1 && !owner.result && !owner.retryAt);
+        nextStart.store(3);
+        assert(qcom_iris_core_get(core)==-EAGAIN);
+        assert(owner.result==kVideoBudgetHold && !owner.running && !owner.starting);
+        assert(QcomIrisDeviceReady() && !owner.fault && !owner.maps && !owner.bytes);
+        for(unsigned n=0;n<12;++n) assert(qcom_iris_core_get(core)==-EAGAIN);
+        until([]{return mach_absolute_time()>=owner.retryAt;});
+        assert(starts==2 && !qcom_iris_core_get(core));
+        assert(starts==3 && owner.cycles==1 && !owner.result && !owner.retryAt);
         qcom_iris_core_put(core);
         until([]{return !owner.running && !owner.winding;});
         assert(!owner.fault && reclaimed==1 && !owner.maps && !core->usage);
         // An unrelated return with the same number must still quarantine.
         nextStart.store(2);
         assert(qcom_iris_core_get(core)==-EIO);
-        assert(!QcomIrisDeviceReady() && owner.fault==102 && starts==3);
+        assert(!QcomIrisDeviceReady() && owner.fault==102 && starts==4);
         IOLockUnlock(lock);
         puts("PASS pre-power thermal refusal, bounded re-open and unrelated fault quarantine");
         return 0;

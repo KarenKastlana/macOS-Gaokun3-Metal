@@ -10,9 +10,17 @@
 #include <sys/errno.h>
 #ifdef KERNEL
 #include <pexpert/pexpert.h>
+#ifdef GK3_IRIS_AVC
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
+#endif
 #endif
 #include "QcomIrisDevice.h"
 #include "GaokunIrisLive.h"
+#ifdef GK3_IRIS_AVC
+#include "GaokunAvcLive.h"
+#endif
 #include "GaokunIrisRuntime.h"
 #include "GaokunVideoHfi.h"
 #include "GaokunVideoPower.h"
@@ -54,6 +62,8 @@ struct Owner {
     uint32_t fault=0;
     int result=0;
     bool starting=false, running=false, winding=false;
+    bool lostFlush=false, cold=false;
+    unsigned flushRestarts=0;
 };
 Owner owner{};
 bool installed=false, online=false;
@@ -103,6 +113,10 @@ uint32_t computeVideoDemandLocked(uint64_t now) {
     uint64_t total=0;
     for (auto *s:owner.api.sessions) {
         if (!s || s->g1.closing || s->state==QcomIrisDeinit || s->state==QcomIrisError) continue;
+#ifdef GK3_IRIS_AVC
+        // Raw NV12 bandwidth is not a compressed decoder demand.
+        if (s->encoder) return kVideoMaxCoreHz;
+#endif
         const uint32_t w=s->src_width ? s->src_width : s->dst_width;
         const uint32_t h=s->src_height ? s->src_height : s->dst_height;
         if (!w || !h) continue;
@@ -165,13 +179,15 @@ void abortCore(uint32_t code) {
 }
 void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-iris");
-    bool thermalHold=false;
-    const int rc=runtime::cycle(thermalHold);
+    bool prePowerHold=false;
+    const int rc=runtime::cycle(prePowerHold);
     IOLockLock(owner.lock);
     owner.result=rc;
-    // A hot or incomplete TSENS sample must refuse this open. Only a
-    // pre-power refusal with no resources can leave the service available.
-    if (thermalHold && rc==kVideoThermalHold && owner.starting && !owner.fault &&
+    // Before votes, a missing GPU budget or unsafe TSENS reading may
+    // deny this open. No retry of a failed power transaction. Every
+    // later open must still pass the full GPU and temperature gates.
+    if (prePowerHold && (rc==kVideoThermalHold || rc==kVideoBudgetHold) &&
+        owner.starting && !owner.fault &&
         !owner.running && !owner.winding && !owner.transport && !owner.api.usage &&
         !sessions() && !owner.leases && !owner.maps && !owner.bytes) {
         owner.retryAt=deadline(1000);
@@ -179,6 +195,13 @@ void worker(void *,wait_result_t) {
     owner.starting=owner.running=owner.winding=false;
     owner.transport=nullptr;
     if (!owner.fault) owner.api.state=QcomIrisCoreDeinit;
+    // Only a lost FLUSH with an independently proven cold shutdown can
+    // allow a new get. Keep the dead epoch faulted until all clients leave.
+    if (rc==-EIO && owner.lostFlush && owner.cold && owner.fault==HFI_MSG_SESSION_FLUSH &&
+        !owner.maps && !owner.bytes && !owner.leases) {
+        owner.retryAt=deadline(1000);
+        __atomic_store_n(&online,true,__ATOMIC_RELEASE);
+    } else owner.cold=false;
     IOLockWakeup(owner.lock,&owner,false);
     IOLockUnlock(owner.lock);
     thread_terminate(current_thread());
@@ -194,8 +217,24 @@ bool drainMessages(gen1::iris_core &core) {
     core.report->irq|=intr;
     if (qcom_iris_vpu_watchdog(intr)) {abortCore(0x30001);return false;}
     for (unsigned j=0;j<64;++j) {
+#ifdef GK3_IRIS_AVC
+        const auto &dbg=reinterpret_cast<const volatile qcom_iris_queue_table *>(core.q.base)->q_hdr[QcomIrisDbgQ];
+        const unsigned before=dbg.read_idx,posted=dbg.write_idx;
+#endif
         int n=qcom_iris_queue_read(&core.q,QcomIrisDbgQ,p,sizeof(core.packet));
-        if (n<0) {abortCore(0x30002);return false;}
+        if (n<0) {
+#ifdef GK3_IRIS_AVC
+            // VPU2 sometimes posts 30 words for a 123-byte debug string.
+            // Only accept the reader's bounded discard on the debug ring.
+            constexpr unsigned words=QCOM_IRIS_IFACEQ_QUEUE_SIZE/4;
+            if (before<words && posted<words && before!=posted && dbg.read_idx==posted &&
+                dbg.write_idx<words && j<8) {
+                gk_avc_add(GkAvcDebug,1);
+                continue;
+            }
+#endif
+            abortCore(0x30002);return false;
+        }
         if (!n) break;
     }
     for (unsigned j=0;j<256;++j) {
@@ -299,6 +338,20 @@ static int attach(unsigned codecs) {
     offered=codecs;
     __atomic_store_n(&installed,true,__ATOMIC_RELEASE);
     __atomic_store_n(&online,true,__ATOMIC_RELEASE);
+#if defined(GK3_IRIS_AVC) && defined(KERNEL)
+    // Match the AVE paravirtual encoder interface only on the tested
+    // board. Never replace another driver or firmware compatibility list.
+    if (auto *node=IORegistryEntry::fromPath("/arm-io",gIODTPlane)) {
+        static constexpr char compat[]="arm-io,vmapple";
+        if (!node->getProperty("compatible")) {
+            if (auto *data=OSData::withBytes(compat,sizeof(compat))) {
+                if (node->setProperty("compatible",data)) gk_avc_add(GkRtCompat,1);
+                data->release();
+            }
+        }
+        node->release();
+    }
+#endif
     if (vt_paravirt_attach()) {
         __atomic_store_n(&online,false,__ATOMIC_RELEASE);
         return -EIO;
@@ -378,6 +431,31 @@ int pump(gen1::iris_core &core, const VideoShutdown *clocks) {
     IOLockUnlock(owner.lock);
     return ok ? 0 : -EIO;
 }
+#ifdef GK3_IRIS_AVC
+// Called by the media session with owner.lock held.
+bool mayEncode() {
+    return owner.running && owner.transport && !owner.fault && !owner.winding;
+}
+#ifdef KERNEL
+bool closeEncoderAfterReset(bool stopped) {
+    // An END waiter may still be unwinding after another session faulted.
+    // Serialize with normal close, keeping the lock order owner -> routes.
+    if (!owner.lock) return false;
+    IOLockLock(owner.lock);
+    const bool ok=!owner.running && !owner.transport && cp::releaseAfterReset(stopped);
+    if (ok) __atomic_store_n(&gk_avc_stats[GkAvcSlots],0u,__ATOMIC_RELAXED);
+    IOLockUnlock(owner.lock);
+    return ok;
+}
+#endif
+#endif
+void confirmColdShutdown() {
+    IOLockLock(owner.lock);
+    if (owner.winding && !owner.running && !owner.transport && owner.lostFlush &&
+        !owner.maps && !owner.bytes && !owner.leases && owner.fault==HFI_MSG_SESSION_FLUSH)
+        owner.cold=true;
+    IOLockUnlock(owner.lock);
+}
 bool reclaim() {
     if (!owner.lock) return true;
     IOLockLock(owner.lock);
@@ -394,7 +472,10 @@ extern "C" bool gaokun_iris_vp9_enabled() {
 extern "C" bool gaokun_iris_hevc_enabled() {
     return __atomic_load_n(&online,__ATOMIC_ACQUIRE) && (offered&6)==6;
 }
-extern "C" void gk_iris_quarantine(qcom_iris_session *,uint32_t code) {abortCore(code);}
+extern "C" void gk_iris_quarantine(qcom_iris_session *,uint32_t code) {
+    if (code==HFI_MSG_SESSION_FLUSH && !owner.fault && owner.running) owner.lostFlush=true;
+    abortCore(code);
+}
 bool QcomIrisDeviceReady() {return __atomic_load_n(&online,__ATOMIC_ACQUIRE);}
 IOLock *QcomIrisDeviceLock() {return owner.lock;}
 qcom_iris_core *QcomIrisDeviceCore() {return &owner.api;}
@@ -403,6 +484,16 @@ extern "C" int qcom_iris_core_init(qcom_iris_core *c) {
 }
 extern "C" int qcom_iris_core_get(qcom_iris_core *c) {
     if (c!=&owner.api || !QcomIrisDeviceReady()) return -ENODEV;
+    if (owner.fault) {
+        if (!owner.cold || !owner.lostFlush || owner.fault!=HFI_MSG_SESSION_FLUSH) return -EIO;
+        if (owner.winding || owner.running || owner.starting || owner.transport ||
+            owner.api.usage || sessions() || owner.leases || owner.maps || owner.bytes ||
+            mach_absolute_time()<owner.retryAt) return -EAGAIN;
+        owner.lostFlush=owner.cold=false;
+        owner.fault=0;
+        owner.api.state=QcomIrisCoreDeinit;
+        __atomic_fetch_add(&owner.flushRestarts,1u,__ATOMIC_RELAXED);
+    }
     uint64_t until=deadline(5000);
     while (!owner.running && !owner.fault) {
         const auto now=mach_absolute_time();
@@ -510,3 +601,19 @@ extern "C" int gaokun_vt_info_read(char *out,size_t cap) {
     const int n=snprintf(out,cap,"GK3VT off, verified mask=%x",qualified());
     return n>0 && size_t(n)<cap ? n+1 : 0;
 }
+
+#ifdef GK3_IRIS_AVC
+extern "C" int gaokun_avc_info_read(char *,size_t);
+extern "C" int gaokun_avc_info_read(char *out,size_t cap) {
+    if (!out || !cap) return 0;
+    auto v=[](unsigned x){return __atomic_load_n(gk_avc_stats+x,__ATOMIC_RELAXED);};
+    int n=snprintf(out,cap,"GK3AVC up=%u sessions=%u/%u submitted=%u in=%u headers=%u pic=%u "
+        "bytes=%u drains=%u errors=%u arp=%u dbg=%u lookup=%x make=%x port=%x planes=%u fmt=%x flushrestarts=%u keys=%u/%u/%u avc=%u hevc=%u deferred=%u compat=%u dpb=%u/%u/%u/%u reject=%u mark=%u refresh=%u quality=%u",
+        unsigned(QcomIrisDeviceReady()),v(GkAvcOpened),v(GkAvcClosed),v(GkAvcSubmitted),
+        v(GkAvcConsumed),v(GkAvcHeader),v(GkAvcCoded),v(GkAvcBytes),v(GkAvcDrains),
+        v(GkAvcErrors),v(GkAvcSlots),v(GkAvcDebug),v(GkAvcLookup),v(GkAvcCreate),v(GkAvcPort),v(GkAvcPlanes),v(GkAvcFmt),__atomic_load_n(&owner.flushRestarts,__ATOMIC_RELAXED),
+        v(GkAvcOptions),v(GkAvcForced),v(GkAvcSync),v(GkEncH264),v(GkEncHevc),v(GkEncThrottled),
+        v(GkRtCompat),v(GkRtRequirements),v(GkRtAttach),v(GkRtSet),v(GkRtOutput),v(GkRtProfileRefused),v(GkRtMarked),v(GkRtResync),v(GkRtQuality));
+    return n>0 && size_t(n)<cap ? n+1 : 0;
+}
+#endif
