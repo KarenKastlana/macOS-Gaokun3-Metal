@@ -43,7 +43,7 @@ def main() -> None:
     ap.add_argument("--assertions", action="store_true",
                     help="keep XNU MACH_ASSERT, proc_ref_debug, and IOASSERT enabled (diagnostic DEVELOPMENT build)")
     ap.add_argument("--iris-arp-check",action="store_true",help="add a root-only one-shot memory ownership test")
-    ap.add_argument("--iris-avc", action="store_true", help="enable the experimental Gen1 H.264 VideoToolbox encoder")
+    ap.add_argument("--iris-encode","--iris-avc",dest="iris_avc", action="store_true", help="enable the Gen1 H.264 and HEVC VideoToolbox encoders")
     args = ap.parse_args()
     if args.iris_avc and (not args.iris_vt or args.iris_arp_check):
         ap.error("--iris-avc requires --iris-vt and excludes --iris-arp-check")
