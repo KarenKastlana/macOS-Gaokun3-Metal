@@ -84,6 +84,8 @@ class CdsprpcUserlandTest(unittest.TestCase):
                     + "                 sizeof(gaokun_cdsp_invoke_req_t) != 400u ||\n"
                     + "                 GAOKUN_CDSP_SESSION_FLAG_UNSIGNED != 1u ||\n"
                     + "                 GAOKUN_CDSP_LISTENER_CLOSED != 2u ||\n"
+                    + "                 GAOKUN_CDSP_MMAP_ADD_PAGES != 0x1000u ||\n"
+                    + "                 GAOKUN_CDSP_REQ_MMAP_MAX_BYTES != (32u * 1024u * 1024u) ||\n"
                     + "                 GK_RPC_AEE_SUCCESS != 0u);\n"
                     + "}\n"
                 )
@@ -103,6 +105,71 @@ class CdsprpcUserlandTest(unittest.TestCase):
                         check=True,
                     )
                     self.assertTrue(obj.is_file())
+
+    def test_req_mmap_macro_fallback_with_external_abi_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            # Synthetic GaokunCdspAbi.h mirroring a kernel header that defines
+            # GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED and the selector 13/14 structs
+            # without defining GAOKUN_CDSP_REQ_MMAP_MAX_BYTES or
+            # GAOKUN_CDSP_MMAP_ADD_PAGES.
+            syn_dir = tp / "syn_abi"
+            syn_dir.mkdir()
+            (syn_dir / "GaokunCdspAbi.h").write_text(
+                "#ifndef GAOKUN_CDSP_ABI_H\n"
+                "#define GAOKUN_CDSP_ABI_H\n"
+                "#include <stddef.h>\n"
+                "#include <stdint.h>\n"
+                "#define GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED 1\n"
+                "enum { GaokunCdspMethodReqMmap = 13u, GaokunCdspMethodReqMunmap = 14u };\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    uint32_t flags; uint32_t reserved; uint64_t vaddrin; uint64_t size;\n"
+                "} gaokun_cdsp_req_mmap_req_t;\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    uint64_t vaddrout; uint64_t mapped_size; int32_t dsp_retval; uint32_t reserved;\n"
+                "} gaokun_cdsp_req_mmap_resp_t;\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    uint64_t vaddrout; uint64_t size; uint64_t reserved;\n"
+                "} gaokun_cdsp_req_munmap_req_t;\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    int32_t dsp_retval; uint32_t reserved;\n"
+                "} gaokun_cdsp_req_munmap_resp_t;\n"
+                "#undef GAOKUN_CDSP_ABI_H\n"
+                "#endif\n"
+            )
+            exe_syn = tp / "gaokun_cdsprpc_host_syn"
+            sp.run(
+                [
+                    "xcrun", "clang", "-std=c11", "-O1", "-g",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    "-pthread",
+                    "-I", str(syn_dir),
+                    str(ROOT / "tests/gaokun_cdsprpc_host.c"),
+                    "-o", str(exe_syn),
+                ],
+                check=True,
+            )
+            out_syn = sp.check_output([str(exe_syn)], text=True)
+            self.assertIn("PASS gaokun_cdsprpc_host", out_syn)
+
+            abi_hdr = ROOT / "board/gaokun3/native/GaokunCdspAbi.h"
+            if abi_hdr.is_file():
+                exe_real = tp / "gaokun_cdsprpc_host_real_abi"
+                sp.run(
+                    [
+                        "xcrun", "clang", "-std=c11", "-O1", "-g",
+                        "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-pthread",
+                        "-I", str(abi_hdr.parent),
+                        str(ROOT / "tests/gaokun_cdsprpc_host.c"),
+                        "-o", str(exe_real),
+                    ],
+                    check=True,
+                )
+                out_real = sp.check_output([str(exe_real)], text=True)
+                self.assertIn("PASS gaokun_cdsprpc_host", out_real)
 
     def test_macos_cdsp_probe_build_and_cli(self):
         if sys.platform != "darwin":

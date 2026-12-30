@@ -77,6 +77,58 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
             res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
             self.assertIn("PASS npu_m2_e2e_bridge_host", res.stdout)
 
+    def test_combined_abi_header_macro_fallback_e2e(self):
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            syn_dir = tp / "syn_abi"
+            syn_dir.mkdir()
+            (syn_dir / "GaokunCdspAbi.h").write_text(
+                "#ifndef GAOKUN_CDSP_ABI_H\n"
+                "#define GAOKUN_CDSP_ABI_H\n"
+                "#include <stddef.h>\n"
+                "#include <stdint.h>\n"
+                "#define GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED 1\n"
+                "enum { GaokunCdspMethodReqMmap = 13u, GaokunCdspMethodReqMunmap = 14u };\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    uint32_t flags; uint32_t reserved; uint64_t vaddrin; uint64_t size;\n"
+                "} gaokun_cdsp_req_mmap_req_t;\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    uint64_t vaddrout; uint64_t mapped_size; int32_t dsp_retval; uint32_t reserved;\n"
+                "} gaokun_cdsp_req_mmap_resp_t;\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    uint64_t vaddrout; uint64_t size; uint64_t reserved;\n"
+                "} gaokun_cdsp_req_munmap_req_t;\n"
+                "typedef struct __attribute__((packed, aligned(8))) {\n"
+                "    int32_t dsp_retval; uint32_t reserved;\n"
+                "} gaokun_cdsp_req_munmap_resp_t;\n"
+                "#undef GAOKUN_CDSP_ABI_H\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            bin_syn = tp / "npu_m2_e2e_bridge_syn_abi"
+            subprocess.run(
+                ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                 "-DGK_CDSPRPC_NO_IOKIT=1", "-I", str(syn_dir), *INCLUDES, *SOURCES,
+                 "-pthread", "-lm", "-o", str(bin_syn)],
+                check=True,
+            )
+            res_syn = subprocess.run([str(bin_syn)], capture_output=True, text=True, check=True)
+            self.assertIn("PASS npu_m2_e2e_bridge_host", res_syn.stdout)
+
+            abi_hdr = ROOT / "board/gaokun3/native/GaokunCdspAbi.h"
+            if abi_hdr.is_file():
+                bin_real = tp / "npu_m2_e2e_bridge_real_abi"
+                subprocess.run(
+                    ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                     "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                     "-DGK_CDSPRPC_NO_IOKIT=1", "-I", str(abi_hdr.parent), *INCLUDES, *SOURCES,
+                     "-pthread", "-lm", "-o", str(bin_real)],
+                    check=True,
+                )
+                res_real = subprocess.run([str(bin_real)], capture_output=True, text=True, check=True)
+                self.assertIn("PASS npu_m2_e2e_bridge_host", res_real.stdout)
+
     def test_full_stack_tsan_e2e(self):
         with tempfile.TemporaryDirectory() as td:
             bin_path = Path(td) / "npu_m2_e2e_bridge_tsan"
