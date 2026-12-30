@@ -246,7 +246,9 @@ def options(raw):
                 or token in (DPU_PAIR + "=2", DPU_PAIR + "=3", DPU_PAIR + "=4", DPU_PAIR + "=5", DPU_PAIR + "=6", DPU_PAIR + "=7", DPU_PAIR + "=8", DPU_PAIR + "=9")
                 or token == DPU_HZ + "=120"
                 or (key == SMART_CHG and v.isascii() and v.isdigit() and not v.startswith("0") and 50 <= int(v) <= 100)
-                or (key == PM_OFF and ((re.fullmatch(r"0x[0-9a-fA-F]{1,8}", v) and int(v, 16) <= 0x3F) or (v.isascii() and v.isdigit() and 0 <= int(v) <= 0x3F)))
+                # XNU parses leading zeroes as octal. Pass only unambiguous masks.
+                or (key == PM_OFF and re.fullmatch(r"(?:0x[0-9a-fA-F]{1,8}|0|[1-9][0-9]?)", v)
+                    and int(v, 0) <= 0x3F)
                 or token == D30_MASKED_BSD
                 or token == PROFILE_KEY + "=1"
                 or token == PRESENT_KEEP + "=1"

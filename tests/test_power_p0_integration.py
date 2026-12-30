@@ -19,6 +19,22 @@ class TestPowerP0PackagingAndSafety(unittest.TestCase):
         import device_package as dp
         self.assertNotIn("gk-pm-off", dp.PROFILE)
 
+    def test_pm_mask_roundtrip(self):
+        import device_package as dp
+        import tomllib
+
+        for mask in range(64):
+            for value in (str(mask), hex(mask)):
+                with self.subTest(value=value):
+                    token = f"gk-pm-off={value}"
+                    menu = tomllib.loads(dp.menu(single=True, flags=token).decode())
+                    args = menu["entry"][0]["args"].split()
+                    self.assertEqual([x for x in args if x.startswith("gk-pm-off=")], [token])
+        # XNU getval interprets 010/063 as octal and 08 as a string.
+        for value in ("00", "010", "063", "08", "00063", "0x40", "64"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                dp.menu(single=True, flags=f"gk-pm-off={value}")
+
     def test_emergency_bootarg_validation(self):
         import device_package as dp
         self.assertEqual(dp.PM_OFF, "gk-pm-off")
