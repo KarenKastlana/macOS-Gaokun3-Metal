@@ -174,7 +174,6 @@ class TestPowerP0PackagingAndSafety(unittest.TestCase):
                 "extern \"C\" bool PE_parse_boot_argn(const char *, void *, int);\n"
             )
             (work / "sys/systm.h").write_text("#pragma once\n#include <cstdio>\n#include <cstring>\n")
-            (work / "sys/errno.h").write_text("#pragma once\n#include <cerrno>\n")
             (work / "BootPower.h").write_text(
                 "#pragma once\n#include <stdint.h>\n"
                 "constexpr uint32_t BootPowerOff = 1, BootPowerReset = 2;\n"
