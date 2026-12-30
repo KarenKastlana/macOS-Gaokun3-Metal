@@ -390,5 +390,33 @@ class TestGpuMenu(unittest.TestCase):
             kernel.read_bytes.return_value = b"gk-gmu-bw\0gaokun_gmu_bw\0"
             package.validate_gpu_options(package.effective(f"gk-gmu-bw={value}"), kernel)
 
+    def test_wifi_ps_option_and_kernel_support(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertNotIn("gk-wifi-ps", self.arguments(daily))
+        self.assertNotIn("gk-wifi-ps", profile)
+        self.assertNotIn("gk-wifi-ps", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-wifi-ps={value}")["gk-wifi-ps"], value)
+            self.assertEqual(package.options(f"gk-wifi-ps={value}")["gk-wifi-ps"], value)
+        for bad in ("gk-wifi-ps=2", "gk-wifi-ps=yes", "gk-wifi-ps=", "gk-wifi-ps=0 gk-wifi-ps=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.options(bad)
+
+        kernel = mock.Mock()
+        # Omitting gk-wifi-ps keeps old kernels valid without reading bytes.
+        package.validate_gpu_options({}, kernel)
+        kernel.read_bytes.assert_not_called()
+
+        # Both gk-wifi-ps=0 and gk-wifi-ps=1 require a capable kernel carrying both markers.
+        for value in ("0", "1"):
+            for stale in (b"", b"gk-wifi-ps\0", b"GaokunWifiPs\0"):
+                kernel.read_bytes.return_value = stale
+                with self.subTest(value=value, stale=stale), self.assertRaises(ValueError):
+                    package.validate_gpu_options(package.effective(f"gk-wifi-ps={value}"), kernel)
+            kernel.read_bytes.return_value = b"gk-wifi-ps\0GaokunWifiPs\0"
+            package.validate_gpu_options(package.effective(f"gk-wifi-ps={value}"), kernel)
+
+
 if __name__ == "__main__":
     unittest.main()
