@@ -73,6 +73,17 @@ def hosts(work):
             "-lm", "-o", work / "npu_mil_frontend_host"], check=True)
     sp.run([work / "npu_mil_frontend_host"], check=True)
     print("PASS npu_mil_frontend_host", flush=True)
+    sp.run(["clang", "-std=c11", *flags,
+            "-I", ROOT / "tools/cdsp-npu/dsp", "-I", ROOT / "tools/cdsp-npu/host",
+            ROOT / "tests/npu_l2_runtime_host.c",
+            ROOT / "tools/cdsp-npu/host/gaokun_npu_runtime.c",
+            ROOT / "tools/cdsp-npu/host/gaokun_mil_frontend.c",
+            ROOT / "tools/cdsp-npu/host/gaokun_fastrpc_runner.c",
+            ROOT / "tools/cdsp-npu/host/gaokun_npu_builder.c",
+            ROOT / "tools/cdsp-npu/dsp/npu_v68_skel.c",
+            "-lm", "-o", work / "npu_l2_runtime_host"], check=True)
+    sp.run([work / "npu_l2_runtime_host"], check=True)
+    print("PASS npu_l2_runtime_host", flush=True)
     sp.run(["clang", "-std=c11", "-c", *flags, "-I", work,
             ROOT / "board/gaokun3/native/Himax/HimaxFrame.c", "-o", work / "HimaxFrame.o"], check=True)
     sp.run(["clang++", "-std=c++17", *flags, "-I", work,
