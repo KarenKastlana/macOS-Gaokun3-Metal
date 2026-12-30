@@ -318,6 +318,7 @@ struct Policy {
     uint32_t lastFrameUs = 0u;
     bool frameBoosted = false;
     bool videoCalmSuppressed = false;
+    bool videoCalmActive = false;
 
     void setInputFloorLevel(unsigned lv) {
         const unsigned clamped = lv < floorLevel ? floorLevel
@@ -336,6 +337,7 @@ struct Policy {
         lastFrameUs = 0u;
         frameBoosted = false;
         videoCalmSuppressed = false;
+        videoCalmActive = false;
     }
 
     Decision step(unsigned level, uint64_t now, bool submitted, unsigned busyPct,
@@ -390,12 +392,16 @@ struct Policy {
             settledLow = false;
             deafStreak = 0u;
             videoOverStreak = 0u;
+            videoCalmActive = false;
             return {cap, Warm};
         }
 
+        const bool prevVideoCalm = videoCalmActive;
         const bool recentInput = input ||
             (lastInputUs != 0ULL && now >= lastInputUs && (now - lastInputUs) < kVideoInputGraceUs);
         const bool videoCalm = videoActive && !recentInput;
+        videoCalmActive = videoCalm;
+        if (prevVideoCalm && input) settledLow = false;
         if (!videoCalm) videoOverStreak = 0u;
 
         // Frame-deadline & interactive hold solver (never overrides thermal cap above).

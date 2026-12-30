@@ -938,5 +938,78 @@ int main() {
         assert(lpmCap.level == kLowPowerMaxLevel);
     }
 
+    //    6e. videoCalmActive lifecycle & real causal-order WakeInput -> WakeSubmit transition:
+    //        - On hardware, HID input arrives BEFORE WindowServer submits the gesture's first GPU frame.
+    //        - When input breaks calm video on a submitted=false poll, videoCalmActive clears to false
+    //          AND calm-video-latched settledLow clears to false so GaokunDcvs.inc disarms WakeInput
+    //          (zero 120-240 Hz HID wake storms) and arms WakeSubmit for the GPU frame 2-3 ms later.
+    //        - Non-video settledLow behavior remains bit-for-bit unchanged (prevVideoCalm == false).
+    {
+        Policy p{};
+        uint64_t t = 200000ULL;
+        const FrameSample frame8ms{1u, 8500u, 1u, 120u, true};
+        const FrameSample light1ms{1u, 1500u, 0u, 120u, true};
+        // Enter calm video at L1: both videoCalmActive and settledLow latch true.
+        auto calm = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true);
+        assert(calm.level == floorLevel && p.videoCalmActive && p.settledLow && p.videoCalmSuppressed);
+
+        // Touch IRQ fires 5 ms later BEFORE WindowServer submits (input=true, submitted=false):
+        t += 5000ULL;
+        auto onTouch = p.step(floorLevel, t, false, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true}, kMaxLevel, true);
+        assert(onTouch.level == floorLevel && onTouch.reason == Hold);
+        assert(!p.videoCalmActive && !p.settledLow); // WakeInput disarmed, WakeSubmit armed!
+
+        // 3 ms later, WindowServer submits the gesture's first frame (even a light 1.5 ms frame, input=false):
+        // because settledLow was cleared, it immediately wakes L1 -> L2!
+        t += 3000ULL;
+        auto firstLight = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, light1ms, kMaxLevel, true);
+        assert(firstLight.level == 2u && firstLight.reason == Demand && !p.videoCalmActive);
+
+        // Repeat with a heavy 8.5 ms first gesture frame -> immediate L1 -> L6 boost!
+        Policy pHeavy{};
+        t = 200000ULL;
+        assert(pHeavy.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pHeavy.videoCalmActive && pHeavy.settledLow);
+        t += 5000ULL;
+        assert(pHeavy.step(floorLevel, t, false, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true}, kMaxLevel, true).level == floorLevel);
+        assert(!pHeavy.videoCalmActive && !pHeavy.settledLow);
+        t += 3000ULL;
+        auto firstHeavy = pHeavy.step(floorLevel, t, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true);
+        assert(firstHeavy.level == 6u && firstHeavy.reason == Demand && pHeavy.frameBoosted && !pHeavy.videoCalmActive);
+
+        // Verify videoCalmActive clears on Warm, Quiet, Cooling, Invalid, and !videoActive.
+        Policy pClear{};
+        assert(pClear.step(2u, 200000ULL, true, 15u, 255u, 460, true, false, light1ms, kMaxLevel, true).level == 2u);
+        assert(pClear.videoCalmActive);
+        assert(pClear.step(5u, 236000ULL, true, 15u, 255u, warm, true, false, light1ms, kMaxLevel, true).reason == Warm);
+        assert(!pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 272000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 272000ULL + idleUs, false, 0u, 255u, 460, true, false, {0u, 0u, 0u, 120u, true}, kMaxLevel, true).reason == Quiet);
+        assert(!pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 700000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pClear.videoCalmActive);
+        assert(pClear.step(floorLevel, 736000ULL, true, 10u, 255u, hot, true, false, frame8ms, kMaxLevel, true).reason == Cooling);
+        assert(!pClear.videoCalmActive);
+        Policy pInv{};
+        assert(pInv.step(floorLevel, 200000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pInv.videoCalmActive);
+        assert(pInv.step(floorLevel, 236000ULL, true, 10u, 255u, 460, false, false, frame8ms, kMaxLevel, true).reason == Invalid);
+        assert(!pInv.videoCalmActive);
+        Policy pOff{};
+        assert(pOff.step(floorLevel, 200000ULL, true, 10u, 255u, 460, true, false, frame8ms, kMaxLevel, true).level == floorLevel);
+        assert(pOff.videoCalmActive);
+        assert(pOff.step(floorLevel, 236000ULL, true, 10u, 255u, 460, true, false, light1ms, kMaxLevel, false).level == floorLevel);
+        assert(!pOff.videoCalmActive);
+
+        // Non-video invariance: when videoActive=false and settledLow=true (inlv=1 light glide),
+        // an input=true, submitted=false poll leaves settledLow untouched (prevVideoCalm == false).
+        Policy pNoVid{};
+        pNoVid.lastDemand = 200000ULL;
+        pNoVid.settledLow = true;
+        auto nv = pNoVid.step(floorLevel, 205000ULL, false, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true}, kMaxLevel, false);
+        assert(nv.level == floorLevel && nv.reason == Hold && pNoVid.settledLow && !pNoVid.videoCalmActive);
+    }
+
     std::puts("PASS A690 DCVS counters, switch retirement, thermal limits, frame-budget solver, video-calm and LPM cap");
 }

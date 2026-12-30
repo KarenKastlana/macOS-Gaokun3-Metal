@@ -573,25 +573,112 @@ wait_result_t thread_block(thread_continue_t) {
         const auto s = readDcvs();
         assert(s.find("vid=1 ") != std::string::npos);
         assert(gaokun::dcvs::get(gaokun::dcvs::st.videoCalmHits) >= 5u);
-        // User input arrives during video -> WakeInput wakes DCVS in 0 ms and next 8.5 ms frame boosts L6 + BW3!
+        // Real causal order: touch IRQ calls gaokun_dcvs_notify_input() BEFORE
+        // WindowServer submits the gesture's first GPU frame (gk_display_submit unchanged).
+        // WakeInput MUST wake run() in 0 ms!
         const unsigned wakesBefore = gWakeupCalls;
         gNowUs += 5000ULL;
-        ++gk_display_submit;
-        gaokun_dcvs_observe_fence_complete(8500u);
         gaokun_dcvs_notify_input();
         assert(gWakeupCalls == wakesBefore + 1u);
         return THREAD_AWAKENED;
     }
     if (gStep == 8u) {
+        // After WakeInput with submitted=false: still at L1, WakeInput is now DISARMED
+        // (zero HID wake storm!) and WakeSubmit is ARMED for the gesture's first GPU frame!
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        assert(gVotes.empty());
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        // Fire 10 rapid HID packets while at L1 during videoActive=true, recentInput=true:
+        // MUST cause ZERO WakeInput wakeups!
+        const unsigned wakesBefore = gWakeupCalls;
+        for (unsigned i = 0u; i < 10u; ++i) gaokun_dcvs_notify_input();
+        assert(gWakeupCalls == wakesBefore);
+        // 3 ms later, WindowServer submits the gesture's first GPU frame -> WakeSubmit wakes in 0 ms!
+        gNowUs += 3000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(8500u);
+        gaokun_dcvs_notify_submit();
+        assert(gWakeupCalls == wakesBefore + 1u);
+        return THREAD_AWAKENED;
+    }
+    if (gStep == 9u) {
         assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 6u);
         assert(!gVotes.empty() && gVotes.back().first == 6u && gVotes.back().second == 3u);
         assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        // Transition to continuous light cursor/trackpad glide (8% busy, 1.5 ms frame)
+        // during active video playback until DCVS steps cleanly down L6 -> L1 (settledLow=true).
+        gBusyPctMock = 8u;
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(1500u);
+        gaokun_dcvs_notify_input();
+        return THREAD_TIMED_OUT;
+    }
+    static unsigned gSettledPhase = 0u;
+    static unsigned gQuietPolls = 0u;
+    static unsigned gCalmHitsBeforeRearm = 0u;
+    if (gSettledPhase == 0u) {
+        if (gaokun::dcvs::get(gaokun::dcvs::st.current) > 1u) {
+            assert(gStep < 45u);
+            gNowUs += gLastTimeoutMs * 1000ULL;
+            ++gk_display_submit;
+            gaokun_dcvs_observe_fence_complete(1500u);
+            gaokun_dcvs_notify_input();
+            return THREAD_TIMED_OUT;
+        }
+        // Back at L1 (settledLow=true, videoActive=true, recentInput=true):
+        // 10 rapid 4-8 ms HID packets MUST trigger ZERO WakeInput storms!
+        const unsigned wakesBefore = gWakeupCalls;
+        for (unsigned i = 0u; i < 10u; ++i) gaokun_dcvs_notify_input();
+        assert(gWakeupCalls == wakesBefore);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        gSettledPhase = 1u;
+        gQuietPolls = 0u;
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(1500u);
+        return THREAD_TIMED_OUT;
+    }
+    if (gSettledPhase == 1u) {
+        // Stop input and wait > 1.0 s (kVideoInputGraceUs) at L1 so videoCalm re-engages.
+        ++gQuietPolls;
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        if (gQuietPolls <= 22u) {
+            gNowUs += gLastTimeoutMs * 1000ULL;
+            ++gk_display_submit;
+            gaokun_dcvs_observe_fence_complete(1500u);
+            return THREAD_TIMED_OUT;
+        }
+        // Grace expired: feed an 8.5 ms calm video frame and verify videoCalm re-engages.
+        gCalmHitsBeforeRearm = gaokun::dcvs::get(gaokun::dcvs::st.videoCalmHits);
+        gSettledPhase = 2u;
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(8500u);
+        return THREAD_TIMED_OUT;
+    }
+    if (gSettledPhase == 2u) {
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.videoCalmHits) > gCalmHitsBeforeRearm);
+        // WakeSubmit MUST be disarmed again and WakeInput MUST be re-armed!
+        const unsigned wakesBefore = gWakeupCalls;
+        ++gk_display_submit;
+        gaokun_dcvs_notify_submit();
+        assert(gWakeupCalls == wakesBefore);
+        gNowUs += 5000ULL;
+        gaokun_dcvs_notify_input();
+        assert(gWakeupCalls == wakesBefore + 1u);
+        gSettledPhase = 3u;
+        return THREAD_AWAKENED;
+    }
+    if (gSettledPhase == 3u) {
         // Turn video off -> vid=0 reported cleanly.
         gIrisDecodeActive = false;
+        gSettledPhase = 4u;
         gNowUs += gLastTimeoutMs * 1000ULL;
         return THREAD_TIMED_OUT;
     }
-    if (gStep == 9u) {
+    if (gSettledPhase == 4u) {
         const auto s = readDcvs();
         assert(s.find("vid=0 ") != std::string::npos);
         gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
