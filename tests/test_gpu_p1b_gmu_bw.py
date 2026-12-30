@@ -251,7 +251,6 @@ void thread_wakeup(event_t);
 """,
     "kern/cpu_data.h": "#pragma once\nbool preemption_enabled(void);\nbool ml_get_interrupts_enabled(void);\n",
     "pexpert/pexpert.h": "#pragma once\n#include <stdint.h>\nbool PE_parse_boot_argn(const char *, void *, int);\n",
-    "sys/errno.h": "#pragma once\n#define ENOENT 2\n",
     "sys/sysctl.h": """#pragma once
 #include <stddef.h>
 #include <string.h>
