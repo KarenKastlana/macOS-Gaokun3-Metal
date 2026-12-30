@@ -173,6 +173,7 @@ extern "C" bool gaokun_defer_surface_flush(void) { return false; }
 extern "C" void gaokun_revoke_coherence(void) {}
 extern "C" void gaokun_publish_window(bool) {}
 extern "C" unsigned gk_display_submit = 0u;
+extern "C" unsigned gk_app_submit = 0u;
 extern "C" void gaokun_frame_trace_submit(uint32_t) {}
 extern "C" void gaokun_dcvs_notify_submit(void) {}
 static uint64_t gFaultCount = 0;
@@ -402,6 +403,7 @@ class TestGpuAppUsageStage(unittest.TestCase):
             uc_h = (ring / "NativeAdrenoUserClient.h").read_text()
             uc_c = (ring / "NativeAdrenoUserClient.cpp").read_text()
 
+            self.assertIn("if(!status && avm!=vm_)__atomic_store_n(&gk_app_submit", sub_c)
             self.assertIn("#include <libkern/c++/OSSerialize.h>", pub)
             self.assertIn('setProperty("IOUserClientCreator",creator)', pub)
             self.assertIn('setProperty("AppUsage",ser)', pub)

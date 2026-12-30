@@ -10,6 +10,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" uint32_t gk_display_submit;
+extern "C" { uint32_t gk_app_submit = 0; }
 extern "C" void gaokun_dcvs_retire(char *,size_t);
 extern "C" void gaokun_dcvs_notify_input(void);
 extern "C" void gaokun_dcvs_notify_submit(void);
@@ -209,6 +210,9 @@ static void run(void *cookie,wait_result_t) {
     const bool lpmEnabled=(lpmArg!=0u);
     put(st.lpmEnabled,lpmEnabled?1u:0u);
     uint32_t submitted=get(gk_display_submit);
+    uint32_t appSubmitted=get(gk_app_submit);
+    unsigned burstArg=1u;
+    PE_parse_boot_argn("gk-dcvs-burst",&burstArg,sizeof(burstArg));
     uint32_t inputSeen=get(st.inputSeq);
     unsigned misses=0, faults=0;
     Qualification recovery{};
@@ -239,6 +243,9 @@ static void run(void *cookie,wait_result_t) {
         const auto end=nowUs();
         sample.us=start+(end-start)/2;
         const auto seq=get(gk_display_submit);
+        const auto appSeq=get(gk_app_submit);
+        const bool appDemand=burstArg && seq!=submitted && appSeq!=appSubmitted;
+        if(seq!=submitted)appSubmitted=appSeq;
         const auto inSeq=get(st.inputSeq);
         const unsigned curLowPower=get(st.lowPower);
         const bool inputWake=(inSeq!=inputSeen);
@@ -283,7 +290,8 @@ static void run(void *cookie,wait_result_t) {
         const bool lpmActive=lpmEnabled && (curLowPower!=0u);
         auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid,
                                   inputWake && !recheck,frame,
-                                  lpmActive ? kLowPowerMaxLevel : kMaxLevel);
+                                  lpmActive ? kLowPowerMaxLevel : kMaxLevel,
+                                  appDemand && !lpmActive && !curPanelOff && !recheck);
         decision=clampDecisionForLowPower(decision,lpmActive);
         if(get(st.stop))break;
         const bool nowDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);

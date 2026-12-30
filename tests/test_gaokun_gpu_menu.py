@@ -378,6 +378,19 @@ class TestGpuMenu(unittest.TestCase):
             kernel.read_bytes.return_value = b"gk-nvme-apst\0GaokunNvmeApst\0"
             package.validate_gpu_options(package.effective(f"gk-nvme-apst={value}"), kernel)
 
+    def test_dcvs_burst_option(self):
+        kernel = mock.Mock()
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-dcvs-burst={value}")["gk-dcvs-burst"], value)
+        for bad in ("2", "yes", "1 gk-dcvs-burst=0"):
+            with self.assertRaises(ValueError):
+                package.options(f"gk-dcvs-burst={bad}")
+        kernel.read_bytes.return_value = b"gpu-ttbr\0GKPT checkCpSwitch="
+        with self.assertRaises(ValueError):
+            package.validate_gpu_options({"gk-dcvs-burst": "1"}, kernel)
+        kernel.read_bytes.return_value += b"gk-dcvs-burst\0"
+        package.validate_gpu_options({"gk-dcvs-burst": "1"}, kernel)
+
     def test_gmu_bw_option_and_kernel_support(self):
         daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
         profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()

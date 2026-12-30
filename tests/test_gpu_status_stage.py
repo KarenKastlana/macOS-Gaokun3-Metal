@@ -42,6 +42,7 @@ extern "C" void gaokun_revoke_coherence(void) {}
 extern "C" void gaokun_publish_window(bool) {}
 extern "C" bool gaokun_pt_take(uint64_t *) { return false; }
 extern "C" unsigned gk_display_submit = 0u;
+extern "C" unsigned gk_app_submit = 0u;
 extern "C" void gaokun_appusage_note_complete(uint64_t, uint64_t) {}
 
 namespace gkcache {

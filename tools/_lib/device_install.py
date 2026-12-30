@@ -41,6 +41,7 @@ from device_package import (
     TOUCH_SYNC,
     TOUCH_IDLE,
     IMPORT_UNLOCK,
+    DCVS_BURST,
     TOUCH_FHOP,
     TOUCH_IRQ,
     PAR_PERPROC,
@@ -943,6 +944,9 @@ def macos_plan(nm_test=None, *, controls=None, identity_hash=None):
     if GMU_BW in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-gmu-bw\0", b"gaokun_gmu_bw\0")),
                 "kernel lacks A690 GMU BW-table support")
+    selected = effective(flags)
+    if DCVS_BURST in selected:
+        validate_gpu_options(selected, paths[newslot])
     if WIFI_PS in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-wifi-ps\0", b"GaokunWifiPs\0")),
                 "kernel lacks Wi-Fi WMI STA BMPS support")

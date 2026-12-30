@@ -5,6 +5,34 @@
 
 int main() {
     using namespace gaokun::dcvs;
+    {
+        constexpr uint64_t t = 100000;
+        auto burst = [](Policy &p, unsigned lv, unsigned busy, int temp, bool submitted = true) {
+            return p.step(lv, t, submitted, busy, 255, temp, true, false, {}, kMaxLevel, true);
+        };
+        for (unsigned lv = 1; lv < kMaxLevel; ++lv) {
+            Policy p{};
+            assert(burst(p, lv, 85, 470).level == kMaxLevel);
+            for (unsigned i = 1; i <= 4; ++i)
+                assert(p.step(6, t + i * 16000, false, 0, 255, 470, true).level == 6);
+            for (unsigned i = 0; i < 3; ++i)
+                assert(p.step(6, t + kBurstHoldUs + i * 16000, false, 0, 255, 470, true).level ==
+                       (i == 2 ? 5u : 6u));
+            assert(p.step(5, t + idleUs, false, 100, 255, 470, true).reason == Quiet);
+        }
+        Policy p{};
+        assert(burst(p, 1, 100, 470, false).reason == Quiet);
+        assert(burst(p, 1, 84, 470).level == 5);
+        assert(p.step(1, t, true, 100, 255, 470, true).level == 5); // compositor
+        assert(burst(p, 1, 100, warm).level == 4);
+        assert(burst(p, 6, 100, warmMid).level == 3);
+        assert(burst(p, 6, 100, hot).reason == Cooling);
+        assert(p.step(6, t, true, 100, 0, 470, true, false, {}, 6, true).reason == Invalid);
+        Policy lpm{};
+        assert(clampDecisionForLowPower(
+            lpm.step(1, t, true, 99, 255, 470, true, false, {}, 3, true), true).level == 3);
+        assert(!lpm.lastBurstUs);
+    }
     const Reading a{{960000,40000000,480000,10,12},50000};
     Reading b{{1920000,60000000,1200000,10,16},100000};
     unsigned pct=0;

@@ -36,6 +36,8 @@ constexpr int warm = 600, warmMid = 625, hot = 650, cool = 550;
 // Bridges typical 200-300 ms interactive focus/click spacing without cold-dropping
 // to 270 MHz between consecutive clicks, while still returning promptly at idle.
 constexpr uint64_t idleUs = 350000;
+constexpr unsigned kBurstBusyPct = 85u;
+constexpr uint64_t kBurstHoldUs = 80000ULL;
 constexpr uint64_t kInputFloorHoldUs       = 80000ULL;   // Brief cold-wake hold when inputFloorLv in [2, 3]
 constexpr uint64_t kLegacyInputFloorHoldUs = 380000ULL;  // Legacy hold when inputFloorLv == 4 (A/B compare)
 constexpr uint64_t kOverBudgetHoldUs       = 320000ULL;  // Over-budget GPU frame floor hold window
@@ -308,6 +310,7 @@ struct Policy {
     unsigned deafStreak = 0u;
     uint32_t lastFrameUs = 0u;
     bool frameBoosted = false;
+    uint64_t lastBurstUs = 0;
 
     void setInputFloorLevel(unsigned lv) {
         const unsigned clamped = lv < floorLevel ? floorLevel
@@ -317,6 +320,7 @@ struct Policy {
     }
 
     void clearFrameHolds() {
+        lastBurstUs = 0;
         inputHoldUntilUs = 0ULL;
         overBudgetUntilUs = 0ULL;
         deafUntilUs = 0ULL;
@@ -328,7 +332,8 @@ struct Policy {
 
     Decision step(unsigned level, uint64_t now, bool submitted, unsigned busyPct,
                   unsigned sensorMask, int peak, bool valid, bool input = false,
-                  const FrameSample &frame = {}, unsigned softCap = kMaxLevel) {
+                  const FrameSample &frame = {}, unsigned softCap = kMaxLevel,
+                  bool appSubmit = false) {
         frameBoosted = false;
         if (!valid || sensorMask != 255 || peak <= 0 || peak > 1250 ||
             busyPct > 100 || now < lastDemand) {
@@ -367,6 +372,7 @@ struct Policy {
         unsigned cap = kMaxLevel;
         if (peak >= warmMid) cap = 3u;
         else if (peak >= warm) cap = 4u;
+        if (cap < kMaxLevel || softCap < kMaxLevel) lastBurstUs = 0;
         if (curLv > cap) {
             lowSamples = 0;
             settledLow = false;
@@ -487,7 +493,17 @@ struct Policy {
                               (curLv == 4 && busyPct < 24) ||
                               (curLv == 3 && busyPct < 18) ||
                               (curLv == 2 && busyPct < 12 && !(input && inputBoosts));
-        const bool low = wouldLow && !vetoStepDown;
+        // A successful isolated-VM submit and measured saturation qualify together.
+        // Bridge short gaps without extending lastDemand or waking an idle GPU.
+        if (appSubmit && submitted && busyPct >= kBurstBusyPct &&
+            cap == kMaxLevel && softCap >= kMaxLevel) {
+            lastBurstUs = now;
+            lowSamples = 0;
+            settledLow = false;
+            return {kMaxLevel, Load};
+        }
+        const bool burstHold = lastBurstUs && now - lastBurstUs < kBurstHoldUs;
+        const bool low = wouldLow && !vetoStepDown && !burstHold;
         if (wouldLow && vetoStepDown) frameBoosted = true;
         lowSamples = low ? lowSamples + 1 : 0;
         if (lowSamples >= 3) {

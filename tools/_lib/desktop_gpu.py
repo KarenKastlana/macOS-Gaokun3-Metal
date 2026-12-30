@@ -142,6 +142,7 @@ def core(ring):
             include,
             include
             + 'extern "C" unsigned gk_display_submit;\n'
+            + 'extern "C" unsigned gk_app_submit;\n'
             + 'extern "C" void gaokun_frame_trace_submit(uint32_t);\n'
             + 'extern "C" void gaokun_dcvs_notify_submit(void);\n',
         )
@@ -149,6 +150,7 @@ def core(ring):
             issue,
             issue
             + "\n    if(!status)gaokun_frame_trace_submit(value);"
+            + "\n    if(!status && avm!=vm_)__atomic_store_n(&gk_app_submit,value,__ATOMIC_RELEASE);"
             + "\n    if(!status){__atomic_store_n(&gk_display_submit,value,__ATOMIC_RELEASE);gaokun_dcvs_notify_submit();}",
         )
         # FrameTrace completion hook: only on the two validated ring observation
