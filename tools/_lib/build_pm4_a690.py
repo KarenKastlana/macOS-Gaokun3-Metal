@@ -2027,6 +2027,12 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
         "emitter.cpp disable A7XX unaligned B2T A2D on A690",
     )
     em = stage_buffer_a2d(em)
+    # One or more whole CCU lines need no partial-line head/tail handling.
+    # Keep the existing conservative flush when the next fill is small.
+    em = must_replace(em, "if (!enable_a2d_fill || size_bytes < 512u) {",
+                      """const bool whole_lines = !((dst_va | size_bytes) & 255u);
+                if (!enable_a2d_fill || (size_bytes < 512u && !whole_lines)) {""",
+                      "A690 aligned 256-byte fill")
     em = stage_gmem_policy(em)
     em = stage_indirect_compute(em)
     em = stage_vsc(em)
