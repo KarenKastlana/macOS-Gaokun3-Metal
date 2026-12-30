@@ -339,6 +339,72 @@ inline bool validBackgroundState(uint32_t updated, uint32_t disabled, uint32_t b
 
 constexpr uint8_t kMaxPostFaultL0L1Rejects = 2U;
 
+// Deferred work-loop hotplug bounce (0 -> 100 ms -> 1) state machine for runtime
+// HW -> SW cursor fallback on macOS 27.3 WindowServer / QuartzCore.
+//   QuartzCore IOMFBDisplay::update_cursor_capabilities() reads IORegistry
+//   "IOMFBSupportsHeadOfLineSwaps" (false -> disable HW cursor, cursor_state 3/5 -> 4 -> 0)
+//   only inside IOMFBDisplay::update_framebuffer_locked(), which SkyLight triggers on a
+//   hotplug disconnect(0) -> reconnect(1) cycle (IOMFBHotplugKeysChangedKey=true).
+//   State is stored as raw uint8_t on NativeLegacyDisplay (zero-initialized by IOKit
+//   operator new; no member initializer so _native_legacy_display_allocate keeps its C2
+//   branch inside check-legacy27-binds.py's 0x60-byte window).
+enum class FaultBounceState : uint8_t {
+    Idle          = 0U,
+    ArmDisconnect = 1U,
+    ArmReconnect  = 2U,
+    Done          = 3U,
+};
+
+constexpr uint32_t kFaultBounceDelayMs     = 10U;
+constexpr uint32_t kFaultBounceReconnectMs = 100U;
+
+struct FaultBounceAction {
+    bool notifyDisconnect  = false;
+    bool notifyReconnect   = false;
+    bool armReconnectTimer = false;
+    bool completed         = false;
+};
+
+// Transition Idle -> ArmDisconnect when the deferred work-loop timer is available.
+// If timerAvailable is false, state stays Idle so a later timer attach can still arm.
+inline bool faultBounceBegin(uint8_t &state, bool timerAvailable) {
+    if (state != uint8_t(FaultBounceState::Idle) || !timerAvailable) return false;
+    state = uint8_t(FaultBounceState::ArmDisconnect);
+    return true;
+}
+
+// Advance one deferred bounce step strictly on NativeLegacyDisplay's IOWorkLoop.
+inline FaultBounceAction faultBounceTick(uint8_t &state, bool displayActive) {
+    FaultBounceAction act{};
+    if (!displayActive) {
+        state = uint8_t(FaultBounceState::Done);
+        return act;
+    }
+    if (state == uint8_t(FaultBounceState::ArmDisconnect)) {
+        state = uint8_t(FaultBounceState::ArmReconnect);
+        act.notifyDisconnect = true;
+        act.armReconnectTimer = true;
+    } else if (state == uint8_t(FaultBounceState::ArmReconnect)) {
+        state = uint8_t(FaultBounceState::Done);
+        act.notifyReconnect = true;
+        act.completed = true;
+    }
+    return act;
+}
+
+// Fail-safe when re-arming the 100 ms reconnect timer fails right after hotplug(0):
+// transitions ArmReconnect -> Done and returns true so the caller immediately restores
+// hotplug(1) and never leaves the display stranded unplugged.
+inline bool faultBounceRecoverRearmFailure(uint8_t &state) {
+    if (state != uint8_t(FaultBounceState::ArmReconnect)) return false;
+    state = uint8_t(FaultBounceState::Done);
+    return true;
+}
+
+inline void faultBounceCancel(uint8_t &state) {
+    state = uint8_t(FaultBounceState::Done);
+}
+
 inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t background,
                              bool hasSurf0, bool hasSurf1, bool hasSurf2, bool hasSurf3,
                              bool hwCursorEnabled, bool cursorPublished = false,

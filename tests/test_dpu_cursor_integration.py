@@ -673,8 +673,25 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "uint8_t cursorBusyRetries;",
                 "uint8_t postFaultL0L1Rejects;",
                 "bool cursorFaultSynced;",
+                "IOTimerEventSource *cursorFaultTimer;",
+                "uint8_t cursorFaultBounceState;",
+                "cursorFaultBounceFired",
+                "cursorFaultBounceTick()",
+                "initCursorFaultTimer()",
+                "stopCursorFaultTimer()",
                 "syncCursorFaultState()",
                 'removeProperty("CursorPlane")',
+                'setProperty("IOMFBSupportsHeadOfLineSwaps",kOSBooleanFalse)',
+                'setProperty("IOMFBHotplugKeysChangedKey",kOSBooleanTrue)',
+                "native_legacy_hotplug_notify(this,0)",
+                "native_legacy_hotplug_notify(this,1)",
+                "faultBounceBegin",
+                "faultBounceTick",
+                "faultBounceRecoverRearmFailure",
+                "faultBounceCancel",
+                "kFaultBounceDelayMs",
+                "kFaultBounceReconnectMs",
+                "GaokunDpuCursor: fault hotplug bounce complete (0->1)",
                 "UpdateStatus::DeferredBusy",
                 "if(cursorBusyRetries && timedKickDeferred && vsyncArmed)return;",
                 "cursorBusyRetries<3U",
@@ -725,10 +742,30 @@ class DpuCursorIntegrationTest(unittest.TestCase):
             self.assertGreater(fd_pos, ccr_pos)
             self.assertLess(fd_pos - ccr_pos, 420)
             # Verify CursorPlane & IOMFBNumLayers are published inside publishDisplayAttributes()
-            # (before registerService() runs).
+            # (before registerService() runs), while fault-only fallback properties are NEVER set on healthy boot.
             pub_pos = nld.index("bool publishDisplayAttributes(")
+            pub_end = nld.index("void publishDisplayContainer(", pub_pos)
+            pub_body = nld[pub_pos:pub_end]
             cp_pos = nld.index('setProperty("CursorPlane",1ULL,32)')
             self.assertGreater(cp_pos, pub_pos)
+            self.assertNotIn("IOMFBSupportsHeadOfLineSwaps", pub_body)
+            self.assertNotIn("IOMFBHotplugKeysChangedKey", pub_body)
+            # Verify deferred hotplug bounce never fires synchronously inside syncCursorFaultState()
+            # and never gets cancelled mid-bounce by cancelSwapsAfterTimeout().
+            sync_pos = nld.index("void syncCursorFaultState()")
+            sync_end = nld.index("uint64_t validatedMachAt(", sync_pos)
+            self.assertNotIn("native_legacy_hotplug_notify", nld[sync_pos:sync_end])
+            csto_pos = nld.index("bool cancelSwapsAfterTimeout() override {")
+            csto_end = nld.index("IOReturn collectCompletionReports(", csto_pos)
+            self.assertNotIn("cursorFaultTimer", nld[csto_pos:csto_end])
+            # Verify clean timer cancellation & release in BOTH stop() (including work-loop revoke) and free().
+            free_pos = nld.index("void free() override {")
+            stop_pos = nld.index("void stop(IOService *provider) override {", free_pos)
+            ann_pos = nld.index("void announcePoweredByFirmware()", stop_pos)
+            self.assertIn("stopCursorFaultTimer();", nld[free_pos:stop_pos])
+            self.assertIn("d->cursorFaultTimer->cancelTimeout();", nld[stop_pos:ann_pos])
+            self.assertIn("faultBounceCancel(d->cursorFaultBounceState);", nld[stop_pos:ann_pos])
+            self.assertIn("stopCursorFaultTimer();", nld[stop_pos:ann_pos])
             # Verify GaokunPackedBus.inc coalesces pending cursor flush into Layer-0 CTL_FLUSH.
             packed_bus = (ROOT / "gpu/native/GaokunPackedBus.inc").read_text()
             self.assertIn("gaokun_hw_cursor_take_pending_flush", packed_bus)

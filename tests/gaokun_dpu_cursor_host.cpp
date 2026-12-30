@@ -854,6 +854,86 @@ static void testPostFaultClosedLoopClassification() {
     assert(cur::classifySwap(3U, 0U, 0U, true, true, false, false, false, true, true) == SK::Layer0AndCursorHide);
 }
 
+static void testFaultHotplugBounceStateMachine() {
+    using FBS = cur::FaultBounceState;
+
+    // 1. Healthy boot / Idle: ticking does nothing; missing timer keeps Idle for later attach.
+    {
+        uint8_t st = uint8_t(FBS::Idle);
+        auto a0 = cur::faultBounceTick(st, true);
+        assert(!a0.notifyDisconnect && !a0.notifyReconnect && !a0.armReconnectTimer && !a0.completed);
+        assert(st == uint8_t(FBS::Idle));
+        assert(!cur::faultBounceBegin(st, /*timerAvailable=*/false));
+        assert(st == uint8_t(FBS::Idle));
+        assert(!cur::faultBounceRecoverRearmFailure(st));
+    }
+
+    // 2. Normal fault bounce: Idle -> ArmDisconnect -> hotplug(0) + 100 ms -> hotplug(1) -> Done (one-shot).
+    {
+        uint8_t st = uint8_t(FBS::Idle);
+        assert(cur::faultBounceBegin(st, true));
+        assert(st == uint8_t(FBS::ArmDisconnect));
+        assert(!cur::faultBounceBegin(st, true)); // strictly one-shot
+
+        auto a1 = cur::faultBounceTick(st, /*displayActive=*/true);
+        assert(a1.notifyDisconnect && a1.armReconnectTimer && !a1.notifyReconnect && !a1.completed);
+        assert(st == uint8_t(FBS::ArmReconnect));
+
+        auto a2 = cur::faultBounceTick(st, /*displayActive=*/true);
+        assert(!a2.notifyDisconnect && !a2.armReconnectTimer && a2.notifyReconnect && a2.completed);
+        assert(st == uint8_t(FBS::Done));
+
+        // Subsequent ticks & begin calls are strict no-ops.
+        assert(!cur::faultBounceBegin(st, true));
+        auto a3 = cur::faultBounceTick(st, true);
+        assert(!a3.notifyDisconnect && !a3.notifyReconnect && !a3.armReconnectTimer && !a3.completed);
+        assert(!cur::faultBounceRecoverRearmFailure(st));
+    }
+
+    // 3. Re-arm failure fail-safe after hotplug(0): must immediately restore hotplug(1) and latch Done.
+    {
+        uint8_t st = uint8_t(FBS::Idle);
+        assert(cur::faultBounceBegin(st, true));
+        auto a1 = cur::faultBounceTick(st, true);
+        assert(a1.notifyDisconnect && a1.armReconnectTimer && st == uint8_t(FBS::ArmReconnect));
+        assert(cur::faultBounceRecoverRearmFailure(st));
+        assert(st == uint8_t(FBS::Done));
+        assert(!cur::faultBounceRecoverRearmFailure(st));
+        auto a2 = cur::faultBounceTick(st, true);
+        assert(!a2.notifyDisconnect && !a2.notifyReconnect);
+    }
+
+    // 4. First timer arm failure / stop() cancellation in ArmDisconnect or ArmReconnect.
+    {
+        uint8_t st = uint8_t(FBS::Idle);
+        assert(cur::faultBounceBegin(st, true));
+        cur::faultBounceCancel(st);
+        assert(st == uint8_t(FBS::Done));
+        auto a = cur::faultBounceTick(st, true);
+        assert(!a.notifyDisconnect && !a.notifyReconnect);
+        assert(!cur::faultBounceBegin(st, true));
+    }
+    {
+        uint8_t st = uint8_t(FBS::Idle);
+        assert(cur::faultBounceBegin(st, true));
+        (void)cur::faultBounceTick(st, true);
+        assert(st == uint8_t(FBS::ArmReconnect));
+        cur::faultBounceCancel(st);
+        assert(st == uint8_t(FBS::Done));
+        assert(!cur::faultBounceRecoverRearmFailure(st));
+        auto a = cur::faultBounceTick(st, true);
+        assert(!a.notifyDisconnect && !a.notifyReconnect);
+    }
+
+    // 5. Inactive / unmapped display during tick transitions cleanly to Done with zero notifications.
+    for (uint8_t initSt : {uint8_t(FBS::ArmDisconnect), uint8_t(FBS::ArmReconnect)}) {
+        uint8_t st = initSt;
+        auto a = cur::faultBounceTick(st, /*displayActive=*/false);
+        assert(!a.notifyDisconnect && !a.notifyReconnect && !a.armReconnectTimer && !a.completed);
+        assert(st == uint8_t(FBS::Done));
+    }
+}
+
 struct FakeVbifRo {
     std::map<uint32_t, uint32_t> regs;
     uint32_t read(uint32_t off) const {
@@ -974,6 +1054,7 @@ int main() {
     testEdgeCroppedAndSameVblankCoalescing();
     testDoubleBufferSlotInFlightAndBusyDefer();
     testPostFaultClosedLoopClassification();
+    testFaultHotplugBounceStateMachine();
     testReadOnlyDiagProbeAndFormat();
     printf("PASS gaokun_dpu_cursor_host\n");
     return 0;

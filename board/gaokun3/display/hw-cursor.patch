@@ -18,7 +18,7 @@
  #endif
  extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
  extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
-@@ -507,12 +518,33 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -507,12 +518,89 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          for(auto entry: validated)if(entry==request)return true;
          return false;
      }
@@ -32,28 +32,84 @@
 +    uint8_t validatedKind[8];      // no initializer: pre-fence SwapKind captured in validateSwap before IOMFB mutates request[+1148] (transaction->completed)
 +    uint8_t cursorBusyRetries;     // no initializer: bounded VSync retries on UpdateStatus::DeferredBusy
 +    uint8_t postFaultL0L1Rejects;  // no initializer: bounded post-fault L0+L1 rejections before L0-only safety downgrade
-+    bool cursorFaultSynced;        // no initializer: true once IORegistry (MaxNumLayers=1, remove CursorPlane) synced on fault
++    bool cursorFaultSynced;        // no initializer: true once IORegistry (MaxNumLayers=1, remove CursorPlane, HeadOfLineSwaps=false) synced on fault
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++    IOTimerEventSource *cursorFaultTimer;  // no initializer: dormant unless runtime fault latches; pre-allocated in start() when HW cursor published
++    uint8_t cursorFaultBounceState;        // no initializer: gaokun::dpu_cursor::FaultBounceState (0=Idle..3=Done)
 +    gaokun::dpu_cursor::SwapKind validatedKindOf(const OriginalLegacySwapRequest *request) const {
 +        for(unsigned i=0;i<8;++i)if(validated[i]==request)return static_cast<gaokun::dpu_cursor::SwapKind>(validatedKind[i]);
 +        return gaokun::dpu_cursor::SwapKind::Reject;
 +    }
++    static void cursorFaultBounceFired(OSObject *owner,IOTimerEventSource *) {
++        static_cast<NativeLegacyDisplay *>(owner)->cursorFaultBounceTick();
++    }
++    void cursorFaultBounceTick() {
++        const auto act=gaokun::dpu_cursor::faultBounceTick(cursorFaultBounceState,primary && bootMapping!=nullptr);
++        if(act.notifyDisconnect) {
++            native_legacy_hotplug_notify(this,0);
++            if(act.armReconnectTimer &&
++               (!cursorFaultTimer || cursorFaultTimer->setTimeoutMS(gaokun::dpu_cursor::kFaultBounceReconnectMs)!=kIOReturnSuccess)) {
++                if(gaokun::dpu_cursor::faultBounceRecoverRearmFailure(cursorFaultBounceState)) {
++                    IOLog("GaokunDpuCursor: fault hotplug reconnect timer failed; restoring plugged state immediately\n");
++                    native_legacy_hotplug_notify(this,1);
++                }
++            }
++        } else if(act.notifyReconnect) {
++            native_legacy_hotplug_notify(this,1);
++            IOLog("GaokunDpuCursor: fault hotplug bounce complete (0->1)\n");
++        }
++    }
++    void initCursorFaultTimer() {
++        if(!gaokun_hw_cursor_was_published() || cursorFaultTimer)return;
++        IOWorkLoop *loop=getWorkLoop();
++        if(!loop)return;
++        cursorFaultTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::cursorFaultBounceFired);
++        if(!cursorFaultTimer)return;
++        if(loop->addEventSource(cursorFaultTimer)!=kIOReturnSuccess) {
++            OSSafeReleaseNULL(cursorFaultTimer);
++            return;
++        }
++        if(gaokun_hw_cursor_faulted()) {
++            auto kick=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
++                static_cast<NativeLegacyDisplay *>(owner)->syncCursorFaultState();
++                return kIOReturnSuccess;
++            };
++            loop->runAction(kick,this);
++        }
++    }
++    void stopCursorFaultTimer() {
++        gaokun::dpu_cursor::faultBounceCancel(cursorFaultBounceState);
++        if(!cursorFaultTimer)return;
++        cursorFaultTimer->cancelTimeout();
++        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(cursorFaultTimer);
++        OSSafeReleaseNULL(cursorFaultTimer);
++    }
 +    void syncCursorFaultState() {
-+        if(cursorFaultSynced || !gaokun_hw_cursor_faulted())return;
-+        cursorFaultSynced=true;
-+        gaokun_hw_cursor_hide();
-+        OSDictionary *layers=OSDictionary::withCapacity(1);
-+        OSNumber *count=OSNumber::withNumber(1ULL,32);
-+        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
-+        OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
-+        removeProperty("CursorPlane");
-+        IOLog("GaokunDpuCursor: fault synced to IORegistry (MaxNumLayers=1, CursorPlane removed)\n");
++        if(!gaokun_hw_cursor_faulted())return;
++        if(!cursorFaultSynced) {
++            cursorFaultSynced=true;
++            gaokun_hw_cursor_hide();
++            OSDictionary *layers=OSDictionary::withCapacity(1);
++            OSNumber *count=OSNumber::withNumber(1ULL,32);
++            if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
++            OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
++            removeProperty("CursorPlane");
++            setProperty("IOMFBSupportsHeadOfLineSwaps",kOSBooleanFalse);
++            setProperty("IOMFBHotplugKeysChangedKey",kOSBooleanTrue);
++            IOLog("GaokunDpuCursor: fault synced to IORegistry (MaxNumLayers=1, CursorPlane removed, HeadOfLineSwaps=false)\n");
++        }
++        if(gaokun::dpu_cursor::faultBounceBegin(cursorFaultBounceState,cursorFaultTimer!=nullptr)) {
++            if(cursorFaultTimer->setTimeoutMS(gaokun::dpu_cursor::kFaultBounceDelayMs)!=kIOReturnSuccess) {
++                gaokun::dpu_cursor::faultBounceCancel(cursorFaultBounceState);
++                IOLog("GaokunDpuCursor: fault hotplug bounce timer arm failed\n");
++            }
++        }
 +    }
 +#endif
      uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {
          for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedAtMach[i];
          return 0;
-@@ -564,11 +596,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -564,11 +652,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              }
          }
      }
@@ -69,8 +125,18 @@
      }
      const OriginalLegacySwapRequest *gpuRequest=nullptr;
      uint64_t gpuTraceRequest=0;
-@@ -1498,13 +1530,16 @@ public:
-     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+@@ -1495,16 +1583,27 @@ public:
+         };
+         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+     }
+-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
++    void free() override {
++        stopVsync();
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++        stopCursorFaultTimer();
++#endif
++        if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();
++    }
      void stop(IOService *provider) override {
          stopVsync();
 -        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
@@ -82,12 +148,24 @@
              d->dispatchSwap.cancel();
              d->disarmFenceWatch();
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++            if(d->cursorFaultTimer)d->cursorFaultTimer->cancelTimeout();
++            gaokun::dpu_cursor::faultBounceCancel(d->cursorFaultBounceState);
 +            gaokun_hw_cursor_hide();
 +#endif
              d->directToBoot();
              if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
              d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
-@@ -1547,6 +1582,9 @@ public:
+@@ -1531,6 +1630,9 @@ public:
+         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
+         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++        stopCursorFaultTimer();
++#endif
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         directOn=false;
+         if(logicalPM){PMstop();logicalPM=false;}
+@@ -1547,7 +1649,13 @@ public:
      bool start(IOService *provider) override {
          unsigned observe=0;
          phase1=PE_parse_boot_argn("phase1-obs",&observe,sizeof observe) && observe==1;
@@ -95,9 +173,13 @@
 +        (void)gaokun_hw_cursor_init();
 +#endif
          if(!startDisplay(provider))return false;
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++        initCursorFaultTimer();
++#endif
          if(phase1) {
              if(!gPhase1LatchLock) gPhase1LatchLock = IOLockAlloc();
-@@ -1571,8 +1609,13 @@ public:
+             if(!gPhase1LatchRing) gPhase1LatchRing = static_cast<Phase1DisplayLatchRecord *>(IOMallocData(kPhase1LatchRingCap * sizeof(Phase1DisplayLatchRecord)));
+@@ -1571,8 +1679,13 @@ public:
      // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
      // scaler, which does not exist here (backboardd aborts: "Failed to create IOSurfaceAccelerator"). This display scans out one layer.
      void publishOneLayer() {
@@ -112,7 +194,7 @@
          if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
          OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
      }
-@@ -1607,6 +1650,9 @@ public:
+@@ -1607,6 +1720,9 @@ public:
      IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
          if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
          if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
@@ -122,7 +204,7 @@
          native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
          IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
          native_legacy_pm_observed(4,status,ordinal);return status;
-@@ -1685,6 +1731,147 @@ public:
+@@ -1685,6 +1801,147 @@ public:
          memcpy(src,b+kRequestRect0,sizeof(src));memcpy(dst,b+kRequestRect1,sizeof(dst));
          return gkpanel::swapRects(src,dst,width,height,sr,dr,ratio);
      }
@@ -270,7 +352,7 @@
      void kickOnce() {
          unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
          stat(1);
-@@ -1699,6 +1886,30 @@ public:
+@@ -1699,6 +1956,30 @@ public:
          const OriginalLegacySwapRequest *request=pendingSwapRequest();
          if(!request || !isValidated(request)){stat(4);return;}
          if(presentNotDue(request))return;
@@ -301,7 +383,7 @@
          // This bounded first-frame transfer preserves the original queue's
          // resource ownership. Separately gated retirement follows the copy;
          // neither path signals a hardware fence, announces a vblank or
-@@ -1709,6 +1920,15 @@ public:
+@@ -1709,6 +1990,15 @@ public:
          OSObject *surface=nullptr;
          memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
          if(!surface) {
@@ -317,7 +399,7 @@
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
              uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
-@@ -1727,6 +1947,13 @@ public:
+@@ -1727,6 +2017,13 @@ public:
                  native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
              }
              __asm__ volatile("dsb sy" ::: "memory");
@@ -331,7 +413,7 @@
              shadowValid=false;
              transferred=true;
              native_legacy_frame_observed(1,0,0,0,0,0);
-@@ -1904,6 +2131,23 @@ public:
+@@ -1904,6 +2201,23 @@ public:
              memory->getLength()==allocation && srcSize==allocation && !(srcBase&0x3fff);
          if(!deferFlush && !view)maintainSource();
          else __asm__ volatile("dsb sy" ::: "memory");
@@ -355,7 +437,7 @@
          if(ratio==2 || landscapeGop(video)) {
              auto dst=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
              auto src=reinterpret_cast<const void *>(source->getVirtualAddress());
-@@ -2112,6 +2356,9 @@ public:
+@@ -2112,6 +2426,9 @@ public:
          native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
          dispatchSwap.cancel();
          disarmFenceWatch();
@@ -365,7 +447,7 @@
          if(fenceTimer)fenceTimer->cancelTimeout();
          if(latchTimer)latchTimer->cancelTimeout();
          if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-@@ -2122,7 +2369,8 @@ public:
+@@ -2122,7 +2439,8 @@ public:
          scanReturn.reset();
          snapshotPin.cancelPendingWork();
          fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
@@ -375,7 +457,7 @@
          gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
          // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
-@@ -2166,7 +2414,9 @@ public:
+@@ -2166,7 +2484,9 @@ public:
          const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));
          uint32_t dropped=0;
          if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);
@@ -386,7 +468,7 @@
          if(swapID && legacyRelbufInfoEnabled()) {
              const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();
              (void)native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);
-@@ -2282,19 +2532,56 @@ public:
+@@ -2282,19 +2602,56 @@ public:
          auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
          OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
          unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
@@ -446,7 +528,7 @@
                          ++rej3Log;
                          uint32_t rs[4]={},rd[4]={};
                          memcpy(rs,bytes+kRequestRect0,sizeof(rs));memcpy(rd,bytes+kRequestRect1,sizeof(rd));
-@@ -2325,7 +2612,35 @@ public:
+@@ -2325,7 +2682,35 @@ public:
                      }
                  }
              }
@@ -482,7 +564,7 @@
          if(!accepted && reason==2 && !surface && enabled==1) {
              // No surface in any slot and every updated layer disabled over black: present a blank screen.
              OSObject *none[4]={};memcpy(none,bytes+kRequestSurfaces,sizeof(none));
-@@ -2336,12 +2651,18 @@ public:
+@@ -2336,12 +2721,18 @@ public:
                  reason=5;accepted=true;
              }
          }
@@ -502,7 +584,7 @@
          else removeValidated(request);
          native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
      }
-@@ -2460,7 +2781,7 @@ public:
+@@ -2460,7 +2851,7 @@ public:
          }
          OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
          OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
@@ -511,7 +593,7 @@
          OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
          bool done=false;
          do {
-@@ -2498,9 +2819,44 @@ public:
+@@ -2498,9 +2889,44 @@ public:
                     !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
              }
              if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
