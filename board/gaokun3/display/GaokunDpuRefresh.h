@@ -297,6 +297,7 @@ inline void verifyRestore(RwBus &dpu, RwBus &dsi0, RwBus &dsi1,
         rbVsync1 == r.vs1 && rbVsync2 == r.vs2 && rbFetchOk &&
         out.dsi0.totalReg == r.total0 && out.dsi1.totalReg == r.total1 &&
         startOk && endOk && rb0.activeMask == 3U && rb1.activeMask == 3U &&
+        !(rb1.flush & kCtlFlushIntfBit) &&
         progressed(rb0, rb1);
 }
 

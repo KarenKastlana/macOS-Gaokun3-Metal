@@ -607,6 +607,91 @@ void testDirectRestoreCausesMismatchDiscriminatingControl() {
     assert(!sim.gateHeld);
 }
 
+void testUnretiredIntfFlushFailsClosedAcrossDelaySweep() {
+    // Regression: when CTL_FLUSH BIT(31) (kCtlFlushIntfBit) has not retired by
+    // the end of verifyRestore's 25 ms window (e.g., extraFlushDelayFrames = 8
+    // -> ~66.7 ms > 25 ms lengthen + 25 ms verify), verifyRestore() MUST NOT
+    // report "restored" / rollbackVerified=true while active INTF hardware is
+    // still latched at 2736 lines.
+    bool sawRetiredRestored = false;
+    bool sawFallbackRetiredRestored = false;
+    bool sawUnretiredRejected = false;
+
+    for (unsigned delayFrames = 0U; delayFrames <= 12U; ++delayFrames) {
+        PanelSim sim{};
+        MdssBus mdss{&sim};
+        SimRwBus dpu{&sim}, dsi0{&sim}, dsi1{&sim};
+        GateCtx gate{&sim};
+        Retiming ops{&sim, simAdopt, simCritical};
+        Survey s{};
+        SwitchReport up{}, down{};
+        TimingReceipt receipt{};
+
+        assert(strcmp(switchTo120Hz(mdss, dpu, dsi0, dsi1, s, up,
+                                    postScanOk, nullptr, &receipt,
+                                    simGate, &gate, &ops), "latched") == 0);
+        sim.extraFlushDelayFrames = delayFrames;
+
+        const char *rDown = restoreOnTouchLoss(mdss, dpu, dsi0, dsi1, receipt, down,
+                                               simGate, &gate, &ops);
+        assert(!receipt.armed && down.rolledBack);
+        assert(sim.dsiWritesOutsideCrit == 0U);
+        assert(!sim.gateHeld && !sim.gateHeldDuring25ms && sim.criticalDepth == 0);
+
+        const bool flushStillPending = (sim.ctlFlush & kCtlFlushIntfBit) != 0U;
+        if (flushStillPending) {
+            // Active INTF hardware has NOT latched 5472 yet: MUST fail closed!
+            assert(strcmp(rDown, "unverified") == 0);
+            assert(!down.rollbackVerified);
+            assert(down.lengthenFallback);
+            assert(sim.activeIntf1Vt == kVtotal120Hz && sim.activeIntf2Vt == kVtotal120Hz);
+            sawUnretiredRejected = true;
+        } else {
+            // Flush retired cleanly and active INTF hardware is truly at 5472.
+            assert(strcmp(rDown, "restored") == 0);
+            assert(down.rollbackVerified);
+            assert(sim.activeIntf1Vt == kVtotal60Hz && sim.activeIntf2Vt == kVtotal60Hz);
+            assert(sim.dsi0Vt() == kVtotal60Hz && sim.dsi1Vt() == kVtotal60Hz);
+            if (down.lengthenFallback) sawFallbackRetiredRestored = true;
+            else sawRetiredRestored = true;
+        }
+
+        // Exact P1 review reproducer: extraFlushDelayFrames == 8 MUST reject.
+        if (delayFrames == 8U) {
+            assert(flushStillPending);
+            assert(strcmp(rDown, "unverified") == 0);
+            assert(!down.rollbackVerified && down.lengthenFallback);
+        }
+    }
+
+    assert(sawRetiredRestored);
+    assert(sawFallbackRetiredRestored);
+    assert(sawUnretiredRejected);
+
+    // Orthogonal CTL_FLUSH bits (e.g., resident DSPP/PCC BIT(29)) must NOT cause
+    // a false "unverified" once BIT(31) (kCtlFlushIntfBit) has retired cleanly.
+    {
+        PanelSim sim{};
+        MdssBus mdss{&sim};
+        SimRwBus dpu{&sim}, dsi0{&sim}, dsi1{&sim};
+        GateCtx gate{&sim};
+        Retiming ops{&sim, simAdopt, simCritical};
+        Survey s{};
+        SwitchReport up{}, down{};
+        TimingReceipt receipt{};
+
+        assert(strcmp(switchTo120Hz(mdss, dpu, dsi0, dsi1, s, up,
+                                    postScanOk, nullptr, &receipt,
+                                    simGate, &gate, &ops), "latched") == 0);
+        sim.ctlFlush = (1U << 29); // resident DSPP/PCC flush bit, BIT(31) clear
+        const char *rDown = restoreOnTouchLoss(mdss, dpu, dsi0, dsi1, receipt, down,
+                                               simGate, &gate, &ops);
+        assert(strcmp(rDown, "restored") == 0);
+        assert(down.rollbackVerified && !down.lengthenFallback);
+        assert(!sim.gateHeld && sim.criticalDepth == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -620,6 +705,7 @@ int main() {
     testSwitchTo120LostTouchUsesOrderedLengthen();
     testLegacyNonOrderedAndErrorGuards();
     testDirectRestoreCausesMismatchDiscriminatingControl();
-    printf("PASS gaokun_dpu_refresh_host (10 scenarios, 0 ordered INTF/DSI mismatches)\n");
+    testUnretiredIntfFlushFailsClosedAcrossDelaySweep();
+    printf("PASS gaokun_dpu_refresh_host (11 scenarios, 0 ordered INTF/DSI mismatches)\n");
     return 0;
 }

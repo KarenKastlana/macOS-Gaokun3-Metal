@@ -70,6 +70,7 @@ class TestDpuRefreshOrderedDownshift(unittest.TestCase):
         self.assertIn("inline bool lengthenAfterLatch(", hdr)
         self.assertIn("inline void finishOrderedRestore(", hdr)
         self.assertIn("out.lengthenFallback = true;", hdr)
+        self.assertIn("!(rb1.flush & kCtlFlushIntfBit) &&", hdr)
         # Ordered restore writes INTF first and delays DSI_TOTAL lengthening until Frame K+1 active lines.
         self.assertIn("writeIntfRestoreAndFlush(dpu, r, out);", hdr)
         self.assertIn("finishOrderedRestore(dpu, dsi0, dsi1, scan, r, *ops, out, gate, gateCtx);", hdr)
