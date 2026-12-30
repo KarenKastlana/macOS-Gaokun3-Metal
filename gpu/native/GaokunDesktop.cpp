@@ -683,8 +683,10 @@ extern "C" void gaokun_gpu_sample(char (*rows)[96]) {
 #if GK3_MAIN
     // A missed try-lock is an unavailable sample, not a GPU reset.
     if(s && !valid) {
-        snprintf(rows[0],96,"GPU WS=%u images=%x probeMiss=1 irq=%u",
-            gk_ws_map_pid,gk_ws_map_bits,s->platform->events.first);
+        const auto &e=s->platform->events;
+        snprintf(rows[0],96,"GPU WS=%u images=%x probeMiss=1 irq=%u raw=%x empty=%u",
+            gk_ws_map_pid,gk_ws_map_bits,e.first,__atomic_load_n(&e.fatalStatus,__ATOMIC_ACQUIRE),
+            __atomic_load_n(&e.emptyIrqs,__ATOMIC_RELAXED));
     } else
 #else
     (void)valid;
