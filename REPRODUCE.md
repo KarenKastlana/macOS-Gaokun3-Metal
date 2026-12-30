@@ -247,6 +247,12 @@ gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 ca-free-wakeup
 - **7 核回退**：`--boot-args gk8=0`（`menu()` 保留模板的 `cpus=7` 并生成不含 `gk8`/`gkfq` 的参数；手工编辑 `unixnu.toml` 时等价的设备端写法是 `gk8=0 cpus=7`）。
 - **外置 USB-C 试启动**已用同一份 64 GiB 镜像从左右两个接口分别启动，两次都成功连接 Wi-Fi。用 `python3 tools/build_efi.py --usb` 构建外置引导器，把 `Shared.raw` 放在外置 exFAT 根目录。内外盘共存时仅在外置 EFI 使用 `gaokun-usb-store=2`，内置菜单保持原样。详见[制作及验证步骤](docs/USB-TRIAL-BOOT.md)。
 
+#### 试用无挖孔菜单栏（Gaokun3，26C62）
+
+在上面的 `tools/esp_export.py` 导出命令中加 `--flat-panel`，另选一个空输出目录。该选项只将导出设备树的 `/device-tree/product/artwork-device-subtype` 从苹果模板的 1986 改成内屏高度 1600，保留机型、序列号、原版菜单栏程序与启动检查。它是导出选项，不能写进 `--boot-args`。
+
+保留原启动项做对照。启动后检查菜单栏中央无黑块，应用菜单、时钟和通知横幅正常。需要恢复时选回原启动项，或用同一包省略 `--flat-panel` 重新导出。此项仍在验证中，默认关闭。
+
 ### 作者环境专用的在线更新命令（仅历史发行版 / 维护者）
 
 以下命令仅适用于与历史安装包完全匹配的设备。`device_install.py` 会检查 GPT 分区号、标识、大小、APFS 卷和候选摘要。其他布局请用上一节的 `esp_export.py`。这里的 `UBUNTU_IP` 和 `MACOS_IP` 分别填写平板在两个系统下的地址。

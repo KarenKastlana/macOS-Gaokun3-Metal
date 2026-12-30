@@ -603,6 +603,28 @@ def usb_memory_adt(original, node):
 full_memory_adt = usb_memory_adt
 
 
+def flat_panel_adt(original):
+    """Select the 1600-pixel artwork class on Gaokun3 without changing the Mac model."""
+    nodes = props(original)
+    root = nodes.get("/device-tree", {})
+    product = nodes.get("/device-tree/product", {})
+    key = "artwork-device-subtype"
+    require(b"huawei,gaokun3" in root.get("compatible", b"").split(b"\0")
+            and root.get("model") == b"Mac17,11\0", "unexpected flat-panel target")
+    # The inherited K114c display class reserves space for a camera in the panel.
+    old, new = struct.pack("<I", 1986), struct.pack("<I", 1600)
+    require(product.get(key) in (old, new), "unexpected panel artwork class")
+    if product[key] == new:
+        return original
+
+    header = struct.pack("<32sI", key.encode("ascii"), len(old))
+    require(original.count(header + old) == 1, "ambiguous artwork-device-subtype")
+    result = original.replace(header + old, header + new, 1)
+    product[key] = new
+    require(props(result) == nodes, "panel update changed unrelated ADT properties")
+    return result
+
+
 def adt_set_serial(original, serial, *, mlb=None):
     """Inject or update plain ASCII /device-tree/serial-number (and optional
     mlb-serial-number) in a flattened ADT without touching any child node."""

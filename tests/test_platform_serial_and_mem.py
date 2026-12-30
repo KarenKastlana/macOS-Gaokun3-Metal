@@ -28,7 +28,7 @@ def _adt_node(name, properties=(), children=()):
     return raw + b"".join(children)
 
 
-def _sample_adt():
+def _sample_adt(*, panel=False, extra=()):
     chosen = _adt_node(
         "chosen",
         [
@@ -37,6 +37,16 @@ def _sample_adt():
         ],
         [_adt_node("memory-map", [("GpuAddon", bytes(16))])],
     )
+    if panel:
+        product = _adt_node("product", [
+            ("artwork-device-subtype", struct.pack("<I", 1986)),
+            ("fdr-product-type", b"Mac17,11\0"),
+            ("partially-occluded-display", struct.pack("<I", 1)),
+        ])
+        return _adt_node("device-tree", [
+            ("compatible", b"K114cAP\0huawei,gaokun3\0qcom,sc8280xp\0"),
+            ("model", b"Mac17,11\0"), *extra,
+        ], [chosen, _adt_node("cpus"), product])
     return _adt_node("device-tree", [("compatible", b"K114cAP\0")], [chosen, _adt_node("cpus")])
 
 
@@ -148,7 +158,31 @@ int main() {
             with self.assertRaises(ValueError):
                 package.adt_set_serial(base, bad)
 
+    def test_flat_panel_preserves_every_other_property(self):
+        source = _sample_adt(panel=True)
+        result = package.flat_panel_adt(source)
+        expected = package.props(source)
+        expected["/device-tree/product"]["artwork-device-subtype"] = struct.pack("<I", 1600)
+        self.assertEqual(package.props(result), expected)
+        self.assertEqual(len(source), len(result))
+        self.assertEqual(package.flat_panel_adt(result), result)
+
+    def test_flat_panel_rejects_other_boards_and_ambiguous_input(self):
+        source = _sample_adt(panel=True)
+        record = struct.pack("<32sII", b"artwork-device-subtype", 4, 1986)
+        for bad in (_sample_adt(), source.replace(b"gaokun3", b"gaokun4"),
+                    source.replace(b"Mac17,11", b"Mac17,12"),
+                    source.replace(record, record[:-4] + bytes(4)),
+                    source.replace(b"artwork-device-subtype", b"xrtwork-device-subtype"),
+                    _sample_adt(panel=True, extra=[("other", record)])):
+            with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                package.flat_panel_adt(bad)
+
     def test_esp_export_internal_fullmem_and_serial(self):
+        self._export_panel(False)
+        self._export_panel(True)
+
+    def _export_panel(self, enabled):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             folder = base / "cand"
@@ -174,7 +208,8 @@ int main() {
             (root / "kernel-d31.macho").write_bytes(
                 b"K\0darwinboot-memory-excluded\0darwinboot-memory-outside-kept\0"
             )
-            (root / "kernel-d31.macho.adt").write_bytes(_sample_adt())
+            source = _sample_adt(panel=True)
+            (root / "kernel-d31.macho.adt").write_bytes(source)
 
             pkg = mock.Mock(
                 OUT=base,
@@ -189,6 +224,7 @@ int main() {
             pkg.effective.return_value = {}
             pkg.usb_memory_adt.side_effect = package.usb_memory_adt
             pkg.adt_set_serial.side_effect = package.adt_set_serial
+            pkg.flat_panel_adt.side_effect = package.flat_panel_adt
 
             dest = base / "export"
             cmd = [
@@ -202,6 +238,8 @@ int main() {
                 "--serial", "GK3UNIT12345",
                 "--mlb-serial", "GK3UNITMLB0001234",
             ]
+            if enabled:
+                cmd.append("--flat-panel")
             fake_dt = types.SimpleNamespace(node=_adt_node)
             with (
                 mock.patch.dict(sys.modules, {"device_package": pkg, "unixnu": types.SimpleNamespace(devicetree=fake_dt), "unixnu.devicetree": fake_dt}),
@@ -210,6 +248,12 @@ int main() {
                 esp_export.main()
 
             exported = package.props((dest / "kernel-d31.macho.adt").read_bytes())
+            self.assertEqual((root / "kernel-d31.macho.adt").read_bytes(), source)
+            self.assertEqual(exported["/device-tree/product"]["artwork-device-subtype"],
+                             struct.pack("<I", 1600 if enabled else 1986))
+            self.assertEqual((dest / "unixnu.toml").read_bytes(), menu)
+            self.assertIn(esp_export.digest(dest / "kernel-d31.macho.adt"),
+                          (dest / "SHA256SUMS").read_text())
             self.assertEqual(len(exported["/device-tree/chosen"]["darwinboot-memory-excluded"]), 2048)
             self.assertEqual(len(exported["/device-tree/chosen"]["darwinboot-memory-outside"]), 1024)
             self.assertEqual(
