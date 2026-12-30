@@ -606,6 +606,8 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     direct_mip = (ROOT / "gpu/native/GaokunA2D.inc").read_text(encoding="utf-8")
     stage_anchor = "    if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;"
     mm_txt = must_replace(mm_txt, stage_anchor, direct_mip + stage_anchor, "direct A690 mip copy")
+    import nm_counters_a690
+    mm_txt = nm_counters_a690.stage(mm_txt)
     mm_txt = must_replace(
         mm_txt,
         """        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);

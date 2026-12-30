@@ -2033,6 +2033,15 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
                       """const bool whole_lines = !((dst_va | size_bytes) & 255u);
                 if (!enable_a2d_fill || (size_bytes < 512u && !whole_lines)) {""",
                       "A690 aligned 256-byte fill")
+    # Order CP_ALWAYS_ON_COUNTER after preceding GPU work, even for an
+    # unbarriered sample. The existing six-dword budget covers both waits.
+    stamp = em.index("            case NM_CMD_WRITE_TIMESTAMP: {")
+    packet = em.index("                const auto r2m0 = CP_REG_TO_MEM_0(", stamp)
+    em = em[:packet] + """                st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                if (st != NM_EMIT_OK) return st;
+                st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+                if (st != NM_EMIT_OK) return st;
+""" + em[packet:]
     em = stage_gmem_policy(em)
     em = stage_indirect_compute(em)
     em = stage_vsc(em)
