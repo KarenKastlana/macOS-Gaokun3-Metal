@@ -600,6 +600,8 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     mm_txt = mm_path.read_text(encoding="utf-8")
     shutil.copyfile(ROOT / "gpu/native/GaokunAirCache.h", mm_path.parent / "GaokunAirCache.h")
     mm_txt = stage_air_cache(mm_txt)
+    import nm_archive_a690
+    mm_txt = nm_archive_a690.stage(mm_txt, air_cpp)
     mm_txt = stage_memoryless(mm_txt)
     direct_mip = (ROOT / "gpu/native/GaokunA2D.inc").read_text(encoding="utf-8")
     stage_anchor = "    if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;"
