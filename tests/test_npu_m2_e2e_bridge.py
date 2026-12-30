@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline ASan+UBSan+TSan full-stack Layers 1-4 E2E verification for gaokun_ane_npu_bridge."""
+import json
 import subprocess
 import tempfile
 import unittest
@@ -14,8 +15,7 @@ INCLUDES = [
     "-I", str(ROOT / "tools/cdsp-npu/rpc"),
 ]
 
-SOURCES = [
-    str(ROOT / "tests/npu_m2_e2e_bridge_host.c"),
+COMMON_SOURCES = [
     str(ROOT / "tools/cdsp-npu/ane/gaokun_ane_npu_bridge.c"),
     str(ROOT / "tools/cdsp-npu/ane/gaokun_aned_core.c"),
     str(ROOT / "tools/cdsp-npu/host/gaokun_npu_runtime.c"),
@@ -26,6 +26,9 @@ SOURCES = [
     str(ROOT / "tools/cdsp-npu/rpc/gaokun_apps_std_vfs.c"),
     str(ROOT / "tools/cdsp-npu/dsp/npu_v68_skel.c"),
 ]
+
+SOURCES = [str(ROOT / "tests/npu_m2_e2e_bridge_host.c"), *COMMON_SOURCES]
+LIVE_BENCH_SOURCES = [str(ROOT / "tools/cdsp-npu/ane/gaokun_npu_live_bench.c"), *COMMON_SOURCES]
 
 
 class TestNpuM2E2eBridgeOffline(unittest.TestCase):
@@ -86,6 +89,52 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
             )
             res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
             self.assertIn("PASS npu_m2_e2e_bridge_host", res.stdout)
+
+    def test_macos_live_bench_build_and_selftest(self):
+        with tempfile.TemporaryDirectory() as td:
+            rel_bin = Path(td) / "gaokun-npu-live-bench"
+            asan_bin = Path(td) / "gaokun-npu-live-bench-asan"
+            fw_flags = [
+                "-framework", "IOKit",
+                "-framework", "CoreFoundation",
+                "-framework", "IOSurface",
+                "-pthread", "-lm",
+            ]
+            # 1. Production -O2 build with live macOS IOKit + CoreFoundation + IOSurface frameworks
+            subprocess.run(
+                ["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 *INCLUDES, *LIVE_BENCH_SOURCES, *fw_flags, "-o", str(rel_bin)],
+                check=True,
+            )
+            help_res = subprocess.run([str(rel_bin), "--help"], capture_output=True, text=True, check=True)
+            self.assertIn("--self-test", help_res.stderr)
+
+            # 2. ASan+UBSan build executing real macOS IOSurfaceCreate/Lock/ID + MIL FFN -> PROMOTED_NPU
+            subprocess.run(
+                ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                 *INCLUDES, *LIVE_BENCH_SOURCES, *fw_flags, "-o", str(asan_bin)],
+                check=True,
+            )
+            small_res = subprocess.run(
+                [str(asan_bin), "--self-test", "--preset", "small", "--iters", "4"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("NPU_BENCH PASS", small_res.stdout)
+
+            ffn_res = subprocess.run(
+                [str(asan_bin), "--self-test", "--preset", "ffn", "--iters", "5", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(ffn_res.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["mode"], "self-test")
+            self.assertEqual(data["preset"], "ffn")
+            self.assertEqual(data["shape"], [1, 256, 1024])
+            self.assertEqual(data["probe_state"], 2)  # GK_PROBE_PROMOTED_NPU
+            self.assertEqual(data["ref_calls"], 3)
+            self.assertEqual(data["npu_fast_calls"], 5)
+            self.assertGreater(data["cosine"], 0.999)
 
     def test_zero_daily_boot_args_change(self):
         res = subprocess.run(

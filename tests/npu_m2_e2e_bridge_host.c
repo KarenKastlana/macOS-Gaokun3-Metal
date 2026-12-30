@@ -460,7 +460,7 @@ static int mk_call_method(void *vctx, uint32_t sel,
         const gaokun_cdsp_session_init_req_t *r = (const gaokun_cdsp_session_init_req_t *)st_in;
         if (r->attrs & GAOKUN_CDSP_ATTR_UNSIGNED_MODULE) {
             mock_cdsp_buf_t *sb = mk_find(mk, r->shell_buf_handle);
-            assert(sb != NULL && r->shell_bytes >= 64u && sb->mem[0] == 0x7fu);
+            assert(sb != NULL && sb->read_only == 0 && r->shell_bytes >= 64u && sb->mem[0] == 0x7fu);
         }
         mk->session_open = 1;
         gaokun_cdsp_session_init_resp_t resp;
