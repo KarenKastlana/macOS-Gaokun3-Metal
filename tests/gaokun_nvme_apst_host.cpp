@@ -87,6 +87,11 @@ void testBitfieldEncodingAndDecoding() {
     assert(encodeEntry(0u, 25u) == 0ULL);
     assert(encodeEntry(3u, 0u) == 0ULL);
     assert(encodeEntry(32u, 25u) == 0ULL);
+    assert(noDeepestPsQuirk(pciId(0x126Fu, 0x1001u)));
+    assert(noDeepestPsQuirk(pciId(0x126Fu, 0x2262u)));
+    assert(!noDeepestPsQuirk(pciId(0x126Fu, 0x2263u)));
+    assert(!noDeepestPsQuirk(pciId(0x144Du, 0xA808u)));
+    assert(!noDeepestPsQuirk(0u));
 }
 
 void testRealGaokun3IdentifyPlan() {
@@ -94,46 +99,111 @@ void testRealGaokun3IdentifyPlan() {
     uint8_t idCtrl[4096];
     buildRealGaokun3Identify(idCtrl);
 
-    const Plan plan = buildPlan(idCtrl);
-    assert(plan.apstaSupported);
-    assert(plan.eligible);
-    assert(plan.npss == 4u);
-    assert(plan.apstaRaw == 1u);
-    assert(plan.targetCount == 2u);
-    assert(plan.primaryState == 3u && plan.primaryTimeoutMs == 25u);
-    assert(plan.primaryTotalLatUs == 4000u && plan.primaryMaxPowerMw == 45u);
-    assert(plan.secondaryState == 4u && plan.secondaryTimeoutMs == 200u);
-    assert(plan.secondaryTotalLatUs == 30000u && plan.secondaryMaxPowerMw == 4u);
+    // 1. Non-quirked controller (e.g. 126f:2263 or generic PCI ID): two-tier PS3 + PS4.
+    const uint32_t nonQuirkIds[3] = {0u, pciId(0x126Fu, 0x2263u), pciId(0x144Du, 0xA808u)};
+    for (uint32_t id : nonQuirkIds) {
+        const Plan plan = buildPlan(idCtrl, kIdentifyBytes, id);
+        assert(plan.apstaSupported);
+        assert(plan.eligible);
+        assert(!plan.skipDeepest);
+        assert(plan.npss == 4u);
+        assert(plan.apstaRaw == 1u);
+        assert(plan.targetCount == 2u);
+        assert(plan.primaryState == 3u && plan.primaryTimeoutMs == 25u);
+        assert(plan.primaryTotalLatUs == 4000u && plan.primaryMaxPowerMw == 45u);
+        assert(plan.secondaryState == 4u && plan.secondaryTimeoutMs == 200u);
+        assert(plan.secondaryTotalLatUs == 30000u && plan.secondaryMaxPowerMw == 4u);
 
-    const uint64_t wantPs3 = encodeEntry(3u, 25u);
-    const uint64_t wantPs4 = encodeEntry(4u, 200u);
-    assert(plan.entries[0] == wantPs3);
-    assert(plan.entries[1] == wantPs3);
-    assert(plan.entries[2] == wantPs3);
-    assert(plan.entries[3] == wantPs4);
-    for (unsigned i = 4u; i < kMaxPowerStates; ++i) assert(plan.entries[i] == 0ULL);
+        const uint64_t wantPs3 = encodeEntry(3u, 25u);
+        const uint64_t wantPs4 = encodeEntry(4u, 200u);
+        assert(plan.entries[0] == wantPs3);
+        assert(plan.entries[1] == wantPs3);
+        assert(plan.entries[2] == wantPs3);
+        assert(plan.entries[3] == wantPs4);
+        for (unsigned i = 4u; i < kMaxPowerStates; ++i) assert(plan.entries[i] == 0ULL);
 
-    // Verify 256-byte serialization + zero-padded 512-byte DMA buffer (over-fetch safety).
-    uint8_t raw[512];
-    memset(raw, 0xA5, sizeof(raw));
-    assert(!serializeTable(plan, nullptr, sizeof(raw)));
-    assert(!serializeTable(plan, raw, 255u));
-    assert(serializeTable(plan, raw, sizeof(raw)));
-    assert(getLe64(raw + 0u) == wantPs3);
-    assert(getLe64(raw + 8u) == wantPs3);
-    assert(getLe64(raw + 16u) == wantPs3);
-    assert(getLe64(raw + 24u) == wantPs4);
-    for (unsigned off = 32u; off < 512u; ++off) assert(raw[off] == 0u);
+        // Verify 256-byte serialization + zero-padded 512-byte DMA buffer (over-fetch safety).
+        uint8_t raw[512];
+        memset(raw, 0xA5, sizeof(raw));
+        assert(!serializeTable(plan, nullptr, sizeof(raw)));
+        assert(!serializeTable(plan, raw, 255u));
+        assert(serializeTable(plan, raw, sizeof(raw)));
+        assert(getLe64(raw + 0u) == wantPs3);
+        assert(getLe64(raw + 8u) == wantPs3);
+        assert(getLe64(raw + 16u) == wantPs3);
+        assert(getLe64(raw + 24u) == wantPs4);
+        for (unsigned off = 32u; off < 512u; ++off) assert(raw[off] == 0u);
 
-    // Summary format sanity
-    State st{plan, Status::Enabled, 0x00010009u};
-    char buf[160] = {};
-    const size_t n = formatSummary(st, buf, sizeof(buf));
-    assert(n > 0u && n < sizeof(buf));
-    assert(strstr(buf, "apst=on") != nullptr);
-    assert(strstr(buf, "t1=PS3(25ms,4000us,45mW)") != nullptr);
-    assert(strstr(buf, "t2=PS4(200ms,30000us,4mW)") != nullptr);
-    assert(strstr(buf, "cqe=0x00010009") != nullptr);
+        State st{plan, Status::Enabled, 0x00010009u};
+        char buf[160] = {};
+        const size_t n = formatSummary(st, buf, sizeof(buf));
+        assert(n > 0u && n < sizeof(buf));
+        assert(strstr(buf, "apst=on") != nullptr);
+        assert(strstr(buf, "quirk=no-deepest") == nullptr);
+        assert(strstr(buf, "t1=PS3(25ms,4000us,45mW)") != nullptr);
+        assert(strstr(buf, "t2=PS4(200ms,30000us,4mW)") != nullptr);
+        assert(strstr(buf, "cqe=0x00010009") != nullptr);
+    }
+
+    // 2. Quirked Silicon Motion controllers (126f:1001, 126f:2262 — Linux NVME_QUIRK_NO_DEEPEST_PS):
+    //    must skip deepest PS4 (s == NPSS) and keep single-tier PS3 (25 ms) ONLY!
+    const uint32_t quirkIds[2] = {pciId(0x126Fu, 0x1001u), pciId(0x126Fu, 0x2262u)};
+    for (uint32_t id : quirkIds) {
+        const Plan plan = buildPlan(idCtrl, kIdentifyBytes, id);
+        assert(plan.apstaSupported);
+        assert(plan.eligible);
+        assert(plan.skipDeepest);
+        assert(plan.npss == 4u);
+        assert(plan.targetCount == 1u);
+        assert(plan.primaryState == 3u && plan.primaryTimeoutMs == 25u);
+        assert(plan.primaryTotalLatUs == 4000u && plan.primaryMaxPowerMw == 45u);
+        assert(plan.secondaryState == kNoState && plan.secondaryTimeoutMs == 0u);
+
+        const uint64_t wantPs3 = encodeEntry(3u, 25u);
+        assert(plan.entries[0] == wantPs3);
+        assert(plan.entries[1] == wantPs3);
+        assert(plan.entries[2] == wantPs3);
+        assert(plan.entries[3] == 0ULL);
+        for (unsigned i = 4u; i < kMaxPowerStates; ++i) assert(plan.entries[i] == 0ULL);
+
+        uint8_t raw[512];
+        memset(raw, 0xA5, sizeof(raw));
+        assert(serializeTable(plan, raw, sizeof(raw)));
+        assert(getLe64(raw + 0u) == wantPs3);
+        assert(getLe64(raw + 8u) == wantPs3);
+        assert(getLe64(raw + 16u) == wantPs3);
+        for (unsigned off = 24u; off < 512u; ++off) assert(raw[off] == 0u);
+
+        State st{plan, Status::Enabled, 0x00010009u};
+        char buf[160] = {};
+        const size_t n = formatSummary(st, buf, sizeof(buf));
+        assert(n > 0u && n < sizeof(buf));
+        assert(strstr(buf, "apst=on") != nullptr);
+        assert(strstr(buf, "quirk=no-deepest") != nullptr);
+        assert(strstr(buf, "t1=PS3(25ms,4000us,45mW)") != nullptr);
+        assert(strstr(buf, "t2=PS4") == nullptr);
+        assert(strstr(buf, "cqe=0x00010009") != nullptr);
+    }
+
+    // 3. Quirked controller where ONLY deepest state (s == NPSS) is eligible:
+    //    must report eligible == false (NoEligibleState), zero entries.
+    for (uint32_t id : quirkIds) {
+        uint8_t deepestOnly[4096];
+        buildRealGaokun3Identify(deepestOnly);
+        // Make PS3 operational (NOPS=0), leaving only PS4 (s == NPSS) as NOPS.
+        setPsd(deepestOnly, 3u, 450u, kPsFlagMaxPowerScale, 2000u, 2000u);
+        const Plan qPlan = buildPlan(deepestOnly, kIdentifyBytes, id);
+        assert(qPlan.apstaSupported && qPlan.skipDeepest && !qPlan.eligible && qPlan.targetCount == 0u);
+        for (unsigned i = 0u; i < kMaxPowerStates; ++i) assert(qPlan.entries[i] == 0ULL);
+
+        // Contrast: same Identify table on a non-quirked controller still selects PS4!
+        const Plan okPlan = buildPlan(deepestOnly, kIdentifyBytes, pciId(0x126Fu, 0x2263u));
+        assert(okPlan.apstaSupported && !okPlan.skipDeepest && okPlan.eligible && okPlan.targetCount == 1u);
+        assert(okPlan.primaryState == kNoState && okPlan.secondaryState == 4u);
+        assert(okPlan.entries[0] == encodeEntry(4u, 200u));
+        assert(okPlan.entries[3] == encodeEntry(4u, 200u));
+        assert(okPlan.entries[4] == 0ULL);
+    }
 }
 
 void testEdgeCasePoliciesAndRejections() {
@@ -355,9 +425,9 @@ const char *mockServeVerifySmartWrap(GaokunNvme::Report &r, uint32_t *pages) {
     return "served-ok";
 }
 
-void initReportForIdentify(GaokunNvme::Report &r, bool logQueues) {
+void initReportForIdentify(GaokunNvme::Report &r, bool logQueues, uint32_t ctrlPciId) {
     r = {};
-    r.id = 0x1001126Fu;
+    r.id = ctrlPciId;
     r.cc = 0x00460001u;
     r.csts = 0x00000001u;
     r.capLo = 0x000f00ffu;
@@ -371,8 +441,8 @@ void initReportForIdentify(GaokunNvme::Report &r, bool logQueues) {
 void testEndToEndIdentifyAndCreateIoQueues() {
     using namespace GaokunNvmeApst;
 
-    // 1. Real 0x126f controller with logQueues=true (slot 8) and logQueues=false (slot 6)
-    //    + 20 consecutive post-APST SMART polls crossing 16-slot wrap & phase flip!
+    // 1a. Non-quirked controller (126f:2263) with logQueues=true (slot 8) and logQueues=false (slot 6):
+    //     programs two-tier PS3 (25ms) + PS4 (200ms) and preserves Admin SQ/CQ wrap for 20 SMART polls.
     const bool logModes[2] = {true, false};
     for (unsigned mi = 0u; mi < 2u; ++mi) {
         const bool wantLog = logModes[mi];
@@ -380,7 +450,7 @@ void testEndToEndIdentifyAndCreateIoQueues() {
         buildRealGaokun3Identify(bus.idCtrl);
         bus.grantTwoQueues = wantLog;
         GaokunNvme::Report r{};
-        initReportForIdentify(r, wantLog);
+        initReportForIdentify(r, wantLog, pciId(0x126Fu, 0x2263u));
         ServeCtx ctx{&bus, false, 0u};
         gServeCtx = &ctx;
         r.serve = mockServeVerifySmartWrap;
@@ -395,6 +465,7 @@ void testEndToEndIdentifyAndCreateIoQueues() {
         assert(bus.apstCdw11 == kApsteEnable);
         assert(bus.apstPrp1 == r.dma[2]);
         assert(r.apst.status == Status::Enabled);
+        assert(!r.apst.plan.skipDeepest);
         assert(ctx.observedAdminSeq == (wantLog ? 9u : 7u));
         assert(getLe64(bus.apstCapturedTable + 0u) == encodeEntry(3u, 25u));
         assert(getLe64(bus.apstCapturedTable + 8u) == encodeEntry(3u, 25u));
@@ -403,12 +474,66 @@ void testEndToEndIdentifyAndCreateIoQueues() {
         for (unsigned off = 32u; off < 512u; ++off) assert(bus.apstCapturedTable[off] == 0u);
     }
 
-    // 2. Kill-switch (r.apstDisable = true, equivalent to gk-nvme-apst=0): zero FID 0x0C submitted!
-    {
+    // 1b. Quirked Silicon Motion controllers (126f:1001, 126f:2262 — NVME_QUIRK_NO_DEEPEST_PS):
+    //     programs single-tier PS3 (25ms) ONLY, skips deepest PS4 (entries[3..31] == 0),
+    //     and preserves Admin SQ/CQ wrap for 20 post-APST SMART polls.
+    const uint32_t quirkIds[2] = {pciId(0x126Fu, 0x1001u), pciId(0x126Fu, 0x2262u)};
+    for (uint32_t qid : quirkIds) {
+        for (unsigned mi = 0u; mi < 2u; ++mi) {
+            const bool wantLog = logModes[mi];
+            MockNvmeBus bus;
+            buildRealGaokun3Identify(bus.idCtrl);
+            bus.grantTwoQueues = wantLog;
+            GaokunNvme::Report r{};
+            initReportForIdentify(r, wantLog, qid);
+            ServeCtx ctx{&bus, false, 0u};
+            gServeCtx = &ctx;
+            r.serve = mockServeVerifySmartWrap;
+
+            const char *res = GaokunNvme::identify(bus, r, bus.pages, nullptr);
+            assert(strcmp(res, "served-ok") == 0);
+            assert(ctx.ranSmart && bus.smartSubmissions == 20u);
+            assert(bus.apstSubmissions == 1u);
+            assert(r.apst.status == Status::Enabled);
+            assert(r.apst.plan.skipDeepest);
+            assert(r.apst.plan.primaryState == 3u && r.apst.plan.secondaryState == kNoState);
+            assert(ctx.observedAdminSeq == (wantLog ? 9u : 7u));
+            assert(getLe64(bus.apstCapturedTable + 0u) == encodeEntry(3u, 25u));
+            assert(getLe64(bus.apstCapturedTable + 8u) == encodeEntry(3u, 25u));
+            assert(getLe64(bus.apstCapturedTable + 16u) == encodeEntry(3u, 25u));
+            for (unsigned off = 24u; off < 512u; ++off) assert(bus.apstCapturedTable[off] == 0u);
+        }
+    }
+
+    // 1c. Quirked controller where ONLY deepest state (s == NPSS) is eligible:
+    //     sets Status::NoEligibleState and does NOT submit FID 0x0C Set Features!
+    for (uint32_t qid : quirkIds) {
+        MockNvmeBus bus;
+        buildRealGaokun3Identify(bus.idCtrl);
+        setPsd(bus.idCtrl, 3u, 450u, kPsFlagMaxPowerScale, 2000u, 2000u); // PS3 operational
+        GaokunNvme::Report r{};
+        initReportForIdentify(r, true, qid);
+        ServeCtx ctx{&bus, false, 0u};
+        gServeCtx = &ctx;
+        r.serve = mockServeVerifySmartWrap;
+
+        const char *res = GaokunNvme::identify(bus, r, bus.pages, nullptr);
+        assert(strcmp(res, "served-ok") == 0);
+        assert(ctx.ranSmart && bus.smartSubmissions == 20u);
+        assert(bus.apstSubmissions == 0u);
+        assert(r.apst.plan.skipDeepest && !r.apst.plan.eligible);
+        assert(r.apst.status == Status::NoEligibleState);
+        assert(ctx.observedAdminSeq == 8u);
+    }
+
+    // 2. Kill-switch (r.apstDisable = true, equivalent to gk-nvme-apst=0): zero FID 0x0C submitted
+    //    on both quirked (126f:1001) and non-quirked (126f:2263) controllers!
+    const uint32_t disableIds[2] = {pciId(0x126Fu, 0x1001u), pciId(0x126Fu, 0x2263u)};
+    for (uint32_t did : disableIds) {
         MockNvmeBus bus;
         buildRealGaokun3Identify(bus.idCtrl);
         GaokunNvme::Report r{};
-        initReportForIdentify(r, true);
+        initReportForIdentify(r, true, did);
         r.apstDisable = true;
         ServeCtx ctx{&bus, false, 0u};
         gServeCtx = &ctx;
@@ -427,7 +552,7 @@ void testEndToEndIdentifyAndCreateIoQueues() {
         buildRealGaokun3Identify(bus.idCtrl);
         bus.idCtrl[kOffApsta] = 0u;
         GaokunNvme::Report r{};
-        initReportForIdentify(r, true);
+        initReportForIdentify(r, true, pciId(0x126Fu, 0x1001u));
         ServeCtx ctx{&bus, false, 0u};
         gServeCtx = &ctx;
         r.serve = mockServeVerifySmartWrap;
@@ -446,7 +571,7 @@ void testEndToEndIdentifyAndCreateIoQueues() {
         buildRealGaokun3Identify(bus.idCtrl);
         bus.apstStatusField = 0x002u; // Generic Command Status: Invalid Field in Command
         GaokunNvme::Report r{};
-        initReportForIdentify(r, true);
+        initReportForIdentify(r, true, pciId(0x126Fu, 0x1001u));
         ServeCtx ctx{&bus, false, 0u};
         gServeCtx = &ctx;
         r.serve = mockServeVerifySmartWrap;
@@ -465,7 +590,7 @@ void testEndToEndIdentifyAndCreateIoQueues() {
         buildRealGaokun3Identify(bus.idCtrl);
         bus.apstTimeout = true;
         GaokunNvme::Report r{};
-        initReportForIdentify(r, true);
+        initReportForIdentify(r, true, pciId(0x126Fu, 0x1001u));
         ServeCtx ctx{&bus, false, 0u};
         gServeCtx = &ctx;
         r.serve = mockServeVerifySmartWrap;

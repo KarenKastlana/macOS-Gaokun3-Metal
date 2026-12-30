@@ -640,7 +640,7 @@ const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepare
                 trimIdentifyAscii(bytes + 24, 40, r.model);
                 trimIdentifyAscii(bytes + 64, 8, r.firmware);
                 r.namespaces = data[129];
-                r.apst.plan = GaokunNvmeApst::buildPlan(bytes, GaokunNvmeApst::kIdentifyBytes);
+                r.apst.plan = GaokunNvmeApst::buildPlan(bytes, GaokunNvmeApst::kIdentifyBytes, r.id);
                 if (!r.apst.plan.apstaSupported) {
                     r.apst.status = GaokunNvmeApst::Status::Unsupported;
                 } else if (!r.apst.plan.eligible) {

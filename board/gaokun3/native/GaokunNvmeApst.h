@@ -36,11 +36,30 @@ constexpr uint8_t  kNoState              = 0xFFu;
 constexpr uint8_t  kPsFlagMaxPowerScale  = 1u << 0; // 0 = 0.01 W (10 mW), 1 = 0.0001 W (0.1 mW)
 constexpr uint8_t  kPsFlagNonOp          = 1u << 1; // Non-Operational Power State (NOPS)
 
-// Default two-tier latency-bounded APST policy grounded on real Gaokun3
+// Default two-tier latency-bounded APST policy grounded on Gaokun3
 // Silicon Motion 0x126f ("PCIe-8 SSD 512GB", NPSS=4, APSTA=1):
 //   PS3: 45 mW, NOPS=1, ENLAT=2000 us, EXLAT=2000 us (4 ms RT)  -> 25 ms idle
 //   PS4:  4 mW, NOPS=1, ENLAT=15000 us, EXLAT=15000 us (30 ms RT) -> 200 ms idle
-// Any state with exit latency > 25 ms or round-trip > 50 ms is skipped cleanly.
+// Controllers matching Linux NVME_QUIRK_NO_DEEPEST_PS (126f:1001, 126f:2262)
+// skip the deepest state (s == NPSS) by default and keep eligible shallower
+// states (e.g. PS3 @ 25 ms). Any state with exit latency > 25 ms or round-trip
+// > 50 ms is skipped cleanly.
+constexpr uint32_t pciId(uint16_t vendor, uint16_t device) {
+    return uint32_t(vendor) | (uint32_t(device) << 16);
+}
+
+// Mirror upstream Linux drivers/nvme/host/pci.c (NVME_QUIRK_NO_DEEPEST_PS)
+// for Silicon Motion generic controllers where entering the deepest state
+// (s == NPSS) can fail to wake reliably after long idle across OEM firmwares.
+constexpr bool noDeepestPsQuirk(uint32_t id) {
+    return id == pciId(0x126Fu, 0x1001u) || id == pciId(0x126Fu, 0x2262u);
+}
+
+static_assert(noDeepestPsQuirk(0x1001126Fu), "126f:1001 must match NO_DEEPEST_PS");
+static_assert(noDeepestPsQuirk(0x2262126Fu), "126f:2262 must match NO_DEEPEST_PS");
+static_assert(!noDeepestPsQuirk(0x2263126Fu), "126f:2263 must not match NO_DEEPEST_PS");
+static_assert(!noDeepestPsQuirk(0u), "unknown PCI ID must not match NO_DEEPEST_PS");
+
 struct Policy {
     uint32_t maxExitLatUs           = 25000u;
     uint32_t maxTotalLatUs          = 50000u;
@@ -72,6 +91,7 @@ enum class Status : uint8_t {
 struct Plan {
     bool     apstaSupported      = false;
     bool     eligible            = false;
+    bool     skipDeepest         = false;
     uint8_t  npss                = 0u;
     uint8_t  apstaRaw            = 0u;
     uint8_t  targetCount         = 0u;
@@ -149,17 +169,19 @@ inline Psd parsePsd(const uint8_t *idCtrl, uint8_t index) {
     return psd;
 }
 
-// Parse Identify Controller (4096 B) and synthesize a two-tier APST table
+// Parse Identify Controller (4096 B) and synthesize a latency-bounded APST table
 // walking from deepest state (NPSS) up to PS0, matching Linux nvme_configure_apst().
+// Honors NVME_QUIRK_NO_DEEPEST_PS when ctrlPciId matches a quirked controller.
 // Never selects operational states, PS0, or states exceeding safe latency caps.
 inline Plan buildPlan(const uint8_t *idCtrl, size_t len = kIdentifyBytes,
-                      const Policy &policy = {}) {
+                      uint32_t ctrlPciId = 0u, const Policy &policy = {}) {
     Plan plan{};
     if (!idCtrl || len < kIdentifyBytes) return plan;
 
     plan.npss = idCtrl[kOffNpss];
     plan.apstaRaw = idCtrl[kOffApsta];
     plan.apstaSupported = (plan.apstaRaw & 1u) != 0u;
+    plan.skipDeepest = noDeepestPsQuirk(ctrlPciId);
     if (!plan.apstaSupported || plan.npss == 0u || plan.npss >= kMaxPowerStates)
         return plan;
 
@@ -168,6 +190,9 @@ inline Plan buildPlan(const uint8_t *idCtrl, size_t len = kIdentifyBytes,
     for (int s = int(plan.npss); s >= 0; --s) {
         if (target != 0ULL) plan.entries[s] = target;
         if (s == 0) continue;
+        // Match Linux nvme_configure_apst() NVME_QUIRK_NO_DEEPEST_PS:
+        // do not allow transitions into the deepest state (s == NPSS).
+        if (s == int(plan.npss) && plan.skipDeepest) continue;
 
         const Psd psd = parsePsd(idCtrl, static_cast<uint8_t>(s));
         if (!isNonOp(psd)) continue;
@@ -232,12 +257,13 @@ inline const char *statusName(Status st) {
 inline size_t formatSummary(const State &st, char *out, size_t outBytes) {
     if (!out || outBytes == 0u) return 0u;
     const Plan &p = st.plan;
+    const char *quirk = p.skipDeepest ? " quirk=no-deepest" : "";
     int n = 0;
     if (st.status == Status::Enabled) {
         if (p.primaryState != kNoState && p.secondaryState != kNoState) {
             n = snprintf(out, outBytes,
-                         "apst=on apsta=%u npss=%u t1=PS%u(%ums,%uus,%umW) t2=PS%u(%ums,%uus,%umW) cqe=0x%08x",
-                         unsigned(p.apstaRaw), unsigned(p.npss),
+                         "apst=on apsta=%u npss=%u%s t1=PS%u(%ums,%uus,%umW) t2=PS%u(%ums,%uus,%umW) cqe=0x%08x",
+                         unsigned(p.apstaRaw), unsigned(p.npss), quirk,
                          unsigned(p.primaryState), unsigned(p.primaryTimeoutMs),
                          unsigned(p.primaryTotalLatUs), unsigned(p.primaryMaxPowerMw),
                          unsigned(p.secondaryState), unsigned(p.secondaryTimeoutMs),
@@ -245,29 +271,29 @@ inline size_t formatSummary(const State &st, char *out, size_t outBytes) {
                          unsigned(st.cqeStatus));
         } else if (p.primaryState != kNoState) {
             n = snprintf(out, outBytes,
-                         "apst=on apsta=%u npss=%u t1=PS%u(%ums,%uus,%umW) cqe=0x%08x",
-                         unsigned(p.apstaRaw), unsigned(p.npss),
+                         "apst=on apsta=%u npss=%u%s t1=PS%u(%ums,%uus,%umW) cqe=0x%08x",
+                         unsigned(p.apstaRaw), unsigned(p.npss), quirk,
                          unsigned(p.primaryState), unsigned(p.primaryTimeoutMs),
                          unsigned(p.primaryTotalLatUs), unsigned(p.primaryMaxPowerMw),
                          unsigned(st.cqeStatus));
         } else if (p.secondaryState != kNoState) {
             n = snprintf(out, outBytes,
-                         "apst=on apsta=%u npss=%u t2=PS%u(%ums,%uus,%umW) cqe=0x%08x",
-                         unsigned(p.apstaRaw), unsigned(p.npss),
+                         "apst=on apsta=%u npss=%u%s t2=PS%u(%ums,%uus,%umW) cqe=0x%08x",
+                         unsigned(p.apstaRaw), unsigned(p.npss), quirk,
                          unsigned(p.secondaryState), unsigned(p.secondaryTimeoutMs),
                          unsigned(p.secondaryTotalLatUs), unsigned(p.secondaryMaxPowerMw),
                          unsigned(st.cqeStatus));
         } else {
-            n = snprintf(out, outBytes, "apst=on apsta=%u npss=%u cqe=0x%08x",
-                         unsigned(p.apstaRaw), unsigned(p.npss), unsigned(st.cqeStatus));
+            n = snprintf(out, outBytes, "apst=on apsta=%u npss=%u%s cqe=0x%08x",
+                         unsigned(p.apstaRaw), unsigned(p.npss), quirk, unsigned(st.cqeStatus));
         }
     } else if (st.status == Status::CommandError || st.status == Status::TransportError) {
-        n = snprintf(out, outBytes, "apst=%s apsta=%u npss=%u cqe=0x%08x",
-                     statusName(st.status), unsigned(p.apstaRaw), unsigned(p.npss),
+        n = snprintf(out, outBytes, "apst=%s apsta=%u npss=%u%s cqe=0x%08x",
+                     statusName(st.status), unsigned(p.apstaRaw), unsigned(p.npss), quirk,
                      unsigned(st.cqeStatus));
     } else {
-        n = snprintf(out, outBytes, "apst=%s apsta=%u npss=%u",
-                     statusName(st.status), unsigned(p.apstaRaw), unsigned(p.npss));
+        n = snprintf(out, outBytes, "apst=%s apsta=%u npss=%u%s",
+                     statusName(st.status), unsigned(p.apstaRaw), unsigned(p.npss), quirk);
     }
     if (n < 0) {
         out[0] = '\0';
