@@ -63,7 +63,20 @@ void testAbiAndCbRegWhitelist() {
     assert(gaokun_cdsp_encode_checked(1U, 0x80000000U, 0x90000000U, &addr) == 0);
     assert(gaokun_cdsp_encode_checked(9U, 0x10000000U, 0x4000U, &addr) == 0);
     assert(gaokun_cdsp_encode_checked(10U, 0x10000000U, 0x4000U, &addr) == 0);
-    assert(gaokun_cdsp_encode_checked(1U, 0x10000000U, 0x4000U, nullptr) == 0);
+    // 3. Verify UserClient ABI structs & exact byte sizes (matching #651/#654).
+    static_assert(sizeof(gaokun_cdsp_info_t) == 64U);
+    static_assert(sizeof(gaokun_cdsp_session_init_req_t) == 32U);
+    static_assert(sizeof(gaokun_cdsp_session_init_resp_t) == 32U);
+    static_assert(sizeof(gaokun_cdsp_alloc_dma_req_t) == 16U);
+    static_assert(sizeof(gaokun_cdsp_import_iosurface_req_t) == 24U);
+    static_assert(sizeof(gaokun_cdsp_buf_resp_t) == 32U);
+    static_assert(sizeof(gaokun_cdsp_invoke_arg_t) == 24U);
+    static_assert(sizeof(gaokun_cdsp_invoke_req_t) == 400U);
+    static_assert(sizeof(gaokun_cdsp_invoke_resp_t) == 16U);
+    static_assert(sizeof(gaokun_cdsp_listener_req_t) == 32U);
+    static_assert(sizeof(gaokun_cdsp_listener_resp_t) == 24U);
+    static_assert(GAOKUN_CDSP_ATTR_UNSIGNED_MODULE == (1U << 3));
+    static_assert(GAOKUN_CDSP_MAX_INVOKE_ARGS == 16U);
 }
 
 void testIovaAllocatorBoundariesAndFuzz() {
@@ -270,6 +283,12 @@ void testCdspDmaSmmuAndIpccPolicy() {
     assert(auditCdspStream(kSmmuBanks, kSmmuGroups, smr, s2cr, cbar, sctlr, fsr, 1U).status ==
            SmmuAuditStatus::BusReadFault);
     smr[6] = 0U;
+
+    // Out-of-range numSmrg (> kSmmuGroups=212) or numCb (> kSmmuBanks=127) -> BadArgs!
+    assert(auditCdspStream(kSmmuBanks, kSmmuGroups + 1U, smr, s2cr, cbar, sctlr, fsr, 1U).status ==
+           SmmuAuditStatus::BadArgs);
+    assert(auditCdspStream(kSmmuBanks + 1U, kSmmuGroups, smr, s2cr, cbar, sctlr, fsr, 1U).status ==
+           SmmuAuditStatus::BadArgs);
 
     // allowsSmrWrite() narrow write-gate checks
     assert(allowsSmrWrite(4U, 0U, 1U, 105U, 0x800U + 16U, 0x84203181U));

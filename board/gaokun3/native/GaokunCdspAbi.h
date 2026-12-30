@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 #define GAOKUN_CDSP_ABI_VERSION      0x00010000u
+#define GAOKUN_CDSP_USERCLIENT_ABI_DEFINED 1
 #define GAOKUN_CDSP_SERVICE_NAME     "GaokunCdsp"
 #define GAOKUN_ANE_DRIVER_NAME       "H11ANEIn"
 
@@ -99,6 +100,153 @@ typedef struct __attribute__((packed, aligned(8))) {
 
 GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_info_t) == 64u,
                       "gaokun_cdsp_info_t ABI size must be 64 bytes");
+
+/* SessionInit (sel 1) attributes & response flags */
+#define GAOKUN_CDSP_ATTR_DEBUG           (1u << 0)
+#define GAOKUN_CDSP_ATTR_PTRACE          (1u << 1)
+#define GAOKUN_CDSP_ATTR_CRC             (1u << 2)
+#define GAOKUN_CDSP_ATTR_UNSIGNED_MODULE (1u << 3)  /* FASTRPC_MODE_UNSIGNED_MODULE */
+#define GAOKUN_CDSP_ATTR_ROOT_PD         (1u << 31) /* Attach to Root PD (no shell ELF) */
+
+#define GAOKUN_CDSP_SESSION_FLAG_UNSIGNED (1u << 0)
+#define GAOKUN_CDSP_SESSION_FLAG_ROOT_PD  (1u << 1)
+#define GAOKUN_CDSP_SESSION_FLAG_COHERENT (1u << 2)
+
+/* AllocDma (sel 3) & ImportIOSurface (sel 4) buffer flags */
+#define GAOKUN_CDSP_BUF_FLAG_RO          (1u << 0) /* SMMU Stage-1 AP_RO */
+#define GAOKUN_CDSP_BUF_FLAG_NONCOH      (1u << 1) /* Force NC/WC (default: dma-coherent WB-WA) */
+
+/* Invoke (sel 6) limits & response flags */
+#define GAOKUN_CDSP_MAX_INVOKE_ARGS      16u
+#define GAOKUN_CDSP_INVOKE_FLAG_TIMEOUT  (1u << 0)
+#define GAOKUN_CDSP_INVOKE_FLAG_QUARANT  (1u << 1) /* Timed-out DMA quarantined until reboot */
+
+/* ListenerNext (sel 8) flags & status codes */
+#define GAOKUN_CDSP_LISTENER_FLAG_INIT2  (1u << 0) /* Register adsp_default_listener + init2 before next2 */
+#define GAOKUN_CDSP_LISTENER_FLAG_CLOSE  (1u << 1) /* Request clean listener stop */
+#define GAOKUN_CDSP_LISTENER_OK          0u
+#define GAOKUN_CDSP_LISTENER_TIMEOUT     1u
+#define GAOKUN_CDSP_LISTENER_CLOSED      2u
+#define GAOKUN_CDSP_LISTENER_ERR         3u
+
+/* Sel 1 (GaokunCdspMethodSessionInit): 32 B in -> 32 B out */
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t attrs;            /* GAOKUN_CDSP_ATTR_* (bit3=UNSIGNED_MODULE, bit31=ROOT_PD) */
+    uint32_t shell_buf_handle; /* AllocDma handle holding unsigned shell ELF (0 for Root PD) */
+    uint32_t shell_bytes;      /* ELF byte length (<= 2 MiB; 0 for Root PD) */
+    uint32_t sig_bytes;        /* 0 for unsigned PD */
+    uint64_t reserved[2];
+} gaokun_cdsp_session_init_req_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_session_init_req_t) == 32u,
+                      "gaokun_cdsp_session_init_req_t ABI size must be 32 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t client_id;
+    uint32_t cb_reg;       /* DT compute-cb reg (1..8, 11..15) */
+    uint32_t smmu_cb_idx;  /* physical apps_smmu bank (105..112) */
+    uint32_t sid;          /* 0x3180 | cb_reg */
+    int32_t  dsp_retval;   /* FastRPC retval (0 = AEE_SUCCESS) */
+    uint32_t flags;        /* GAOKUN_CDSP_SESSION_FLAG_* */
+    uint64_t reserved;
+} gaokun_cdsp_session_init_resp_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_session_init_resp_t) == 32u,
+                      "gaokun_cdsp_session_init_resp_t ABI size must be 32 bytes");
+
+/* Sel 3 (GaokunCdspMethodAllocDma): 16 B in -> 32 B gaokun_cdsp_buf_resp_t out */
+typedef struct __attribute__((packed, aligned(8))) {
+    uint64_t size;     /* requested byte size (1 .. 128 MiB; rounded up to 16 KiB) */
+    uint32_t flags;    /* GAOKUN_CDSP_BUF_FLAG_* */
+    uint32_t reserved;
+} gaokun_cdsp_alloc_dma_req_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_alloc_dma_req_t) == 16u,
+                      "gaokun_cdsp_alloc_dma_req_t ABI size must be 16 bytes");
+
+/* Sel 4 (GaokunCdspMethodImportIOSurface): 24 B in -> 32 B gaokun_cdsp_buf_resp_t out */
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t surface_id;     /* global IOSurfaceID */
+    uint32_t seed;           /* IOSurfaceGetSeed() generation token */
+    uint32_t flags;          /* GAOKUN_CDSP_BUF_FLAG_* */
+    uint32_t reserved;
+    uint64_t expected_bytes; /* 0 = use surface allocSize; else require allocSize >= expected_bytes */
+} gaokun_cdsp_import_iosurface_req_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_import_iosurface_req_t) == 24u,
+                      "gaokun_cdsp_import_iosurface_req_t ABI size must be 24 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t buf_handle;  /* non-zero per-session handle */
+    uint32_t cb_reg;      /* DT compute-cb reg (1..8, 11..15) */
+    uint32_t iova;        /* 32-bit IOVA strictly inside [0x10000000, 0xf0000000) */
+    uint32_t mapped_size; /* 16 KiB-aligned mapped length */
+    uint64_t dsp_addr;    /* ((uint64_t)cb_reg << 32) | iova */
+    uint64_t user_va;     /* caller task VA (createMappingInTask / IOSurface base) */
+} gaokun_cdsp_buf_resp_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_buf_resp_t) == 32u,
+                      "gaokun_cdsp_buf_resp_t ABI size must be 32 bytes");
+
+/* Sel 6 (GaokunCdspMethodInvoke): 400 B in -> 16 B out */
+typedef struct __attribute__((packed, aligned(8))) {
+    uint64_t ptr;        /* user VA when buf_handle==0; unused/hint when buf_handle!=0 */
+    uint64_t length;     /* byte length of this argument */
+    uint32_t buf_handle; /* 0 = inline copyin/copyout; >0 = zero-copy mapped DMA/IOSurface */
+    uint32_t offset;     /* byte offset inside buf_handle */
+} gaokun_cdsp_invoke_arg_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_invoke_arg_t) == 24u,
+                      "gaokun_cdsp_invoke_arg_t ABI size must be 24 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t handle;     /* FastRPC handle (0=remotectl, 2=dsp_utils, 3=listener, >20=dynamic) */
+    uint32_t sc;         /* FASTRPC_SCALARS(method, inbufs, outbufs) (+ handles nibbles) */
+    uint32_t n_args;     /* inbufs + outbufs + inhandles + outhandles (<= 16) */
+    uint32_t timeout_ms; /* 0 = default 5000 ms; capped at 30000 ms */
+    gaokun_cdsp_invoke_arg_t args[GAOKUN_CDSP_MAX_INVOKE_ARGS];
+} gaokun_cdsp_invoke_req_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_invoke_req_t) == 400u,
+                      "gaokun_cdsp_invoke_req_t ABI size must be 400 bytes");
+GK_CDSP_STATIC_ASSERT(offsetof(gaokun_cdsp_invoke_req_t, args) == 16u,
+                      "gaokun_cdsp_invoke_req_t args offset must be 16");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    int32_t  dsp_retval; /* AEE return value from DSP (0 = AEE_SUCCESS) */
+    uint32_t flags;      /* GAOKUN_CDSP_INVOKE_FLAG_* */
+    uint64_t elapsed_us; /* monotonic RPC wall duration in microseconds */
+} gaokun_cdsp_invoke_resp_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_invoke_resp_t) == 16u,
+                      "gaokun_cdsp_invoke_resp_t ABI size must be 16 bytes");
+
+/* Sel 8 (GaokunCdspMethodListenerNext): 32 B in -> 24 B out */
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t prev_ctx;       /* 0 on initial call; else ctx from previous ListenerNext */
+    uint32_t prev_result;    /* AEE result code for prev_ctx */
+    uint32_t out_buf_handle; /* DMA buf_handle holding encoded reply outbufs (0 if len==0) */
+    uint32_t out_buf_len;    /* encoded reply byte length */
+    uint32_t in_buf_handle;  /* DMA buf_handle to receive DSP reverse-RPC inbufs */
+    uint32_t in_buf_cap;     /* byte capacity of in_buf_handle (<= 64 KiB) */
+    uint32_t timeout_ms;     /* 0 = block cleanly until reverse-RPC or SessionClose/FLAG_CLOSE; else <= 30000 ms */
+    uint32_t flags;          /* GAOKUN_CDSP_LISTENER_FLAG_* */
+} gaokun_cdsp_listener_req_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_listener_req_t) == 32u,
+                      "gaokun_cdsp_listener_req_t ABI size must be 32 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t ctx;        /* reverse-RPC context ID to echo back in next prev_ctx */
+    uint32_t handle;     /* reverse-RPC target handle (0=localctl, 1=apps_std, ...) */
+    uint32_t sc;         /* reverse-RPC scalars */
+    uint32_t in_buf_len; /* bytes written into in_buf_handle */
+    uint32_t status;     /* GAOKUN_CDSP_LISTENER_* */
+    uint32_t reserved;
+} gaokun_cdsp_listener_resp_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_listener_resp_t) == 24u,
+                      "gaokun_cdsp_listener_resp_t ABI size must be 24 bytes");
 
 /* Apple H11ANEIn / ANEDriver selector=2 (ANE_ProgramSendRequest) payload */
 #define GAOKUN_ANE_MAX_SURFACES      255u

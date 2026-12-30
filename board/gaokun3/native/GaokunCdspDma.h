@@ -36,11 +36,19 @@ static_assert(kPilAdspBase + kPilAdspSize == kPilSlpiBase);
 static_assert(kPilSlpiBase + kPilSlpiSize == kPilNsp0Base);
 static_assert(kPilNsp0Base + kPilNsp0Size == kPilGpuBase);
 
-// SMP2P & Watchdog (sc8280xp.dtsi:704-715, 6211)
-constexpr uint32_t kSmemItemIn      = 94U;  // smp2p-nsp0 slave-kernel
-constexpr uint32_t kSmemItemOut     = 432U; // smp2p-nsp0 master-kernel
-constexpr uint32_t kSmemLocalPid    = 0U;
-constexpr uint32_t kSmemRemotePid   = 5U;
+// SMP2P, SMEM, GLINK & Watchdog (sc8280xp.dtsi:704-715, 6211; qcom_q6v5_pas.c)
+constexpr uint64_t kSmemBase        = 0x80900000ULL;
+constexpr uint32_t kSmemSize        = 0x00200000U;
+constexpr uint16_t kHostApps        = 0U;
+constexpr uint16_t kSmemLocalPid    = 0U;
+constexpr uint16_t kSmemRemotePid   = 5U;
+constexpr uint16_t kSmemItemIn      = 94U;  // smp2p-nsp0 slave-kernel
+constexpr uint16_t kSmemItemOut     = 432U; // smp2p-nsp0 master-kernel
+constexpr uint16_t kSmemItemCrash   = 601U; // sc8280xp_nsp0_resource crash_reason_smem
+constexpr uint16_t kSmemItemGDesc   = 478U; // SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR
+constexpr uint16_t kSmemItemGTx     = 479U; // SMEM_GLINK_NATIVE_XPRT_FIFO_0
+constexpr uint16_t kSmemItemGRx     = 480U; // SMEM_GLINK_NATIVE_XPRT_FIFO_1
+constexpr uint32_t kGlinkFifoSize   = 0x4000U;
 constexpr uint32_t kWdogSpi         = 578U;
 constexpr uint32_t kWdogIntId       = 32U + kWdogSpi; // 610 (EDGE_RISING)
 constexpr const char kGlinkChannel[] = "fastrpcglink-apps-dsp";
@@ -181,7 +189,7 @@ inline CdspSmmuSelection auditCdspStream(uint32_t numCb,
     CdspSmmuSelection out{};
     out.cbReg = cbReg;
     if (!smr || !s2cr || !cbar || !cbSctlr || !cbFsr ||
-        numCb == 0U || numCb > 128U || numSmrg == 0U || numSmrg > 256U) {
+        numCb == 0U || numCb > kSmmuBanks || numSmrg == 0U || numSmrg > kSmmuGroups) {
         out.status = SmmuAuditStatus::BadArgs;
         return out;
     }
