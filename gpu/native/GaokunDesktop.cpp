@@ -115,13 +115,13 @@ Desktop *desktop;
 Desktop *published;
 IOService *publishedAcc;
 perfstats::Tracker perfTracker{};
-void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uint64_t nowUs, bool force) {
+void publishPerfStats(const perfstats::Interval &interval, bool busyValid, uint32_t recoveries, uint64_t nowUs, bool force) {
     auto *acc = __atomic_load_n(&publishedAcc, __ATOMIC_ACQUIRE);
     if (!acc) return;
     const uint32_t usedMiB = __atomic_load_n(&native_adreno_pool_stats[3], __ATOMIC_RELAXED);
     const uint64_t pool = NativeAdrenoMemory::poolBytes();
     perfstats::Snapshot snap{};
-    if (!perfTracker.observe(busyPct, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
+    if (!perfTracker.observe(interval, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
         return;
     ifpc::BurstLeaseStats ifpcStats{};
     gaokun_ifpc_stats(&ifpcStats);
@@ -635,7 +635,7 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
        !acc->setProperty("model","Qualcomm Adreno 690") ||
        !acc->start(parent) || !acc->metaCast(base) || !acc->getRegistryEntryID())return -217;
     __atomic_store_n(&publishedAcc,acc,__ATOMIC_RELEASE);
-    publishPerfStats(0u,false,0u,0ULL,true);
+    publishPerfStats({},false,0u,0ULL,true);
     acc->registerService(kIOServiceAsynchronous);
     __atomic_store_n(&published,&s,__ATOMIC_RELEASE);
 #if GK3_MAIN
