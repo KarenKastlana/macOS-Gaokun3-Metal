@@ -22,7 +22,7 @@ from device_package import (
     validate_gpu_options,
     validate_video_options,
     BACKUP,
-    CA_PACE, APP_METAL, DISP_REP, WIFI_PS, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
+    CA_PACE, APP_METAL, DISP_REP, NVME_APST, WIFI_PS, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
     D31,
     DISPLAY_IRQ,
     GPU_FENCE,
@@ -934,6 +934,9 @@ def macos_plan(nm_test=None, *, controls=None, identity_hash=None):
     if DISP_REP in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-disp-rep\0", b"GaokunDisplayReport\0")),
                 "kernel lacks DCP/swap display IOReport support")
+    if NVME_APST in effective(flags):
+        require(all(m in paths[newslot].read_bytes() for m in (b"gk-nvme-apst\0", b"GaokunNvmeApst\0")),
+                "kernel lacks NVMe APST support")
     if WIFI_PS in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-wifi-ps\0", b"GaokunWifiPs\0")),
                 "kernel lacks Wi-Fi WMI STA BMPS support")
