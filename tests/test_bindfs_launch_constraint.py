@@ -70,8 +70,6 @@ class TestScopedBindfsLaunchConstraint(unittest.TestCase):
         self.assertIn('"scoped-bindfs-launch-constraint.patch"', dev_text)
 
         env = dict(os.environ)
-        if not (ROOT / ".build/26C62/layout.json").is_file() and not env.get("GK3_APFS_LAYOUT"):
-            env.setdefault("GK3_OS", "26C5035r")
         subprocess.run(
             [
                 sys.executable, "-B", "-c",

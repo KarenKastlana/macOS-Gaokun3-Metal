@@ -16,7 +16,10 @@ assert "ego_pen::start();" in touch_src
 assert "ego_pen::palmActive()" in touch_src
 assert "gaokun_pen_report(pkt,n);" in hid_src
 assert "gaokun_pen_disconnected();" in hid_src
-assert 'verify_hid(hid, prior, "__ZTV9GaokunPen")' in abi_src
+assert (
+    'verify_hid(hid, "__ZTV9GaokunPen")' in abi_src
+    or 'verify_hid(hid, prior, "__ZTV9GaokunPen")' in abi_src
+)
 assert "gaokun_pen_stream" in pen_src
 assert "gaokun_pen_frame" in pen_src and "gaokun_pen_diag" in pen_src and "gaokun_pen_ctrl" in pen_src
 assert "kTlmmSpan = 0x60000" in pen_src

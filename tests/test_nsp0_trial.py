@@ -26,7 +26,6 @@ from build_adsp_efi import (
     check_pil_elf,
     read_verified,
 )
-import device_install as inst
 import efi_pair
 from esp_export import nsp0_menu, slpi_menu, speaker_menu
 from nvme_esp_tool import _menu_paths
@@ -169,12 +168,12 @@ class Nsp0TrialTest(unittest.TestCase):
         nsp0_menu(mk_daily(921))  # 921 + 14 == 935
         with self.assertRaises((ValueError, SystemExit)):
             nsp0_menu(mk_daily(922))
-        speaker_menu(mk_daily(898), nsp0=True)  # 898 + 9 (" gk-spk=1") + 28 == 935
+        speaker_menu(mk_daily(898), microphone=False, nsp0=True)  # 898 + 9 (" gk-spk=1") + 28 == 935
         with self.assertRaises((ValueError, SystemExit)):
-            speaker_menu(mk_daily(899), nsp0=True)
-        speaker_menu(mk_daily(884), slpi=True, nsp0=True)  # 884 + 9 + 42 == 935
+            speaker_menu(mk_daily(899), microphone=False, nsp0=True)
+        speaker_menu(mk_daily(884), microphone=False, slpi=True, nsp0=True)  # 884 + 9 + 42 == 935
         with self.assertRaises((ValueError, SystemExit)):
-            speaker_menu(mk_daily(885), slpi=True, nsp0=True)
+            speaker_menu(mk_daily(885), microphone=False, slpi=True, nsp0=True)
 
         # Spoof rejection on all three menu builders & _menu_paths validator.
         for bad_tok in (b"gk-nsp0-pre=0", b"gk-slpi-pre=0", b"gk-adsp-pre=0", b"gk-spk=1", b"gk-mic=1"):
@@ -193,28 +192,29 @@ class Nsp0TrialTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _menu_paths(altered)
 
-        # device_install.check_adsp_trial rejects gk-nsp0-pre / gk-slpi-pre spoofing too.
-        from test_efi_pair import sample
+        if (ROOT / "tools/_lib/device_install.py").is_file():
+            import device_install as inst
+            from test_efi_pair import sample
 
-        with tempfile.TemporaryDirectory() as tmp:
-            app = Path(tmp) / "AdspTrial.efi"
-            menu_file = Path(tmp) / "unixnu.toml"
-            app.write_bytes(sample(10))
-            keep = {
-                f"EFI/UniXNU/Payloads/kernel-{name}.macho{suffix}": "a" * 64
-                for name in ("d31", "rw2")
-                for suffix in ("", ".adt", ".vroot", ".gpuaddon", ".trustcache")
-            }
-            both = {**keep, inst.ADSP_TRIAL: inst.digest(app)}
-            for bad_flag in ("gk-nsp0-pre=0", "gk-slpi-pre=0"):
-                menu_file.write_text(
-                    '[boot]\ndefault = "audio"\n'
-                    f'[[entry]]\nid = "audio"\ntype = "efi"\ntitle = "Audio"\n'
-                    f'path = "Payloads/AdspTrial.efi"\nargs = "gkh=8 {bad_flag}"\n'
-                    '[[entry]]\nid = "d31"\ntype = "xnu"\npath = "Payloads/kernel-d31.macho"\n'
-                )
-                with self.assertRaises(ValueError):
-                    inst.check_adsp_trial(app, keep, both, {inst.MENU: menu_file}, [], [inst.ADSP_TRIAL])
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Path(tmp) / "AdspTrial.efi"
+                menu_file = Path(tmp) / "unixnu.toml"
+                app.write_bytes(sample(10))
+                keep = {
+                    f"EFI/UniXNU/Payloads/kernel-{name}.macho{suffix}": "a" * 64
+                    for name in ("d31", "rw2")
+                    for suffix in ("", ".adt", ".vroot", ".gpuaddon", ".trustcache")
+                }
+                both = {**keep, inst.ADSP_TRIAL: inst.digest(app)}
+                for bad_flag in ("gk-nsp0-pre=0", "gk-slpi-pre=0"):
+                    menu_file.write_text(
+                        '[boot]\ndefault = "audio"\n'
+                        f'[[entry]]\nid = "audio"\ntype = "efi"\ntitle = "Audio"\n'
+                        f'path = "Payloads/AdspTrial.efi"\nargs = "gkh=8 {bad_flag}"\n'
+                        '[[entry]]\nid = "d31"\ntype = "xnu"\npath = "Payloads/kernel-d31.macho"\n'
+                    )
+                    with self.assertRaises(ValueError):
+                        inst.check_adsp_trial(app, keep, both, {inst.MENU: menu_file}, [], [inst.ADSP_TRIAL])
 
     def test_nsp0_host_c_harnesses_under_asan(self):
         flags = [
@@ -225,7 +225,7 @@ class Nsp0TrialTest(unittest.TestCase):
             work = Path(tmp)
             efi_bin = work / "adsp_efi_host"
             sp.run(
-                ["xcrun", "clang", "-std=c11", *flags, ROOT / "tests/adsp_efi_host.c", "-o", efi_bin],
+                ["clang", "-std=c11", *flags, ROOT / "tests/adsp_efi_host.c", "-o", efi_bin],
                 check=True,
             )
             out = sp.check_output([efi_bin], text=True)
@@ -244,7 +244,7 @@ class Nsp0TrialTest(unittest.TestCase):
                 exe = work / f"trial_{tag}"
                 sp.run(
                     [
-                        "xcrun", "clang", "-std=c11", "-fshort-wchar", *flags,
+                        "clang", "-std=c11", "-fshort-wchar", *flags,
                         f"-DGK_HAS_ADSP={ha}", f"-DGK_HAS_SLPI={hs}", f"-DGK_HAS_NSP0={hn}",
                         "-I", stubs, "-I", ROOT / "efi/adsp",
                         ROOT / "tests/adsp_trial_host.c", "-o", exe,

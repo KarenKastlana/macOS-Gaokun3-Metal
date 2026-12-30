@@ -189,6 +189,12 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
             self.assertGreater(data["cosine"], 0.999)
 
     def test_zero_daily_boot_args_change(self):
+        have_ref = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", "origin/rework"],
+            capture_output=True, text=True,
+        )
+        if have_ref.returncode != 0:
+            self.skipTest("origin/rework ref not present in checkout")
         res = subprocess.run(
             ["git", "-C", str(ROOT), "diff", "origin/rework", "--",
              "board/gaokun3/configs/rework-daily.args"],

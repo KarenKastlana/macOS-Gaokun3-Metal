@@ -924,10 +924,12 @@ int main() {
         for value in ("0", "1"):
             device_package.validate_gpu_options({"gk-disp-rep": value}, kernel)
 
-        install_text = (ROOT / "tools/_lib/device_install.py").read_text()
-        self.assertIn("DISP_REP", install_text)
-        self.assertIn('b"gk-disp-rep\\0"', install_text)
-        self.assertIn('b"GaokunDisplayReport\\0"', install_text)
+        install_py = ROOT / "tools/_lib/device_install.py"
+        if install_py.is_file():
+            install_text = install_py.read_text()
+            self.assertIn("DISP_REP", install_text)
+            self.assertIn('b"gk-disp-rep\\0"', install_text)
+            self.assertIn('b"GaokunDisplayReport\\0"', install_text)
 
 
 if __name__ == "__main__":

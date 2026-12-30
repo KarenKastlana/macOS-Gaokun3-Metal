@@ -992,8 +992,6 @@ int main() {
 
     def test_device_package_whitelists_hid_sensors_switch(self):
         env = dict(os.environ)
-        if not (ROOT / ".build/26C62/layout.json").is_file():
-            env.setdefault("GK3_OS", "26C5035r")
         subprocess.run(
             [
                 sys.executable, "-c",
@@ -1024,7 +1022,6 @@ int main() {
         if cai is None:
             self.skipTest("UniXNU-caihong upstream repo not cached")
         env = dict(os.environ)
-        env["GK3_OS"] = "26C5035r"
         env["GK3_UPSTREAM_DIR"] = str(cai.parent)
         out = subprocess.check_output(
             [
