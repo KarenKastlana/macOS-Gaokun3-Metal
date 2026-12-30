@@ -170,9 +170,7 @@ extern "C" void gaokun_llcc_gpu_cold(int (*read32)(void *, uint32_t, uint32_t *)
     if (mode == kModeOff)
         return;
     const bool llccReady = ensureLlccInitialized(mode);
-    const bool gpuSliceActive =
-        llccReady && gLlccData.accessible && gLlccData.errCount == 0u &&
-        (gLlccData.activeMask & (1u << kScidGpu)) != 0u;
+    const bool gpuSliceActive = llccReady && isSliceVerifiedActive(gLlccData, kScidGpu);
     uint32_t expected = 0u;
     if (!__atomic_compare_exchange_n(&gGpuColdState, &expected, 1u, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))

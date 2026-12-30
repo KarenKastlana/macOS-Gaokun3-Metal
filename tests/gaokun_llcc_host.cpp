@@ -31,6 +31,12 @@ struct MockLlccHw {
     bool     actTriggered[32]{};
     bool     dropAttr1Write[32]{};
     bool     hangActivate[32]{};
+    // Fault-injection hooks for PR #158 review regression coverage:
+    uint32_t statusReadCount[32]{};
+    uint32_t dropToDeactAfterReads[32]{}; // After N status reads, report kStatusDeactivate
+    uint32_t preSettlePolls[32]{};        // Countdown before transient preStatus settles
+    uint32_t preSettleValue[32]{};
+    uint32_t activeStatusVal[32]{};       // Custom ACTIVE status word (e.g. 0x3f0001 live bits)
 
     uint32_t readCount = 0u;
     uint32_t writeCount = 0u;
@@ -38,8 +44,10 @@ struct MockLlccHw {
     std::vector<WriteRec> writes;
 
     MockLlccHw() {
-        for (unsigned i = 0; i < 32u; ++i)
+        for (unsigned i = 0; i < 32u; ++i) {
             status[i] = kStatusDeactivate; // Live gaokun3 silicon: all slices start 0x2
+            activeStatusVal[i] = kStatusActivate;
+        }
     }
 
     static bool readRo(void *cookie, uint32_t pagePa, uint32_t off, uint32_t *val) {
@@ -68,10 +76,19 @@ struct MockLlccHw {
         assert(pagePa >= kLlccBcastBasePa && off == kOffInPageStatus);
         const uint32_t sid = (pagePa - kLlccBcastBasePa) / kPageBytes;
         assert(sid < 32u);
+        ++hw.statusReadCount[sid];
+        if (!hw.actTriggered[sid] && hw.preSettlePolls[sid] > 0u) {
+            if (hw.statusReadCount[sid] > hw.preSettlePolls[sid])
+                hw.status[sid] = hw.preSettleValue[sid];
+        }
         if (hw.actTriggered[sid] && !hw.hangActivate[sid] && hw.actPollsLeft[sid] > 0u) {
             --hw.actPollsLeft[sid];
             if (hw.actPollsLeft[sid] == 0u)
-                hw.status[sid] = kStatusActivate;
+                hw.status[sid] = hw.activeStatusVal[sid];
+        }
+        if (hw.dropToDeactAfterReads[sid] > 0u &&
+            hw.statusReadCount[sid] > hw.dropToDeactAfterReads[sid]) {
+            hw.status[sid] = kStatusDeactivate;
         }
         *val = hw.status[sid];
         return true;
@@ -106,7 +123,7 @@ struct MockLlccHw {
         if (prev == (kActCtrlOpcodeActivate | kActCtrlTrig) && val == kActCtrlOpcodeActivate) {
             hw.actTriggered[sid] = true;
             if (!hw.hangActivate[sid] && hw.actPollsLeft[sid] == 0u)
-                hw.status[sid] = kStatusActivate;
+                hw.status[sid] = hw.activeStatusVal[sid];
         }
         return true;
     }
@@ -124,13 +141,21 @@ struct MockGpuHw {
         {kRegGbifScacheCntl1, 0x0u},
         {kRegUcheGbifGxConfig, 0x010200e1u},
     };
+    uint32_t readCount = 0u;
     uint32_t writeCount = 0u;
     bool failRead = false;
     bool failWrite = false;
+    uint32_t failReadAfter = 0u;  // If >0, reads strictly after N return -1
+    uint32_t failWriteOn = 0u;    // If >0, the Nth write returns -1
+    uint32_t failWriteAfter = 0u; // If >0, writes strictly after N return -1
+    bool failCntl1Write = false;
+    bool dropCntl1Write = false; // Returns 0 on CNTL1 write without updating register
 
     static int read32(void *cookie, uint32_t reg, uint32_t *val) {
         auto &hw = *static_cast<MockGpuHw *>(cookie);
-        if (hw.failRead) return -1;
+        ++hw.readCount;
+        if (hw.failRead || (hw.failReadAfter > 0u && hw.readCount > hw.failReadAfter))
+            return -1;
         auto it = hw.regs.find(reg);
         if (it == hw.regs.end()) return -1;
         *val = it->second;
@@ -140,8 +165,14 @@ struct MockGpuHw {
     static int write32(void *cookie, uint32_t reg, uint32_t val) {
         auto &hw = *static_cast<MockGpuHw *>(cookie);
         assert(isAllowedGpuWriteReg(reg));
-        if (hw.failWrite) return -1;
-        ++hw.writeCount;
+        const uint32_t attempt = hw.writeCount + 1u;
+        if (hw.failWrite || (hw.failCntl1Write && reg == kRegGbifScacheCntl1) ||
+            (hw.failWriteOn > 0u && attempt == hw.failWriteOn) ||
+            (hw.failWriteAfter > 0u && attempt > hw.failWriteAfter))
+            return -1;
+        hw.writeCount = attempt;
+        if (hw.dropCntl1Write && reg == kRegGbifScacheCntl1)
+            return 0;
         hw.regs[reg] = val;
         return 0;
     }
@@ -442,6 +473,266 @@ void testFailClosedPaths() {
     }
 }
 
+void testPostVerifyFinalReadbackDrop() {
+    // 1. Newly activated SCID 12 confirms 0x1 during activation poll, then drops to 0x2
+    //    on final Step 4 snapshot -> clear activeMask bit 12, fail PostVerify, 0 GBIF writes!
+    {
+        MockLlccHw hw;
+        // Reads on SCID 12: #1 pre-read (0x2), #2 activation poll (0x1), #3 final post-read (0x2).
+        hw.dropToDeactAfterReads[kScidGpu] = 2u;
+        Snapshot snap{};
+        snap.mode = kModeGpuGbif;
+        assert(!activateLlcc(kModeGpuGbif, hw.io(), snap.llcc));
+        assert(snap.llcc.errCount == 1u);
+        assert(snap.llcc.failStep == FailStep::PostVerify && snap.llcc.failSid == kScidGpu);
+        assert((snap.llcc.activeMask & (1u << kScidGpu)) == 0u);
+        assert(!isSliceVerifiedActive(snap.llcc, kScidGpu));
+
+        MockGpuHw gpuHw;
+        assert(!configureGpuGbif(kModeGpuGbif, isSliceVerifiedActive(snap.llcc, kScidGpu),
+                                 gpuHw.io(), snap.gpu));
+        assert(snap.gpu.skippedNoSlice && gpuHw.writeCount == 0u);
+
+        char buf[kFormatBufBytes]{};
+        assert(formatStatus(buf, sizeof(buf), snap) > 0);
+        assert(strstr(buf, "fail(step=13 sid=12 ") != nullptr);
+        assert(strstr(buf, "gpu=skip(") != nullptr);
+    }
+
+    // 2. Firmware pre-activated SCID 12 (preStatus=0x1) drops to 0x2 at final snapshot ->
+    //    same: clear activeMask bit 12, fail PostVerify, 0 GBIF writes!
+    {
+        MockLlccHw hw;
+        hw.status[kScidGpu] = kStatusActivate;
+        hw.attr0[kScidGpu] = 0x0fff0000u;
+        hw.attr1[kScidGpu] = 0x20000018u;
+        // Reads on pre-active SCID 12: #1 pre-read (0x1), #2 final post-read (0x2).
+        hw.dropToDeactAfterReads[kScidGpu] = 1u;
+        LlccState st{};
+        assert(!activateLlcc(kModeGpuGbif, hw.io(), st));
+        assert(st.errCount == 1u);
+        assert(st.failStep == FailStep::PostVerify && st.failSid == kScidGpu);
+        assert((st.activeMask & (1u << kScidGpu)) == 0u);
+        assert(!isSliceVerifiedActive(st, kScidGpu));
+
+        MockGpuHw gpuHw;
+        GpuGbifState gs{};
+        assert(!configureGpuGbif(kModeGpuGbif, isSliceVerifiedActive(st, kScidGpu), gpuHw.io(), gs));
+        assert(gs.skippedNoSlice && gpuHw.writeCount == 0u);
+    }
+
+    // 3. Live silicon upper occupancy bits (s1=0x3f0001) remain valid ACTIVE.
+    {
+        MockLlccHw hw;
+        hw.activeStatusVal[kScidCpuss] = 0x003f0001u;
+        LlccState st{};
+        assert(activateLlcc(kModeGpuGbif, hw.io(), st));
+        assert(st.errCount == 0u);
+        assert(isSliceVerifiedActive(st, kScidCpuss));
+        assert(isSliceVerifiedActive(st, kScidGpu));
+        assert(st.slices[0].postStatus == 0x003f0001u);
+    }
+}
+
+void testPreStatusAmbiguousFailClosed() {
+    // 1. Ambiguous preStatus (0, 3, 0xffffffff) on SCID 12 -> ZERO LLCC writes to ANY slice,
+    //    ZERO GBIF writes, FailStep::PreStatus.
+    for (uint32_t badPre : {0u, 3u, 0xffffffffu}) {
+        MockLlccHw hw;
+        hw.status[kScidGpu] = badPre;
+        Snapshot snap{};
+        snap.mode = kModeGpuGbif;
+        assert(!activateLlcc(kModeGpuGbif, hw.io(), snap.llcc));
+        assert(snap.llcc.accessible && snap.llcc.errCount == 1u);
+        assert(snap.llcc.failStep == FailStep::PreStatus && snap.llcc.failSid == kScidGpu);
+        assert(snap.llcc.activeMask == 0u);
+        assert(hw.writeCount == 0u); // ZERO LLCC writes even to Stage 1 slices!
+        if (badPre == 0xffffffffu)
+            assert(hw.delayTotalUs == 0u); // Immediate fail-closed on bus fault
+        else
+            assert(hw.delayTotalUs == kPollMaxUs); // Bounded poll before aborting
+
+        MockGpuHw gpuHw;
+        assert(!configureGpuGbif(kModeGpuGbif, isSliceVerifiedActive(snap.llcc, kScidGpu),
+                                 gpuHw.io(), snap.gpu));
+        assert(snap.gpu.skippedNoSlice && gpuHw.writeCount == 0u);
+
+        char buf[kFormatBufBytes]{};
+        assert(formatStatus(buf, sizeof(buf), snap) > 0);
+        assert(strstr(buf, "fail(step=14 sid=12 ") != nullptr);
+    }
+
+    // 2. Transient 0x0 and 0x3 settling to DEACTIVATED (0x2) within kPollMaxUs succeed cleanly,
+    //    and PCB_ACT == 0xffffffffu (real gaokun3 hardware value) stays unaffected.
+    for (uint32_t transient : {0u, 3u}) {
+        MockLlccHw hw;
+        hw.pcbAct = 0xffffffffu;
+        hw.status[kScidGpu] = transient;
+        hw.preSettlePolls[kScidGpu] = 3u;
+        hw.preSettleValue[kScidGpu] = kStatusDeactivate;
+        LlccState st{};
+        assert(activateLlcc(kModeGpuGbif, hw.io(), st));
+        assert(st.errCount == 0u && isSliceVerifiedActive(st, kScidGpu));
+        assert(hw.delayTotalUs >= 2u && hw.delayTotalUs < kPollMaxUs);
+    }
+
+    // 3. Transient 0x0 settling to pre-ACTIVE (0x1) preserves the slice without writing ATTR0/1.
+    {
+        MockLlccHw hw;
+        hw.status[kScidGpu] = 0u;
+        hw.attr0[kScidGpu] = 0x12345678u;
+        hw.attr1[kScidGpu] = 0x87654321u;
+        hw.preSettlePolls[kScidGpu] = 2u;
+        hw.preSettleValue[kScidGpu] = 0x003f0001u;
+        LlccState st{};
+        assert(activateLlcc(kModeGpuGbif, hw.io(), st));
+        assert(st.errCount == 0u && isSliceVerifiedActive(st, kScidGpu));
+        assert((st.keptMask & (1u << kScidGpu)) != 0u);
+        for (const auto &w : hw.writes) {
+            assert(w.pagePa != slicePagePa(kScidGpu));
+            assert(!(w.pagePa == kPageAttrs &&
+                     (w.off == sliceAttr0PageOff(kScidGpu) || w.off == sliceAttr1PageOff(kScidGpu))));
+        }
+        assert(hw.attr0[kScidGpu] == 0x12345678u && hw.attr1[kScidGpu] == 0x87654321u);
+    }
+}
+
+void testGbifPartialWriteRollbackAndUnknownPost() {
+    // (a) CNTL0 succeeds, CNTL1 write fails -> masked CNTL0 rollback succeeds & verified!
+    {
+        MockGpuHw gpuHw;
+        gpuHw.regs[kRegGbifScacheCntl0] = 0x00010005u;
+        gpuHw.regs[kRegGbifScacheCntl1] = 0x56000000u;
+        gpuHw.failCntl1Write = true;
+
+        Snapshot snap{};
+        snap.mode = kModeGpuGbif;
+        assert(!configureGpuGbif(kModeGpuGbif, true, gpuHw.io(), snap.gpu));
+        assert(snap.gpu.valid && snap.gpu.ioErr && snap.gpu.written);
+        assert(snap.gpu.partialWrite && snap.gpu.rollbackAttempted && snap.gpu.rollbackOk);
+        assert(snap.gpu.postKnown && !snap.gpu.verifyOk);
+        // Hardware CNTL0 was cleanly restored to preCntl0 (preserving reserved bits)!
+        assert(gpuHw.regs[kRegGbifScacheCntl0] == 0x00010005u);
+        assert(gpuHw.regs[kRegGbifScacheCntl1] == 0x56000000u);
+        assert(snap.gpu.postCntl0 == 0x00010005u && snap.gpu.postCntl1 == 0x56000000u);
+
+        char buf[kFormatBufBytes]{};
+        assert(formatStatus(buf, sizeof(buf), snap) > 0);
+        assert(strstr(buf, "gpu=err(pre=0x10005/0x56000000 post=0x10005/0x56000000 ok=0/0 partial=1 rb=1 uche=0x10200e1)") != nullptr);
+    }
+
+    // (b) CNTL0 succeeds, CNTL1 fails, rollback write ALSO fails, fresh readback succeeds ->
+    //     truthfully reports postCntl0=0x13105, partial=1, rb=0!
+    {
+        MockGpuHw gpuHw;
+        gpuHw.regs[kRegGbifScacheCntl0] = 0x00010005u;
+        gpuHw.regs[kRegGbifScacheCntl1] = 0x56000000u;
+        gpuHw.failWriteAfter = 1u; // Write #1 (CNTL0) succeeds; CNTL1 & rollback writes fail!
+
+        Snapshot snap{};
+        snap.mode = kModeGpuGbif;
+        assert(!configureGpuGbif(kModeGpuGbif, true, gpuHw.io(), snap.gpu));
+        assert(snap.gpu.valid && snap.gpu.ioErr && snap.gpu.written);
+        assert(snap.gpu.partialWrite && snap.gpu.rollbackAttempted && !snap.gpu.rollbackOk);
+        assert(snap.gpu.postKnown && !snap.gpu.verifyOk);
+        assert(snap.gpu.postCntl0 == 0x00013105u && snap.gpu.postCntl1 == 0x56000000u);
+
+        char buf[kFormatBufBytes]{};
+        assert(formatStatus(buf, sizeof(buf), snap) > 0);
+        assert(strstr(buf, "gpu=err(pre=0x10005/0x56000000 post=0x13105/0x56000000 ok=1/0 partial=1 rb=0 uche=0x10200e1)") != nullptr);
+    }
+
+    // (c) CNTL0 succeeds, CNTL1 fails, rollback readback fails -> post=unknown, partial=1, rb=0,
+    //     and post-IFPC same=0 (never compares against stale pre)!
+    {
+        MockGpuHw gpuHw;
+        gpuHw.failCntl1Write = true;
+        gpuHw.failReadAfter = 3u; // Initial 3 pre-reads succeed; rollback reads fail!
+
+        Snapshot snap{};
+        snap.mode = kModeGpuGbif;
+        assert(!configureGpuGbif(kModeGpuGbif, true, gpuHw.io(), snap.gpu));
+        assert(snap.gpu.valid && snap.gpu.ioErr && snap.gpu.written);
+        assert(snap.gpu.partialWrite && snap.gpu.rollbackAttempted && !snap.gpu.rollbackOk);
+        assert(!snap.gpu.postKnown && !snap.gpu.verifyOk);
+
+        gpuHw.failReadAfter = 0u;
+        assert(sampleGpuPostIfpc(MockGpuHw::read32, &gpuHw, 1u, snap.ifpc));
+        char buf[kFormatBufBytes]{};
+        assert(formatStatus(buf, sizeof(buf), snap) > 0);
+        assert(strstr(buf, "gpu=err(pre=0x0/0x0 post=unknown partial=1 rb=0 uche=0x10200e1)") != nullptr);
+        assert(strstr(buf, "ifpc=ok(gxOff=1 same=0 ") != nullptr);
+    }
+
+    // (d) Both CNTL0 & CNTL1 writes succeed, post-write readback fails -> post=unknown, same=0.
+    {
+        MockGpuHw gpuHw;
+        gpuHw.failReadAfter = 3u; // Initial 3 pre-reads succeed; post-write readback fails!
+
+        Snapshot snap{};
+        snap.mode = kModeGpuGbif;
+        assert(!configureGpuGbif(kModeGpuGbif, true, gpuHw.io(), snap.gpu));
+        assert(snap.gpu.valid && snap.gpu.ioErr && snap.gpu.written);
+        assert(!snap.gpu.partialWrite && !snap.gpu.postKnown && !snap.gpu.verifyOk);
+
+        gpuHw.failReadAfter = 0u;
+        assert(sampleGpuPostIfpc(MockGpuHw::read32, &gpuHw, 2u, snap.ifpc));
+        char buf[kFormatBufBytes]{};
+        assert(formatStatus(buf, sizeof(buf), snap) > 0);
+        assert(strstr(buf, "gpu=err(pre=0x0/0x0 post=unknown uche=0x10200e1)") != nullptr);
+        assert(strstr(buf, "ifpc=ok(gxOff=2 same=0 ") != nullptr);
+    }
+
+    // (e) Worst-case formatted status length strictly fits inside kFormatBufBytes (1024 B).
+    {
+        Snapshot worst{};
+        worst.mode = kModeDispCmpt;
+        worst.llcc.attempted = true;
+        worst.llcc.accessible = true;
+        worst.llcc.hwInfo = 0xffffffffu;
+        worst.llcc.status0 = 0xffffffffu;
+        worst.llcc.numBanks = 8u;
+        worst.llcc.preGlobals = {0xffffffffu, 0xffffffffu, true, 0xffffffffu, true, 0xffffffffu};
+        worst.llcc.postGlobals = {0xffffffffu, 0xffffffffu, true, 0xffffffffu, true, 0xffffffffu};
+        worst.llcc.activeMask = 0xffffffffu;
+        worst.llcc.errCount = 99u;
+        worst.llcc.failStep = FailStep::PreStatus;
+        worst.llcc.failSid = 31u;
+        worst.llcc.failReg = 0x0001f004u;
+        worst.llcc.failGot = 0xffffffffu;
+        worst.llcc.failWant = 0xffffffffu;
+        for (size_t i = 0; i < kSliceCount; ++i) {
+            worst.llcc.slices[i] = {kSliceConfigs[i].sid, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+        }
+        worst.gpu = {true, true, true, false, false, true, true, true, false,
+                     0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+        worst.ifpc = {true, false, 0xffffffffu, 0xffffffffu, 0xffffffffu, 999999u};
+        char buf[kFormatBufBytes]{};
+        assert(formatStatus(buf, sizeof(buf), worst) > 0);
+        const int n = formatStatus(buf, sizeof(buf), worst);
+        assert(n > 0 && size_t(n) < kFormatBufBytes);
+    }
+
+    // (f) Silent write drop on CNTL1 (write32 returns 0, readback mismatch ok0 && !ok1) ->
+    //     partialWrite=1, masked rollback of CNTL0 verified, rb=1!
+    {
+        MockGpuHw gpuHw;
+        gpuHw.regs[kRegGbifScacheCntl0] = 0x00010005u;
+        gpuHw.regs[kRegGbifScacheCntl1] = 0x56000000u;
+        gpuHw.dropCntl1Write = true;
+
+        Snapshot snap{};
+        snap.mode = kModeGpuGbif;
+        assert(!configureGpuGbif(kModeGpuGbif, true, gpuHw.io(), snap.gpu));
+        assert(snap.gpu.valid && !snap.gpu.ioErr && snap.gpu.written);
+        assert(snap.gpu.partialWrite && snap.gpu.rollbackAttempted && snap.gpu.rollbackOk);
+        assert(snap.gpu.postKnown && !snap.gpu.verifyOk);
+        assert(gpuHw.regs[kRegGbifScacheCntl0] == 0x00010005u);
+        assert(gpuHw.regs[kRegGbifScacheCntl1] == 0x56000000u);
+        assert(snap.gpu.postCntl0 == 0x00010005u && snap.gpu.postCntl1 == 0x56000000u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -452,6 +743,9 @@ int main() {
     testStage3DispAndCmpt();
     testAlreadyActiveSliceUntouched();
     testFailClosedPaths();
+    testPostVerifyFinalReadbackDrop();
+    testPreStatusAmbiguousFailClosed();
+    testGbifPartialWriteRollbackAndUnknownPost();
     printf("PASS gaokun_llcc_host\n");
     return 0;
 }

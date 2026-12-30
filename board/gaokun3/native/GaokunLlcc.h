@@ -188,7 +188,13 @@ inline constexpr uint32_t sliceCapKiB(uint32_t attr1, uint8_t numBanks) {
 }
 
 inline constexpr bool isSliceActiveStatus(uint32_t status) {
-    return (status & (kStatusActivate | kStatusDeactivate)) == kStatusActivate;
+    return status != 0xffffffffu &&
+           (status & (kStatusActivate | kStatusDeactivate)) == kStatusActivate;
+}
+
+inline constexpr bool isSliceDeactivatedStatus(uint32_t status) {
+    return status != 0xffffffffu &&
+           (status & (kStatusActivate | kStatusDeactivate)) == kStatusDeactivate;
 }
 
 static_assert(encodeAttr0(kSliceConfigs[0]) == 0x0fff0000u, "CPUSS ATTR0");
@@ -325,6 +331,8 @@ enum class FailStep : uint8_t {
     ActTrig     = 10,
     ActTimeout  = 11,
     PostRead    = 12,
+    PostVerify  = 13,
+    PreStatus   = 14,
 };
 
 struct LlccGlobalRegs {
@@ -370,12 +378,28 @@ struct GpuGbifState {
     bool     written;
     bool     skippedNoSlice;
     bool     verifyOk;
+    bool     postKnown;
+    bool     partialWrite;
+    bool     rollbackAttempted;
+    bool     rollbackOk;
     uint32_t preCntl0;
     uint32_t preCntl1;
     uint32_t postCntl0;
     uint32_t postCntl1;
     uint32_t ucheGx;
 };
+
+inline constexpr bool isSliceVerifiedActive(const LlccState &st, uint8_t sid) {
+    if (!st.accessible || st.mapErr || st.errCount != 0u)
+        return false;
+    if ((st.activeMask & (1u << sid)) == 0u)
+        return false;
+    for (size_t i = 0; i < kSliceCount; ++i) {
+        if (st.slices[i].sid == sid)
+            return isSliceActiveStatus(st.slices[i].postStatus);
+    }
+    return false;
+}
 
 struct GpuIfpcSample {
     bool     valid;
@@ -477,6 +501,12 @@ inline bool programAndActivateSlice(uint8_t mode, const LlccIo &io,
         out.activeMask |= bit;
         out.keptMask   |= bit;
         return true;
+    }
+    if (!isSliceDeactivatedStatus(preStatus)) {
+        recordFail(out, FailStep::PreStatus, c.sid,
+                   uint32_t(c.sid) * kPageBytes + kOffInPageStatus,
+                   preStatus, kStatusDeactivate);
+        return false;
     }
 
     // 1. Write ATTR1_CFGn(sid) and verify exact readback.
@@ -604,9 +634,55 @@ inline bool activateLlcc(uint8_t mode, const LlccIo &io, LlccState &out) {
         }
     }
 
+    // 2b. Validate initial TRP_STATUSn low 2 bits for ALL stage-eligible slices BEFORE any write.
+    //     Only explicit ACTIVE (0x1) or DEACTIVATED (0x2) is accepted (never applied to PCB_ACT).
+    bool failed = false;
+    for (uint8_t stage = kModeCpuMmu; stage <= mode && !failed; ++stage) {
+        for (size_t i = 0; i < kSliceCount; ++i) {
+            if (kSliceConfigs[i].minStage != stage)
+                continue;
+            const uint8_t sid = kSliceConfigs[i].sid;
+            uint32_t st = out.slices[i].preStatus;
+            if (isSliceActiveStatus(st) || isSliceDeactivatedStatus(st))
+                continue;
+            if (st == 0xffffffffu) {
+                detail::recordFail(out, FailStep::PreStatus, sid,
+                                   uint32_t(sid) * kPageBytes + kOffInPageStatus,
+                                   st, kStatusDeactivate);
+                failed = true;
+                break;
+            }
+            // Transient ambiguous low bits (0x0 or 0x3): bounded-poll until settled.
+            bool settled = false;
+            const uint32_t page = slicePagePa(sid);
+            for (uint32_t us = 0u; us < kPollMaxUs; ++us) {
+                if (io.delayUs)
+                    io.delayUs(io.cookie, 1u);
+                if (!io.readRo(io.cookie, page, kOffInPageStatus, &st)) {
+                    out.mapErr = true;
+                    st = 0xffffffffu;
+                    break;
+                }
+                if (isSliceActiveStatus(st) || isSliceDeactivatedStatus(st)) {
+                    out.slices[i].preStatus = st;
+                    settled = true;
+                    break;
+                }
+                if (st == 0xffffffffu)
+                    break;
+            }
+            if (!settled) {
+                detail::recordFail(out, FailStep::PreStatus, sid,
+                                   uint32_t(sid) * kPageBytes + kOffInPageStatus,
+                                   st, kStatusDeactivate);
+                failed = true;
+                break;
+            }
+        }
+    }
+
     // 3. Program and activate stage-eligible slices in strict stage order (1 -> 2 -> 3);
     //    fail fast on first hardware error.
-    bool failed = false;
     for (uint8_t stage = kModeCpuMmu; stage <= mode && !failed; ++stage) {
         for (size_t i = 0; i < kSliceCount; ++i) {
             if (kSliceConfigs[i].minStage != stage)
@@ -618,7 +694,8 @@ inline bool activateLlcc(uint8_t mode, const LlccIo &io, LlccState &out) {
         }
     }
 
-    // 4. Read-only post-activation snapshot of globals + every tracked slice's status & ATTR0/1.
+    // 4. Read-only post-activation snapshot of globals + every tracked slice's status & ATTR0/1,
+    //    re-verifying that every selected/active slice still reports ACTIVE in final postStatus.
     if (!detail::readGlobalsRo(io, out.hwInfo, out.postGlobals)) {
         out.mapErr = true;
         detail::recordFail(out, FailStep::PostRead, 0u, kOffDisCapAlloc, 0xffffffffu, 0u);
@@ -633,6 +710,16 @@ inline bool activateLlcc(uint8_t mode, const LlccIo &io, LlccState &out) {
             detail::recordFail(out, FailStep::PostRead, sid,
                                uint32_t(sid) * kPageBytes + kOffInPageStatus, 0xffffffffu, 0u);
             return false;
+        }
+        const uint32_t bit = 1u << sid;
+        const bool wasActive = (out.activeMask & bit) != 0u;
+        if (!isSliceActiveStatus(out.slices[i].postStatus)) {
+            out.activeMask &= ~bit;
+            if (wasActive || (!failed && kSliceConfigs[i].minStage <= mode)) {
+                detail::recordFail(out, FailStep::PostVerify, sid,
+                                   uint32_t(sid) * kPageBytes + kOffInPageStatus,
+                                   out.slices[i].postStatus, kStatusActivate);
+            }
         }
     }
     return out.errCount == 0u;
@@ -655,6 +742,7 @@ inline bool configureGpuGbif(uint8_t mode, bool gpuSliceActive, const GpuIo &io,
     out.valid     = true;
     out.postCntl0 = out.preCntl0;
     out.postCntl1 = out.preCntl1;
+    out.postKnown = true;
 
     if (mode < kModeGpuGbif) {
         out.verifyOk = true; // Stage 1: GPU GBIF strictly read-only.
@@ -669,19 +757,62 @@ inline bool configureGpuGbif(uint8_t mode, bool gpuSliceActive, const GpuIo &io,
         return false;
     }
 
+    auto readbackPost = [&]() -> bool {
+        uint32_t r0 = 0u, r1 = 0u;
+        if (io.read32(io.cookie, kRegGbifScacheCntl0, &r0) == 0 &&
+            io.read32(io.cookie, kRegGbifScacheCntl1, &r1) == 0) {
+            out.postCntl0 = r0;
+            out.postCntl1 = r1;
+            out.postKnown = true;
+            return true;
+        }
+        out.postCntl0 = 0u;
+        out.postCntl1 = 0u;
+        out.postKnown = false;
+        return false;
+    };
+
+    auto rollbackRegBits = [&](uint32_t reg, uint32_t mask, uint32_t preVal) -> bool {
+        out.rollbackAttempted = true;
+        uint32_t cur = 0u;
+        if (io.read32(io.cookie, reg, &cur) != 0) {
+            out.postCntl0 = 0u;
+            out.postCntl1 = 0u;
+            out.postKnown = false;
+            return false;
+        }
+        const uint32_t restore = (cur & ~mask) | (preVal & mask);
+        const bool writeOk = (restore == cur) || (io.write32(io.cookie, reg, restore) == 0);
+        if (!readbackPost())
+            return false;
+        const uint32_t after = (reg == kRegGbifScacheCntl0) ? out.postCntl0 : out.postCntl1;
+        return writeOk && ((after & mask) == (preVal & mask)) &&
+               ((after & ~mask) == (cur & ~mask));
+    };
+
     // Exact Linux a6xx_llc_activate() for A690 (ADRENO_6XX_GEN4 + have_mmu500 == true):
     //   CNTL0: rmw(0x00007d00, 0x00003100)
     //   CNTL1: rmw(0x01ffffff, 0x00c6318c) -- strictly preserves bits [31:25] (including HTW [29:25])
     const uint32_t want0 = (out.preCntl0 & ~kCntl0Mask) | kCntl0Expected;
     const uint32_t want1 = (out.preCntl1 & ~kCntl1Mask) | kCntl1Expected;
-    if (io.write32(io.cookie, kRegGbifScacheCntl0, want0) ||
-        io.write32(io.cookie, kRegGbifScacheCntl1, want1)) {
+    out.postCntl0 = 0u;
+    out.postCntl1 = 0u;
+    out.postKnown = false;
+    if (io.write32(io.cookie, kRegGbifScacheCntl0, want0) != 0) {
         out.ioErr = true;
+        (void)readbackPost();
         return false;
     }
     out.written = true;
-    if (io.read32(io.cookie, kRegGbifScacheCntl0, &out.postCntl0) ||
-        io.read32(io.cookie, kRegGbifScacheCntl1, &out.postCntl1)) {
+    if (io.write32(io.cookie, kRegGbifScacheCntl1, want1) != 0) {
+        out.ioErr = true;
+        out.partialWrite = true;
+        const bool rb0 = rollbackRegBits(kRegGbifScacheCntl0, kCntl0Mask, out.preCntl0);
+        out.rollbackOk = rb0 && out.postKnown &&
+                         ((out.postCntl1 & kCntl1Mask) == (out.preCntl1 & kCntl1Mask));
+        return false;
+    }
+    if (!readbackPost()) {
         out.ioErr = true;
         return false;
     }
@@ -689,8 +820,24 @@ inline bool configureGpuGbif(uint8_t mode, bool gpuSliceActive, const GpuIo &io,
                      (out.postCntl0 & ~kCntl0Mask) == (out.preCntl0 & ~kCntl0Mask);
     const bool ok1 = (out.postCntl1 & kCntl1Mask) == kCntl1Expected &&
                      (out.postCntl1 & ~kCntl1Mask) == (out.preCntl1 & ~kCntl1Mask);
-    out.verifyOk = ok0 && ok1;
-    return out.verifyOk;
+    if (ok0 && ok1) {
+        out.verifyOk = true;
+        return true;
+    }
+    if (ok0 != ok1) {
+        out.partialWrite = true;
+        if (ok0) {
+            const bool rb0 = rollbackRegBits(kRegGbifScacheCntl0, kCntl0Mask, out.preCntl0);
+            out.rollbackOk = rb0 && out.postKnown &&
+                             ((out.postCntl1 & kCntl1Mask) == (out.preCntl1 & kCntl1Mask));
+        } else {
+            const bool rb1 = rollbackRegBits(kRegGbifScacheCntl1, kCntl1Mask, out.preCntl1);
+            out.rollbackOk = rb1 && out.postKnown &&
+                             ((out.postCntl0 & kCntl0Mask) == (out.preCntl0 & kCntl0Mask));
+        }
+    }
+    out.verifyOk = false;
+    return false;
 }
 
 inline bool sampleGpuPostIfpc(GpuReadFn read32, void *cookie, uint32_t gxOff, GpuIfpcSample &out) {
@@ -781,15 +928,37 @@ inline int formatStatus(char *out, size_t cap, const Snapshot &s) {
 
     const GpuGbifState &g = s.gpu;
     if (g.valid) {
-        const DecodedCntl0 d0 = decodeCntl0(g.postCntl0);
-        const DecodedCntl1 d1 = decodeCntl1(g.postCntl1);
         const char *tag = g.skippedNoSlice ? "skip" : (g.verifyOk ? (g.written ? "ok" : "ro") : "err");
-        if (!append(snprintf(out + pos, cap - pos,
-                             " gpu=%s(pre=0x%x/0x%x post=0x%x/0x%x ok=%u/%u uche=0x%x)",
-                             tag, g.preCntl0, g.preCntl1, g.postCntl0, g.postCntl1,
-                             unsigned(d0.matchesA690), unsigned(d1.allClientsMatchA690),
-                             g.ucheGx)))
-            return 0;
+        if (g.postKnown) {
+            const DecodedCntl0 d0 = decodeCntl0(g.postCntl0);
+            const DecodedCntl1 d1 = decodeCntl1(g.postCntl1);
+            if (g.partialWrite || g.rollbackAttempted) {
+                if (!append(snprintf(out + pos, cap - pos,
+                                     " gpu=%s(pre=0x%x/0x%x post=0x%x/0x%x ok=%u/%u partial=%u rb=%u uche=0x%x)",
+                                     tag, g.preCntl0, g.preCntl1, g.postCntl0, g.postCntl1,
+                                     unsigned(d0.matchesA690), unsigned(d1.allClientsMatchA690),
+                                     unsigned(g.partialWrite), unsigned(g.rollbackOk), g.ucheGx)))
+                    return 0;
+            } else {
+                if (!append(snprintf(out + pos, cap - pos,
+                                     " gpu=%s(pre=0x%x/0x%x post=0x%x/0x%x ok=%u/%u uche=0x%x)",
+                                     tag, g.preCntl0, g.preCntl1, g.postCntl0, g.postCntl1,
+                                     unsigned(d0.matchesA690), unsigned(d1.allClientsMatchA690),
+                                     g.ucheGx)))
+                    return 0;
+            }
+        } else if (g.partialWrite || g.rollbackAttempted) {
+            if (!append(snprintf(out + pos, cap - pos,
+                                 " gpu=%s(pre=0x%x/0x%x post=unknown partial=%u rb=%u uche=0x%x)",
+                                 tag, g.preCntl0, g.preCntl1,
+                                 unsigned(g.partialWrite), unsigned(g.rollbackOk), g.ucheGx)))
+                return 0;
+        } else {
+            if (!append(snprintf(out + pos, cap - pos,
+                                 " gpu=%s(pre=0x%x/0x%x post=unknown uche=0x%x)",
+                                 tag, g.preCntl0, g.preCntl1, g.ucheGx)))
+                return 0;
+        }
     } else if (g.ioErr) {
         if (!append(snprintf(out + pos, cap - pos, " gpu=err"))) return 0;
     } else {
@@ -798,7 +967,7 @@ inline int formatStatus(char *out, size_t cap, const Snapshot &s) {
 
     const GpuIfpcSample &f = s.ifpc;
     if (f.valid) {
-        const bool same = g.valid && f.cntl0 == g.postCntl0 && f.cntl1 == g.postCntl1;
+        const bool same = g.valid && g.postKnown && f.cntl0 == g.postCntl0 && f.cntl1 == g.postCntl1;
         if (!append(snprintf(out + pos, cap - pos,
                              " ifpc=ok(gxOff=%u same=%u cntl0=0x%x cntl1=0x%x uche=0x%x)",
                              f.gxOffAtSample, unsigned(same), f.cntl0, f.cntl1, f.ucheGx)))

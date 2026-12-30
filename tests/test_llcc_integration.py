@@ -81,6 +81,10 @@ class TestLlccIntegration(unittest.TestCase):
         self.assertIn("isAllowedLlccRwPage", cpp)
         self.assertIn("isAllowedLlccRwWriteOffset", cpp)
         self.assertIn("window->release()", cpp)
+        self.assertIn("isSliceVerifiedActive(gLlccData, kScidGpu)", cpp)
+        self.assertIn("FailStep::PostVerify", hdr)
+        self.assertIn("FailStep::PreStatus", hdr)
+        self.assertIn("post=unknown", hdr)
 
         # Sysctl is strictly read-only.
         self.assertIn("CTLFLAG_RD | CTLFLAG_LOCKED", sys_c)
