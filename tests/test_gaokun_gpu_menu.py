@@ -361,6 +361,34 @@ class TestGpuMenu(unittest.TestCase):
             kernel.read_bytes.return_value = b"gk-nvme-apst\0GaokunNvmeApst\0"
             package.validate_gpu_options(package.effective(f"gk-nvme-apst={value}"), kernel)
 
+    def test_gmu_bw_option_and_kernel_support(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertEqual(package.GMU_BW, "gk-gmu-bw")
+        self.assertIn(package.GMU_BW, package.EXPERIMENTS)
+        self.assertNotIn("gk-gmu-bw", self.arguments(daily))
+        self.assertNotIn("gk-gmu-bw", profile)
+        self.assertNotIn("gk-gmu-bw", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-gmu-bw={value}")["gk-gmu-bw"], value)
+            self.assertEqual(package.options(f"gk-gmu-bw={value}")["gk-gmu-bw"], value)
+        for bad in ("gk-gmu-bw=2", "gk-gmu-bw=yes", "gk-gmu-bw=", "gk-gmu-bw=0 gk-gmu-bw=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.options(bad)
+
+        kernel = mock.Mock()
+        # Omitting gk-gmu-bw keeps old kernels valid without reading bytes.
+        package.validate_gpu_options({}, kernel)
+        kernel.read_bytes.assert_not_called()
+
+        # Both gk-gmu-bw=0 and gk-gmu-bw=1 require a capable kernel carrying both markers.
+        for value in ("0", "1"):
+            for stale in (b"", b"gk-gmu-bw\0", b"gaokun_gmu_bw\0"):
+                kernel.read_bytes.return_value = stale
+                with self.subTest(value=value, stale=stale), self.assertRaises(ValueError):
+                    package.validate_gpu_options(package.effective(f"gk-gmu-bw={value}"), kernel)
+            kernel.read_bytes.return_value = b"gk-gmu-bw\0gaokun_gmu_bw\0"
+            package.validate_gpu_options(package.effective(f"gk-gmu-bw={value}"), kernel)
 
 if __name__ == "__main__":
     unittest.main()
