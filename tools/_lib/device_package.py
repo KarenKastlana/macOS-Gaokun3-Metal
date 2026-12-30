@@ -666,12 +666,13 @@ def validate_video_options(selected, kernel):
 
 
 def validate_gpu_options(selected, kernel):
-    """Check opt-in scanout, page-table, IFPC and DCP/swap IOReport support in the selected payload."""
+    """Check opt-in scanout, page-table, IFPC, display IOReport and NVMe APST support in the selected payload."""
     scan = selected.get(UBWC_SCAN) == "1"
     ttbr = selected.get(GPU_TTBR, "0")
     ifpc = selected.get(GPU_IFPC) == "1"
     disp_rep = DISP_REP in selected
-    if not scan and ttbr == "0" and not ifpc and not disp_rep:
+    nvme_apst = NVME_APST in selected
+    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst:
         return
     image = kernel.read_bytes()
     if scan:
@@ -690,6 +691,9 @@ def validate_gpu_options(selected, kernel):
     if disp_rep:
         require(b"gk-disp-rep\0" in image and b"GaokunDisplayReport\0" in image,
                 "selected image lacks DCP/swap display IOReport support")
+    if nvme_apst:
+        require(b"gk-nvme-apst\0" in image and b"GaokunNvmeApst\0" in image,
+                "selected image lacks NVMe APST support")
 
 
 def requires_mp_probe(selected):

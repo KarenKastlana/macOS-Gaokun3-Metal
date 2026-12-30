@@ -805,6 +805,10 @@ class TestNvmeBlockProps(unittest.TestCase):
         for bad in ("gk-nvme-apst=2", "gk-nvme-apst=-1", "gk-nvme-apst=yes"):
             with self.assertRaises(ValueError):
                 package.effective(bad)
+        install_text = (ROOT / "tools/_lib/device_install.py").read_text()
+        self.assertIn("NVME_APST", install_text)
+        self.assertIn('b"gk-nvme-apst\\0"', install_text)
+        self.assertIn('b"GaokunNvmeApst\\0"', install_text)
 
 
 if __name__ == "__main__":
