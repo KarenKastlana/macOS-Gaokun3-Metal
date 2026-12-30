@@ -272,8 +272,8 @@ int main() {
 
     // When Step 2 (kStepMc0Sh0) is OFF, notifyPanelHz updates lastPanelHz with 0 TCS batches.
     hw.records.clear();
-    assert(notifyPanelHz(rsc, dev, 60u) == 0);
     assert(notifyPanelHz(rsc, dev, 120u) == 0);
+    assert(notifyPanelHz(rsc, dev, 60u) == 0);
     assert(hw.records.empty());
 
     rsc::UncoreDemand quiet{};
@@ -291,7 +291,9 @@ int main() {
     assert(dcvsBudget(rsc, dev, 1u) && dcvsBudget(rsc, dev, 6u));
 
     // Immediate 60 -> 120 -> 60 Hz display refresh notification independent of DCVS ticks:
-    // MUST raise MC0 immediately from 3277 (60 Hz) to 5580 (120 Hz) and drop back to 3277!
+    // MUST raise MC0 immediately from 3277 (60 Hz) to 5580 (120 Hz), stay pinned across
+    // mid-switch stale gaokun_runtime_hz()==60 DCVS polls, drop on notifyPanelHz(60), and
+    // unpin cleanly once DCVS observes 120 Hz after switch completion.
     {
         char hzBuf[512]{};
         assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
@@ -302,8 +304,28 @@ int main() {
         assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
         assert(strstr(hzBuf, "mc0=469/5580 ") != nullptr && strstr(hzBuf, "hz=120 ") != nullptr);
         assert(dcvsBudget(rsc, dev, 1u) && dcvsBudget(rsc, dev, 6u));
+        // Mid-switch DCVS tick still reads gaokun_runtime_hz() == 60 -> MUST NOT drop MC0!
+        hw.records.clear();
+        assert(updateUncoreDemand(rsc, dev, quiet) == 0);
+        assert(hw.records.empty());
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=469/5580 ") != nullptr && strstr(hzBuf, "hz=120 ") != nullptr);
+        // Explicit 60 Hz completion/rollback clears pin and lowers MC0 to 60 Hz floor.
         hw.records.clear();
         assert(notifyPanelHz(rsc, dev, 60u) == 0);
+        assert(hw.records.size() == 1u && hw.records[0].addr[0] == 0x50000u);
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=235/3277 ") != nullptr && strstr(hzBuf, "hz=60 ") != nullptr);
+        // Second 60 -> 120 switch: observing panelHz==120 in updateDemand releases the pin.
+        assert(notifyPanelHz(rsc, dev, 120u) == 0);
+        rsc::UncoreDemand quiet120 = quiet;
+        quiet120.panelHz = 120u;
+        hw.records.clear();
+        assert(updateUncoreDemand(rsc, dev, quiet120) == 0);
+        assert(hw.records.empty());
+        // Pin is now released, so a subsequent 60 Hz demand drops cleanly back to 3277.
+        hw.records.clear();
+        assert(updateUncoreDemand(rsc, dev, quiet) == 0);
         assert(hw.records.size() == 1u && hw.records[0].addr[0] == 0x50000u);
         assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
         assert(strstr(hzBuf, "mc0=235/3277 ") != nullptr && strstr(hzBuf, "hz=60 ") != nullptr);
@@ -678,6 +700,42 @@ class TestRscVoterIntegration(unittest.TestCase):
         self.assertLess(fn_body.index("gRuntimeRate.complete(applied,code)"), fn_body.index("if(applied==60)gaokun_rsc_notify_panel_hz(60u)"))
         self.assertIn('UNCORE_POWER = "gkpw"', DEVICE_PKG_PY)
         self.assertIn("UNCORE_POWER", DEVICE_PKG_PY.split("EXPERIMENTS = (", 1)[1].split(")", 1)[0])
+        self.assertIn("key not in (WIFI_JOIN, UNCORE_POWER)", DEVICE_PKG_PY)
+        self.assertIn('b"gkpw\\0" in image and b"RscVoter init rc=%d mask=%x" in image', DEVICE_PKG_PY)
+
+    def test_gkpw_options_and_kernel_capability_gate(self) -> None:
+        import os, sys
+        lib_dir = str(ROOT / "tools/_lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        # device_package imports release_apfs which reads .build/26C62/layout.json;
+        # skip only when running outside a checkout that has .build/26C62.
+        layout = ROOT / ".build/26C62/layout.json"
+        if not layout.is_file():
+            alt = Path(os.environ.get("GK3_BUILD_DIR", "")) / "26C62/layout.json"
+            if not alt.is_file():
+                self.skipTest("no .build/26C62/layout.json in worktree")
+            import paths, stack
+            paths.BUILD = alt.parents[1]
+            stack.X = paths.BUILD
+        import device_package as dp
+
+        for ok_tok in ("gkpw=0", "gkpw=0x0", "gkpw=0x10", "gkpw=0x30", "gkpw=0x70", "gkpw=0xf0"):
+            opts = dp.options(ok_tok)
+            self.assertIn("gkpw", opts)
+        for bad_tok in ("gkpw=1", "gkpw=0x01", "gkpw=0x100", "gkpw=2", "gkpw=bogus"):
+            with self.assertRaises(ValueError, msg=f"should reject {bad_tok}"):
+                dp.options(bad_tok)
+
+        with tempfile.TemporaryDirectory() as td:
+            old_k = Path(td) / "old.macho"
+            old_k.write_bytes(b"old kernel without uncore voter")
+            with self.assertRaises(ValueError):
+                dp.validate_gpu_options({"gkpw": "0x30"}, old_k)
+            new_k = Path(td) / "new.macho"
+            new_k.write_bytes(b"header gkpw\0 middle RscVoter init rc=%d mask=%x tail")
+            dp.validate_gpu_options({"gkpw": "0x30"}, new_k)
+            dp.validate_gpu_options({"gkpw": "0"}, new_k)
 
     def test_real_gaokun_rsc_asan_and_tsan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

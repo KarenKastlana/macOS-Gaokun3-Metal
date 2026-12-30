@@ -222,7 +222,7 @@ def options(raw):
                         WIFI_PROBE,
                         *EXPERIMENTS,
                     )
-                    and key != WIFI_JOIN and v in ("0", "1")
+                    and key not in (WIFI_JOIN, UNCORE_POWER) and v in ("0", "1")
                 )
                 or (key == WIFI_JOIN and re.fullmatch(r"j5745[0-9a-f]{24}", v) and int(v[5:],16))
                 or token == "gaokun-cover=2"
@@ -251,7 +251,7 @@ def options(raw):
                 # XNU parses leading zeroes as octal. Pass only unambiguous masks.
                 or (key == PM_OFF and re.fullmatch(r"(?:0x[0-9a-fA-F]{1,8}|0|[1-9][0-9]?)", v)
                     and int(v, 0) <= 0x3F)
-                or (key == UNCORE_POWER and re.fullmatch(r"0x[0-9a-fA-F]{1,2}", v) and (int(v, 16) & ~0xf0) == 0)
+                or (key == UNCORE_POWER and (v == "0" or (re.fullmatch(r"0x[0-9a-fA-F]{1,2}", v) and (int(v, 16) & ~0xf0) == 0)))
                 or token == D30_MASKED_BSD
                 or token == PROFILE_KEY + "=1"
                 or token == PRESENT_KEEP + "=1"
@@ -675,13 +675,14 @@ def validate_video_options(selected, kernel):
 
 
 def validate_gpu_options(selected, kernel):
-    """Check opt-in scanout, page-table, IFPC, display IOReport and NVMe APST support in the selected payload."""
+    """Check opt-in scanout, page-table, IFPC, display IOReport, NVMe APST and uncore voter support in the selected payload."""
     scan = selected.get(UBWC_SCAN) == "1"
     ttbr = selected.get(GPU_TTBR, "0")
     ifpc = selected.get(GPU_IFPC) == "1"
     disp_rep = DISP_REP in selected
     nvme_apst = NVME_APST in selected
-    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst:
+    uncore = UNCORE_POWER in selected
+    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst and not uncore:
         return
     image = kernel.read_bytes()
     if scan:
@@ -703,6 +704,9 @@ def validate_gpu_options(selected, kernel):
     if nvme_apst:
         require(b"gk-nvme-apst\0" in image and b"GaokunNvmeApst\0" in image,
                 "selected image lacks NVMe APST support")
+    if uncore:
+        require(b"gkpw\0" in image and b"RscVoter init rc=%d mask=%x" in image,
+                "selected image lacks GaokunRscVoter uncore power support")
 
 
 def requires_mp_probe(selected):

@@ -1138,7 +1138,7 @@ void gaokun_refresh_idle(bool (*postScan)(void *),void *context) {
     GaokunDpuRefresh::SwitchReport rep{};
     gaokun_rsc_notify_panel_hz(120u);
     const char *sw=GaokunDpuRefresh::switchTo120Hz(mdss,dpu,dsi0,dsi1,s,rep,postScan,context,&gPanelTiming);
-    if(!gPanelTiming.armed && rep.rolledBack && rep.rollbackVerified)
+    if(!gPanelTiming.armed && (rep.writesMask==0 || (rep.rolledBack && rep.rollbackVerified)))
         gaokun_rsc_notify_panel_hz(60u);
     GaokunDpuRefresh::formatRow(sw,rep,gPanelHandoff.result,sizeof(gPanelHandoff.result));
     IOLog("GK3Touch: %s\n",gPanelHandoff.result);

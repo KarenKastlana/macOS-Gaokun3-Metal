@@ -411,7 +411,7 @@ int notifyPanelHz(const Rsc &owner, const Device &d, uint32_t panelHz) {
     if (!lock) return -62;
     Drv2LockGuard guard(lock);
     if (!gVoter.initialized) return 0; // Pre-voter cold-boot envelope already holds MC0 at max.
-    gVoter.refreshDisplay(panelHz);
+    gVoter.notifyPanelHz(panelHz);
     if (!(gVoter.stepMask & rsc::kStepMc0Sh0)) return 0;
     return syncVoterLocked(owner);
 }

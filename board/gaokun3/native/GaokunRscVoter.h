@@ -307,6 +307,7 @@ struct RscVoterCore {
     uint32_t lastPanelHz = 120u;
     uint32_t uncoreTier = 3u; // 0=quiet, 1=light, 2=medium, 3=heavy
     uint64_t downHoldUntilUs = 0u;
+    bool panelSwitchPin120 = false;
     bool initialized = false;
     bool faulted = false;
 
@@ -442,9 +443,25 @@ struct RscVoterCore {
         return 0u;
     }
 
+    void notifyPanelHz(uint32_t panelHz) {
+        if (!initialized) return;
+        if (panelHz == 120u) {
+            panelSwitchPin120 = true;
+            refreshDisplay(120u);
+        } else {
+            panelSwitchPin120 = false;
+            refreshDisplay(60u);
+        }
+    }
+
     void updateDemand(const UncoreDemand &in) {
         if (!initialized) return;
-        refreshDisplay(in.panelHz);
+        if (panelSwitchPin120) {
+            if (in.panelHz == 120u) panelSwitchPin120 = false;
+            refreshDisplay(120u);
+        } else {
+            refreshDisplay(in.panelHz);
+        }
 
         // GPU consumer slot (coupled to DCVS OPP & IFPC GX power-collapse state).
         ClientVote gpu{};
