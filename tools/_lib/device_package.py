@@ -172,6 +172,7 @@ NVME_APST = "gk-nvme-apst"
 USB_SS_MASK = "gk-ssmask"
 GPU_TTBR = "gpu-ttbr"
 GPU_IFPC = "gk-ifpc"
+GMU_BW = "gk-gmu-bw"
 LIVE_COVER = "gk-live-cover"
 SMART_CHG = "gk-smart-chg"
 HID_SENSORS = "gaokun-hid-sensors"
@@ -185,7 +186,7 @@ TOUCH_FHOP = "gk-touch-fhop"
 TOUCH_IRQ = "gk-touch-irq"
 PAR_PERPROC = "gk-par-perproc"
 DISP_REP = "gk-disp-rep"
-EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, NVME_APST, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, PM_OFF, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, TOUCH_12M, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE, TOUCH_FHOP, TOUCH_IRQ, PAR_PERPROC, DISP_REP, IMPORT_UNLOCK, CDSP_OPT, CDSP_NOCOH)
+EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, NVME_APST, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, PM_OFF, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GMU_BW, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, TOUCH_12M, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE, TOUCH_FHOP, TOUCH_IRQ, PAR_PERPROC, DISP_REP, IMPORT_UNLOCK, CDSP_OPT, CDSP_NOCOH)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -673,13 +674,14 @@ def validate_video_options(selected, kernel):
 
 
 def validate_gpu_options(selected, kernel):
-    """Check opt-in scanout, page-table, IFPC, display IOReport and NVMe APST support in the selected payload."""
+    """Check opt-in scanout, page-table, IFPC, GMU BW-table, display IOReport and NVMe APST support in the selected payload."""
     scan = selected.get(UBWC_SCAN) == "1"
     ttbr = selected.get(GPU_TTBR, "0")
     ifpc = selected.get(GPU_IFPC) == "1"
     disp_rep = DISP_REP in selected
     nvme_apst = NVME_APST in selected
-    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst:
+    gmu_bw = GMU_BW in selected
+    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst and not gmu_bw:
         return
     image = kernel.read_bytes()
     if scan:
@@ -701,6 +703,9 @@ def validate_gpu_options(selected, kernel):
     if nvme_apst:
         require(b"gk-nvme-apst\0" in image and b"GaokunNvmeApst\0" in image,
                 "selected image lacks NVMe APST support")
+    if gmu_bw:
+        require(b"gk-gmu-bw\0" in image and b"gaokun_gmu_bw\0" in image,
+                "selected image lacks A690 GMU BW-table support")
 
 
 def requires_mp_probe(selected):
