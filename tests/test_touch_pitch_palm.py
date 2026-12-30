@@ -481,6 +481,9 @@ bool geniTrunks() { return true; }
 bool geniPending() { return gH.frameIdx < gH.frames.size(); }
 void geniAckPending() {}
 bool geniIrqLatched() { return false; }
+bool geniIrqArmed() { return false; }
+bool waitForGeniIrq(unsigned, bool (*)(void *), void *, bool &ext) { ext = false; return false; }
+void wakeSpiWaiter() {}
 bool geniStartingContact() { return false; }
 bool geniFrameIdle() { return false; }
 bool geniFrameQuiet() { return false; }

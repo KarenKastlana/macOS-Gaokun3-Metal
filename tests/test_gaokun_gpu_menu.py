@@ -257,6 +257,17 @@ class TestGpuMenu(unittest.TestCase):
         kernel.read_bytes.return_value += b" gk-ifpc\0GMU IFPC active"
         package.validate_gpu_options(package.effective(UBWC + " gk-ifpc=1"), kernel)
 
+    def test_touch_irq_rollback_switch(self):
+        self.assertEqual(package.TOUCH_IRQ, "gk-touch-irq")
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-touch-irq", daily)
+        self.assertNotIn("gk-touch-irq", self.arguments(daily))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-touch-irq={value}")["gk-touch-irq"], value)
+        for bad in ("gk-touch-irq=2", "gk-touch-irq=yes", "gk-touch-irq=0 gk-touch-irq=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
     def test_selected_kernel_must_support_both_options(self):
         kernel = mock.Mock()
         package.validate_gpu_options(package.effective(M9), kernel)

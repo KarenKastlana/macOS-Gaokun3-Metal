@@ -17,6 +17,9 @@ bool geniTrunks();
 bool geniPending();
 void geniAckPending();
 bool geniIrqLatched();
+bool geniIrqArmed();
+bool waitForGeniIrq(unsigned limitMs, bool (*externalWake)(void *), void *ctx, bool &externalWoke);
+void wakeSpiWaiter();
 bool geniStartingContact();
 bool geniFrameIdle();
 bool geniFrameQuiet();
@@ -37,3 +40,6 @@ int sampleSpiFirst(GkContact contacts[10], uint16_t hdr[2]);
 int sampleSpi(GkContact contacts[10], bool dedupe = false);
 void closeSpi();
 }
+#if GK3_MAIN
+extern "C" void gaokun_touch_wake_waiter(void);
+#endif

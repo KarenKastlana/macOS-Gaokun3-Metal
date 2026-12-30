@@ -44,10 +44,17 @@ extern "C" void gaokun_display_rate_changed(void);
 extern "C" bool gaokun_scan_gate(bool,bool);
 extern "C" unsigned gaokun_runtime_hz(void);
 extern "C" unsigned gaokun_runtime_hz(void) {return gRuntimeRate.hz();}
+#if GK3_SPI
+extern "C" void gaokun_touch_wake_waiter(void);
+#endif
 extern "C" int gaokun_request_hz(unsigned);
 extern "C" int gaokun_request_hz(unsigned target) {
-    return GaokunTouchStats::get(gTouch.ready) && GaokunTouchStats::get(gTouch.bus)==3 &&
-           gRuntimeRate.request(target);
+    const int ok = GaokunTouchStats::get(gTouch.ready) && GaokunTouchStats::get(gTouch.bus)==3 &&
+                   gRuntimeRate.request(target);
+#if GK3_SPI
+    if (ok) gaokun_touch_wake_waiter();
+#endif
+    return ok;
 }
 static GaokunDpuRefresh::TimingReceipt gPanelTiming{};
 // Session writer. Rows 0..4 are immutable after the first desktop.
@@ -947,8 +954,14 @@ void run(void *,wait_result_t) {
             // without a usable first frame. Keep firmware timing until the
             // desktop and a bound, working hardware SPI device both exist.
             if(dpu120) {
-                gPanelHandoff.request(desktop && get(gTouch.ready) && get(gTouch.bound) &&
-                                      get(gTouch.bus)==3 && get(gTouch.rawOk)>=2);
+                const bool req = desktop && get(gTouch.ready) && get(gTouch.bound) &&
+                                 get(gTouch.bus)==3 && get(gTouch.rawOk)>=2;
+                const bool changed = gPanelHandoff.request(req);
+#if GK3_SPI
+                if(changed && req) gaokun_touch_wake_waiter();
+#else
+                (void)changed;
+#endif
             }
             const bool switched=dpu120 && gPanelHandoff.done();
             if(desktop && (!dpu120 || switched)) {

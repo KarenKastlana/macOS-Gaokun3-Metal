@@ -41,6 +41,7 @@ from device_package import (
     TOUCH_SYNC,
     TOUCH_IDLE,
     TOUCH_FHOP,
+    TOUCH_IRQ,
     EC_INFO,
     ESP_RW,
     SE6_PROBE,
@@ -1235,7 +1236,8 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
                         (TOUCH_SYNC,b"GaokunTouchTimedScans"),
                         (TOUCH_SPI,b"GK3Touch: SPI fallback to I2C"),
                         (TOUCH_IDLE,b"GaokunTouchIdleState"),
-                        (TOUCH_FHOP,b"GaokunTouchFhopEnabled")):
+                        (TOUCH_FHOP,b"GaokunTouchFhopEnabled"),
+                        (TOUCH_IRQ,b"GaokunTouchIrqMode")):
         if key in effective(flags):
             image = (root / D31).read_bytes()
             require(key.encode()+b"\0" in image and marker in image, "selected image lacks " + key)
