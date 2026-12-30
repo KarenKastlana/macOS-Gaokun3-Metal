@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import tempfile
 
@@ -23,6 +24,62 @@ IR3_POLICY = {
     "NM_AIR_CS_SINGLE_LOW_OCC": "0",
     "NM_AIR_CS_SINGLE_ON_SPILL": "0",
 }
+MESA_IR3_PATCHES = (
+    ("patches/mesa-ir3-spill-oom.patch", "src/freedreno/ir3/ir3_spill.c"),
+    ("patches/mesa-ir3-sched-blur-spill.patch", "src/freedreno/ir3/ir3_sched.c"),
+)
+
+
+def _mesa_ninja_env(build_path: Path, base_env=None):
+    """Provide host macOS SDKROOT for host mesa-tu ninja rebuilds when unset.
+
+    Host mesa-tu invokes raw XcodeDefault.xctoolchain clang without an explicit
+    -isysroot flag, so plain shells without SDKROOT fail to find <string.h>.
+    Cross builds (e.g. mesa-tu-macos27) embed their own -isysroot and must not
+    have host SDKROOT injected.
+    """
+    if build_path.name != "mesa-tu":
+        return None if base_env is None else dict(base_env)
+    ninja_file = build_path / "build.ninja"
+    if ninja_file.is_file() and "-isysroot" in ninja_file.read_text(encoding="utf-8", errors="ignore"):
+        return None if base_env is None else dict(base_env)
+    env = dict(os.environ if base_env is None else base_env)
+    if not env.get("SDKROOT"):
+        sdk = subprocess.check_output(
+            ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
+        ).strip()
+        if sdk:
+            env["SDKROOT"] = sdk
+    return env
+
+
+def ensure_mesa_ir3_patches(mesa_src: Path, mesa_builds=()):
+    """Idempotently apply pinned Mesa IR3 patches and rebuild libfreedreno_ir3.a."""
+    applied_any = False
+    for patch_rel, sentinel_rel in MESA_IR3_PATCHES:
+        patch_path = ROOT / patch_rel
+        if not patch_path.is_file():
+            raise FileNotFoundError(patch_path)
+        if not (mesa_src / sentinel_rel).is_file():
+            continue
+        rev = subprocess.run(
+            ["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(patch_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if rev.returncode != 0:
+            subprocess.run(["git", "-C", str(mesa_src), "apply", str(patch_path)], check=True)
+            applied_any = True
+    ninja_bin = shutil.which("ninja") or "/opt/homebrew/bin/ninja"
+    for build_dir in mesa_builds:
+        build_path = Path(build_dir)
+        if (build_path / "build.ninja").is_file():
+            subprocess.run(
+                [ninja_bin, "-C", str(build_path), "src/freedreno/ir3/libfreedreno_ir3.a"],
+                env=_mesa_ninja_env(build_path),
+                check=True,
+            )
+    return applied_any
 
 
 def a690_compiler_flags():
@@ -93,8 +150,9 @@ def stage_compiler_policy(cabi, pipeline, *, direct_constants=False):
         elif key == "NM_AIR_CS_SINGLE_LOW_OCC":
             cabi = replace_once(cabi, f'env_off("{key}")', "true" if value == "0" else "false")
     # The legacy v34 early return bypasses the normal tag builder. Namespace
-    # the final revision instead, including the separate c0 upload ABI.
-    prefix = "gk3-ir3-a690-cp-" if direct_constants else "gk3-ir3-a690-"
+    # the final revision instead, including the separate c0 upload ABI and
+    # Mesa ir3_sched spill-reduction revision (s1) so air-v3 caches refresh.
+    prefix = "gk3-ir3-a690-cp-s1-" if direct_constants else "gk3-ir3-a690-s1-"
     cabi = replace_once(cabi, "    return sRev.c_str();",
                         f'    static const std::string revision = "{prefix}" + sRev;\n'
                         '    return revision.c_str();')
@@ -200,8 +258,10 @@ def stage(work, *, direct_constants=False):
     return src, frontend, obj, worker
 
 
-def build(work, *, direct_constants=False):
+def build(work, *, direct_constants=False, ensure_mesa_patches=True):
     # Same source list as NativeMetal cpp/air-to-nir/tools/run_air_tests.py.
+    if ensure_mesa_patches:
+        ensure_mesa_ir3_patches(ROOT / ".build/.cache/mesa-work", (ROOT / ".build/build/mesa-tu",))
     cabi, frontend, width, worker = stage(work, direct_constants=direct_constants)
     flags, link = a690_compiler_flags()
     mesa = ROOT / ".build/build/mesa-tu/src/freedreno"

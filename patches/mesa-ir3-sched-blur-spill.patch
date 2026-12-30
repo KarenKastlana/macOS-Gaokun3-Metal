@@ -1,0 +1,178 @@
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index 8d6170f..b871562 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2286,7 +2286,7 @@ bool ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so);
+ 
+ /* scheduling: */
+ bool ir3_sched_add_deps(struct ir3 *ir);
+-int ir3_sched(struct ir3 *ir);
++int ir3_sched(struct ir3 *ir, struct ir3_shader_variant *v);
+ 
+ struct ir3_context;
+ bool ir3_postsched(struct ir3 *ir, struct ir3_shader_variant *v);
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index a06d6f8..02999ee 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -6066,7 +6066,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+    /* At this point, all the dead code should be long gone: */
+    assert(!IR3_PASS(ir, ir3_dce, so));
+ 
+-   ret = ir3_sched(ir);
++   ret = ir3_sched(ir, so);
+    if (ret) {
+       DBG("SCHED failed!");
+       goto out;
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 1fb88bf..140766d 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -11,6 +11,9 @@
+ 
+ #include "ir3.h"
+ #include "ir3_compiler.h"
++#include "ir3_ra.h"
++#undef d
++#undef di
+ 
+ #if MESA_DEBUG
+ #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
+@@ -88,6 +91,11 @@ struct ir3_sched_ctx {
+    int remaining_kills;
+    int remaining_tex;
+ 
++   /* The registers that the block's scheduled instructions keep live, and how
++    * many may be before saving registers comes before saving syncs.
++    */
++   int live, live_limit;
++
+    bool error;
+ 
+    unsigned ip;
+@@ -246,11 +254,15 @@ cycle_count(struct ir3_instruction *instr)
+    }
+ }
+ 
++static int live_effect(struct ir3_instruction *instr);
++
+ static void
+ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
+    assert(ctx->block == instr->block);
+ 
++   ctx->live += live_effect(instr);
++
+    /* remove from depth list:
+     */
+    list_delinit(&instr->node);
+@@ -332,7 +344,12 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ 
+    unsigned cycles = cycle_count(instr);
+ 
++   /* A producer that waits for the ones before it is the only one outstanding.
++    * Meta ops (e.g. shared-reg split/collect) emit no hardware (ss)/(sy) sync.
++    */
+    if (is_ss_producer(instr)) {
++      if (!is_meta(instr) && sched_check_src_cond(instr, is_outstanding_ss, ctx))
++         ctx->first_outstanding_ss_index = ctx->ss_index;
+       ctx->ss_delay = soft_ss_delay(instr);
+       n->ss_index = ctx->ss_index++;
+    } else if (!is_meta(instr) &&
+@@ -349,6 +366,8 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+        * If we can, we'd like to try to schedule another texture fetch
+        * before scheduling something that would sync.
+        */
++      if (!is_meta(instr) && sched_check_src_cond(instr, is_outstanding_sy, ctx))
++         ctx->first_outstanding_sy_index = ctx->sy_index;
+       ctx->sy_delay = soft_sy_delay(instr, ctx->block->shader);
+       assert(ctx->remaining_tex > 0);
+       ctx->remaining_tex--;
+@@ -545,6 +564,33 @@ nearest_use(struct ir3_instruction *instr)
+    return nearest;
+ }
+ 
++/* The same as nearest_use, but looking for the use that ends the value:
++ * past splits and collects that only pass components on, and past one fetch
++ * that it is a coordinate of, for the texel lives on in its place. By the
++ * next use alone a symmetric blur fetches all texels before accumulating.
++ *
++ * Past one fetch and no more: where each texel is the coordinate of the
++ * next, both components would lead to all that follow.
++ */
++static unsigned
++nearest_end(struct ir3_instruction *instr, bool past_fetch)
++{
++   unsigned nearest = ~0;
++   foreach_ssa_use (use, instr) {
++      if (is_scheduled(use))
++         continue;
++
++      unsigned ip = ~0;
++      if (use->opc == OPC_META_SPLIT || use->opc == OPC_META_COLLECT)
++         ip = nearest_end(use, past_fetch);
++      else if (past_fetch && is_tex(use))
++         ip = nearest_end(use, false);
++      nearest = MIN2(nearest, ip == ~0u ? use->ip : ip);
++   }
++
++   return nearest;
++}
++
+ static bool
+ is_only_nonscheduled_use(struct ir3_instruction *instr,
+                          struct ir3_instruction *use)
+@@ -800,7 +846,10 @@ choose_instr_inc(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
+       else
+          rank = INC_DISTANCE;
+ 
+-      unsigned distance = nearest_use(n->instr);
++      /* While there are registers to spare, start early what takes long. */
++      unsigned distance = ctx->live < ctx->live_limit
++                             ? (unsigned)nearest_use(n->instr)
++                             : nearest_end(n->instr, true);
+ 
+       if (!chosen || rank > chosen_rank ||
+           (rank == chosen_rank && distance < chosen_distance)) {
+@@ -881,9 +930,15 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
+    if (chosen)
+       return chosen->instr;
+ 
+-   chosen = choose_instr_dec(ctx, notes, true);
+-   if (chosen)
+-      return chosen->instr;
++   /* What is scheduled in place of a deferred instruction can be anything,
++    * such as the coordinates of every texture fetch to come. Spilling them
++    * costs far more than the sync.
++    */
++   if (ctx->live < ctx->live_limit) {
++      chosen = choose_instr_dec(ctx, notes, true);
++      if (chosen)
++         return chosen->instr;
++   }
+ 
+    chosen = choose_instr_dec(ctx, notes, false);
+    if (chosen)
+@@ -1134,6 +1189,7 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+    /* addr/pred writes are per-block: */
+    ctx->addr0 = NULL;
+    ctx->addr1 = NULL;
++   ctx->live = 0;
+    ctx->sy_delay = 0;
+    ctx->ss_delay = 0;
+    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
+@@ -1246,11 +1302,13 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+ }
+ 
+ int
+-ir3_sched(struct ir3 *ir)
++ir3_sched(struct ir3 *ir, struct ir3_shader_variant *v)
+ {
+    struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
+ 
+    ctx->compiler = ir->compiler;
++   /* .full counts half registers; live_effect() counts scalar components. */
++   ctx->live_limit = ir3_ra_get_reg_file_limits(v).full / 2 * 3 / 4;
+ 
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
