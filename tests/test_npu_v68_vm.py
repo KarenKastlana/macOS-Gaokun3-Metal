@@ -56,6 +56,12 @@ class TestNpuV68VmOffline(unittest.TestCase):
             subprocess.run(
                 [
                     str(lld), "-shared", "-Bsymbolic", "--no-undefined",
+                    "--hash-style=sysv",
+                    "-z", "max-page-size=0x1000",
+                    "-z", "common-page-size=0x1000",
+                    "--no-rosegment",
+                    "-z", "norelro",
+                    "-z", "separate-loadable-segments",
                     "-soname=libgaokun_htp_v68_skel.so",
                     str(obj), "-o", str(so),
                 ],

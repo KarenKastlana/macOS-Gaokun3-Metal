@@ -273,10 +273,75 @@ static void test_fastrpc_adversarial_negatives(void) {
     free(b);
 }
 
+static void test_handle64_modver10_lifecycle(void) {
+    assert(gaokun_htp_v68_skel_handle_invoke_qaic_version == GK_FRPC_QAIC_VERSION);
+    assert(GK_FRPC_SC_HANDLE64_OPEN == 0x00020001u);
+    assert(GK_FRPC_SC_HANDLE64_CLOSE == 0x01000010u);
+
+    /* Simulate exact fastrpc_shell_unsigned_3 mod_table_open (handle=0, sc=0x00020001) */
+    const char uri[] =
+        "file:///libgaokun_htp_v68_skel.so?gaokun_htp_v68_skel_invoke&_modver=1.0&_dom=cdsp";
+    uint32_t uri_len = (uint32_t)sizeof(uri);
+    gk_remote_arg_t open_pra[3];
+    memset(open_pra, 0, sizeof(open_pra));
+    open_pra[0].buf.pv = &uri_len;
+    open_pra[0].buf.nLen = sizeof(uri_len);
+    open_pra[1].buf.pv = (void *)(uintptr_t)uri;
+    open_pra[1].buf.nLen = sizeof(uri);
+    open_pra[2].h64 = 0ULL;
+
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_FRPC_SC_HANDLE64_OPEN, open_pra) ==
+           GK_AEE_SUCCESS);
+    const uint64_t h1 = open_pra[2].h64;
+    assert(h1 != 0ULL && (h1 & 0xFFFFFFFF00000000ULL) == GK_FRPC_HANDLE64_PREFIX);
+
+    /* Second open produces a distinct non-zero handle */
+    open_pra[2].h64 = 0ULL;
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_FRPC_SC_HANDLE64_OPEN, open_pra) ==
+           GK_AEE_SUCCESS);
+    const uint64_t h2 = open_pra[2].h64;
+    assert(h2 != 0ULL && h2 != h1 && (h2 & 0xFFFFFFFF00000000ULL) == GK_FRPC_HANDLE64_PREFIX);
+
+    /* User method via 3-arg mod_table_invoke (handle=h1, oin=0, oout=0) */
+    gk_frpc_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    gk_remote_arg_t caps_pra[1];
+    memset(caps_pra, 0, sizeof(caps_pra));
+    caps_pra[0].buf.pv = &caps;
+    caps_pra[0].buf.nLen = sizeof(caps);
+    assert(gaokun_htp_v68_skel_handle_invoke(h1, GK_REMOTE_SCALARS(GK_FRPC_METHOD_GET_CAPS, 0u, 1u),
+                                             caps_pra) == GK_AEE_SUCCESS);
+    assert(caps.magic == GK_FRPC_CAPS_MAGIC && caps.abi_version == GAOKUN_NPU_GRAPH_VERSION);
+
+    /* User method with null handle=0 MUST fail */
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_REMOTE_SCALARS(GK_FRPC_METHOD_GET_CAPS, 0u, 1u),
+                                             caps_pra) == GK_AEE_EBADPARM);
+
+    /* Null pra for _open / _close MUST fail */
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_FRPC_SC_HANDLE64_OPEN, NULL) ==
+           GK_AEE_EBADPARM);
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_FRPC_SC_HANDLE64_CLOSE, NULL) ==
+           GK_AEE_EBADPARM);
+
+    /* Simulate exact fastrpc_shell_unsigned_3 mod_table_close (handle=0, pra[0].h64=saved) */
+    gk_remote_arg_t close_pra[1];
+    memset(close_pra, 0, sizeof(close_pra));
+    close_pra[0].h64 = 0ULL;
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_FRPC_SC_HANDLE64_CLOSE, close_pra) ==
+           GK_AEE_EBADPARM);
+    close_pra[0].h64 = h1;
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_FRPC_SC_HANDLE64_CLOSE, close_pra) ==
+           GK_AEE_SUCCESS);
+    close_pra[0].h64 = h2;
+    assert(gaokun_htp_v68_skel_handle_invoke(0ULL, GK_FRPC_SC_HANDLE64_CLOSE, close_pra) ==
+           GK_AEE_SUCCESS);
+}
+
 int main(void) {
+    test_handle64_modver10_lifecycle();
     test_echo_and_get_caps();
     test_exec_graph_e2e_dual_probe();
     test_fastrpc_adversarial_negatives();
-    puts("PASS npu_fastrpc_skel_host (FastRPC ECHO/XOR+CRC32, GET_CAPS, EXEC_GRAPH static+caller VTCM + DualProbe + RO inbuf guard)");
+    puts("PASS npu_fastrpc_skel_host (FastRPC _modver=1.0 handle64 open/close, ECHO/XOR+CRC32, GET_CAPS, EXEC_GRAPH static+caller VTCM + DualProbe + RO inbuf guard)");
     return 0;
 }

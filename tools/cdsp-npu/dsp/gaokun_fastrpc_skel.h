@@ -30,6 +30,7 @@ typedef struct {
 typedef union {
     gk_remote_buf_t        buf;
     uint32_t               h;
+    uint64_t               h64;
     gk_remote_dma_handle_t dma;
 } gk_remote_arg_t;
 
@@ -153,11 +154,43 @@ GK_FRPC_STATIC_ASSERT(sizeof(gk_frpc_exec_resp_t) == 32u,
 
 #define GK_FRPC_QAIC_VERSION             10040u      /* 0x00002738, matches SC8280XP libloadalgo_skel.so */
 
+/* Qualcomm fastrpc_shell_unsigned_3 _modver=1.0 remote_handle64 control scalars:
+ *   - _open : method=0, in=2, out=0, oin=0, oout=1 (0x00020001u); mod_table_open passes
+ *             handle=0 and reads the non-zero 8-byte handle directly from pra[2] (pra[2].h64).
+ *   - _close: method=1, in=0, out=0, oin=1, oout=0 (0x01000010u); mod_table_close passes
+ *             handle=0 and places the saved 8-byte handle in pra[0] (pra[0].h64).
+ *   - User methods (ECHO=0, GET_CAPS=1, EXEC_GRAPH=2) always have oin=0, oout=0 and receive
+ *     the saved handle64 in arg0 + verbatim (sc, pra) from mod_table_invoke. */
+#define GK_FRPC_SC_HANDLE64_OPEN \
+    GK_REMOTE_SCALARS_MAKEX(0u, 0u, 2u, 0u, 0u, 1u)
+#define GK_FRPC_SC_HANDLE64_CLOSE \
+    GK_REMOTE_SCALARS_MAKEX(0u, 1u, 0u, 0u, 1u, 0u)
+#define GK_FRPC_HANDLE64_PREFIX          0x474B4E5000000000ULL /* "GKNP\0\0\0\0" */
+#define GK_FRPC_HANDLE64_MAGIC           (GK_FRPC_HANDLE64_PREFIX | 1ULL)
+
+GK_FRPC_STATIC_ASSERT(GK_FRPC_SC_HANDLE64_OPEN == 0x00020001u,
+                      "remote_handle64 _open scalar must be 0x00020001");
+GK_FRPC_STATIC_ASSERT(GK_FRPC_SC_HANDLE64_CLOSE == 0x01000010u,
+                      "remote_handle64 _close scalar must be 0x01000010");
+
 /* Exported FastRPC skeleton entry points & QAIC ABI version objects (npu_v68_skel.c) */
 extern const uint32_t gaokun_htp_v68_skel_invoke_qaic_version;
+extern const uint32_t gaokun_htp_v68_skel_handle_invoke_qaic_version;
 extern const uint32_t skel_handle_invoke_qaic_version;
+
+/* Shared 3-arg _modver=1.0 remote_handle64 entry point (Hexagon DSP + host testable). */
+int32_t gaokun_htp_v68_skel_handle_invoke(uint64_t handle, uint32_t sc, gk_remote_arg_t *pra);
+
+#ifdef __hexagon__
+/* On Hexagon DSP, fastrpc_shell_unsigned_3 mod_table (_modver=1.0) calls the
+ * resolved URI symbol with 3 args: (uint64_t handle [r1:0], uint32_t sc [r2], pra [r3]). */
+int32_t gaokun_htp_v68_skel_invoke(uint64_t handle, uint32_t sc, gk_remote_arg_t *pra);
+int32_t skel_handle_invoke(uint64_t handle, uint32_t sc, gk_remote_arg_t *pra);
+#else
+/* Host 2-arg convenience wrappers forwarding to gaokun_htp_v68_skel_handle_invoke(). */
 int32_t gaokun_htp_v68_skel_invoke(uint32_t sc, gk_remote_arg_t *pra);
 int32_t skel_handle_invoke(uint32_t sc, gk_remote_arg_t *pra);
+#endif
 
 #ifdef __cplusplus
 } /* extern "C" */

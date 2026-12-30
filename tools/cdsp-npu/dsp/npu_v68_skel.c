@@ -893,12 +893,14 @@ GK_EXPORT int32_t gk_npu_v68_exec_graph(const uint8_t *plan,
  *               + built-in atomic-guarded 256 KiB VTCM or caller-provided VTCM)
  * ------------------------------------------------------------------------- */
 GK_EXPORT const uint32_t gaokun_htp_v68_skel_invoke_qaic_version = GK_FRPC_QAIC_VERSION;
+GK_EXPORT const uint32_t gaokun_htp_v68_skel_handle_invoke_qaic_version = GK_FRPC_QAIC_VERSION;
 GK_EXPORT const uint32_t skel_handle_invoke_qaic_version = GK_FRPC_QAIC_VERSION;
 
 /* Built-in 128B-aligned static scratchpad in .bss (0 bytes on disk in ELF).
  * Guarded by atomic busy flag so concurrent FastRPC threads never corrupt each other. */
 static uint8_t g_static_vtcm[GK_FRPC_STATIC_VTCM_BYTES] __attribute__((aligned(128)));
 static uint32_t g_static_vtcm_busy = 0u;
+static uint32_t g_next_handle_seq = 0u;
 
 static inline int gk_buf_overlaps_ptr(const void *a, uint32_t a_sz,
                                       const void *b, uint32_t b_sz) {
@@ -1163,8 +1165,36 @@ static __attribute__((noinline)) int32_t frpc_method_exec_graph(uint32_t inbufs,
     return (rc == GK_GRAPH_OK) ? GK_AEE_SUCCESS : GK_AEE_EBADPARM;
 }
 
-GK_EXPORT int32_t gaokun_htp_v68_skel_invoke(uint32_t sc, gk_remote_arg_t *pra) {
+static __attribute__((noinline)) int32_t frpc_handle64_open(gk_remote_arg_t *pra) {
+    if (!pra) return GK_AEE_EBADPARM;
+    const uint32_t seq = __atomic_add_fetch(&g_next_handle_seq, 1u, __ATOMIC_RELAXED);
+    const uint64_t h = GK_FRPC_HANDLE64_PREFIX | (uint64_t)(seq ? seq : 1u);
+    /* Write the 8-byte non-zero handle directly into pra[2] (out=0, oout=1).
+     * Copy byte-wise to match libloadalgo_skel.so and avoid any misaligned memd. */
+    gk_zero_bytes((uint8_t *)&pra[2], (uint32_t)sizeof(pra[2]));
+    gk_copy_bytes((uint8_t *)&pra[2], (const uint8_t *)&h, (uint32_t)sizeof(h));
+    return GK_AEE_SUCCESS;
+}
+
+static __attribute__((noinline)) int32_t frpc_handle64_close(const gk_remote_arg_t *pra) {
+    if (!pra) return GK_AEE_EBADPARM;
+    /* mod_table_close passes arg0 (handle) == 0ULL and places the saved 64-bit
+     * handle in pra[0] (in=0, out=0, oin=1, oout=0). */
+    uint64_t h_in = 0ULL;
+    gk_copy_bytes((uint8_t *)&h_in, (const uint8_t *)&pra[0], (uint32_t)sizeof(h_in));
+    if (h_in == 0ULL) return GK_AEE_EBADPARM;
+    return GK_AEE_SUCCESS;
+}
+
+GK_EXPORT int32_t gaokun_htp_v68_skel_handle_invoke(uint64_t handle, uint32_t sc,
+                                                    gk_remote_arg_t *pra) {
+    /* Qualcomm fastrpc_shell_unsigned_3 _modver=1.0 remote_handle64 lifecycle calls
+     * are strictly disjoint from user methods (oin=0, oout=0). */
+    if (sc == GK_FRPC_SC_HANDLE64_OPEN)  return frpc_handle64_open(pra);
+    if (sc == GK_FRPC_SC_HANDLE64_CLOSE) return frpc_handle64_close(pra);
+
     if (GK_SC_INHANDLES(sc) != 0u || GK_SC_OUTHANDLES(sc) != 0u) return GK_AEE_EBADPARM;
+    if (handle == 0ULL) return GK_AEE_EBADPARM;
     const uint32_t method = GK_SC_METHOD(sc);
     const uint32_t inbufs = GK_SC_INBUFS(sc);
     const uint32_t outbufs = GK_SC_OUTBUFS(sc);
@@ -1178,6 +1208,22 @@ GK_EXPORT int32_t gaokun_htp_v68_skel_invoke(uint32_t sc, gk_remote_arg_t *pra) 
     }
 }
 
-GK_EXPORT int32_t skel_handle_invoke(uint32_t sc, gk_remote_arg_t *pra) {
-    return gaokun_htp_v68_skel_invoke(sc, pra);
+#ifdef __hexagon__
+GK_EXPORT int32_t gaokun_htp_v68_skel_invoke(uint64_t handle, uint32_t sc,
+                                             gk_remote_arg_t *pra) {
+    return gaokun_htp_v68_skel_handle_invoke(handle, sc, pra);
 }
+
+GK_EXPORT int32_t skel_handle_invoke(uint64_t handle, uint32_t sc,
+                                     gk_remote_arg_t *pra) {
+    return gaokun_htp_v68_skel_handle_invoke(handle, sc, pra);
+}
+#else
+GK_EXPORT int32_t gaokun_htp_v68_skel_invoke(uint32_t sc, gk_remote_arg_t *pra) {
+    return gaokun_htp_v68_skel_handle_invoke(GK_FRPC_HANDLE64_MAGIC, sc, pra);
+}
+
+GK_EXPORT int32_t skel_handle_invoke(uint32_t sc, gk_remote_arg_t *pra) {
+    return gaokun_htp_v68_skel_handle_invoke(GK_FRPC_HANDLE64_MAGIC, sc, pra);
+}
+#endif
