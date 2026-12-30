@@ -453,6 +453,7 @@ typedef struct {
     int             inject_bad_init_cb_reg;
     int             inject_bad_iova;
     int             inject_timeout_invoke;
+    int             inject_session_init_rc;
     int             inject_session_close_rc;
     int             listener_step;
     int             saw_init2;
@@ -570,24 +571,29 @@ static int mock_call(void *vctx, uint32_t sel,
         const gaokun_cdsp_session_init_req_t *r = (const gaokun_cdsp_session_init_req_t *)st_in;
         if (r->attrs & GAOKUN_CDSP_ATTR_UNSIGNED_MODULE) {
             mock_buf_t *sb = mock_find(m, r->shell_buf_handle);
-            assert(sb != NULL && r->shell_bytes > 0u && r->shell_bytes <= sb->size);
+            assert(sb != NULL && sb->read_only == 0 &&
+                   r->shell_bytes > 0u && r->shell_bytes <= sb->size);
             uint32_t fl = 0u;
             assert(gk_cdsp_validate_hexagon_elf(sb->mem, r->shell_bytes, &fl) && fl == 0x68u);
         }
-        gaokun_cdsp_session_init_resp_t resp;
-        memset(&resp, 0, sizeof(resp));
-        resp.client_id = 42u;
-        resp.cb_reg = (m->inject_bad_cb_reg || m->inject_bad_init_cb_reg) ? 9u : m->cb_reg;
-        resp.smmu_cb_idx = 105u;
-        resp.sid = gaokun_cdsp_cb_reg_sid(m->cb_reg);
-        resp.dsp_retval = 0;
-        resp.flags = (r->attrs & GAOKUN_CDSP_ATTR_UNSIGNED_MODULE)
-                         ? (GAOKUN_CDSP_SESSION_FLAG_UNSIGNED | GAOKUN_CDSP_SESSION_FLAG_COHERENT)
-                         : GAOKUN_CDSP_SESSION_FLAG_ROOT_PD;
-        m->session_open = 1;
-        memcpy(st_out, &resp, sizeof(resp));
-        *st_out_sz = sizeof(resp);
-        ret = 0;
+        if (m->inject_session_init_rc != 0) {
+            ret = m->inject_session_init_rc;
+        } else {
+            gaokun_cdsp_session_init_resp_t resp;
+            memset(&resp, 0, sizeof(resp));
+            resp.client_id = 42u;
+            resp.cb_reg = (m->inject_bad_cb_reg || m->inject_bad_init_cb_reg) ? 9u : m->cb_reg;
+            resp.smmu_cb_idx = 105u;
+            resp.sid = gaokun_cdsp_cb_reg_sid(m->cb_reg);
+            resp.dsp_retval = 0;
+            resp.flags = (r->attrs & GAOKUN_CDSP_ATTR_UNSIGNED_MODULE)
+                             ? (GAOKUN_CDSP_SESSION_FLAG_UNSIGNED | GAOKUN_CDSP_SESSION_FLAG_COHERENT)
+                             : GAOKUN_CDSP_SESSION_FLAG_ROOT_PD;
+            m->session_open = 1;
+            memcpy(st_out, &resp, sizeof(resp));
+            *st_out_sz = sizeof(resp);
+            ret = 0;
+        }
     } else if (sel == GaokunCdspMethodSessionClose) {
         if (m->inject_session_close_rc != 0) {
             ret = m->inject_session_close_rc;
@@ -1018,6 +1024,16 @@ static void test_client_e2e_and_hardening(const char *root_dir) {
     mock.inject_bad_init_cb_reg = 1;
     assert(gk_cdsp_init_unsigned_pd(sess, NULL, NULL) == -EPROTO);
     assert(gk_cdsp_unmap_buf(sess, &pre_buf) == -EBUSY);
+    gk_cdsp_close(sess);
+    assert(mock.unmaps_before_close == 0 && mock.unmaps_after_close == 0);
+    mock_destroy(&mock);
+
+    /* 11. Batch 61 regression: Unsigned PD SessionInit transport -EIO (DSP fatal / SMMU poison)
+     * MUST quarantine and NEVER unmap shell_buf (RW) or pre-allocated DMA! */
+    mock_init(&mock, 6u);
+    assert(gk_cdsp_open(&opts, &sess) == 0);
+    mock.inject_session_init_rc = -EIO;
+    assert(gk_cdsp_init_unsigned_pd(sess, NULL, NULL) == -EIO);
     gk_cdsp_close(sess);
     assert(mock.unmaps_before_close == 0 && mock.unmaps_after_close == 0);
     mock_destroy(&mock);

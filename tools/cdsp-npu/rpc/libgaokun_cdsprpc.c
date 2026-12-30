@@ -572,7 +572,8 @@ int gk_cdsp_init_unsigned_pd(gk_cdsp_session_t *sess, const char *shell_name,
     }
 
     gk_cdsp_buf_t sbuf;
-    const int arc = gk_cdsp_alloc_dma(sess, shell_len, 1 /* read_only */, &sbuf);
+    /* Map shellBuf RW (read_only=0) to match Linux fastrpc_map_attach() DMA_BIDIRECTIONAL. */
+    const int arc = gk_cdsp_alloc_dma(sess, shell_len, 0 /* RW */, &sbuf);
     if (arc != 0) {
         free(tmp);
         return arc;
@@ -594,8 +595,8 @@ int gk_cdsp_init_unsigned_pd(gk_cdsp_session_t *sess, const char *shell_name,
         sess->transport.ctx, GaokunCdspMethodSessionInit,
         NULL, 0u, &req, sizeof(req), NULL, NULL, &resp, &resp_sz);
     if (rc != 0) {
-        /* Honor PR #135 safety: retain shell DMA on timeout in case DSP still holds IOVA. */
-        if (rc == -ETIMEDOUT) {
+        /* Honor PR #135 safety: retain shell DMA on timeout/fatal/busy in case DSP holds IOVA. */
+        if (rc == -ETIMEDOUT || rc == -EIO || rc == -EBUSY) {
             atomic_store_explicit(&sess->session_quarantined, 1, memory_order_release);
             sess->shell_buf = sbuf;
             sess->has_shell_buf = 1;
