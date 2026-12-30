@@ -40,6 +40,7 @@ from device_package import (
     TOUCH_GENI,
     TOUCH_SYNC,
     TOUCH_IDLE,
+    IMPORT_UNLOCK,
     TOUCH_FHOP,
     TOUCH_IRQ,
     PAR_PERPROC,
@@ -1243,6 +1244,7 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
                         (TOUCH_SYNC,b"GaokunTouchTimedScans"),
                         (TOUCH_SPI,b"GK3Touch: SPI fallback to I2C"),
                         (TOUCH_IDLE,b"GaokunTouchIdleState"),
+                        (IMPORT_UNLOCK,b"impOff=%u/%u"),
                         (TOUCH_FHOP,b"GaokunTouchFhopEnabled"),
                         (TOUCH_IRQ,b"GaokunTouchIrqMode"),
                         (PAR_PERPROC,b"busy=%u pp=%u")):
