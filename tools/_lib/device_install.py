@@ -44,6 +44,7 @@ from device_package import (
     TOUCH_FHOP,
     TOUCH_IRQ,
     PAR_PERPROC,
+    WARM_RATE,
     EC_INFO,
     ESP_RW,
     SE6_PROBE,
@@ -1262,7 +1263,8 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
                         (IMPORT_UNLOCK,b"impOff=%u/%u"),
                         (TOUCH_FHOP,b"GaokunTouchFhopEnabled"),
                         (TOUCH_IRQ,b"GaokunTouchIrqMode"),
-                        (PAR_PERPROC,b"busy=%u pp=%u")):
+                        (PAR_PERPROC,b"busy=%u pp=%u"),
+                        (WARM_RATE,b"warm=%u")):
         if key in effective(flags):
             image = (root / D31).read_bytes()
             require(key.encode()+b"\0" in image and marker in image, "selected image lacks " + key)

@@ -616,11 +616,12 @@ bool runSpi() {
     const bool recoverEnabled=(recoverOn!=0U);
     bool i2cFallbackTried=false;
     gaokun::SpiOfflineRecovery offlineRecovery{};
-    auto tryRateHandoff=[&]() -> bool {
+    enum class HandoffResult : uint8_t { None, CompletedNoRead, ConsumedSample };
+    auto tryRateHandoff=[&]() -> HandoffResult {
         if(!(count==0 && GaokunTouchStats::get(gTouch.bus)==3 &&
              ((panelTrial && gPanelHandoff.claim(count,gaokun::geniStartingContact())) ||
               (liveRate && gRuntimeRate.pending() && !gaokun::geniStartingContact()))))
-            return false;
+            return HandoffResult::None;
         // Changing the panel does not wake the HX83121A. In particular the
         // 120 -> 60 path can complete without any call to postScan, and
         // restoreRawScan60() is a no-op if no raw override was armed.
@@ -629,7 +630,16 @@ bool runSpi() {
         // post-switch wait; if 0x0b fails, is transportLocked, or the IC stays
         // silent, wasSlow preserves the bounded slow-handoff guard intact.
         const bool wasSlow=idleEnabled && hxIdle.cascadeIdle();
-        if(hxIdle.cascadeIdle() && !hxIdle.transportLocked) {
+        const bool warmReady=liveRate && gRuntimeRate.canWarmUpshift(
+            false,
+            GaokunTouchStats::get(gTouch.rateAttempts),
+            GaokunTouchStats::get(gTouch.rateArm));
+        const bool warmUpshift=warmReady && gRuntimeRate.hz()==60u;
+        // Once cold TDDI proof has succeeded with zero reprobe/raw-arm, neither
+        // warm 60 -> 120 nor warm 120 -> 60 touches SPI (postScan is skipped and
+        // restoreRawScan60() is a no-op). Skip 0x0b ForceExitIdle so pointer-only
+        // rate cycles leave a sleeping HX83121A in 0.33 Hz hardware IDLE.
+        if(hxIdle.cascadeIdle() && !hxIdle.transportLocked && !warmReady) {
             const int woke=gaokun::requestExitIdle();
             if(woke>0) {
                 GaokunTouchStats::bump(gTouch.idleExitCmds);
@@ -716,6 +726,7 @@ bool runSpi() {
         if(next.runtime && gRuntimeRate.load()==60) {
             next.restarted=true;
             if(!gaokun::restoreRawScan60()) {
+                gRuntimeRate.invalidateWarm();
                 next.read=true;
                 next.rc=-3; // route through normal resync, no stale event delivery
             }
@@ -734,10 +745,12 @@ bool runSpi() {
             hxIdle.state=gaokun::HxIdleController::Asked;
             syncIdleStats();
         }
-        recovery.arm(next.runtime && next.read && next.rc==0 &&
-                     gRuntimeRate.load()==120 && !gaokun::geniStartingContact());
-        if(next.read) {count=next.rc;return true;}
-        return false;
+        const bool armed120=next.runtime && gRuntimeRate.load()==120 &&
+            !gaokun::geniStartingContact() &&
+            ((next.read && next.rc==0) || (!next.read && warmUpshift));
+        recovery.arm(armed120);
+        if(next.read) {count=next.rc;return HandoffResult::ConsumedSample;}
+        return HandoffResult::CompletedNoRead;
     };
 #endif
     // Invariant: SPI is open on every entry to this outer loop and closed
@@ -786,6 +799,7 @@ bool runSpi() {
                 continue;
             }
             if(gap==gaokun::HxIdleController::FallBack) {
+                gRuntimeRate.invalidateWarm();
                 idleEnabled=false;
                 GaokunTouchStats::set(gTouch.idleEnabled,0);
                 hxIdle.reset();
@@ -831,6 +845,7 @@ bool runSpi() {
                     zeroOnly=GaokunTouchStats::get(gTouch.rateZero)!=zeros;
                     return ret;
                 },[&]{
+                    gRuntimeRate.invalidateWarm();
                     hxIdle.reset(true);
                     hxFhop.reset(true);
                     syncIdleStats();
@@ -854,6 +869,7 @@ bool runSpi() {
             // leave a working input path without registering a second HID.
             // Count consecutive recovery failures, not lifetime failures.
             if(action==gaokun::kSpiResync) {
+                gRuntimeRate.invalidateWarm();
                 GaokunTouchStats::bump(gTouch.recoveries);
                 IOLog("GK3Touch: SPI resync #%u after rc=%d\n",resyncPolicy.resyncs,count);
                 // #49028: a valid frame at latch+50 ms preceded complete scan
@@ -1105,18 +1121,22 @@ bool runSpi() {
                 touch->reportSpi();
             }
         }
-        if(tryRateHandoff())continue;
+        if(tryRateHandoff()==HandoffResult::ConsumedSample)continue;
         if(geni==1) {
             const bool rateWake=pace();
             if(!GaokunTouchStats::get(gTouch.ready))break;
             if(rateWake) {
-                if(tryRateHandoff()) continue;
-                if(hxIdle.cascadeIdle()) {
+                bool consumed=false;
+                while(true) {
+                    const auto hr=tryRateHandoff();
+                    if(hr==HandoffResult::ConsumedSample) { consumed=true; break; }
+                    if(hr==HandoffResult::None || !hxIdle.cascadeIdle()) break;
                     bool pending=false;
                     (void)waitIcIdle(pending);
-                    if(!GaokunTouchStats::get(gTouch.ready)) break;
-                    if(pending) continue;
+                    if(!GaokunTouchStats::get(gTouch.ready) || !pending) break;
                 }
+                if(!GaokunTouchStats::get(gTouch.ready)) break;
+                if(consumed) continue;
             }
         } else
 #endif
@@ -1132,6 +1152,7 @@ bool runSpi() {
     if(filterOn==1) for(auto &f:filters) f.reset();
     gaokun::closeSpi();
 #if GK3_MAIN
+    gRuntimeRate.invalidateWarm();
     hxIdle.reset();
     hxFhop.reset();
     setStylusNoise(false);
