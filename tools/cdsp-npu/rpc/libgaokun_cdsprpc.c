@@ -80,6 +80,9 @@ static int iokit_call_method(void *vctx, uint32_t selector,
     if (kr == kIOReturnNotPermitted || kr == kIOReturnNotPrivileged) return -EPERM;
     if (kr == kIOReturnBadArgument) return -EINVAL;
     if (kr == kIOReturnNoMemory) return -ENOMEM;
+    if (kr == kIOReturnNoSpace) return -ENOSPC;
+    if (kr == kIOReturnNotFound) return -ENOENT;
+    if (kr == kIOReturnAborted) return -ECANCELED;
     if (kr == kIOReturnBusy) return -EBUSY;
     if (kr == kIOReturnNotOpen || kr == kIOReturnNotAttached) return -ENODEV;
     return -EIO;
@@ -192,6 +195,16 @@ static void raw_unmap_handle(gk_cdsp_session_t *sess, uint32_t buf_handle) {
                                       &sc, 1u, NULL, 0u, NULL, NULL, NULL, NULL);
 }
 
+static int vfs_req_mmap_cb(void *ctx, uint32_t flags, uint64_t vaddrin, uint64_t size,
+                           uint64_t *out_vaddrout, int32_t *out_dsp_rv) {
+    return gk_cdsp_req_mmap((gk_cdsp_session_t *)ctx, flags, vaddrin, size,
+                            out_vaddrout, out_dsp_rv);
+}
+
+static int vfs_req_munmap_cb(void *ctx, uint64_t vaddrout, uint64_t size, int32_t *out_dsp_rv) {
+    return gk_cdsp_req_munmap((gk_cdsp_session_t *)ctx, vaddrout, size, out_dsp_rv);
+}
+
 int gk_cdsp_open(const gk_cdsp_open_opts_t *opts, gk_cdsp_session_t **out_sess) {
     if (!out_sess) return -EINVAL;
     *out_sess = NULL;
@@ -243,6 +256,11 @@ int gk_cdsp_open(const gk_cdsp_open_opts_t *opts, gk_cdsp_session_t **out_sess) 
                               : GK_APPS_STD_DEFAULT_ROOT;
     const int req_root = opts ? opts->require_root_owned : 0;
     if (gk_apps_std_init(&sess->vfs, dsp_dir, req_root) == 0) {
+        gk_apps_mem_ops_t mem_ops;
+        mem_ops.ctx = sess;
+        mem_ops.req_mmap = vfs_req_mmap_cb;
+        mem_ops.req_munmap = vfs_req_munmap_cb;
+        gk_apps_std_set_mem_ops(&sess->vfs, &mem_ops);
         sess->vfs_ready = 1;
     }
 
@@ -352,6 +370,72 @@ int gk_cdsp_get_info(gk_cdsp_session_t *sess, gaokun_cdsp_info_t *out_info) {
     if (out_sz != sizeof(*out_info)) return -EPROTO;
     if (out_info->abi_version != GAOKUN_CDSP_ABI_VERSION) return -EPROTO;
     return 0;
+}
+
+int gk_cdsp_req_mmap(gk_cdsp_session_t *sess, uint32_t flags, uint64_t vaddrin, uint64_t size,
+                     uint64_t *out_vaddrout, int32_t *out_dsp_rv) {
+    if (out_vaddrout) *out_vaddrout = 0ULL;
+    if (out_dsp_rv) *out_dsp_rv = 0;
+    if (!sess || !sess->transport.call_method || !out_vaddrout) return -EINVAL;
+    if (atomic_load_explicit(&sess->session_quarantined, memory_order_acquire)) return -EBUSY;
+    if (flags != GAOKUN_CDSP_MMAP_ADD_PAGES || vaddrin != 0ULL ||
+        size == 0ULL || size > GAOKUN_CDSP_REQ_MMAP_MAX_BYTES) {
+        return -EINVAL;
+    }
+
+    gaokun_cdsp_req_mmap_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.flags = flags;
+    req.vaddrin = vaddrin;
+    req.size = size;
+
+    gaokun_cdsp_req_mmap_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    size_t resp_sz = sizeof(resp);
+    const int rc = sess->transport.call_method(
+        sess->transport.ctx, GaokunCdspMethodReqMmap,
+        NULL, 0u, &req, sizeof(req), NULL, NULL, &resp, &resp_sz);
+    if (rc != 0) {
+        if (rc == -ETIMEDOUT || rc == -EIO || rc == -EBUSY) {
+            atomic_store_explicit(&sess->session_quarantined, 1, memory_order_release);
+        }
+        return rc;
+    }
+    if (resp_sz != sizeof(resp)) return -EPROTO;
+    if (out_dsp_rv) *out_dsp_rv = resp.dsp_retval;
+    if (resp.dsp_retval != 0) return -EIO;
+    if (resp.vaddrout == 0ULL || resp.mapped_size < size) return -EPROTO;
+    *out_vaddrout = resp.vaddrout;
+    return 0;
+}
+
+int gk_cdsp_req_munmap(gk_cdsp_session_t *sess, uint64_t vaddrout, uint64_t size,
+                       int32_t *out_dsp_rv) {
+    if (out_dsp_rv) *out_dsp_rv = 0;
+    if (!sess || !sess->transport.call_method) return -EINVAL;
+    if (atomic_load_explicit(&sess->session_quarantined, memory_order_acquire)) return -EBUSY;
+    if (vaddrout == 0ULL || size > GAOKUN_CDSP_REQ_MMAP_MAX_BYTES) return -EINVAL;
+
+    gaokun_cdsp_req_munmap_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.vaddrout = vaddrout;
+    req.size = size;
+
+    gaokun_cdsp_req_munmap_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    size_t resp_sz = sizeof(resp);
+    const int rc = sess->transport.call_method(
+        sess->transport.ctx, GaokunCdspMethodReqMunmap,
+        NULL, 0u, &req, sizeof(req), NULL, NULL, &resp, &resp_sz);
+    if (rc != 0) {
+        if (rc == -ETIMEDOUT || rc == -EIO || rc == -EBUSY) {
+            atomic_store_explicit(&sess->session_quarantined, 1, memory_order_release);
+        }
+        return rc;
+    }
+    if (resp_sz != sizeof(resp)) return -EPROTO;
+    if (out_dsp_rv) *out_dsp_rv = resp.dsp_retval;
+    return (resp.dsp_retval == 0) ? 0 : -EIO;
 }
 
 int gk_cdsp_alloc_dma(gk_cdsp_session_t *sess, size_t size, int read_only, gk_cdsp_buf_t *out_buf) {

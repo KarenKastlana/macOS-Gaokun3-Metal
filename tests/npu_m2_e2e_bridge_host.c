@@ -318,6 +318,9 @@ typedef struct {
     int                      listener_stage;
     uint32_t                 apps_std_fd;
     uint32_t                 apps_std_requests_done;
+    uint64_t                 apps_mem_vaddr;
+    uint32_t                 apps_mem_maps;
+    uint32_t                 apps_mem_unmaps;
     uint32_t                 skel_invokes;
     uint32_t                 zero_copy_arg_count;
     uint32_t                 max_inline_bytes_seen;
@@ -474,6 +477,33 @@ static int mk_call_method(void *vctx, uint32_t sel,
         memcpy(st_out, &resp, sizeof(resp));
         *st_out_sz = sizeof(resp);
         ret = 0;
+    } else if (sel == GaokunCdspMethodReqMmap) {
+        assert(st_in_sz == sizeof(gaokun_cdsp_req_mmap_req_t));
+        const gaokun_cdsp_req_mmap_req_t *r = (const gaokun_cdsp_req_mmap_req_t *)st_in;
+        assert(r->flags == GAOKUN_CDSP_MMAP_ADD_PAGES && r->reserved == 0u && r->vaddrin == 0ULL);
+        assert(r->size >= 1ULL && r->size <= GAOKUN_CDSP_REQ_MMAP_MAX_BYTES);
+        gaokun_cdsp_req_mmap_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.vaddrout = 0x70001000ULL + (uint64_t)mk->apps_mem_maps * 0x10000ULL;
+        resp.mapped_size = (r->size + GAOKUN_CDSP_PAGE_ALIGN - 1ULL) &
+                           ~(uint64_t)(GAOKUN_CDSP_PAGE_ALIGN - 1ULL);
+        resp.dsp_retval = 0;
+        mk->apps_mem_vaddr = resp.vaddrout;
+        mk->apps_mem_maps++;
+        memcpy(st_out, &resp, sizeof(resp));
+        *st_out_sz = sizeof(resp);
+        ret = 0;
+    } else if (sel == GaokunCdspMethodReqMunmap) {
+        assert(st_in_sz == sizeof(gaokun_cdsp_req_munmap_req_t));
+        const gaokun_cdsp_req_munmap_req_t *r = (const gaokun_cdsp_req_munmap_req_t *)st_in;
+        assert(r->vaddrout == mk->apps_mem_vaddr && r->reserved == 0ULL);
+        gaokun_cdsp_req_munmap_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.dsp_retval = 0;
+        mk->apps_mem_unmaps++;
+        memcpy(st_out, &resp, sizeof(resp));
+        *st_out_sz = sizeof(resp);
+        ret = 0;
     } else if (sel == GaokunCdspMethodSessionClose) {
         mk->session_open = 0;
         mk->listener_closed = 1;
@@ -542,11 +572,65 @@ static int mk_call_method(void *vctx, uint32_t sel,
             resp.sc = GK_FASTRPC_SCALARS(3u, 1u, 0u);
             resp.in_buf_len = gk_fastrpc_encode_outbufs(ib, 1u, in_b->mem, in_b->size);
             mk->listener_stage = 3;
+        } else if (mk->listener_stage == 3) {
+            /* Stage 3: Verify fclose, then localctl_open("apps_mem") (exact Batch 64 dlw flow!) */
+            assert(r->prev_ctx == 103u && r->prev_result == GK_RPC_AEE_SUCCESS);
+            mk->apps_std_requests_done++;
+            uint8_t hdr[8];
+            gk_rpc_wr32(hdr + 0u, 9u);
+            gk_rpc_wr32(hdr + 4u, 64u);
+            const gk_rev_iobuf_t ib[2] = {{hdr, 8u}, {(const uint8_t *)"apps_mem", 9u}};
+            const uint32_t oreq[2] = {8u, 64u};
+            resp.status = GAOKUN_CDSP_LISTENER_OK;
+            resp.ctx = 104u;
+            resp.handle = 0u;
+            resp.sc = GK_FASTRPC_SCALARS(0u, 2u, 2u);
+            resp.in_buf_len = pack_rev_inbufs(ib, 2u, oreq, 2u, in_b->mem, in_b->size);
+            mk->listener_stage = 4;
+        } else if (mk->listener_stage == 4) {
+            /* Stage 4: Verify apps_mem handle==2, then request_map64 (exact sc=0x02010100!) */
+            assert(r->prev_ctx == 104u && r->prev_result == GK_RPC_AEE_SUCCESS);
+            gk_rev_decoded_call_t dec;
+            assert(gk_fastrpc_decode_inbufs(out_b->mem, r->out_buf_len, 2u, 0u, &dec));
+            assert(gk_rpc_rd32(dec.in[0].p + 0u) == 2u);
+            mk->apps_std_requests_done++;
+            uint8_t m64_in[32];
+            memset(m64_in, 0, sizeof(m64_in));
+            gk_rpc_wr32(m64_in + 4u, 0xa0000000u);
+            gk_rpc_wr32(m64_in + 8u, GAOKUN_CDSP_MMAP_ADD_PAGES);
+            gk_rpc_wr64(m64_in + 24u, 0x1000ULL);
+            const gk_rev_iobuf_t ib[1] = {{m64_in, sizeof(m64_in)}};
+            const uint32_t oreq[1] = {16u};
+            resp.status = GAOKUN_CDSP_LISTENER_OK;
+            resp.ctx = 105u;
+            resp.handle = 2u;
+            resp.sc = 0x02010100u;
+            resp.in_buf_len = pack_rev_inbufs(ib, 1u, oreq, 1u, in_b->mem, in_b->size);
+            mk->listener_stage = 5;
+        } else if (mk->listener_stage == 5) {
+            /* Stage 5: Verify request_map64 returned vadsp, then request_unmap64 (sc=0x03010000) */
+            assert(r->prev_ctx == 105u && r->prev_result == GK_RPC_AEE_SUCCESS);
+            gk_rev_decoded_call_t dec;
+            assert(gk_fastrpc_decode_inbufs(out_b->mem, r->out_buf_len, 1u, 0u, &dec));
+            assert(dec.in[0].s == 16u && gk_rpc_rd64(dec.in[0].p + 0u) == 0ULL);
+            const uint64_t vadsp = gk_rpc_rd64(dec.in[0].p + 8u);
+            assert(vadsp == mk->apps_mem_vaddr && vadsp != 0ULL);
+            mk->apps_std_requests_done++;
+            uint8_t u64_in[16];
+            gk_rpc_wr64(u64_in + 0u, vadsp);
+            gk_rpc_wr64(u64_in + 8u, 0x1000ULL);
+            const gk_rev_iobuf_t ib[1] = {{u64_in, sizeof(u64_in)}};
+            resp.status = GAOKUN_CDSP_LISTENER_OK;
+            resp.ctx = 106u;
+            resp.handle = 2u;
+            resp.sc = 0x03010000u;
+            resp.in_buf_len = gk_fastrpc_encode_outbufs(ib, 1u, in_b->mem, in_b->size);
+            mk->listener_stage = 6;
         } else {
-            if (mk->listener_stage == 3) {
-                assert(r->prev_ctx == 103u && r->prev_result == GK_RPC_AEE_SUCCESS);
+            if (mk->listener_stage == 6) {
+                assert(r->prev_ctx == 106u && r->prev_result == GK_RPC_AEE_SUCCESS);
                 mk->apps_std_requests_done++;
-                mk->listener_stage = 4;
+                mk->listener_stage = 7;
                 pthread_cond_broadcast(&mk->cv);
             }
             while (!mk->listener_closed) {
@@ -947,11 +1031,12 @@ int main(void) {
     /* Start live background apps_std listener thread (concurrent under TSan!) */
     assert(gk_cdsp_listener_start(cdsp_sess) == 0);
 
-    /* Wait until background listener completes its real apps_std open/fopen/fclose cycle */
+    /* Wait until background listener completes its real apps_std + apps_mem reverse-RPC cycle */
     pthread_mutex_lock(&mk.mu);
-    while (mk.apps_std_requests_done < 3u) {
+    while (mk.apps_std_requests_done < 6u) {
         pthread_cond_wait(&mk.cv, &mk.mu);
     }
+    assert(mk.apps_mem_maps == 1u && mk.apps_mem_unmaps == 1u);
     pthread_mutex_unlock(&mk.mu);
 
     uint64_t skel_handle = 0ULL;
@@ -1545,7 +1630,8 @@ int main(void) {
     pthread_mutex_lock(&mk.mu);
     assert(mk.skel_invokes >= 25u);
     assert(mk.zero_copy_arg_count >= 25u);
-    assert(mk.apps_std_requests_done == 3u);
+    assert(mk.apps_std_requests_done == 6u);
+    assert(mk.apps_mem_maps == 1u && mk.apps_mem_unmaps == 1u);
     assert(mk.max_inline_bytes_seen <= 61440u);
     assert(mk.unmaps_after_quarantine == 0);
     pthread_mutex_unlock(&mk.mu);

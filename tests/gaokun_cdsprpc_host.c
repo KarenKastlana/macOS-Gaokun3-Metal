@@ -466,6 +466,12 @@ typedef struct {
     uint32_t        last_prev_res;
     uint32_t        last_prev_out_len;
     uint8_t         last_reply_bytes[256];
+    uint64_t        next_mmap_vaddr;
+    uint64_t        last_mmap_vaddr;
+    uint64_t        last_mmap_size;
+    int             mmap_calls;
+    int             munmap_calls;
+    int             inject_mmap_rc;
     mock_buf_t      bufs[64];
 } mock_cdsp_t;
 
@@ -474,6 +480,7 @@ static void mock_init(mock_cdsp_t *m, uint32_t cb_reg) {
     assert(pthread_mutex_init(&m->mu, NULL) == 0);
     assert(pthread_cond_init(&m->cv, NULL) == 0);
     m->next_iova = GAOKUN_CDSP_IOVA_MIN;
+    m->next_mmap_vaddr = 0x70000000ULL;
     m->cb_reg = cb_reg;
 }
 
@@ -590,6 +597,44 @@ static int mock_call(void *vctx, uint32_t sel,
                              ? (GAOKUN_CDSP_SESSION_FLAG_UNSIGNED | GAOKUN_CDSP_SESSION_FLAG_COHERENT)
                              : GAOKUN_CDSP_SESSION_FLAG_ROOT_PD;
             m->session_open = 1;
+            memcpy(st_out, &resp, sizeof(resp));
+            *st_out_sz = sizeof(resp);
+            ret = 0;
+        }
+    } else if (sel == GaokunCdspMethodReqMmap) {
+        assert(st_in_sz == sizeof(gaokun_cdsp_req_mmap_req_t));
+        const gaokun_cdsp_req_mmap_req_t *r = (const gaokun_cdsp_req_mmap_req_t *)st_in;
+        assert(r->flags == GAOKUN_CDSP_MMAP_ADD_PAGES && r->reserved == 0u && r->vaddrin == 0ULL);
+        assert(r->size >= 1ULL && r->size <= GAOKUN_CDSP_REQ_MMAP_MAX_BYTES);
+        if (m->inject_mmap_rc != 0) {
+            ret = m->inject_mmap_rc;
+        } else {
+            const uint64_t aligned = (r->size + GAOKUN_CDSP_PAGE_ALIGN - 1ULL) &
+                                     ~(uint64_t)(GAOKUN_CDSP_PAGE_ALIGN - 1ULL);
+            gaokun_cdsp_req_mmap_resp_t resp;
+            memset(&resp, 0, sizeof(resp));
+            resp.vaddrout = m->next_mmap_vaddr;
+            resp.mapped_size = aligned;
+            resp.dsp_retval = 0;
+            m->last_mmap_vaddr = resp.vaddrout;
+            m->last_mmap_size = aligned;
+            m->next_mmap_vaddr += aligned;
+            m->mmap_calls++;
+            memcpy(st_out, &resp, sizeof(resp));
+            *st_out_sz = sizeof(resp);
+            ret = 0;
+        }
+    } else if (sel == GaokunCdspMethodReqMunmap) {
+        assert(st_in_sz == sizeof(gaokun_cdsp_req_munmap_req_t));
+        const gaokun_cdsp_req_munmap_req_t *r = (const gaokun_cdsp_req_munmap_req_t *)st_in;
+        assert(r->vaddrout != 0ULL && r->reserved == 0ULL);
+        if (m->inject_mmap_rc != 0) {
+            ret = m->inject_mmap_rc;
+        } else {
+            gaokun_cdsp_req_munmap_resp_t resp;
+            memset(&resp, 0, sizeof(resp));
+            resp.dsp_retval = 0;
+            m->munmap_calls++;
             memcpy(st_out, &resp, sizeof(resp));
             *st_out_sz = sizeof(resp);
             ret = 0;
@@ -1034,6 +1079,147 @@ static void test_client_e2e_and_hardening(const char *root_dir) {
     assert(gk_cdsp_open(&opts, &sess) == 0);
     mock.inject_session_init_rc = -EIO;
     assert(gk_cdsp_init_unsigned_pd(sess, NULL, NULL) == -EIO);
+    gk_cdsp_close(sess);
+    assert(mock.unmaps_before_close == 0 && mock.unmaps_after_close == 0);
+    mock_destroy(&mock);
+
+    /* 12. Batch 65: apps_mem reverse-RPC (request_map64/unmap64 + 32-bit + bounds + rollback + quarantine) */
+    mock_init(&mock, 7u);
+    assert(gk_cdsp_open(&opts, &sess) == 0);
+    assert(gk_cdsp_init_unsigned_pd(sess, NULL, NULL) == 0);
+    {
+        uint8_t in_enc[512], out_enc[512], scr[256];
+        uint32_t res = 0u, olen = 0u;
+        gk_rev_decoded_call_t dec;
+
+        /* localctl_open("apps_mem") -> handle 2 (GK_HANDLE_APPS_MEM) */
+        uint8_t lhdr[8];
+        gk_rpc_wr32(lhdr + 0u, 9u);
+        gk_rpc_wr32(lhdr + 4u, 64u);
+        const gk_rev_iobuf_t lib[2] = {{lhdr, 8u}, {(const uint8_t *)"apps_mem", 9u}};
+        const uint32_t oreq2[2] = {8u, 64u};
+        uint32_t ilen = pack_inbufs_with_outreq(lib, 2u, oreq2, 2u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 0u, GK_FASTRPC_SCALARS(0u, 2u, 2u),
+                             in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_SUCCESS && olen > 0u);
+        assert(gk_fastrpc_decode_inbufs(out_enc, olen, 2u, 0u, &dec));
+        assert(gk_rpc_rd32(dec.in[0].p + 0u) == 2u && gk_rpc_rd32(dec.in[0].p + 4u) == 0u);
+
+        /* Method 2 (request_map64): exact live SC8280XP sc=0x02010100, 32 B in -> 16 B out */
+        uint8_t m64_in[32];
+        memset(m64_in, 0, sizeof(m64_in));
+        gk_rpc_wr32(m64_in + 0u, 0u);          /* heapid */
+        gk_rpc_wr32(m64_in + 4u, 0xa0000000u); /* lflags */
+        gk_rpc_wr32(m64_in + 8u, GAOKUN_CDSP_MMAP_ADD_PAGES);
+        gk_rpc_wr64(m64_in + 16u, 0ULL);       /* vin */
+        gk_rpc_wr64(m64_in + 24u, 0x1000ULL);  /* len = 4 KiB */
+        const gk_rev_iobuf_t m64_ib[1] = {{m64_in, sizeof(m64_in)}};
+        const uint32_t m64_oreq[1] = {16u};
+        ilen = pack_inbufs_with_outreq(m64_ib, 1u, m64_oreq, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, 0x02010100u,
+                             in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_SUCCESS && olen > 0u);
+        assert(gk_fastrpc_decode_inbufs(out_enc, olen, 1u, 0u, &dec));
+        assert(dec.in[0].s == 16u && gk_rpc_rd64(dec.in[0].p + 0u) == 0ULL);
+        const uint64_t mapped_va = gk_rpc_rd64(dec.in[0].p + 8u);
+        assert(mapped_va == 0x70000000ULL && mock.mmap_calls == 1);
+
+        /* Tiny out_enc_cap MUST roll back kernel mmap via ReqMunmap! */
+        gk_apps_std_dispatch(&sess->vfs, 2u, 0x02010100u,
+                             in_enc, ilen, out_enc, 8u, scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_ENOMEMORY && mock.mmap_calls == 2 && mock.munmap_calls == 1);
+
+        /* Method 3 (request_unmap64): 16 B in -> 0 out */
+        uint8_t u64_in[16];
+        gk_rpc_wr64(u64_in + 0u, mapped_va);
+        gk_rpc_wr64(u64_in + 8u, 0x1000ULL);
+        const gk_rev_iobuf_t u64_ib[1] = {{u64_in, sizeof(u64_in)}};
+        ilen = gk_fastrpc_encode_outbufs(u64_ib, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, GK_FASTRPC_SCALARS(3u, 1u, 0u),
+                             in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_SUCCESS && mock.munmap_calls == 2);
+
+        /* Method 0/1 (32-bit request_map / request_unmap) */
+        uint8_t m32_in[20];
+        memset(m32_in, 0, sizeof(m32_in));
+        gk_rpc_wr32(m32_in + 8u, GAOKUN_CDSP_MMAP_ADD_PAGES);
+        gk_rpc_wr32(m32_in + 16u, 8192u);
+        const gk_rev_iobuf_t m32_ib[1] = {{m32_in, sizeof(m32_in)}};
+        const uint32_t m32_oreq[1] = {8u};
+        ilen = pack_inbufs_with_outreq(m32_ib, 1u, m32_oreq, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, GK_FASTRPC_SCALARS(0u, 1u, 1u),
+                             in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_SUCCESS && gk_fastrpc_decode_inbufs(out_enc, olen, 1u, 0u, &dec));
+        assert(dec.in[0].s == 8u && gk_rpc_rd32(dec.in[0].p + 0u) == 0u);
+        const uint32_t va32 = gk_rpc_rd32(dec.in[0].p + 4u);
+        assert(va32 != 0u);
+
+        uint8_t u32_in[8];
+        gk_rpc_wr32(u32_in + 0u, va32);
+        gk_rpc_wr32(u32_in + 4u, 8192u);
+        const gk_rev_iobuf_t u32_ib[1] = {{u32_in, sizeof(u32_in)}};
+        ilen = gk_fastrpc_encode_outbufs(u32_ib, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, GK_FASTRPC_SCALARS(1u, 1u, 0u),
+                             in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_SUCCESS && mock.munmap_calls == 3);
+
+        /* Reject bad len (<=0, >32 MiB), bad rflags, non-zero vin, zero vadsp */
+        gk_rpc_wr64(m64_in + 24u, 0ULL);
+        ilen = pack_inbufs_with_outreq(m64_ib, 1u, m64_oreq, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, 0x02010100u, in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_EINVALID);
+
+        gk_rpc_wr64(m64_in + 24u, (uint64_t)GK_APPS_MEM_MAX_MAP_BYTES + 1ULL);
+        ilen = pack_inbufs_with_outreq(m64_ib, 1u, m64_oreq, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, 0x02010100u, in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_EINVALID);
+
+        gk_rpc_wr64(u64_in + 0u, 0ULL);
+        ilen = gk_fastrpc_encode_outbufs(u64_ib, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, GK_FASTRPC_SCALARS(3u, 1u, 0u), in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_EINVALID);
+
+        /* Undersized out_req[0] (< 16 B) MUST fail fast with ENOMEMORY without calling ReqMmap */
+        gk_rpc_wr64(m64_in + 24u, 0x1000ULL);
+        const uint32_t small_oreq[1] = {8u};
+        const int mmap_before_fastfail = mock.mmap_calls;
+        ilen = pack_inbufs_with_outreq(m64_ib, 1u, small_oreq, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, 0x02010100u, in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_ENOMEMORY && mock.mmap_calls == mmap_before_fastfail);
+
+        /* Benign -ENOMEM / -ENOSPC / -ENOENT MUST map to AEE_ENOMEMORY / AEE_EFAILED (NOT 0xFFFFFFFF)
+         * and MUST NOT falsely quarantine a healthy session! */
+        ilen = pack_inbufs_with_outreq(m64_ib, 1u, m64_oreq, 1u, in_enc, sizeof(in_enc));
+        mock.inject_mmap_rc = -ENOMEM;
+        gk_apps_std_dispatch(&sess->vfs, 2u, 0x02010100u, in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_ENOMEMORY);
+
+        mock.inject_mmap_rc = -ENOSPC;
+        gk_apps_std_dispatch(&sess->vfs, 2u, 0x02010100u, in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_ENOMEMORY);
+
+        gk_rpc_wr64(u64_in + 0u, mapped_va);
+        mock.inject_mmap_rc = -ENOENT;
+        ilen = gk_fastrpc_encode_outbufs(u64_ib, 1u, in_enc, sizeof(in_enc));
+        gk_apps_std_dispatch(&sess->vfs, 2u, GK_FASTRPC_SCALARS(3u, 1u, 0u), in_enc, ilen, out_enc, sizeof(out_enc), scr, sizeof(scr), &res, &olen);
+        assert(res == GK_RPC_AEE_EFAILED);
+
+        /* Session MUST still be healthy after -ENOMEM / -ENOSPC / -ENOENT! */
+        mock.inject_mmap_rc = 0;
+        uint64_t ok_va = 0ULL;
+        int32_t ok_rv = -1;
+        assert(gk_cdsp_req_mmap(sess, GAOKUN_CDSP_MMAP_ADD_PAGES, 0ULL, 4096u, &ok_va, &ok_rv) == 0);
+        assert(ok_va != 0ULL && ok_rv == 0);
+        assert(gk_cdsp_req_munmap(sess, ok_va, 4096u, &ok_rv) == 0 && ok_rv == 0);
+
+        /* ReqMmap timeout MUST trigger PR #135 quarantine */
+        mock.inject_mmap_rc = -ETIMEDOUT;
+        uint64_t qva = 0ULL;
+        int32_t qrv = -1;
+        assert(gk_cdsp_req_mmap(sess, GAOKUN_CDSP_MMAP_ADD_PAGES, 0ULL, 4096u, &qva, &qrv) == -ETIMEDOUT);
+        assert(qrv == 0);
+        assert(gk_cdsp_req_mmap(sess, GAOKUN_CDSP_MMAP_ADD_PAGES, 0ULL, 4096u, &qva, &qrv) == -EBUSY);
+    }
     gk_cdsp_close(sess);
     assert(mock.unmaps_before_close == 0 && mock.unmaps_after_close == 0);
     mock_destroy(&mock);

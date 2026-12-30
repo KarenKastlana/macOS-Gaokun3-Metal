@@ -13,6 +13,7 @@
 
 #define GK_HANDLE_LOCALCTL 0u
 #define GK_HANDLE_APPS_STD 1u
+#define GK_HANDLE_APPS_MEM 2u
 
 static void record_tail(char dst[64], const char *src, size_t len) {
     if (!src) {
@@ -84,6 +85,15 @@ int gk_apps_std_init(gk_apps_std_vfs_t *vfs, const char *root_dir, int require_r
         vfs->fds[i].fd = -1;
     }
     return 0;
+}
+
+void gk_apps_std_set_mem_ops(gk_apps_std_vfs_t *vfs, const gk_apps_mem_ops_t *ops) {
+    if (!vfs) return;
+    if (ops) {
+        vfs->mem_ops = *ops;
+    } else {
+        memset(&vfs->mem_ops, 0, sizeof(vfs->mem_ops));
+    }
 }
 
 void gk_apps_std_destroy(gk_apps_std_vfs_t *vfs) {
@@ -419,6 +429,11 @@ void gk_apps_std_dispatch(gk_apps_std_vfs_t *vfs,
                 gk_rpc_wr32(ret_hdr + 0u, GK_HANDLE_APPS_STD);
                 gk_rpc_wr32(ret_hdr + 4u, 0u);
                 *out_res = GK_RPC_AEE_SUCCESS;
+            } else if (strcmp(name, "apps_mem") == 0 &&
+                       vfs->mem_ops.req_mmap && vfs->mem_ops.req_munmap) {
+                gk_rpc_wr32(ret_hdr + 0u, GK_HANDLE_APPS_MEM);
+                gk_rpc_wr32(ret_hdr + 4u, 0u);
+                *out_res = GK_RPC_AEE_SUCCESS;
             } else {
                 gk_rpc_wr32(ret_hdr + 0u, 0u);
                 gk_rpc_wr32(ret_hdr + 4u, GK_RPC_AEE_ENOSUCHINTERFACE);
@@ -454,6 +469,176 @@ void gk_apps_std_dispatch(gk_apps_std_vfs_t *vfs,
         }
         vfs->diag.unknown_cnt++;
         return;
+    }
+
+    /* Handle 2: apps_mem (request_map/unmap 32-bit & 64-bit for DSP dlw ELF loading) */
+    if (handle == GK_HANDLE_APPS_MEM) {
+        if (!vfs->mem_ops.req_mmap || !vfs->mem_ops.req_munmap) {
+            vfs->diag.mem_fail++;
+            *out_res = GK_RPC_AEE_EUNSUPPORTED;
+            return;
+        }
+        switch (method) {
+        case 0u: { /* request_map(heapid, lflags, rflags, vin32, len32) -> (vapps32, vadsp32) */
+            if (n_in < 1u || n_out < 1u || !call.in[0].p || call.in[0].s < 20u) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            const uint32_t rflags = gk_rpc_rd32(call.in[0].p + 8u);
+            const uint32_t vin32  = gk_rpc_rd32(call.in[0].p + 12u);
+            const int32_t  len32  = (int32_t)gk_rpc_rd32(call.in[0].p + 16u);
+            if (rflags != GAOKUN_CDSP_MMAP_ADD_PAGES || vin32 != 0u ||
+                len32 <= 0 || (uint64_t)len32 > GK_APPS_MEM_MAX_MAP_BYTES) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            if (call.has_out_req && call.out_req[0] < 8u) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_ENOMEMORY;
+                return;
+            }
+            uint64_t vadsp = 0ULL;
+            int32_t dsp_rv = 0;
+            const int rc = vfs->mem_ops.req_mmap(vfs->mem_ops.ctx, rflags, 0ULL,
+                                                 (uint64_t)len32, &vadsp, &dsp_rv);
+            if (rc != 0 || vadsp == 0ULL) {
+                vfs->diag.mem_fail++;
+                *out_res = (dsp_rv != 0) ? (uint32_t)dsp_rv
+                                         : ((rc == -ENOMEM || rc == -ENOSPC) ? GK_RPC_AEE_ENOMEMORY
+                                                            : ((rc == -EINVAL) ? GK_RPC_AEE_EINVALID
+                                                                               : GK_RPC_AEE_EFAILED));
+                return;
+            }
+            if (vadsp > 0xffffffffULL) {
+                int32_t urv = 0;
+                (void)vfs->mem_ops.req_munmap(vfs->mem_ops.ctx, vadsp, (uint64_t)len32, &urv);
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_ENOMEMORY;
+                return;
+            }
+            uint8_t out8[8];
+            gk_rpc_wr32(out8 + 0u, 0u);
+            gk_rpc_wr32(out8 + 4u, (uint32_t)vadsp);
+            const gk_rev_iobuf_t ob[1] = {{out8, sizeof(out8)}};
+            const uint32_t w = gk_fastrpc_encode_outbufs(ob, 1u, out_enc, out_enc_cap);
+            if (w == 0u) {
+                int32_t urv = 0;
+                (void)vfs->mem_ops.req_munmap(vfs->mem_ops.ctx, vadsp, (uint64_t)len32, &urv);
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_ENOMEMORY;
+                return;
+            }
+            vfs->diag.mem_map_ok++;
+            *out_res = GK_RPC_AEE_SUCCESS;
+            *out_enc_len = w;
+            return;
+        }
+        case 1u: { /* request_unmap(vadsp32, len32) */
+            if (n_in < 1u || !call.in[0].p || call.in[0].s < 8u) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            const uint32_t vadsp32 = gk_rpc_rd32(call.in[0].p + 0u);
+            const int32_t  len32   = (int32_t)gk_rpc_rd32(call.in[0].p + 4u);
+            if (vadsp32 == 0u || len32 < 0 || (uint64_t)len32 > GK_APPS_MEM_MAX_MAP_BYTES) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            int32_t dsp_rv = 0;
+            const int rc = vfs->mem_ops.req_munmap(vfs->mem_ops.ctx, (uint64_t)vadsp32,
+                                                   (uint64_t)len32, &dsp_rv);
+            if (rc != 0) {
+                vfs->diag.mem_fail++;
+                *out_res = (dsp_rv != 0) ? (uint32_t)dsp_rv : GK_RPC_AEE_EFAILED;
+                return;
+            }
+            vfs->diag.mem_unmap_ok++;
+            *out_res = GK_RPC_AEE_SUCCESS;
+            return;
+        }
+        case 2u: { /* request_map64(heapid, lflags, rflags, pad, vin64, len64) -> (vapps64, vadsp64) */
+            if (n_in < 1u || n_out < 1u || !call.in[0].p || call.in[0].s < 32u) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            const uint32_t rflags = gk_rpc_rd32(call.in[0].p + 8u);
+            const uint64_t vin64  = gk_rpc_rd64(call.in[0].p + 16u);
+            const int64_t  len64  = (int64_t)gk_rpc_rd64(call.in[0].p + 24u);
+            if (rflags != GAOKUN_CDSP_MMAP_ADD_PAGES || vin64 != 0ULL ||
+                len64 <= 0 || (uint64_t)len64 > GK_APPS_MEM_MAX_MAP_BYTES) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            if (call.has_out_req && call.out_req[0] < 16u) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_ENOMEMORY;
+                return;
+            }
+            uint64_t vadsp = 0ULL;
+            int32_t dsp_rv = 0;
+            const int rc = vfs->mem_ops.req_mmap(vfs->mem_ops.ctx, rflags, 0ULL,
+                                                 (uint64_t)len64, &vadsp, &dsp_rv);
+            if (rc != 0 || vadsp == 0ULL) {
+                vfs->diag.mem_fail++;
+                *out_res = (dsp_rv != 0) ? (uint32_t)dsp_rv
+                                         : ((rc == -ENOMEM || rc == -ENOSPC) ? GK_RPC_AEE_ENOMEMORY
+                                                            : ((rc == -EINVAL) ? GK_RPC_AEE_EINVALID
+                                                                               : GK_RPC_AEE_EFAILED));
+                return;
+            }
+            uint8_t out16[16];
+            gk_rpc_wr64(out16 + 0u, 0ULL);
+            gk_rpc_wr64(out16 + 8u, vadsp);
+            const gk_rev_iobuf_t ob[1] = {{out16, sizeof(out16)}};
+            const uint32_t w = gk_fastrpc_encode_outbufs(ob, 1u, out_enc, out_enc_cap);
+            if (w == 0u) {
+                int32_t urv = 0;
+                (void)vfs->mem_ops.req_munmap(vfs->mem_ops.ctx, vadsp, (uint64_t)len64, &urv);
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_ENOMEMORY;
+                return;
+            }
+            vfs->diag.mem_map_ok++;
+            *out_res = GK_RPC_AEE_SUCCESS;
+            *out_enc_len = w;
+            return;
+        }
+        case 3u: { /* request_unmap64(vadsp64, len64) */
+            if (n_in < 1u || !call.in[0].p || call.in[0].s < 16u) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            const uint64_t vadsp64 = gk_rpc_rd64(call.in[0].p + 0u);
+            const int64_t  len64   = (int64_t)gk_rpc_rd64(call.in[0].p + 8u);
+            if (vadsp64 == 0ULL || len64 < 0 || (uint64_t)len64 > GK_APPS_MEM_MAX_MAP_BYTES) {
+                vfs->diag.mem_fail++;
+                *out_res = GK_RPC_AEE_EINVALID;
+                return;
+            }
+            int32_t dsp_rv = 0;
+            const int rc = vfs->mem_ops.req_munmap(vfs->mem_ops.ctx, vadsp64,
+                                                   (uint64_t)len64, &dsp_rv);
+            if (rc != 0) {
+                vfs->diag.mem_fail++;
+                *out_res = (dsp_rv != 0) ? (uint32_t)dsp_rv : GK_RPC_AEE_EFAILED;
+                return;
+            }
+            vfs->diag.mem_unmap_ok++;
+            *out_res = GK_RPC_AEE_SUCCESS;
+            return;
+        }
+        default:
+            vfs->diag.unknown_cnt++;
+            *out_res = GK_RPC_AEE_EUNSUPPORTED;
+            return;
+        }
     }
 
     if (handle != GK_HANDLE_APPS_STD) {

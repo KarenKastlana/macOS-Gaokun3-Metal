@@ -30,6 +30,15 @@ extern "C" {
 #define GK_APPS_STD_MAX_COMPONENTS    4u
 #define GK_APPS_STD_MAX_FILE_BYTES    (32u * 1024u * 1024u)
 #define GK_APPS_STD_MAX_READ_BYTES    65536u
+#define GK_APPS_MEM_MAX_MAP_BYTES     (32u * 1024u * 1024u)
+
+typedef struct {
+    void *ctx;
+    int (*req_mmap)(void *ctx, uint32_t flags, uint64_t vaddrin, uint64_t size,
+                    uint64_t *out_vaddrout, int32_t *out_dsp_rv);
+    int (*req_munmap)(void *ctx, uint64_t vaddrout, uint64_t size,
+                      int32_t *out_dsp_rv);
+} gk_apps_mem_ops_t;
 
 typedef struct {
     uint32_t rev_calls;
@@ -41,6 +50,9 @@ typedef struct {
     uint32_t traversal_rejected;
     uint32_t symlink_rejected;
     uint32_t unknown_cnt;
+    uint32_t mem_map_ok;
+    uint32_t mem_unmap_ok;
+    uint32_t mem_fail;
     char     last_path[64];
     char     last_reject[64];
 } gk_apps_std_diag_t;
@@ -58,6 +70,7 @@ typedef struct {
     char               root_real[1024];
     char               env_library_path[256];
     gk_apps_std_slot_t fds[GK_APPS_STD_MAX_FDS];
+    gk_apps_mem_ops_t  mem_ops;
     gk_apps_std_diag_t diag;
 } gk_apps_std_vfs_t;
 
@@ -65,6 +78,9 @@ typedef struct {
  * Set require_root_owned=1 in root daemon mode to additionally enforce uid==0
  * and non-group/world-writable permissions (0022 mask == 0). */
 int gk_apps_std_init(gk_apps_std_vfs_t *vfs, const char *root_dir, int require_root_owned);
+
+/* Attach optional apps_mem (FASTRPC_RMID_INIT_MMAP/MUNMAP) reverse-RPC backend. */
+void gk_apps_std_set_mem_ops(gk_apps_std_vfs_t *vfs, const gk_apps_mem_ops_t *ops);
 
 /* Close all open file slots and the root directory FD. Safe to call repeatedly. */
 void gk_apps_std_destroy(gk_apps_std_vfs_t *vfs);

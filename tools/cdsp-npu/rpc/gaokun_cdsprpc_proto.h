@@ -252,6 +252,57 @@ GK_RPC_STATIC_ASSERT(sizeof(gaokun_cdsp_listener_resp_t) == 24u,
 
 #endif /* !GAOKUN_CDSP_ABI_H || !GAOKUN_CDSP_MAX_INVOKE_ARGS */
 
+/* ---- GaokunCdspUserClient Selector 13..14 (apps_mem ReqMmap / ReqMunmap) ---- */
+#ifndef GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED
+#define GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED 1
+
+enum {
+    GaokunCdspMethodReqMmap         = 13u,
+    GaokunCdspMethodReqMunmap       = 14u,
+};
+
+#define GAOKUN_CDSP_MMAP_ADD_PAGES        0x1000u
+#define GAOKUN_CDSP_REQ_MMAP_MAX_BYTES    (32u * 1024u * 1024u)
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t flags;            /* GAOKUN_CDSP_MMAP_ADD_PAGES (0x1000u) */
+    uint32_t reserved;         /* 0 */
+    uint64_t vaddrin;          /* 0 */
+    uint64_t size;             /* 1 <= size <= 32 MiB */
+} gaokun_cdsp_req_mmap_req_t;
+
+GK_RPC_STATIC_ASSERT(sizeof(gaokun_cdsp_req_mmap_req_t) == 24u,
+                     "gaokun_cdsp_req_mmap_req_t must be 24 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint64_t vaddrout;
+    uint64_t mapped_size;
+    int32_t  dsp_retval;
+    uint32_t reserved;
+} gaokun_cdsp_req_mmap_resp_t;
+
+GK_RPC_STATIC_ASSERT(sizeof(gaokun_cdsp_req_mmap_resp_t) == 24u,
+                     "gaokun_cdsp_req_mmap_resp_t must be 24 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint64_t vaddrout;
+    uint64_t size;             /* original req_size, mapped_size, or 0 */
+    uint64_t reserved;         /* 0 */
+} gaokun_cdsp_req_munmap_req_t;
+
+GK_RPC_STATIC_ASSERT(sizeof(gaokun_cdsp_req_munmap_req_t) == 24u,
+                     "gaokun_cdsp_req_munmap_req_t must be 24 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    int32_t  dsp_retval;
+    uint32_t reserved;
+} gaokun_cdsp_req_munmap_resp_t;
+
+GK_RPC_STATIC_ASSERT(sizeof(gaokun_cdsp_req_munmap_resp_t) == 8u,
+                     "gaokun_cdsp_req_munmap_resp_t must be 8 bytes");
+
+#endif /* GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED */
+
 /* ---- Qualcomm FastRPC Scalar & Protocol Constants ---- */
 #define GK_FASTRPC_DOMAIN_CDSP            3u
 #define GK_FASTRPC_HANDLE_REMOTECTL       0u

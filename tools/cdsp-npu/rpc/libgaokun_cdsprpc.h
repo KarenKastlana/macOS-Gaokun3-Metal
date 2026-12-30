@@ -80,6 +80,12 @@ int  gk_cdsp_listener_start(gk_cdsp_session_t *sess);
 void gk_cdsp_listener_stop(gk_cdsp_session_t *sess);
 int  gk_cdsp_get_vfs_diag(const gk_cdsp_session_t *sess, gk_apps_std_diag_t *out_diag);
 
+/* Dynamic executable DSP memory mapping for apps_mem reverse-RPC (sel 13/14) */
+int gk_cdsp_req_mmap(gk_cdsp_session_t *sess, uint32_t flags, uint64_t vaddrin, uint64_t size,
+                     uint64_t *out_vaddrout, int32_t *out_dsp_rv);
+int gk_cdsp_req_munmap(gk_cdsp_session_t *sess, uint64_t vaddrout, uint64_t size,
+                       int32_t *out_dsp_rv);
+
 /* Coherent DMA & zero-copy IOSurface attachment */
 int gk_cdsp_alloc_dma(gk_cdsp_session_t *sess, size_t size, int read_only, gk_cdsp_buf_t *out_buf);
 int gk_cdsp_import_iosurface(gk_cdsp_session_t *sess,
