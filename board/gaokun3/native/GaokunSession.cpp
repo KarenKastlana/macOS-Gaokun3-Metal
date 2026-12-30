@@ -121,6 +121,7 @@ void gaokun_wifi_w1_probe(void);
 void gaokun_video_probe(void);
 void gaokun_speaker_start(void);
 void gaokun_slpi_start(void);
+void gaokun_slpi_als_poll_start(void);
 #if GK3_IRIS_VT
 bool gaokun_desktop_live(void);
 void gaokun_vt_boot_start(void);
@@ -988,6 +989,9 @@ void run(void *,wait_result_t) {
             gaokun_ec_battery_probe();
             gaokun_hid_sensors_start();
             gaokun_video_probe();
+        }
+        if (desktop) {
+            gaokun_slpi_als_poll_start();
         }
 #endif
 #if GK3_MAIN
