@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SC8280XP (gaokun3) DPU 8.0 SSPP_DMA2/DMA3 Layer-1 hardware cursor bridge.
+//
+// Default-ON on GK3_MAIN (0 B added to daily boot-args / GaokunProfile.def):
+//   - Emergency kill-switch: `gk-hw-cursor=0` disables completely before mapping
+//     any MMIO or carveout so NativeLegacyDisplay stays strictly 1-layer.
+//   - Requires `gaokun-landscape=1` and exact SC8280XP DPU 8.0 dual-LM topology;
+//     fails closed to 1-layer on any mismatch or runtime topology fault.
+//   - Pure integer 90 deg CW glyph rotation (-mgeneral-regs-only, zero FP/NEON)
+//     into the static 2-slot Write-Combined carveout [0xc8200000, 0xc8400000).
+//   - Exposes `GaokunDpuCursor` IORegistry property and read-only sysctl
+//     `kern.gaokun_hw_cursor`.
+#include "GaokunDpuCursor.h"
+#include "GaokunDpuProbe.h"
+#include "GaokunDsiProbe.h"
+#include "GaokunDpuPacked.h"
+#include "GaokunDpuUbwcRot.h"
+#include "GaokunDpuPcc.h"
+#include "GaokunBootArgs.h"
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
+#include <sys/systm.h>
+extern "C" {
+#include <sys/sysctl.h>
+}
+
+// Compile-time Single Source of Truth cross-checks against existing display headers.
+static_assert(gaokun::dpu_cursor::kMdss0Base == GaokunDpuProbe::kMdss0Base,
+              "MDSS0 base mismatch");
+static_assert(gaokun::dpu_cursor::kDpu0Base == GaokunDpuProbe::kDpu0Base,
+              "DPU0 base mismatch");
+static_assert(gaokun::dpu_cursor::kCtl0Base == GaokunDpuProbe::kCtlBase,
+              "CTL0 base mismatch");
+static_assert(gaokun::dpu_cursor::kCtlFlushOff == GaokunDpuProbe::kCtlFlushRegOff,
+              "CTL_FLUSH offset mismatch");
+static_assert(gaokun::dpu_cursor::kCtlFetchPipeOff == GaokunDpuProbe::kCtlFetchPipeOff,
+              "CTL_FETCH_PIPE_ACTIVE offset mismatch");
+static_assert(gaokun::dpu_cursor::kSlotPa[0] >=
+                  gaokun::dpu_ubwc_rot::fullUbwcBase(1U) + gaokun::ubwc4::kGaokunLandscapeLayout.totalBytes16K,
+              "cursor carveout overlaps landscape UBWC4 slot 1");
+static_assert(gaokun::dpu_cursor::kSlotPa[0] >=
+                  gaokun::dpu_ubwc_rot::fullUbwcBase(1U) + gaokun::ubwc4::kGaokunPortraitLayout.totalBytes16K,
+              "cursor carveout overlaps portrait UBWC4 slot 1");
+static_assert(gaokun::dpu_cursor::kSlotPa[0] >= gaokun::packed::plane(2U),
+              "cursor carveout overlaps RGB565 planes");
+static_assert(gaokun::dpu_cursor::kSlotPa[1] + gaokun::dpu_cursor::kSlotBytes <=
+                  GaokunDsiProbe::kCarveoutEnd,
+              "cursor carveout exceeds UEFI 36 MiB Display Reserved carveout");
+static_assert((gaokun::dpu_cursor::kAllowedFlushMask & gaokun::dpu_pcc::kCtlFlushDsppBit) == 0U,
+              "cursor flush mask overlaps DSPP PCC flush bit");
+
+extern "C" {
+bool gaokun_hw_cursor_init(void);
+bool gaokun_hw_cursor_enabled(void);
+bool gaokun_hw_cursor_update(const void *surfaceId, const void *srcPixels,
+                             uint64_t srcBytes, uint64_t srcStride,
+                             uint32_t srcW, uint32_t srcH,
+                             int32_t panelX, int32_t panelY);
+void gaokun_hw_cursor_hide(void);
+}
+
+namespace {
+using namespace gaokun::dpu_cursor;
+
+struct ScopedMmio {
+    IOMemoryMap *map = nullptr;
+    uint32_t len = 0U;
+    bool writable = false;
+
+    bool open(uint32_t phys, uint32_t bytes, bool rw) {
+        if (map) return true;
+        IODeviceMemory *mem = IODeviceMemory::withRange(phys, bytes);
+        if (!mem) return false;
+        const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache |
+                                  (rw ? 0U : kIOMapReadOnly);
+        IOMemoryMap *m = mem->map(opts);
+        mem->release();
+        if (!m || !m->getVirtualAddress() || m->getPhysicalAddress() != phys ||
+            m->getLength() != bytes ||
+            (m->getMapOptions() & kIOMapCacheMask) != kIOMapInhibitCache ||
+            (!rw && !(m->getMapOptions() & kIOMapReadOnly))) {
+            if (m) m->release();
+            return false;
+        }
+        map = m;
+        len = bytes;
+        writable = rw;
+        return true;
+    }
+
+    void close() {
+        if (map) {
+            map->release();
+            map = nullptr;
+        }
+        len = 0U;
+        writable = false;
+    }
+
+    uint32_t read(uint32_t off) const {
+        if (!map || (off & 3U) != 0U || uint64_t(off) + 4ULL > len) return UINT32_MAX;
+        const uint32_t v = reinterpret_cast<volatile const uint32_t *>(map->getVirtualAddress())[off / 4U];
+        __asm__ volatile("dsb ld" ::: "memory");
+        return v;
+    }
+
+    void write(uint32_t off, uint32_t val) {
+        if (!map || !writable || !cursorWriteAllowed(off, val)) return;
+        reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress())[off / 4U] = val;
+    }
+
+    static void barrier() {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+};
+
+struct ScopedCarveout {
+    IOMemoryMap *map = nullptr;
+    volatile void *slotVa[2]{nullptr, nullptr};
+
+    bool open() {
+        if (map) return true;
+        IODeviceMemory *mem = IODeviceMemory::withRange(kCarveoutSpanPa, kCarveoutSpanBytes);
+        if (!mem) return false;
+        IOMemoryMap *m = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+        mem->release();
+        if (!m || !m->getVirtualAddress() ||
+            m->getPhysicalAddress() != kCarveoutSpanPa ||
+            m->getLength() < kCarveoutSpanBytes) {
+            if (m) m->release();
+            return false;
+        }
+        auto *base = reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
+        map = m;
+        slotVa[0] = base;
+        slotVa[1] = base + kSlotBytes;
+        return true;
+    }
+
+    void close() {
+        if (map) {
+            map->release();
+            map = nullptr;
+        }
+        slotVa[0] = nullptr;
+        slotVa[1] = nullptr;
+    }
+};
+
+IOLock *gLock = nullptr;
+volatile uint32_t gInitState = 0U;   // 0=uninit, 1=in-progress, 2=done
+volatile uint32_t gReady = 0U;       // 1 iff enabled & hardware capable
+volatile uint32_t gFaultLatched = 0U;
+volatile uint32_t gBootReason = 0U;  // 0=ok, 1=killswitch, 2=non-landscape, 3=lock, 4=map, 5=topo
+
+ScopedMmio gMdss{};        // protected by gLock
+ScopedMmio gDpu{};         // protected by gLock
+ScopedCarveout gSlots{};   // protected by gLock
+ProbeSnapshot gProbe{};    // protected by gLock
+Controller gCtrl{};        // protected by gLock
+uint32_t gFaultLogs = 0U;  // protected by gLock
+uint32_t gPublishSkip = 0U;
+
+void formatSummaryLocked(char *buf, size_t cap) {
+    const uint32_t ready = __atomic_load_n(&gReady, __ATOMIC_ACQUIRE);
+    const uint32_t reason = __atomic_load_n(&gBootReason, __ATOMIC_RELAXED);
+    const bool vis = gCtrl.currentValid && gCtrl.current.visible();
+    snprintf(buf, cap,
+             "en=%u ok=%u rc=%u vis=%u flt=%u hw=%x ctl=%x/%x/%x "
+             "shows=%u hides=%u moves=%u rots=%u splits=%u noop=%u fb=%u err=%u "
+             "slot=%u pos=%d,%d glyph=%ux%u rotUs=%u/%u",
+             ready,
+             gProbe.capable ? 1U : 0U,
+             reason,
+             vis ? 1U : 0U,
+             gCtrl.faultLatched ? 1U : 0U,
+             gProbe.mdssHwVer,
+             gProbe.ctlIntfActive, gProbe.ctlDscActive, gProbe.ctlFetchPipe,
+             gCtrl.shows, gCtrl.hides, gCtrl.moves, gCtrl.rots,
+             gCtrl.splitHits, gCtrl.noOps, gCtrl.fallbacks, gCtrl.errs,
+             unsigned(gCtrl.queuedSlot),
+             int(gCtrl.lastPanelX), int(gCtrl.lastPanelY),
+             unsigned(gCtrl.cachedGlyph.w), unsigned(gCtrl.cachedGlyph.h),
+             gCtrl.lastRotUs, gCtrl.maxRotUs);
+}
+
+__attribute__((noinline)) void publishLocked() {
+    IOService *plat = IOService::getPlatform();
+    if (!plat) return;
+    char buf[288];
+    formatSummaryLocked(buf, sizeof(buf));
+    if (OSString *s = OSString::withCString(buf)) {
+        plat->setProperty("GaokunDpuCursor", s);
+        s->release();
+    }
+}
+
+int sysctlHwCursor(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char buf[288];
+    if (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) != 2U || !gLock) {
+        snprintf(buf, sizeof(buf), "en=0 ok=0 rc=%u vis=0 flt=0",
+                 __atomic_load_n(&gBootReason, __ATOMIC_RELAXED));
+    } else {
+        IOLockLock(gLock);
+        formatSummaryLocked(buf, sizeof(buf));
+        IOLockUnlock(gLock);
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1U);
+}
+
+} // namespace
+
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_hw_cursor,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlHwCursor, "A",
+            "SC8280XP DPU 8.0 SSPP_DMA2/DMA3 Layer-1 hardware cursor telemetry");
+
+extern "C" bool gaokun_hw_cursor_init(void) {
+    const uint32_t cur = __atomic_load_n(&gInitState, __ATOMIC_ACQUIRE);
+    if (cur == 2U) {
+        return __atomic_load_n(&gReady, __ATOMIC_ACQUIRE) != 0U &&
+               __atomic_load_n(&gFaultLatched, __ATOMIC_ACQUIRE) == 0U;
+    }
+
+    uint32_t expected = 0U;
+    if (!__atomic_compare_exchange_n(&gInitState, &expected, 1U, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+
+    unsigned arg = 1U; // Default-ON on GK3_MAIN (0 B daily boot-args delta); gk-hw-cursor=0 disables.
+    (void)GK_BOOT_ARG("gk-hw-cursor", &arg, sizeof(arg));
+    unsigned land = 0U;
+    (void)GK_BOOT_ARG("gaokun-landscape", &land, sizeof(land));
+
+    if (arg == 0U) {
+        __atomic_store_n(&gBootReason, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+        IOLog("GaokunDpuCursor: disabled via gk-hw-cursor=0\n");
+        return false;
+    }
+    if (land != 1U) {
+        __atomic_store_n(&gBootReason, 2U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+        IOLog("GaokunDpuCursor: disabled (gaokun-landscape=%u != 1)\n", land);
+        return false;
+    }
+
+    gLock = IOLockAlloc();
+    if (!gLock) {
+        __atomic_store_n(&gBootReason, 3U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    IOLockLock(gLock);
+    gCtrl = Controller{};
+    gProbe = ProbeSnapshot{};
+    gFaultLogs = 0U;
+    gPublishSkip = 0U;
+
+    const bool mapped = gMdss.open(kMdss0Base, kMdss0Len, false) &&
+                        gDpu.open(kDpu0Base, kDpu0CursorLen, true) &&
+                        gSlots.open();
+    bool ok = false;
+    if (mapped) {
+        ok = probeHardware(gMdss, gDpu, gProbe);
+        if (ok) {
+            gCtrl.defaults = gProbe.defaults;
+            __atomic_store_n(&gBootReason, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&gReady, 1U, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&gBootReason, 5U, __ATOMIC_RELEASE);
+            gSlots.close();
+            gDpu.close();
+            gMdss.close();
+        }
+    } else {
+        __atomic_store_n(&gBootReason, 4U, __ATOMIC_RELEASE);
+        gSlots.close();
+        gDpu.close();
+        gMdss.close();
+    }
+
+    const ProbeSnapshot snap = gProbe;
+    publishLocked();
+    IOLockUnlock(gLock);
+
+    __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
+    IOLog("GaokunDpuCursor: ready=%u rc=%u hw=%x ctl=%x/%x/%x lm=%x/%x out=%x/%x ext2=%x/%x\n",
+          ok ? 1U : 0U,
+          __atomic_load_n(&gBootReason, __ATOMIC_RELAXED),
+          snap.mdssHwVer,
+          snap.ctlIntfActive, snap.ctlDscActive, snap.ctlFetchPipe,
+          snap.lmOpMode[0], snap.lmOpMode[1],
+          snap.lmOutSize[0], snap.lmOutSize[1],
+          snap.ctlLayerExt2[0], snap.ctlLayerExt2[1]);
+    return ok;
+}
+
+extern "C" bool gaokun_hw_cursor_enabled(void) {
+    if (__atomic_load_n(&gInitState, __ATOMIC_ACQUIRE) != 2U) {
+        return gaokun_hw_cursor_init();
+    }
+    return __atomic_load_n(&gReady, __ATOMIC_ACQUIRE) != 0U &&
+           __atomic_load_n(&gFaultLatched, __ATOMIC_ACQUIRE) == 0U;
+}
+
+extern "C" bool gaokun_hw_cursor_update(const void *surfaceId, const void *srcPixels,
+                                        uint64_t srcBytes, uint64_t srcStride,
+                                        uint32_t srcW, uint32_t srcH,
+                                        int32_t panelX, int32_t panelY) {
+    if (__atomic_load_n(&gReady, __ATOMIC_ACQUIRE) == 0U ||
+        __atomic_load_n(&gFaultLatched, __ATOMIC_ACQUIRE) != 0U ||
+        !gLock || !srcPixels) {
+        return false;
+    }
+
+    const uint64_t t0 = mach_absolute_time();
+    bool ok = false;
+    bool logFault = false;
+    uint32_t faultErrs = 0U, faultFb = 0U;
+
+    IOLockLock(gLock);
+    const uint32_t prevRots = gCtrl.rots;
+    const uint32_t prevShows = gCtrl.shows;
+    const uint32_t prevHides = gCtrl.hides;
+    ok = gCtrl.update(gDpu, gSlots.slotVa, surfaceId, srcPixels, srcBytes, srcStride,
+                      srcW, srcH, panelX, panelY);
+    if (gCtrl.rots != prevRots) {
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        const uint32_t us = uint32_t(ns / 1000ULL);
+        gCtrl.lastRotUs = us;
+        if (us > gCtrl.maxRotUs) gCtrl.maxRotUs = us;
+    }
+    if (gCtrl.faultLatched) {
+        __atomic_store_n(&gFaultLatched, 1U, __ATOMIC_RELEASE);
+        if (gFaultLogs < 4U) {
+            ++gFaultLogs;
+            logFault = true;
+            faultErrs = gCtrl.errs;
+            faultFb = gCtrl.fallbacks;
+        }
+        publishLocked();
+    } else if (gCtrl.shows != prevShows || gCtrl.hides != prevHides ||
+               gCtrl.rots != prevRots || (++gPublishSkip & 63U) == 0U) {
+        publishLocked();
+    }
+    IOLockUnlock(gLock);
+
+    if (logFault) {
+        IOLog("GaokunDpuCursor: runtime topology fault latched (err=%u fb=%u); falling back to SW\n",
+              faultErrs, faultFb);
+    }
+    return ok;
+}
+
+extern "C" void gaokun_hw_cursor_hide(void) {
+    if (__atomic_load_n(&gReady, __ATOMIC_ACQUIRE) == 0U || !gLock) return;
+
+    IOLockLock(gLock);
+    const uint32_t prevHides = gCtrl.hides;
+    (void)gCtrl.hide(gDpu);
+    if (gCtrl.faultLatched) {
+        __atomic_store_n(&gFaultLatched, 1U, __ATOMIC_RELEASE);
+    }
+    if (gCtrl.hides != prevHides || gCtrl.faultLatched) {
+        publishLocked();
+    }
+    IOLockUnlock(gLock);
+}

@@ -210,7 +210,16 @@ def scaled_gop():
         live = Z / "display/live-rotate.patch"
         dispatch = Z / "display/swap-dispatch.patch"
         dispatch_header = Z / "display/GaokunSwapDispatch.h"
-        suffix += "-" + digest(live)[:10] + digest(dispatch)[:10] + digest(dispatch_header)[:10]
+        cursor = Z / "display/hw-cursor.patch"
+        cursor_header = Z / "display/GaokunDpuCursor.h"
+        suffix += (
+            "-"
+            + digest(live)[:10]
+            + digest(dispatch)[:10]
+            + digest(dispatch_header)[:10]
+            + digest(cursor)[:10]
+            + digest(cursor_header)[:10]
+        )
     path = C / (
         "GopFramebuffer-"
         + rev[:9]
@@ -243,6 +252,9 @@ def scaled_gop():
                 run("git", "apply", "--no-index", dispatch, cwd=stage)
                 shutil.copyfile(dispatch_header,stage / dispatch_header.name)
             run("git", "apply", "--no-index", dcvs_fence, cwd=stage)
+            if color:
+                run("git", "apply", "--no-index", cursor, cwd=stage)
+                shutil.copyfile(cursor_header, stage / cursor_header.name)
             shutil.copyfile(extra, stage / extra.name)
         if not path.exists():
             stage.rename(path)

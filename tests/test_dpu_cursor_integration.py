@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Integration tests for SC8280XP DPU 8.0 hardware cursor bridge (Power P2-A):
+1. Compiles real board/gaokun3/native/GaokunDpuCursor.cpp under ASan+UBSan against host IOKit/XNU shims
+   verifying default-ON boot, gk-hw-cursor=0 kill-switch, gaokun-landscape=0 fail-closed, topology
+   mismatch fail-closed, seam-split update/hide, IORegistry GaokunDpuCursor, kern.gaokun_hw_cursor
+   sysctl output, and runtime fault latching.
+2. Verifies board/gaokun3/display/hw-cursor.patch applies cleanly to UniXNU GopFramebuffer after
+   all preceding board display patches.
+3. Verifies gk-hw-cursor is whitelisted in device_package.EXPERIMENTS and 0 B daily boot-args delta.
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools/_lib"))
+import device_package  # noqa: E402
+
+
+SHIM_HEADERS = {
+    "IOKit/IOLib.h": """#pragma once
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+extern "C" void IOLog(const char *fmt, ...);
+""",
+    "IOKit/IOLocks.h": """#pragma once
+struct IOLock { int held; };
+extern "C" IOLock *IOLockAlloc(void);
+extern "C" void IOLockLock(IOLock *l);
+extern "C" void IOLockUnlock(IOLock *l);
+""",
+    "libkern/c++/OSString.h": """#pragma once
+#include <string>
+struct OSString {
+    std::string val;
+    static OSString *withCString(const char *s) { return new OSString{s ? s : ""}; }
+    void release() { delete this; }
+};
+""",
+    "IOKit/IOService.h": """#pragma once
+#include <libkern/c++/OSString.h>
+struct IOService {
+    static IOService *getPlatform();
+    void setProperty(const char *k, OSString *v);
+};
+""",
+    "IOKit/IOPlatformExpert.h": "#pragma once\n#include <IOKit/IOService.h>\n",
+    "IOKit/IODeviceMemory.h": """#pragma once
+#include <stdint.h>
+typedef uint32_t IOOptionBits;
+enum {
+    kIOMapAnywhere = 0x1,
+    kIOMapInhibitCache = 0x400,
+    kIOMapWriteCombineCache = 0x800,
+    kIOMapCacheMask = 0xf00,
+    kIOMapReadOnly = 0x1000,
+};
+struct IOMemoryMap {
+    void *va;
+    uint64_t pa;
+    uint64_t len;
+    IOOptionBits opts;
+    void *getVirtualAddress() const { return va; }
+    uint64_t getPhysicalAddress() const { return pa; }
+    uint64_t getLength() const { return len; }
+    IOOptionBits getMapOptions() const { return opts; }
+    void release();
+};
+struct IODeviceMemory {
+    uint64_t pa;
+    uint64_t len;
+    static IODeviceMemory *withRange(uint64_t pa, uint64_t len);
+    IOMemoryMap *map(IOOptionBits opts);
+    void release();
+};
+""",
+    "pexpert/pexpert.h": """#pragma once
+#include <stddef.h>
+extern "C" int PE_parse_boot_argn(const char *name, void *val, int max_len);
+""",
+    "kern/clock.h": """#pragma once
+#include <stdint.h>
+extern "C" uint64_t mach_absolute_time(void);
+extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+""",
+    "sys/systm.h": "#pragma once\n#include <stdio.h>\n#include <string.h>\n",
+    "sys/sysctl.h": """#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+struct sysctl_oid { const char *name; int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *); };
+struct sysctl_req { char *out; size_t cap; size_t written; };
+#define OID_AUTO -1
+#define CTLTYPE_STRING 0x3
+#define CTLFLAG_RD 0x80000000
+#define CTLFLAG_LOCKED 0x00080000
+static inline int SYSCTL_OUT(struct sysctl_req *r, const void *p, size_t n) {
+    if (!r || !r->out || n > r->cap) return 12;
+    memcpy(r->out, p, n);
+    r->written = n;
+    return 0;
+}
+extern struct sysctl_oid *gRegisteredCursorOid;
+#define SYSCTL_PROC(parent, nbr, name, access, arg1, arg2, handler, fmt, descr) \\
+    static struct sysctl_oid sysctl_##parent##_##name = {#name, handler}; \\
+    struct sysctl_oid *gRegisteredCursorOid = &sysctl_##parent##_##name
+""",
+}
+
+HARNESS_CPP = r"""
+#include <algorithm>
+#include <assert.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
+
+#include "GaokunDpuCursor.h"
+
+static std::map<std::string, unsigned> gBootArgs;
+static std::string gPropCursor;
+static int gLiveMaps = 0;
+static int gMapCalls = 0;
+static uint64_t gTick = 1000000ULL;
+
+static std::vector<uint32_t> gMdssMem(gaokun::dpu_cursor::kMdss0Len / 4U, 0U);
+static std::vector<uint32_t> gDpuMem(gaokun::dpu_cursor::kDpu0CursorLen / 4U, 0U);
+static std::vector<uint8_t> gCarveoutMem(gaokun::dpu_cursor::kCarveoutSpanBytes, 0U);
+
+static void resetHw(uint32_t mdssVer = gaokun::dpu_cursor::kExpectedMdssVer) {
+    using namespace gaokun::dpu_cursor;
+    std::fill(gMdssMem.begin(), gMdssMem.end(), 0U);
+    std::fill(gDpuMem.begin(), gDpuMem.end(), 0U);
+    std::fill(gCarveoutMem.begin(), gCarveoutMem.end(), 0U);
+    gMdssMem[0] = mdssVer;
+    gDpuMem[(kCtl0Base + kCtlIntfActiveOff) / 4U] = kExpectedIntfActive;
+    gDpuMem[(kCtl0Base + kCtlDscActiveOff) / 4U]  = kExpectedDscActive;
+    gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U]  = kExpectedVigFetch;
+    gDpuMem[(kLmBase[0] + kLmOpModeOff) / 4U]     = 0x00000002U;
+    gDpuMem[(kLmBase[1] + kLmOpModeOff) / 4U]     = 0x80000002U;
+    gDpuMem[(kLmBase[0] + kLmOutSizeOff) / 4U]    = kExpectedLmOutSize;
+    gDpuMem[(kLmBase[1] + kLmOutSizeOff) / 4U]    = kExpectedLmOutSize;
+    gDpuMem[(kVig0Base + kSsppFetchCfgOff) / 4U]  = 0x00000087U;
+    gDpuMem[(kVig0Base + kSsppQosCtrlOff) / 4U]   = 0x00000001U;
+}
+
+extern "C" void IOLog(const char *, ...) {}
+extern "C" IOLock *IOLockAlloc(void) { return new IOLock{0}; }
+extern "C" void IOLockLock(IOLock *l) { assert(l && !l->held); l->held = 1; }
+extern "C" void IOLockUnlock(IOLock *l) { assert(l && l->held); l->held = 0; }
+extern "C" uint64_t mach_absolute_time(void) { gTick += 240ULL; return gTick; }
+extern "C" void absolutetime_to_nanoseconds(uint64_t a, uint64_t *r) { *r = a * 41ULL; }
+
+extern "C" int PE_parse_boot_argn(const char *name, void *val, int max_len) {
+    auto it = gBootArgs.find(name);
+    if (it == gBootArgs.end()) return 0;
+    if (max_len >= int(sizeof(unsigned))) *static_cast<unsigned *>(val) = it->second;
+    return 1;
+}
+
+static IOService gPlatform;
+IOService *IOService::getPlatform() { return &gPlatform; }
+void IOService::setProperty(const char *k, OSString *v) {
+    if (k && v && strcmp(k, "GaokunDpuCursor") == 0) gPropCursor = v->val;
+}
+
+void IOMemoryMap::release() { --gLiveMaps; delete this; }
+IODeviceMemory *IODeviceMemory::withRange(uint64_t pa, uint64_t len) {
+    ++gMapCalls;
+    return new IODeviceMemory{pa, len};
+}
+IOMemoryMap *IODeviceMemory::map(IOOptionBits opts) {
+    using namespace gaokun::dpu_cursor;
+    void *va = nullptr;
+    if (pa == kMdss0Base && len == kMdss0Len) va = gMdssMem.data();
+    else if (pa == kDpu0Base && len == kDpu0CursorLen) va = gDpuMem.data();
+    else if (pa == kCarveoutSpanPa && len == kCarveoutSpanBytes) va = gCarveoutMem.data();
+    if (!va) return nullptr;
+    ++gLiveMaps;
+    return new IOMemoryMap{va, pa, len, opts};
+}
+void IODeviceMemory::release() { delete this; }
+
+extern "C" {
+bool gaokun_hw_cursor_init(void);
+bool gaokun_hw_cursor_enabled(void);
+bool gaokun_hw_cursor_update(const void *, const void *, uint64_t, uint64_t,
+                             uint32_t, uint32_t, int32_t, int32_t);
+void gaokun_hw_cursor_hide(void);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    const std::string mode = argv[1];
+    using namespace gaokun::dpu_cursor;
+
+    if (mode == "killswitch") {
+        resetHw();
+        gBootArgs["gaokun-landscape"] = 1U;
+        gBootArgs["gk-hw-cursor"] = 0U;
+        assert(!gaokun_hw_cursor_init());
+        assert(!gaokun_hw_cursor_enabled());
+        assert(gMapCalls == 0 && gLiveMaps == 0);
+        char sbuf[256]{};
+        sysctl_req req{sbuf, sizeof(sbuf), 0};
+        assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
+        assert(strstr(sbuf, "en=0") != nullptr && strstr(sbuf, "rc=1") != nullptr);
+        return 0;
+    }
+
+    if (mode == "non_landscape") {
+        resetHw();
+        gBootArgs["gaokun-landscape"] = 0U;
+        assert(!gaokun_hw_cursor_init());
+        assert(!gaokun_hw_cursor_enabled());
+        assert(gMapCalls == 0 && gLiveMaps == 0);
+        return 0;
+    }
+
+    if (mode == "bad_topo") {
+        resetHw(0x90000000U); // non-SC8280XP DPU
+        gBootArgs["gaokun-landscape"] = 1U;
+        assert(!gaokun_hw_cursor_init());
+        assert(!gaokun_hw_cursor_enabled());
+        assert(gLiveMaps == 0); // all mappings cleanly released
+        assert(gPropCursor.find("en=0 ok=0 rc=5") != std::string::npos);
+        return 0;
+    }
+
+    if (mode == "active") {
+        resetHw();
+        gBootArgs["gaokun-landscape"] = 1U; // NOTE: NO gk-hw-cursor boot-arg -> default ON!
+        assert(gaokun_hw_cursor_init());
+        assert(gaokun_hw_cursor_enabled());
+        assert(gLiveMaps == 3); // MDSS0 + DPU0 + 2-slot WC carveout
+
+        // Build a 64x64 cursor glyph and place it straddling the center seam ly=800 (px=800).
+        std::vector<uint32_t> glyph(64U * 64U, 0U);
+        for (uint32_t y = 4U; y < 36U; ++y)
+            for (uint32_t x = 4U; x < 28U; ++x)
+                glyph[y * 64U + x] = 0xff224466U;
+        int tok = 42;
+        assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 300, 780));
+        assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x3000cU);
+        assert((gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] & kAllowedFlushMask) == kAllowedFlushMask);
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
+
+        // Pure move -> 0 extra rotations.
+        assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 320, 780));
+        char sbuf[320]{};
+        sysctl_req req{sbuf, sizeof(sbuf), 0};
+        assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
+        assert(strstr(sbuf, "en=1 ok=1 rc=0 vis=1 flt=0") != nullptr);
+        assert(strstr(sbuf, "shows=1 hides=0 moves=1 rots=1 splits=2") != nullptr);
+        assert(strstr(sbuf, "glyph=24x32") != nullptr);
+
+        // Hide -> detaches DMA2/DMA3 cleanly.
+        gaokun_hw_cursor_hide();
+        assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
+        assert(gPropCursor.find("vis=0") != std::string::npos);
+        assert(gPropCursor.find("hides=1") != std::string::npos);
+
+        // Runtime topology fault -> latches fault and flips enabled() to false!
+        gDpuMem[(kCtl0Base + kCtlIntfActiveOff) / 4U] = 0U;
+        assert(!gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
+                                        64U, 64U, 320, 780));
+        assert(!gaokun_hw_cursor_enabled());
+        assert(gPropCursor.find("flt=1") != std::string::npos);
+        return 0;
+    }
+
+    return 2;
+}
+"""
+
+
+class DpuCursorIntegrationTest(unittest.TestCase):
+    def test_kernel_bridge_modes_under_asan_ubsan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            inc = td / "inc"
+            for rel, content in SHIM_HEADERS.items():
+                dst = inc / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(content)
+
+            # On x86_64/arm64 macOS host, replace arm64-only `dsb ld`/`dsb sy` with memory barrier in a tiny wrapper.
+            src_orig = (ROOT / "board/gaokun3/native/GaokunDpuCursor.cpp").read_text()
+            src_host = src_orig.replace(
+                '__asm__ volatile("dsb ld" ::: "memory");',
+                '__atomic_thread_fence(__ATOMIC_ACQUIRE);',
+            ).replace(
+                '__asm__ volatile("dsb sy" ::: "memory");',
+                '__atomic_thread_fence(__ATOMIC_SEQ_CST);',
+            )
+            cursor_cpp = td / "GaokunDpuCursor_host.cpp"
+            cursor_cpp.write_text(src_host)
+            harness_cpp = td / "harness.cpp"
+            harness_cpp.write_text(HARNESS_CPP)
+
+            exe = td / "cursor_integration"
+            cmd = [
+                "clang++", "-std=c++17", "-O1", "-g",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                "-fsanitize=address,undefined",
+                f"-I{inc}",
+                f"-I{ROOT / 'board/gaokun3/native'}",
+                f"-I{ROOT / 'board/gaokun3/display'}",
+                f"-I{ROOT / 'gpu/display'}",
+                str(cursor_cpp), str(harness_cpp),
+                "-o", str(exe),
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, msg=f"Compile failed:\n{r.stderr}\n{r.stdout}")
+
+            for mode in ("killswitch", "non_landscape", "bad_topo", "active"):
+                run = subprocess.run([str(exe), mode], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, msg=f"Mode {mode} failed:\n{run.stderr}\n{run.stdout}")
+
+    def test_hw_cursor_patch_applies_cleanly_to_gop_framebuffer(self):
+        gop_src = ROOT / ".build/src/UniXNU/drivers/GopFramebuffer"
+        if not gop_src.is_dir():
+            self.skipTest(".build/src/UniXNU/drivers/GopFramebuffer not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "GopFramebuffer"
+            shutil.copytree(gop_src, stage, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            Z = ROOT / "board/gaokun3"
+            for patch in (
+                "display/scale.patch",
+                "display/landscape.patch",
+                "display/producer-fence.patch",
+                "display/hw-color.patch",
+                "display/parallel-present.patch",
+                "display/gpu-fence.patch",
+                "display/frame-trace.patch",
+                "display/interrupt-wake.patch",
+                "display/live-rotate.patch",
+                "display/swap-dispatch.patch",
+                "display/dcvs-fence-complete.patch",
+                "display/hw-cursor.patch",
+            ):
+                r = subprocess.run(
+                    ["git", "apply", "--no-index", str(Z / patch)],
+                    cwd=stage, capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, msg=f"Patch {patch} failed:\n{r.stderr}")
+            nld = (stage / "NativeLegacyDisplay.cpp").read_text()
+            for marker in (
+                "gaokun_hw_cursor_init",
+                "gaokun_hw_cursor_enabled",
+                "gaokun_hw_cursor_update",
+                "gaokun_hw_cursor_hide",
+                "IOMFBRGBSupportsCursorOnSCLregionKey",
+                "IOMFBRGBMultiPlaneSupportKey",
+                "IOMFBYUVSupportKey",
+                "IOMFBYUV420UnSupported",
+                "IOMFBYUVPackedUnSupported",
+                "IOMFBSupportsICC",
+                "MaxSrcRectWidthForPipe",
+                "MaxSrcRectHeightForPipe",
+            ):
+                self.assertIn(marker, nld)
+
+    def test_boot_arg_whitelist_and_zero_daily_budget_delta(self):
+        self.assertIn("gk-hw-cursor", device_package.EXPERIMENTS)
+        self.assertEqual(device_package.options("gk-hw-cursor=0"), {"gk-hw-cursor": "0"})
+        self.assertEqual(device_package.options("gk-hw-cursor=1"), {"gk-hw-cursor": "1"})
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text()
+        self.assertNotIn("gk-hw-cursor", daily)
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertNotIn("gk-hw-cursor", profile)
+
+
+if __name__ == "__main__":
+    unittest.main()
