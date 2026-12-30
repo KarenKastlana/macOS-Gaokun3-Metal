@@ -164,6 +164,7 @@ int main(void) {
     assert(GAOKUN_CDSP_USERCLIENT_ABI_DEFINED == 1);
     assert(GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED == 1);
     assert(GAOKUN_CDSP_MMAP_ADD_PAGES == 0x1000u);
+    assert(GAOKUN_CDSP_REQ_MMAP_MAX_BYTES == 32u * 1024u * 1024u);
     (void)info; (void)sreq; (void)sresp; (void)areq; (void)ireq;
     (void)bresp; (void)vreq; (void)vresp; (void)lreq; (void)lresp;
     (void)mreq; (void)mresp; (void)ureq; (void)uresp;

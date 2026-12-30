@@ -95,7 +95,7 @@ constexpr uint32_t kFrpcRelBytes        = 4096U;   // top 4 KiB reserved for INI
 
 constexpr uint32_t kFrpcInitFileLenMax  = 2U * 1024U * 1024U; // INIT_FILELEN_MAX = 2 MiB
 constexpr uint32_t kFrpcMaxBufBytes     = 128U * 1024U * 1024U; // 128 MiB per user DMA buf
-constexpr uint32_t kFrpcMaxMmapBytes    = 32U * 1024U * 1024U; // 32 MiB per apps_mem mmap req
+constexpr uint32_t kFrpcMaxMmapBytes    = GAOKUN_CDSP_REQ_MMAP_MAX_BYTES; // 32 MiB per apps_mem mmap req
 constexpr uint32_t kFrpcMaxMmapTotal    = 128U * 1024U * 1024U; // 128 MiB per-session mmap cap
 constexpr uint32_t kFrpcMaxListenerCap  = 65536U; // 64 KiB max listener reverse-RPC inbuf
 constexpr uint32_t kFrpcDefaultTimeoutMs = 5000U;

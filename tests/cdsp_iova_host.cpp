@@ -83,6 +83,7 @@ void testAbiAndCbRegWhitelist() {
     static_assert(GaokunCdspMethodReqMunmap == 14U);
     static_assert(GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED == 1);
     static_assert(GAOKUN_CDSP_MMAP_ADD_PAGES == 0x1000U);
+    static_assert(GAOKUN_CDSP_REQ_MMAP_MAX_BYTES == 32U * 1024U * 1024U);
     static_assert(GAOKUN_CDSP_ATTR_UNSIGNED_MODULE == (1U << 3));
     static_assert(GAOKUN_CDSP_MAX_INVOKE_ARGS == 16U);
 }

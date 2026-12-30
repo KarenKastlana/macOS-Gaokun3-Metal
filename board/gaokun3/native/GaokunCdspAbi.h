@@ -132,8 +132,9 @@ GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_info_t) == 64u,
 #define GAOKUN_CDSP_LISTENER_CLOSED      2u
 #define GAOKUN_CDSP_LISTENER_ERR         3u
 
-/* ReqMmap (sel 13) flags (matching Linux uapi/misc/fastrpc.h) */
+/* ReqMmap (sel 13) flags & cap (matching Linux uapi/misc/fastrpc.h) */
 #define GAOKUN_CDSP_MMAP_ADD_PAGES       0x1000u /* ADSP_MMAP_ADD_PAGES */
+#define GAOKUN_CDSP_REQ_MMAP_MAX_BYTES   (32u * 1024u * 1024u)
 
 /* Sel 1 (GaokunCdspMethodSessionInit): 32 B in -> 32 B out */
 typedef struct __attribute__((packed, aligned(8))) {
