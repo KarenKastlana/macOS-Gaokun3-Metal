@@ -298,11 +298,15 @@ inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t backg
     const bool l1Dis  = (disabled & 2U) != 0U;
     const bool l1Show = l1Upd && !l1Dis;
 
-    // Legacy single-layer mode when HW cursor is disabled (100% identical to original contract).
+    // Legacy single-layer mode when HW cursor is disabled (100% identical to original contract,
+    // except Layer-1-only disable is NEVER misclassified as full-screen Layer-0 Blank).
     if (!hwCursorEnabled) {
         if (hasSurf1 || l1Show) return SwapKind::Reject;
         if (hasSurf0 && active == 1U) return SwapKind::Layer0Only;
-        if (!hasSurf0 && updated != 0U && updated == disabled) return SwapKind::Blank;
+        if (!hasSurf0 && updated != 0U && updated == disabled &&
+            (l0Dis || (((updated & 0xfU) == 0U) && ((updated & 0x80000000U) != 0U)))) {
+            return SwapKind::Blank;
+        }
         return SwapKind::Reject;
     }
 
@@ -326,7 +330,9 @@ inline SwapKind classifySwap(uint32_t updated, uint32_t disabled, uint32_t backg
     if (l1Show) return SwapKind::CursorOnlyShow;
     if (l1Dis)  return SwapKind::CursorOnlyHide;
     // Background-only blank (e.g. updated==disabled==0x80000000).
-    if (updated != 0U && updated == disabled) return SwapKind::Blank;
+    if (((updated & 0xfU) == 0U) && ((updated & 0x80000000U) != 0U) && updated == disabled) {
+        return SwapKind::Blank;
+    }
     return SwapKind::Reject;
 }
 
@@ -354,24 +360,30 @@ inline bool swapIsBlank(SwapKind k) {
     return k == SwapKind::Blank || k == SwapKind::BlankAndCursorShow;
 }
 
-// Validate Layer 1 surface properties and optional 1:1 source/dest rectangles.
-// Rejects non-BGRA, planar, >512x512, excessive stride, or scaled cursors so WindowServer composites them in SW.
+// Validate Layer 1 surface properties and optional 1:1 uncropped source/dest rectangles.
+// Rejects non-BGRA, planar, >512x512, excessive stride, non-zero source crop origin,
+// cropped source extents, negative dest extents, or scaled cursors so WindowServer
+// composites them in SW.
 inline bool validateLayer1Geometry(uint64_t surfW, uint64_t surfH, uint64_t stride,
                                    uint64_t allocBytes, uint64_t descBytes,
                                    uint32_t format, uint32_t planes,
-                                   int32_t dstX, int32_t dstY,
+                                   uint32_t srcX, uint32_t srcY,
                                    uint32_t srcW, uint32_t srcH,
-                                   uint32_t dstW, uint32_t dstH) {
+                                   int32_t dstX, int32_t dstY,
+                                   int32_t dstW, int32_t dstH) {
     if (format != kFourccBgra || planes != 0U) return false;
     if (surfW == 0U || surfH == 0U || surfW > kMaxDim || surfH > kMaxDim) return false;
     constexpr uint64_t kMaxSrcStride = uint64_t(kMaxDim) * 4ULL * 16ULL; // 32 KiB max row pitch
     if ((stride & 3U) != 0U || stride < surfW * 4ULL || stride > kMaxSrcStride) return false;
     const uint64_t need = stride * surfH;
     if (allocBytes < need || descBytes < allocBytes) return false;
+    if (srcX != 0U || srcY != 0U) return false;
+    if (srcW != 0U && uint64_t(srcW) != surfW) return false;
+    if (srcH != 0U && uint64_t(srcH) != surfH) return false;
     if (dstX < -16384 || dstX > 16384 || dstY < -16384 || dstY > 16384) return false;
-    // If WindowServer populated both Layer 1 src & dst extents, reject scaled cursors.
-    if (srcW != 0U && dstW != 0U && srcW != dstW) return false;
-    if (srcH != 0U && dstH != 0U && srcH != dstH) return false;
+    if (dstW < 0 || dstH < 0) return false;
+    if (dstW != 0 && uint64_t(dstW) != surfW) return false;
+    if (dstH != 0 && uint64_t(dstH) != surfH) return false;
     return true;
 }
 

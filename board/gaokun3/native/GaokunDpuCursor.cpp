@@ -222,7 +222,7 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_hw_cursor,
             "SC8280XP DPU 8.0 SSPP_DMA2/DMA3 Layer-1 hardware cursor telemetry");
 
 extern "C" bool gaokun_hw_cursor_init(void) {
-    const uint32_t cur = __atomic_load_n(&gInitState, __ATOMIC_ACQUIRE);
+    uint32_t cur = __atomic_load_n(&gInitState, __ATOMIC_ACQUIRE);
     if (cur == 2U) {
         return __atomic_load_n(&gReady, __ATOMIC_ACQUIRE) != 0U &&
                __atomic_load_n(&gFaultLatched, __ATOMIC_ACQUIRE) == 0U;
@@ -231,6 +231,16 @@ extern "C" bool gaokun_hw_cursor_init(void) {
     uint32_t expected = 0U;
     if (!__atomic_compare_exchange_n(&gInitState, &expected, 1U, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        // Another caller holds the init token (gInitState == 1): wait boundedly
+        // until initialization completes (gInitState == 2) instead of returning false.
+        for (unsigned tries = 0U; tries < 1000U; ++tries) {
+            cur = __atomic_load_n(&gInitState, __ATOMIC_ACQUIRE);
+            if (cur == 2U) {
+                return __atomic_load_n(&gReady, __ATOMIC_ACQUIRE) != 0U &&
+                       __atomic_load_n(&gFaultLatched, __ATOMIC_ACQUIRE) == 0U;
+            }
+            IOSleep(1U);
+        }
         return false;
     }
 

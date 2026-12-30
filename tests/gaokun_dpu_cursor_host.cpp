@@ -438,11 +438,20 @@ static void testControllerLifecycleDoubleBufferAndCoexistence() {
 static void testSwapClassifierAndLayer1Validation() {
     using SK = cur::SwapKind;
 
-    // Legacy 1-layer mode (hwCursorEnabled = false): 100% identical to original single-layer contract.
+    // Legacy 1-layer mode / post-fault-latch (hwCursorEnabled = false):
     assert(cur::classifySwap(1U, 0U, 0U, true, false, false, false, false) == SK::Layer0Only);
     assert(cur::classifySwap(3U, 0U, 0U, true, true, false, false, false) == SK::Reject);
     assert(cur::classifySwap(2U, 0U, 0U, false, true, false, false, false) == SK::Reject);
+    assert(!cur::swapIsBlank(cur::classifySwap(2U, 0U, 0U, false, true, false, false, false)));
+    // CRITICAL (#806): post-fault-latch CursorOnlyHide (updated=2, disabled=2) MUST NOT become Blank!
+    assert(cur::classifySwap(2U, 2U, 0U, false, false, false, false, false) == SK::Reject);
+    assert(!cur::swapIsBlank(cur::classifySwap(2U, 2U, 0U, false, false, false, false, false)));
+    assert(cur::classifySwap(0x80000002U, 0x80000002U, 0xff000000U, false, false, false, false, false) == SK::Reject);
+    // Real Layer-0 blanks and background-only blanks still classify as Blank:
     assert(cur::classifySwap(1U, 1U, 0U, false, false, false, false, false) == SK::Blank);
+    assert(cur::classifySwap(3U, 3U, 0U, false, false, false, false, false) == SK::Blank);
+    assert(cur::classifySwap(0x80000001U, 0x80000001U, 0xff000000U, false, false, false, false, false) == SK::Blank);
+    assert(cur::classifySwap(0x80000000U, 0x80000000U, 0xff000000U, false, false, false, false, false) == SK::Blank);
 
     // 2-layer HW cursor mode (hwCursorEnabled = true):
     assert(cur::classifySwap(1U, 0U, 0U, true, false, false, false, true) == SK::Layer0Only);
@@ -462,15 +471,40 @@ static void testSwapClassifierAndLayer1Validation() {
     assert(cur::classifySwap(7U, 0U, 0U, true, true, true, false, true) == SK::Reject);
     assert(cur::classifySwap(2U, 0U, 0U, false, false, false, false, true) == SK::Reject); // missing cursor surface
 
-    // Layer 1 surface & geometry validation.
-    assert(cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0, -12, -8, 0, 0, 0, 0));
-    assert(cur::validateLayer1Geometry(512, 512, 2048, 1048576, 1048576, cur::kFourccBgra, 0, 100, 200, 512, 512, 512, 512));
-    assert(!cur::validateLayer1Geometry(513, 64, 513 * 4, 513 * 4 * 64, 513 * 4 * 64, cur::kFourccBgra, 0, 0, 0, 0, 0, 0, 0)); // >512
-    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x52476841U, 0, 0, 0, 0, 0, 0, 0)); // RGhA rejected
-    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x26424741U, 1, 0, 0, 0, 0, 0, 0)); // &BGA rejected
-    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 1, 0, 0, 0, 0, 0, 0)); // planar rejected
-    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0, 0, 0, 64, 64, 128, 128)); // scaled rejected
-    assert(!cur::validateLayer1Geometry(64, 64, 65536, 65536ULL * 64, 65536ULL * 64, cur::kFourccBgra, 0, 0, 0, 0, 0, 0, 0)); // >32KiB stride
+    // Layer 1 surface & geometry validation (srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH).
+    assert(cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                       0, 0, 0, 0, -12, -8, 0, 0));
+    assert(cur::validateLayer1Geometry(512, 512, 2048, 1048576, 1048576, cur::kFourccBgra, 0,
+                                       0, 0, 512, 512, 100, 200, 512, 512));
+    assert(!cur::validateLayer1Geometry(513, 64, 513 * 4, 513 * 4 * 64, 513 * 4 * 64, cur::kFourccBgra, 0,
+                                        0, 0, 0, 0, 0, 0, 0, 0)); // >512
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x52476841U, 0,
+                                        0, 0, 0, 0, 0, 0, 0, 0)); // RGhA rejected
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x26424741U, 1,
+                                        0, 0, 0, 0, 0, 0, 0, 0)); // &BGA rejected
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 1,
+                                        0, 0, 0, 0, 0, 0, 0, 0)); // planar rejected
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 0, 64, 64, 0, 0, 128, 128)); // scaled rejected
+    assert(!cur::validateLayer1Geometry(64, 64, 65536, 65536ULL * 64, 65536ULL * 64, cur::kFourccBgra, 0,
+                                        0, 0, 0, 0, 0, 0, 0, 0)); // >32KiB stride
+    // #806 Blocker #2 regressions: non-zero srcX/Y, cropped srcW/H, negative dstW/H, mismatched dstW/H.
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        1, 0, 64, 64, 0, 0, 64, 64)); // non-zero srcX
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 4, 64, 64, 0, 0, 64, 64)); // non-zero srcY
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 0, 32, 64, 0, 0, 32, 64)); // cropped srcW
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 0, 64, 32, 0, 0, 64, 32)); // cropped srcH
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 0, 0, 0, 0, 0, -64, 64)); // negative dstW
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 0, 0, 0, 0, 0, 64, -1)); // negative dstH
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 0, 0, 0, 0, 0, 128, 64)); // dstW != surfW with srcW=0
+    assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
+                                        0, 0, 0, 0, 0, 0, 64, 32)); // dstH != surfH with srcH=0
 }
 
 int main() {

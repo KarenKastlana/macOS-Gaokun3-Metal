@@ -28,9 +28,11 @@ SHIM_HEADERS = {
 #include <stdio.h>
 #include <string.h>
 extern "C" void IOLog(const char *fmt, ...);
+extern "C" void IOSleep(unsigned ms);
 """,
     "IOKit/IOLocks.h": """#pragma once
-struct IOLock { int held; };
+#include <mutex>
+struct IOLock { std::mutex m; };
 extern "C" IOLock *IOLockAlloc(void);
 extern "C" void IOLockLock(IOLock *l);
 extern "C" void IOLockUnlock(IOLock *l);
@@ -115,7 +117,9 @@ extern struct sysctl_oid *gRegisteredCursorOid;
 
 HARNESS_CPP = r"""
 #include <algorithm>
+#include <atomic>
 #include <assert.h>
+#include <chrono>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -123,6 +127,7 @@ HARNESS_CPP = r"""
 #include <string.h>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <IOKit/IODeviceMemory.h>
@@ -137,8 +142,12 @@ HARNESS_CPP = r"""
 
 static std::map<std::string, unsigned> gBootArgs;
 static std::string gPropCursor;
-static int gLiveMaps = 0;
-static int gMapCalls = 0;
+static std::atomic<int> gLiveMaps{0};
+static std::atomic<int> gMapCalls{0};
+static std::atomic<bool> gStallInitOnFirstMap{false};
+static std::atomic<bool> gEnteredFirstMap{false};
+static std::atomic<bool> gReleaseFirstMap{false};
+static std::atomic<unsigned> gSleepCalls{0};
 static uint64_t gTick = 1000000ULL;
 
 static std::vector<uint32_t> gMdssMem(gaokun::dpu_cursor::kMdss0Len / 4U, 0U);
@@ -163,9 +172,13 @@ static void resetHw(uint32_t mdssVer = gaokun::dpu_cursor::kExpectedMdssVer) {
 }
 
 extern "C" void IOLog(const char *, ...) {}
-extern "C" IOLock *IOLockAlloc(void) { return new IOLock{0}; }
-extern "C" void IOLockLock(IOLock *l) { assert(l && !l->held); l->held = 1; }
-extern "C" void IOLockUnlock(IOLock *l) { assert(l && l->held); l->held = 0; }
+extern "C" void IOSleep(unsigned ms) {
+    gSleepCalls.fetch_add(1U, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms ? ms : 1U));
+}
+extern "C" IOLock *IOLockAlloc(void) { return new IOLock{}; }
+extern "C" void IOLockLock(IOLock *l) { assert(l); l->m.lock(); }
+extern "C" void IOLockUnlock(IOLock *l) { assert(l); l->m.unlock(); }
 extern "C" uint64_t mach_absolute_time(void) { gTick += 240ULL; return gTick; }
 extern "C" void absolutetime_to_nanoseconds(uint64_t a, uint64_t *r) { *r = a * 41ULL; }
 
@@ -184,17 +197,23 @@ void IOService::setProperty(const char *k, OSString *v) {
 
 void IOMemoryMap::release() { --gLiveMaps; delete this; }
 IODeviceMemory *IODeviceMemory::withRange(uint64_t pa, uint64_t len) {
-    ++gMapCalls;
+    gMapCalls.fetch_add(1, std::memory_order_relaxed);
     return new IODeviceMemory{pa, len};
 }
 IOMemoryMap *IODeviceMemory::map(IOOptionBits opts) {
     using namespace gaokun::dpu_cursor;
+    if (gStallInitOnFirstMap.exchange(false, std::memory_order_acq_rel)) {
+        gEnteredFirstMap.store(true, std::memory_order_release);
+        while (!gReleaseFirstMap.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     void *va = nullptr;
     if (pa == kMdss0Base && len == kMdss0Len) va = gMdssMem.data();
     else if (pa == kDpu0Base && len == kDpu0CursorLen) va = gDpuMem.data();
     else if (pa == kCarveoutSpanPa && len == kCarveoutSpanBytes) va = gCarveoutMem.data();
     if (!va) return nullptr;
-    ++gLiveMaps;
+    gLiveMaps.fetch_add(1, std::memory_order_relaxed);
     return new IOMemoryMap{va, pa, len, opts};
 }
 void IODeviceMemory::release() { delete this; }
@@ -289,6 +308,33 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (mode == "concurrent_init") {
+        // #806 Blocker #3 regression: thread 2 calling gaokun_hw_cursor_init() while
+        // thread 1 holds gInitState == 1 MUST wait for gInitState == 2 and return true!
+        resetHw();
+        gBootArgs["gaokun-landscape"] = 1U;
+        gStallInitOnFirstMap.store(true, std::memory_order_release);
+        gEnteredFirstMap.store(false, std::memory_order_release);
+        gReleaseFirstMap.store(false, std::memory_order_release);
+        gSleepCalls.store(0U, std::memory_order_relaxed);
+        bool r1 = false, r2 = false;
+        std::thread t1([&]() { r1 = gaokun_hw_cursor_init(); });
+        while (!gEnteredFirstMap.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::thread t2([&]() { r2 = gaokun_hw_cursor_init(); });
+        while (gSleepCalls.load(std::memory_order_relaxed) == 0U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        gReleaseFirstMap.store(true, std::memory_order_release);
+        t1.join();
+        t2.join();
+        assert(r1 && r2);
+        assert(gaokun_hw_cursor_enabled());
+        assert(gLiveMaps.load() == 3);
+        return 0;
+    }
+
     return 2;
 }
 """
@@ -323,6 +369,7 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "clang++", "-std=c++17", "-O1", "-g",
                 "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                 "-fsanitize=address,undefined",
+                "-pthread",
                 f"-I{inc}",
                 f"-I{ROOT / 'board/gaokun3/native'}",
                 f"-I{ROOT / 'board/gaokun3/display'}",
@@ -333,7 +380,7 @@ class DpuCursorIntegrationTest(unittest.TestCase):
             r = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, msg=f"Compile failed:\n{r.stderr}\n{r.stdout}")
 
-            for mode in ("killswitch", "non_landscape", "bad_topo", "active"):
+            for mode in ("killswitch", "non_landscape", "bad_topo", "active", "concurrent_init"):
                 run = subprocess.run([str(exe), mode], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, msg=f"Mode {mode} failed:\n{run.stderr}\n{run.stdout}")
 
@@ -378,6 +425,7 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "IOMFBSupportsICC",
                 "MaxSrcRectWidthForPipe",
                 "MaxSrcRectHeightForPipe",
+                "swapIsBlank(swapKind)",
             ):
                 self.assertIn(marker, nld)
 

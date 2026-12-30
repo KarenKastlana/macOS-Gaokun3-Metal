@@ -99,7 +99,7 @@
 +            native_legacy_surface_width(cursorSurf),native_legacy_surface_height(cursorSurf),
 +            native_legacy_surface_stride(cursorSurf),native_legacy_surface_allocation(cursorSurf),
 +            mem->getLength(),native_legacy_surface_format(cursorSurf),native_legacy_surface_planes(cursorSurf),
-+            r1d[0],r1d[1],r1s[2],r1s[3],uint32_t(r1d[2]),uint32_t(r1d[3]));
++            r1s[0],r1s[1],r1s[2],r1s[3],r1d[0],r1d[1],r1d[2],r1d[3]);
 +    }
 +    static bool applyCursorLayer(const OriginalLegacySwapRequest *request) {
 +        const auto *bytes=reinterpret_cast<const unsigned char *>(request);
@@ -146,7 +146,7 @@
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 +        const auto swapKind=classifySwapRequest(request,gaokun_hw_cursor_enabled());
 +        if(gaokun::dpu_cursor::swapIsCursorOnly(swapKind)) {
-+            (void)applyCursorLayer(request);
++            if(!applyCursorLayer(request))gaokun_hw_cursor_hide();
 +            transferred=true;
 +            native_legacy_transfer_observed(kIOReturnSuccess,request,0);
 +            finishTransfer(request,false,mach_absolute_time());
@@ -156,58 +156,75 @@
          // This bounded first-frame transfer preserves the original queue's
          // resource ownership. Separately gated retirement follows the copy;
          // neither path signals a hardware fence, announces a vblank or
-@@ -1727,6 +1829,10 @@
+@@ -1709,6 +1811,15 @@
+         OSObject *surface=nullptr;
+         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+         if(!surface) {
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++            if(!gaokun::dpu_cursor::swapIsBlank(swapKind)) {
++                gaokun_hw_cursor_hide();
++                transferred=true;
++                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
++                finishTransfer(request,false,mach_absolute_time());
++                return;
++            }
++#endif
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+@@ -1727,6 +1838,11 @@
                  native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
              }
              __asm__ volatile("dsb sy" ::: "memory");
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-+            if(swapKind==gaokun::dpu_cursor::SwapKind::BlankAndCursorShow)(void)applyCursorLayer(request);
-+            else gaokun_hw_cursor_hide();
++            if(swapKind==gaokun::dpu_cursor::SwapKind::BlankAndCursorShow) {
++                if(!applyCursorLayer(request))gaokun_hw_cursor_hide();
++            } else gaokun_hw_cursor_hide();
 +#endif
              shadowValid=false;
              transferred=true;
              native_legacy_frame_observed(1,0,0,0,0,0);
-@@ -1940,6 +2046,9 @@
+@@ -1940,6 +2056,9 @@
                          if(liveResult<0) {
                              gaokun_frame_trace_copy(false,producerChecked,gateTarget,before);
                              gkScanout.end(false,producerChecked,gateTarget,gateSubmit,copySubmit);
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-+                            if(gaokun::dpu_cursor::swapTouchesCursor(swapKind))(void)applyCursorLayer(request);
++                            if(gaokun::dpu_cursor::swapTouchesCursor(swapKind) && !applyCursorLayer(request))gaokun_hw_cursor_hide();
 +#endif
                              OSSafeReleaseNULL(source);transferred=true;
                              native_legacy_transfer_observed(kIOReturnSuccess,request,0);
                              finishTransfer(request,false,mach_absolute_time());
-@@ -1979,6 +2088,9 @@
+@@ -1979,6 +2098,9 @@
              shadowValid=false;OSSafeReleaseNULL(source);transferred=true;
              countFormat(half?9:8);obsPath(half?5:4);
              __atomic_add_fetch(&gk_scaled_frames,1ULL,__ATOMIC_RELAXED);gk_scaled_lit=lit;
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-+            if(gaokun::dpu_cursor::swapTouchesCursor(swapKind))(void)applyCursorLayer(request);
++            if(gaokun::dpu_cursor::swapTouchesCursor(swapKind) && !applyCursorLayer(request))gaokun_hw_cursor_hide();
 +#endif
              native_legacy_transfer_observed(kIOReturnSuccess,request,length);
              finishTransfer(request,false,mach_absolute_time());
              return;
-@@ -1994,6 +2106,9 @@
+@@ -1994,6 +2116,9 @@
              {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
              shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
              obsPath(5);
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-+            if(gaokun::dpu_cursor::swapTouchesCursor(swapKind))(void)applyCursorLayer(request);
++            if(gaokun::dpu_cursor::swapTouchesCursor(swapKind) && !applyCursorLayer(request))gaokun_hw_cursor_hide();
 +#endif
              native_legacy_transfer_observed(kIOReturnSuccess,request,length);
              finishTransfer(request,false,mach_absolute_time());
              return;
-@@ -2035,6 +2150,9 @@
+@@ -2035,6 +2160,9 @@
          __asm__ volatile("dsb sy" ::: "memory");
          {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
          OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-+        if(gaokun::dpu_cursor::swapTouchesCursor(swapKind))(void)applyCursorLayer(request);
++        if(gaokun::dpu_cursor::swapTouchesCursor(swapKind) && !applyCursorLayer(request))gaokun_hw_cursor_hide();
 +#endif
          native_legacy_transfer_observed(kIOReturnSuccess,request,length);
          finishTransfer(request,false,mach_absolute_time());
      }
-@@ -2112,6 +2230,9 @@
+@@ -2112,6 +2240,9 @@
          native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
          dispatchSwap.cancel();
          disarmFenceWatch();
@@ -217,7 +234,7 @@
          if(fenceTimer)fenceTimer->cancelTimeout();
          if(latchTimer)latchTimer->cancelTimeout();
          if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-@@ -2285,13 +2406,23 @@
+@@ -2285,13 +2416,23 @@
          if(enabled==1 && logicalPM && primary && bootMapping && request) {
              reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
              uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -242,7 +259,7 @@
                  if(!(rectOk && options && word(kRequestDims)==width && word(kRequestDims+4)==height)) {
                      static uint32_t rej3Log=0;
                      if(rej3Log<3) {
-@@ -2325,7 +2456,22 @@
+@@ -2325,7 +2466,22 @@
                      }
                  }
              }
@@ -266,7 +283,7 @@
          if(!accepted && reason==2 && !surface && enabled==1) {
              // No surface in any slot and every updated layer disabled over black: present a blank screen.
              OSObject *none[4]={};memcpy(none,bytes+kRequestSurfaces,sizeof(none));
-@@ -2336,6 +2482,7 @@
+@@ -2336,6 +2492,7 @@
                  reason=5;accepted=true;
              }
          }
@@ -274,7 +291,7 @@
          if(accepted){
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
              handOffConsole();
-@@ -2460,7 +2607,7 @@
+@@ -2460,7 +2617,7 @@
          }
          OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
          OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
@@ -283,7 +300,7 @@
          OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
          bool done=false;
          do {
-@@ -2501,6 +2648,24 @@
+@@ -2501,6 +2658,24 @@
              if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
                 !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
                 !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
