@@ -55,6 +55,16 @@ class TestGpuMenu(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package.options(bad)
 
+    def test_touch_12m_rollback_switch(self):
+        self.assertNotIn("gk-touch-12m", self.arguments(UBWC))
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-touch-12m", daily)
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-touch-12m={value}")["gk-touch-12m"], value)
+        for bad in ("gk-touch-12m=2", "gk-touch-12m=12", "gk-touch-12m=0 gk-touch-12m=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
     def test_iris_firmware_requires_explicit_flag_and_capable_kernel(self):
         key = package.VIDEO_FW
         for flags in ("", UBWC + " gk-dpu-rot=1"):
