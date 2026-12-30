@@ -469,6 +469,9 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "gaokun_hw_cursor_stage_hide",
                 "gaokun_hw_cursor_flush_pending",
                 "gaokun_hw_cursor_note_diag",
+                "uint8_t validatedKind[8];",
+                "validatedKindOf(request)",
+                "addValidated(request,uint8_t(validatedSwapKind))",
                 "mem->prepare(kIODirectionNone)",
                 "mem->map(access)",
                 "usedCopybackFallback",
@@ -491,6 +494,16 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "if(!swap || fatalDrop)return kIOReturnUnsupported;",
             ):
                 self.assertIn(marker, nld)
+            # Verify post-fence paths NEVER re-read mutated request[+1148] (transaction->completed):
+            # no classifySwapRequest helper, and programCursorLayer never touches kRequestMasks.
+            self.assertNotIn("classifySwapRequest", nld)
+            pcl_pos = nld.index("static bool programCursorLayer(")
+            acl_pos = nld.index("static bool applyCursorLayer(", pcl_pos)
+            pcl_code = "\n".join(
+                ln for ln in nld[pcl_pos:acl_pos].splitlines()
+                if not ln.lstrip().startswith("//")
+            )
+            self.assertNotIn("kRequestMasks", pcl_code)
             # Verify collectCompletionReports() masks kRequestDropReasons bit 3 (0x8)
             # when hw-cursor is enabled so relbufinfo & swap_info notifications are not dropped.
             ccr_pos = nld.index("IOReturn collectCompletionReports(")
