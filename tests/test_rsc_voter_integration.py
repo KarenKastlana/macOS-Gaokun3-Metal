@@ -21,8 +21,10 @@ RSC_H = (ROOT / "gpu/native/GaokunRsc.h").read_text()
 DESKTOP_CPP = (ROOT / "gpu/native/GaokunDesktop.cpp").read_text()
 VIDEO_CPP = (ROOT / "board/gaokun3/native/GaokunVideo.cpp").read_text()
 VIDEOBOOT_CPP = (ROOT / "board/gaokun3/native/GaokunVideoBoot.cpp").read_text()
+SESSION_CPP = (ROOT / "board/gaokun3/native/GaokunSession.cpp").read_text()
 SYSCTL_C = (ROOT / "board/gaokun3/native/GaokunRscSysctl.c").read_text()
 DEVICE_PY = (ROOT / "tools/_lib/device.py").read_text()
+DEVICE_PKG_PY = (ROOT / "tools/_lib/device_package.py").read_text()
 KERNEL_BOARD_PY = (ROOT / "tools/_lib/kernel_board.py").read_text()
 PROFILE_DEF = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
 
@@ -268,6 +270,12 @@ int main() {
     assert(hw.records[0].addr[2] == 0x30020u && hw.records[0].data[2] == 4u);          // MMCX=SVS_L1
     assert(dcvsBudget(rsc, dev, 1u) && dcvsBudget(rsc, dev, 6u));
 
+    // When Step 2 (kStepMc0Sh0) is OFF, notifyPanelHz updates lastPanelHz with 0 TCS batches.
+    hw.records.clear();
+    assert(notifyPanelHz(rsc, dev, 60u) == 0);
+    assert(notifyPanelHz(rsc, dev, 120u) == 0);
+    assert(hw.records.empty());
+
     rsc::UncoreDemand quiet{};
     quiet.nowUs = 0ULL;
     quiet.panelHz = 60u;
@@ -281,6 +289,25 @@ int main() {
     assert(updateUncoreDemand(rsc, dev, quiet) == 0);
     assert(setUncoreStepMask(rsc, dev, rsc::kStepMmcx | rsc::kStepMc0Sh0 | rsc::kStepCxSn | rsc::kStepMx) == 0);
     assert(dcvsBudget(rsc, dev, 1u) && dcvsBudget(rsc, dev, 6u));
+
+    // Immediate 60 -> 120 -> 60 Hz display refresh notification independent of DCVS ticks:
+    // MUST raise MC0 immediately from 3277 (60 Hz) to 5580 (120 Hz) and drop back to 3277!
+    {
+        char hzBuf[512]{};
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=235/3277 ") != nullptr && strstr(hzBuf, "hz=60 ") != nullptr);
+        hw.records.clear();
+        assert(notifyPanelHz(rsc, dev, 120u) == 0);
+        assert(hw.records.size() == 1u && hw.records[0].addr[0] == 0x50000u);
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=469/5580 ") != nullptr && strstr(hzBuf, "hz=120 ") != nullptr);
+        assert(dcvsBudget(rsc, dev, 1u) && dcvsBudget(rsc, dev, 6u));
+        hw.records.clear();
+        assert(notifyPanelHz(rsc, dev, 60u) == 0);
+        assert(hw.records.size() == 1u && hw.records[0].addr[0] == 0x50000u);
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=235/3277 ") != nullptr && strstr(hzBuf, "hz=60 ") != nullptr);
+    }
 
     // Revert to Stage 0 (full boot envelope), then jump 0x0 -> 0xf atomically
     // with supplied quiet UncoreDemand (verifies setUncoreStepMask(..., &demand) overload).
@@ -630,9 +657,13 @@ class TestRscVoterIntegration(unittest.TestCase):
         self.assertIn("gaokun_scm_pas_acquire", VIDEOBOOT_CPP)
         self.assertIn("gaokun_scm_pas_release", VIDEOBOOT_CPP)
 
-        # 5. Zero daily boot-args growth in GaokunProfile.def & forbidden GDSC pages absent.
+        # 5. Zero daily boot-args growth in GaokunProfile.def, clean public comments,
+        #    forbidden GDSC pages absent, refresh-switch hook order, and gkpw whitelist.
         self.assertNotIn("gkpw", PROFILE_DEF)
         gdsc_h = (ROOT / "board/gaokun3/native/GaokunOrphanGdsc.h").read_text()
+        voter_h = (ROOT / "board/gaokun3/native/GaokunRscVoter.h").read_text()
+        self.assertNotIn("power/0", gdsc_h)
+        self.assertNotIn("power/0", voter_h)
         self.assertIn("static_assert(candidatesSafe(),", gdsc_h)
         for name in ("ufs_card", "ufs_phy", "emac_0", "emac_1"):
             self.assertIn(f'"{name}"', gdsc_h)
@@ -640,6 +671,13 @@ class TestRscVoterIntegration(unittest.TestCase):
         self.assertNotIn("0x40000004", DESKTOP_CPP)
         for oid in ("gaokun_rsc", "gaokun_uncore_mask", "gaokun_gdsc"):
             self.assertIn(f"OID_AUTO, {oid},", SYSCTL_C)
+
+        # 6. 60 -> 120 Hz MC0 raise strictly precedes switchTo120Hz; 60 Hz drop follows complete().
+        fn_body = SESSION_CPP.split("static bool applyRuntimeRate(", 1)[1].split("void gaokun_refresh_idle(", 1)[0]
+        self.assertLess(fn_body.index("gaokun_rsc_notify_panel_hz(120u)"), fn_body.index("switchTo120Hz("))
+        self.assertLess(fn_body.index("gRuntimeRate.complete(applied,code)"), fn_body.index("if(applied==60)gaokun_rsc_notify_panel_hz(60u)"))
+        self.assertIn('UNCORE_POWER = "gkpw"', DEVICE_PKG_PY)
+        self.assertIn("UNCORE_POWER", DEVICE_PKG_PY.split("EXPERIMENTS = (", 1)[1].split(")", 1)[0])
 
     def test_real_gaokun_rsc_asan_and_tsan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

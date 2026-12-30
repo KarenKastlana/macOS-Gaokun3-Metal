@@ -48,6 +48,7 @@ int releaseVideoRails(const Rsc &, const Device &);
 int acquireScmPasRails(const Rsc &, const Device &);
 int releaseScmPasRails(const Rsc &, const Device &);
 int updateUncoreDemand(const Rsc &, const Device &, const rsc::UncoreDemand &);
+int notifyPanelHz(const Rsc &, const Device &, uint32_t panelHz);
 int setUncoreStepMask(const Rsc &, const Device &, uint32_t mask,
                       const rsc::UncoreDemand *demand = nullptr);
 uint32_t getUncoreStepMask();

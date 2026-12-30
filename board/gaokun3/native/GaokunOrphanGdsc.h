@@ -6,7 +6,7 @@
 //   - emac_0_gdsc:    0xaa004 (axi cbcr 0xaa010) — unpopulated on gaokun3 (no RGMII)
 //   - emac_1_gdsc:    0xba004 (axi cbcr 0xba010) — unpopulated on gaokun3 (no RGMII)
 //
-// HARD SAFETY INVARIANT (power/02 §4, power/05 red line #4):
+// HARD SAFETY INVARIANT (SC8280XP GCC display/USB GDSC protection):
 //   NEVER map or touch hlos1_vote_mmnoc_mmu_tbu_hf0 (0x7d050), hf1 (0x7d058),
 //   sf0 (0x7d054), sf1 (0x7d06c), or usb30_mp_gdsc (0xab004).
 //   ONLY collapse a whitelisted orphan GDSC when its branch clock is confirmed

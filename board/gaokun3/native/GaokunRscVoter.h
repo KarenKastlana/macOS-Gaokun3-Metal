@@ -70,7 +70,7 @@ inline constexpr uint32_t kMxIdxNom = 5u;
 inline constexpr uint32_t kMxIdxNomL1 = 6u;
 inline constexpr uint32_t kMxIdxTurbo = 7u;
 
-// Step-gated Uncore unlock bitmask (power/05 §3 & single-boot rail-by-rail testing).
+// Step-gated Uncore unlock bitmask for single-boot rail-by-rail verification.
 // Order: MMCX -> MC0/SH0 -> CX/SN0/SN4/CE0 -> MX -> orphan GCC GDSC.
 inline constexpr uint32_t kStepMmcx = 1u << 0;    // 0x01
 inline constexpr uint32_t kStepMc0Sh0 = 1u << 1;  // 0x02
@@ -79,7 +79,7 @@ inline constexpr uint32_t kStepMx = 1u << 3;      // 0x08
 inline constexpr uint32_t kStepGdsc = 1u << 4;    // 0x10
 inline constexpr uint32_t kStepAll = kStepMmcx | kStepMc0Sh0 | kStepCxSn | kStepMx | kStepGdsc;
 
-// Map optional boot-arg `gkpw=<hex>` (power/05 §3: BIT(4..7) = stages 1..4) to step mask.
+// Map optional boot-arg `gkpw=<hex>` (bits 4..7 = stages 1..4) to step mask.
 // When `gkpw` is omitted (0 B daily boot-args), boot stepMask stays 0 until stepped via sysctl.
 constexpr uint32_t stepMaskFromGkpw(uint32_t gkpw) {
     uint32_t mask = (gkpw >> 4) & 0x0fu;

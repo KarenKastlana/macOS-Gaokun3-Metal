@@ -907,6 +907,12 @@ extern "C" int gaokun_scm_pas_release(void) {
     if(!s || !s->platform || !s->device || s->device->poisoned)return -90;
     return gaokun::releaseScmPasRails(s->platform->rsc,*s->device);
 }
+extern "C" void gaokun_rsc_notify_panel_hz(unsigned hz);
+extern "C" void gaokun_rsc_notify_panel_hz(unsigned hz) {
+    auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
+    if(!s || !s->platform || !s->device || s->device->poisoned)return;
+    (void)gaokun::notifyPanelHz(s->platform->rsc,*s->device,hz);
+}
 extern "C" int gaokun_rsc_read(char *text,size_t capacity);
 extern "C" int gaokun_rsc_read(char *text,size_t capacity) {
     return gaokun::formatRscStatus(text,capacity);
