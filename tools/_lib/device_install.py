@@ -22,7 +22,7 @@ from device_package import (
     validate_gpu_options,
     validate_video_options,
     BACKUP,
-    CA_PACE, APP_METAL, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
+    CA_PACE, APP_METAL, DISP_REP, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
     D31,
     DISPLAY_IRQ,
     GPU_FENCE,
@@ -930,6 +930,9 @@ def macos_plan(nm_test=None, *, controls=None, identity_hash=None):
                 "missing paired import admission, workers or runtime refresh")
     if APP_METAL in effective(flags):
         require(b"gk-apps\0" in paths[newslot].read_bytes(), "kernel lacks app Metal admission")
+    if DISP_REP in effective(flags):
+        require(all(m in paths[newslot].read_bytes() for m in (b"gk-disp-rep\0", b"GaokunDisplayReport\0")),
+                "kernel lacks DCP/swap display IOReport support")
     if PRESENT_KEEP in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gkp\0", b" keep=%u parks=%u")),
                 "kernel lacks the persistent post-submit handoff")

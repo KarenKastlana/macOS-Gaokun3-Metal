@@ -191,6 +191,7 @@ def modules(tree, out, cc):
                 compile_obj(SOURCE / "GaokunPmPolicy.cpp"),
                 compile_obj(SOURCE / "GaokunDpuPcc.cpp"),
                 compile_obj(SOURCE / "GaokunThermal.cpp", True),
+                compile_obj(SOURCE / "GaokunDisplayReport.cpp", True),
                 compile_obj(out / "GaokunButtons.cpp"),
                 compile_obj(out / "GaokunRtc.cpp"),
                 compile_obj(SOURCE / "GaokunCoverPhy.cpp"),

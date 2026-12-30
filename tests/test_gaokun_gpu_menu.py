@@ -296,6 +296,33 @@ class TestGpuMenu(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package.options(bad)
 
+    def test_display_report_option_and_kernel_support(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertNotIn("gk-disp-rep", self.arguments(daily))
+        self.assertNotIn("gk-disp-rep", profile)
+        self.assertNotIn("gk-disp-rep", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-disp-rep={value}")["gk-disp-rep"], value)
+            self.assertEqual(package.options(f"gk-disp-rep={value}")["gk-disp-rep"], value)
+        for bad in ("gk-disp-rep=2", "gk-disp-rep=yes", "gk-disp-rep=", "gk-disp-rep=0 gk-disp-rep=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.options(bad)
+
+        kernel = mock.Mock()
+        # Omitting gk-disp-rep keeps old kernels valid without reading bytes.
+        package.validate_gpu_options({}, kernel)
+        kernel.read_bytes.assert_not_called()
+
+        # Both gk-disp-rep=0 and gk-disp-rep=1 require a capable kernel carrying both markers.
+        for value in ("0", "1"):
+            for stale in (b"", b"gk-disp-rep\0", b"GaokunDisplayReport\0"):
+                kernel.read_bytes.return_value = stale
+                with self.subTest(value=value, stale=stale), self.assertRaises(ValueError):
+                    package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
+            kernel.read_bytes.return_value = b"gk-disp-rep\0GaokunDisplayReport\0"
+            package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
+
 
 if __name__ == "__main__":
     unittest.main()

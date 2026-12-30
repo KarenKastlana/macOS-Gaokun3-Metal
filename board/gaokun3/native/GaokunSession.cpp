@@ -92,6 +92,7 @@ void gaokun_pm_policy_start(void);
 void gaokun_dpu_pcc_start(void);
 void gaokun_thermal_start(void);
 void gaokun_thermal_tick(void);
+void gaokun_display_report_start(void);
 void gaokun_hid_sensors_start(void);
 void gaokun_buttons_probe(void);
 bool gaokun_input_init(void);
@@ -669,6 +670,7 @@ void run(void *,wait_result_t) {
     gaokun_dpu_pcc_start();
     gaokun_smc_start();
     gaokun_thermal_start();
+    gaokun_display_report_start();
 #endif
     for (;;) {
 #if GK3_MAIN
