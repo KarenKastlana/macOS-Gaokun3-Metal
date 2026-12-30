@@ -109,6 +109,11 @@ struct FakeMemory {
         return kOk;
     }
 
+    ~FakeMemory() {
+        // Must NEVER drop wired/quarantined ownership on stack destruction!
+        assert(!imported && !prepared && !quarantined);
+    }
+
     bool takeOverImported(FakeMemory &src) {
         if (imported || prepared || quarantined || deviceRefs) return false;
         if (!src.imported || !src.prepared || !src.spanCount ||
@@ -131,6 +136,41 @@ struct FakeMemory {
         src.failComplete = false;
         return true;
     }
+
+    bool takeOverQuarantined(FakeMemory &src) {
+        if (imported || prepared || quarantined || deviceRefs) return false;
+        if (!src.quarantined || !src.imported || src.deviceRefs) return false;
+        imported = src.imported;
+        readOnly = src.readOnly;
+        prepared = src.prepared;
+        quarantined = true;
+        address = src.address;
+        bytes = src.bytes;
+        spanCount = src.spanCount;
+        wiredCounter = src.wiredCounter;
+        failComplete = src.failComplete;
+        src.imported = false;
+        src.readOnly = false;
+        src.prepared = false;
+        src.quarantined = false;
+        src.address = 0;
+        src.bytes = 0;
+        src.spanCount = 0;
+        src.wiredCounter = nullptr;
+        src.failComplete = false;
+        return true;
+    }
+
+    // Test-only teardown for persistently quarantined bank slots at end of test.
+    void teardownQuarantinedForTest() {
+        if (quarantined) {
+            if (prepared && wiredCounter) wiredCounter->fetch_sub(1, std::memory_order_acq_rel);
+            imported = false;
+            prepared = false;
+            quarantined = false;
+            wiredCounter = nullptr;
+        }
+    }
 };
 
 thread_local bool tlsHoldsGlobalLock = false;
@@ -152,11 +192,28 @@ struct FakeClient {
 
     // Protected by gLock.
     Entry entries[kCapacity]{};
+    gkimp::QuarantineBudget quarantineBudget{};
+    FakeMemory quarantineBank[gkimp::kMaxOffLockQuarantined]{};
+    uint32_t quarantineCount = 0u;
+    uint32_t quarantineCap = gkimp::kMaxOffLockQuarantined;
     uint64_t nextHandle = 1;
     uint32_t diagCalls = 0;
     uint32_t diagRefused = 0;
     uint32_t lastFailStage = 0;
     int lastFailStatus = 0;
+
+    ~FakeClient() {
+        for (uint32_t i = 0; i < quarantineCount; ++i)
+            quarantineBank[i].teardownQuarantinedForTest();
+    }
+
+    bool quarantineStagedLocked(FakeMemory &staged) {
+        assert(tlsHoldsGlobalLock);
+        assert(quarantineCount < quarantineCap);
+        assert(quarantineBank[quarantineCount].takeOverQuarantined(staged));
+        ++quarantineCount;
+        return true;
+    }
 
     void lock() {
         gLock.lock();
@@ -214,8 +271,8 @@ struct FakeClient {
                       unsigned sleepUsInPrepare = 0) {
         outHandle = 0;
         FakeMemory staged{};
-        return gkimp::runOffLock<int, kOk, kNotReady, kBadArg>(
-            addr, bytes, gkimp::kMaxImportBytes, stats,
+        return gkimp::runOffLock<int, kOk, kNotReady, kBadArg, kNoResources>(
+            addr, bytes, gkimp::kMaxImportBytes, stats, quarantineBudget,
             [this]() {
                 return live.load(std::memory_order_acquire) &&
                        !draining.load(std::memory_order_acquire);
@@ -238,12 +295,14 @@ struct FakeClient {
             },
             [this]() { unlock(); },
             [&]() { return staged.backed() && !staged.quarantined; },
+            [&]() { return staged.quarantined; },
             [&]() {
                 // Unwind release MUST ALSO happen strictly outside g.lock!
                 assert(!tlsHoldsGlobalLock);
-                const int rc = staged.release();
-                assert(rc == kOk);
-            });
+                return staged.release();
+            },
+            [&]() { return quarantineStagedLocked(staged); },
+            quarantineCap);
     }
 
     int importLockedFallback(uint64_t addr, uint64_t bytes, uint64_t &outHandle) {
@@ -419,9 +478,9 @@ void testRacingClientCloseUnwindsOffLock() {
         importers.emplace_back([&, t] {
             uint64_t h = 0;
             FakeMemory staged{};
-            const int rc = gkimp::runOffLock<int, kOk, kNotReady, kBadArg>(
+            const int rc = gkimp::runOffLock<int, kOk, kNotReady, kBadArg, kNoResources>(
                 0x2000000ULL + uint64_t(t) * kPage, 4ULL * kMiB, gkimp::kMaxImportBytes,
-                client.stats,
+                client.stats, client.quarantineBudget,
                 [&]() {
                     return client.live.load(std::memory_order_acquire) &&
                            !client.draining.load(std::memory_order_acquire);
@@ -446,10 +505,13 @@ void testRacingClientCloseUnwindsOffLock() {
                 },
                 [&]() { client.unlock(); },
                 [&]() { return staged.backed() && !staged.quarantined; },
+                [&]() { return staged.quarantined; },
                 [&]() {
                     assert(!tlsHoldsGlobalLock);
-                    assert(staged.release() == kOk);
-                });
+                    return staged.release();
+                },
+                [&]() { return client.quarantineStagedLocked(staged); },
+                client.quarantineCap);
             assert(rc == kNotReady && h == 0);
             gotNotReady.fetch_add(1u, std::memory_order_relaxed);
         });
@@ -503,17 +565,23 @@ void testTableFullAndPrepErrorsAndRollback() {
     assert(client.lastFailStage == 18u && client.lastFailStatus == kUnsupported);
     assert(client.wiredCount.load(std::memory_order_acquire) == int(handles.size()));
 
-    // Stage-18 segment failure where complete() fails -> quarantined (must NOT double-release!).
+    // Stage-18 segment failure where complete() fails -> persistently transferred
+    // into bounded quarantine bank (stack staged destructor asserts empty ownership!).
     const int wiredBeforeQuarantine = client.wiredCount.load(std::memory_order_acquire);
     const uint32_t unwindsBefore = __atomic_load_n(&client.stats[gkimp::Unwind], __ATOMIC_RELAXED);
     assert(client.importOffLock(0x5100000ULL, kPage, extra, false, true, true) == kUnsupported);
     assert(client.lastFailStage == 18u);
     assert(client.wiredCount.load(std::memory_order_acquire) == wiredBeforeQuarantine + 1);
     assert(__atomic_load_n(&client.stats[gkimp::Unwind], __ATOMIC_RELAXED) == unwindsBefore);
+    assert(__atomic_load_n(&client.stats[gkimp::Quarantined], __ATOMIC_RELAXED) == 1u);
+    assert(client.quarantineCount == 1u);
+    assert(client.quarantineBudget.quarantined() == 1u);
+    assert(client.quarantineBudget.inflight() == 0u);
+    assert(client.quarantineBank[0].quarantined && client.quarantineBank[0].imported);
 
     // Clean up live handles.
     for (uint64_t h : handles) assert(client.freeBo(h) == kOk);
-    // Exact 1 quarantined page stays safely pinned (never double-freed).
+    // Exact 1 quarantined page stays persistently owned in quarantineBank (never dropped on stack!).
     assert(client.wiredCount.load(std::memory_order_acquire) == 1);
 
     // Rollback (gk-import-unlock=0) uses locked path and increments LockedFallback only.
@@ -527,6 +595,126 @@ void testTableFullAndPrepErrorsAndRollback() {
     assert(rb.wiredCount.load(std::memory_order_acquire) == 0);
 }
 
+void testUnwindCompleteFailureAndBoundedQuarantineCap() {
+    // 1. Full-table unwind whose releaseStaged() fails complete() -> persistently
+    //    quarantined under g.lock (FakeMemory::~FakeMemory asserts zero stack drop!).
+    {
+        FakeClient client;
+        std::vector<uint64_t> handles;
+        for (size_t i = 0; i < FakeClient::kCapacity; ++i) {
+            uint64_t h = 0;
+            assert(client.importOffLock(0x7000000ULL + i * kPage, kPage, h) == kOk);
+            handles.push_back(h);
+        }
+        uint64_t extra = 0;
+        // failSeg=false, failCompleteOnErr=true -> prepare succeeds, table full -> releaseStaged() fails!
+        assert(client.importOffLock(0x7100000ULL, kPage, extra, false, false, true) == kNoResources);
+        assert(extra == 0);
+        assert(client.quarantineCount == 1u);
+        assert(client.quarantineBudget.quarantined() == 1u);
+        assert(client.quarantineBudget.inflight() == 0u);
+        assert(__atomic_load_n(&client.stats[gkimp::Unwind], __ATOMIC_RELAXED) == 1u);
+        assert(__atomic_load_n(&client.stats[gkimp::Quarantined], __ATOMIC_RELAXED) == 1u);
+        assert(client.quarantineBank[0].quarantined && client.quarantineBank[0].imported);
+        for (uint64_t h : handles) assert(client.freeBo(h) == kOk);
+        assert(client.wiredCount.load(std::memory_order_acquire) == 1);
+    }
+
+    // 2. Racing clientClose() + releaseStaged() complete() failure -> STILL transferred
+    //    into persistent quarantine bank even after clientClose() finished!
+    {
+        FakeClient client;
+        std::atomic<bool> inPrepare{false};
+        std::atomic<bool> releasePrepare{false};
+        std::thread importer([&] {
+            uint64_t h = 0;
+            FakeMemory staged{};
+            const int rc = gkimp::runOffLock<int, kOk, kNotReady, kBadArg, kNoResources>(
+                0x7200000ULL, kPage, gkimp::kMaxImportBytes,
+                client.stats, client.quarantineBudget,
+                [&]() { return client.live.load(std::memory_order_acquire) && !client.draining.load(std::memory_order_acquire); },
+                [&](uint32_t &prepStage) {
+                    const int r = staged.importTask(0x7200000ULL, kPage, &prepStage, client.wiredCount, false, false, true);
+                    inPrepare.store(true, std::memory_order_release);
+                    while (!releasePrepare.load(std::memory_order_acquire)) std::this_thread::yield();
+                    return r;
+                },
+                [&]() { client.lock(); },
+                [&](int prepRc, uint32_t prepStage, bool &adopted) {
+                    if (!client.live.load(std::memory_order_acquire) || client.draining.load(std::memory_order_acquire))
+                        return kNotReady;
+                    return client.adoptImportedBo(0x7200000ULL, kPage, staged, prepRc, prepStage, h, adopted);
+                },
+                [&]() { client.unlock(); },
+                [&]() { return staged.backed() && !staged.quarantined; },
+                [&]() { return staged.quarantined; },
+                [&]() { assert(!tlsHoldsGlobalLock); return staged.release(); },
+                [&]() { return client.quarantineStagedLocked(staged); },
+                client.quarantineCap);
+            assert(rc == kNotReady && h == 0);
+        });
+        while (!inPrepare.load(std::memory_order_acquire)) std::this_thread::yield();
+        client.clientClose();
+        releasePrepare.store(true, std::memory_order_release);
+        importer.join();
+        assert(client.quarantineCount == 1u);
+        assert(client.quarantineBudget.quarantined() == 1u);
+        assert(client.quarantineBudget.inflight() == 0u);
+        assert(client.wiredCount.load(std::memory_order_acquire) == 1);
+    }
+
+    // 3. Hard ceiling: consecutive quarantine failures fill the exact cap, and
+    //    subsequent off-lock imports fail fast with kNoResources & ZERO new wiring!
+    {
+        FakeClient client;
+        client.quarantineCap = 4u;
+        uint64_t h = 0;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            assert(client.importOffLock(0x7300000ULL + i * kPage, kPage, h, false, true, true) == kUnsupported);
+        }
+        assert(client.quarantineCount == 4u);
+        assert(client.quarantineBudget.quarantined() == 4u);
+        assert(client.wiredCount.load(std::memory_order_acquire) == 4);
+
+        // 5th attempt (even a healthy one!) MUST fail fast with kNoResources BEFORE wiring!
+        assert(client.importOffLock(0x7400000ULL, kPage, h, false, false, false) == kNoResources);
+        assert(h == 0);
+        assert(client.quarantineCount == 4u);
+        assert(client.wiredCount.load(std::memory_order_acquire) == 4);
+        assert(__atomic_load_n(&client.stats[gkimp::QuarantineFull], __ATOMIC_RELAXED) == 1u);
+    }
+
+    // 4. Multi-thread concurrent quarantine stress near cap (cap=4, 16 threads
+    //    racing on complete() failure): EXACTLY 4 quarantined, 12 rejected with
+    //    kNoResources, ZERO quarantine-bank overflow!
+    {
+        FakeClient client;
+        client.quarantineCap = 4u;
+        std::atomic<uint32_t> rejected{0};
+        std::atomic<uint32_t> failedPrep{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 16; ++t) {
+            threads.emplace_back([&, t] {
+                uint64_t h = 0;
+                const int rc = client.importOffLock(0x7500000ULL + uint64_t(t) * kPage,
+                                                    kPage, h, false, true, true, 50);
+                if (rc == kNoResources) rejected.fetch_add(1u, std::memory_order_relaxed);
+                else if (rc == kUnsupported) failedPrep.fetch_add(1u, std::memory_order_relaxed);
+                else assert(false);
+            });
+        }
+        for (auto &th : threads) th.join();
+        assert(client.quarantineCount == 4u);
+        assert(client.quarantineBudget.quarantined() == 4u);
+        assert(client.quarantineBudget.inflight() == 0u);
+        assert(failedPrep.load() == 4u);
+        assert(rejected.load() == 12u);
+        assert(client.wiredCount.load(std::memory_order_acquire) == 4);
+        assert(__atomic_load_n(&client.stats[gkimp::Quarantined], __ATOMIC_RELAXED) == 4u);
+        assert(__atomic_load_n(&client.stats[gkimp::QuarantineFull], __ATOMIC_RELAXED) == 12u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -534,6 +722,7 @@ int main() {
     testConcurrentImportAndProbe();
     testRacingClientCloseUnwindsOffLock();
     testTableFullAndPrepErrorsAndRollback();
+    testUnwindCompleteFailureAndBoundedQuarantineCap();
     std::puts("PASS gaokun_bo_import_unlock_host");
     return 0;
 }

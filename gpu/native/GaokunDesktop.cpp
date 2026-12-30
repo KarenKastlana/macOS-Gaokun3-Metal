@@ -75,7 +75,7 @@ bool gaokun_desktop_live(void);
 extern uint32_t gk_present[6];
 #if GK3_MAIN
 extern volatile uint32_t native_adreno_client_stats[5][6];
-extern volatile uint32_t gaokun_import_unlock_stats[4];
+extern volatile uint32_t gaokun_import_unlock_stats[6];
 extern volatile uint64_t native_adreno_submit_phase[7],native_adreno_cache_stats[5];
 extern uint32_t gk_query[4];
 extern volatile uint32_t native_adreno_io_coherent,native_adreno_coherent_skips[4];
