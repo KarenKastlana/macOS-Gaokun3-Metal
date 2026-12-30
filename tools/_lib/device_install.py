@@ -22,7 +22,7 @@ from device_package import (
     validate_gpu_options,
     validate_video_options,
     BACKUP,
-    CA_PACE, APP_METAL, DISP_REP, NVME_APST, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
+    CA_PACE, APP_METAL, DISP_REP, NVME_APST, UNCORE_POWER, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
     D31,
     DISPLAY_IRQ,
     GPU_FENCE,
@@ -937,6 +937,9 @@ def macos_plan(nm_test=None, *, controls=None, identity_hash=None):
     if NVME_APST in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gk-nvme-apst\0", b"GaokunNvmeApst\0")),
                 "kernel lacks NVMe APST support")
+    if UNCORE_POWER in effective(flags):
+        require(all(m in paths[newslot].read_bytes() for m in (b"gkpw\0", b"RscVoter init rc=%d mask=%x")),
+                "kernel lacks GaokunRscVoter uncore power support")
     if PRESENT_KEEP in effective(flags):
         require(all(m in paths[newslot].read_bytes() for m in (b"gkp\0", b" keep=%u parks=%u")),
                 "kernel lacks the persistent post-submit handoff")
