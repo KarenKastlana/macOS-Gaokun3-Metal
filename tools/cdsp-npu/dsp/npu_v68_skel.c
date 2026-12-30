@@ -7,7 +7,9 @@
  *   2. macOS host ASan+UBSan deterministic reference & fuzz verification. */
 #include "gaokun_npu_graph.h"
 #include "npu_fwht_w8a8.h"
+#include "gaokun_fastrpc_skel.h"
 
+#define GK_EXPORT __attribute__((visibility("default")))
 #define GK_MAX_QUANT_K 4096u
 
 static inline uint8_t *gk_tensor_ptr(const gaokun_npu_tensor_t *t,
@@ -838,13 +840,13 @@ static int32_t op_reshape_cpy(const gaokun_npu_op_t *op,
     return GK_GRAPH_OK;
 }
 
-uint32_t gk_npu_v68_abi_version(void) {
+GK_EXPORT uint32_t gk_npu_v68_abi_version(void) {
     return GAOKUN_NPU_GRAPH_VERSION;
 }
 
-int32_t gk_npu_v68_exec_graph(const uint8_t *plan,
-                              uint32_t plan_bytes,
-                              const gaokun_npu_exec_ctx_t *ctx) {
+GK_EXPORT int32_t gk_npu_v68_exec_graph(const uint8_t *plan,
+                                        uint32_t plan_bytes,
+                                        const gaokun_npu_exec_ctx_t *ctx) {
     int rc = gk_npu_validate_graph(plan, plan_bytes, ctx);
     if (rc != GK_GRAPH_OK) return rc;
 
@@ -881,4 +883,301 @@ int32_t gk_npu_v68_exec_graph(const uint8_t *plan,
     }
     if (prof) prof[hdr->n_ops] = gk_read_pcycles(hdr->n_ops);
     return GK_GRAPH_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Standard Qualcomm FastRPC Skeleton Interface (SC8280XP fastrpc_shell_unsigned_3)
+ *   - Method 0: ECHO (1-in/1-out raw copy OR 2-in/2-out XOR + CRC32 + UPCYCLE)
+ *   - Method 1: GET_CAPS (0-in/1-out -> 64 B gk_frpc_caps_t + live UPCYCLE)
+ *   - Method 2: EXEC_GRAPH (GKGR bytecode + read-only in_ext + writable out_ext
+ *               + built-in atomic-guarded 256 KiB VTCM or caller-provided VTCM)
+ * ------------------------------------------------------------------------- */
+GK_EXPORT const uint32_t gaokun_htp_v68_skel_invoke_qaic_version = GK_FRPC_QAIC_VERSION;
+GK_EXPORT const uint32_t skel_handle_invoke_qaic_version = GK_FRPC_QAIC_VERSION;
+
+/* Built-in 128B-aligned static scratchpad in .bss (0 bytes on disk in ELF).
+ * Guarded by atomic busy flag so concurrent FastRPC threads never corrupt each other. */
+static uint8_t g_static_vtcm[GK_FRPC_STATIC_VTCM_BYTES] __attribute__((aligned(128)));
+static uint32_t g_static_vtcm_busy = 0u;
+
+static inline int gk_buf_overlaps_ptr(const void *a, uint32_t a_sz,
+                                      const void *b, uint32_t b_sz) {
+    if (!a || !b || a_sz == 0u || b_sz == 0u) return 0;
+    return gk_npu_ranges_overlap((uint64_t)(uintptr_t)a, (uint64_t)a_sz,
+                                 (uint64_t)(uintptr_t)b, (uint64_t)b_sz);
+}
+
+static uint32_t gk_crc32_bytes(const uint8_t *p, uint32_t n) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < n; ++i) {
+        crc ^= (uint32_t)p[i];
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+static uint32_t gk_supported_op_mask(void) {
+    return (1u << GK_GOP_BPR64_IO) |
+           (1u << GK_GOP_GEMM_FWHT_W8A8) |
+           (1u << GK_GOP_GEMM_HVX_F16) |
+           (1u << GK_GOP_CONV2D_HMX) |
+           (1u << GK_GOP_CONV2D_HVX_F16) |
+           (1u << GK_GOP_DWCONV2D_F16) |
+           (1u << GK_GOP_NORM) |
+           (1u << GK_GOP_SOFTMAX) |
+           (1u << GK_GOP_UNARY_ACT) |
+           (1u << GK_GOP_BINARY_EW) |
+           (1u << GK_GOP_POOL2D) |
+           (1u << GK_GOP_RESHAPE_CPY);
+}
+
+static __attribute__((noinline)) int32_t frpc_method_echo(uint32_t inbufs,
+                                                          uint32_t outbufs,
+                                                          gk_remote_arg_t *pra) {
+    if (!((inbufs == 1u && outbufs == 1u) || (inbufs == 2u && outbufs == 2u)))
+        return GK_AEE_EBADPARM;
+
+    const void *in_pv = pra[0].buf.pv;
+    const size_t in_len_sz = pra[0].buf.nLen;
+    void *out_pv = pra[inbufs].buf.pv;
+    const size_t out_len_sz = pra[inbufs].buf.nLen;
+
+    if (!in_pv || !out_pv || in_len_sz == 0u || in_len_sz > GK_FRPC_MAX_ECHO_BYTES)
+        return GK_AEE_EBADPARM;
+    if (out_len_sz < in_len_sz) return GK_AEE_EBUFFERTOOSMALL;
+    const uint32_t n = (uint32_t)in_len_sz;
+    if (gk_buf_overlaps_ptr(in_pv, n, out_pv, n)) return GK_AEE_EBADPARM;
+
+    if (inbufs == 1u) {
+        gk_copy_bytes((uint8_t *)out_pv, (const uint8_t *)in_pv, n);
+        return GK_AEE_SUCCESS;
+    }
+
+    /* 2-in/2-out: XOR payload with mask + return CRC32 & UPCYCLE stat */
+    if (!pra[1].buf.pv || pra[1].buf.nLen != 4u || !pra[3].buf.pv)
+        return GK_AEE_EBADPARM;
+    if (pra[3].buf.nLen < sizeof(gk_frpc_echo_stat_t)) return GK_AEE_EBUFFERTOOSMALL;
+    if (gk_buf_overlaps_ptr(out_pv, n, pra[1].buf.pv, 4u) ||
+        gk_buf_overlaps_ptr(out_pv, n, pra[3].buf.pv, (uint32_t)sizeof(gk_frpc_echo_stat_t)) ||
+        gk_buf_overlaps_ptr(pra[3].buf.pv, (uint32_t)sizeof(gk_frpc_echo_stat_t), in_pv, n) ||
+        gk_buf_overlaps_ptr(pra[3].buf.pv, (uint32_t)sizeof(gk_frpc_echo_stat_t), pra[1].buf.pv, 4u)) {
+        return GK_AEE_EBADPARM;
+    }
+
+    uint32_t mask32 = 0u;
+    gk_copy_bytes((uint8_t *)&mask32, (const uint8_t *)pra[1].buf.pv, 4u);
+    const uint8_t mask = (uint8_t)(mask32 & 0xFFu);
+
+    const uint64_t t0 = gk_read_pcycles(0u);
+    const uint8_t *src = (const uint8_t *)in_pv;
+    uint8_t *dst = (uint8_t *)out_pv;
+    for (uint32_t i = 0u; i < n; ++i) dst[i] = (uint8_t)(src[i] ^ mask);
+    const uint32_t crc = gk_crc32_bytes(dst, n);
+    const uint64_t t1 = gk_read_pcycles(1u);
+
+    gk_frpc_echo_stat_t stat;
+    stat.bytes_echoed = n;
+    stat.crc32 = crc;
+    stat.pcycles = (t1 >= t0) ? (t1 - t0) : 0ULL;
+    gk_copy_bytes((uint8_t *)pra[3].buf.pv, (const uint8_t *)&stat, (uint32_t)sizeof(stat));
+    return GK_AEE_SUCCESS;
+}
+
+static __attribute__((noinline)) int32_t frpc_method_get_caps(uint32_t inbufs,
+                                                              uint32_t outbufs,
+                                                              gk_remote_arg_t *pra) {
+    if (inbufs != 0u || outbufs != 1u) return GK_AEE_EBADPARM;
+    if (!pra[0].buf.pv) return GK_AEE_EBADPARM;
+    if (pra[0].buf.nLen < sizeof(gk_frpc_caps_t)) return GK_AEE_EBUFFERTOOSMALL;
+
+    gk_frpc_caps_t caps;
+    gk_zero_bytes((uint8_t *)&caps, (uint32_t)sizeof(caps));
+    caps.magic = GK_FRPC_CAPS_MAGIC;
+    caps.abi_version = GAOKUN_NPU_GRAPH_VERSION;
+#ifdef __hexagon__
+    caps.arch_version = 0x68u;
+    caps.hvx_threads = 4u;
+#else
+    caps.arch_version = 0u;
+    caps.hvx_threads = 1u;
+#endif
+#ifdef __HVX__
+    caps.hvx_width_bytes = 128u;
+    caps.feature_flags = GK_FRPC_FEAT_HVX_128B | GK_FRPC_FEAT_FWHT_W8A8 |
+                         GK_FRPC_FEAT_VQF32 | GK_FRPC_FEAT_UPCYCLE;
+#else
+    caps.hvx_width_bytes = 0u;
+    caps.feature_flags = GK_FRPC_FEAT_FWHT_W8A8;
+#endif
+    caps.hmx_supported = 1u;
+    caps.vtcm_scratch_bytes = GK_FRPC_STATIC_VTCM_BYTES;
+    caps.max_quant_k = GK_MAX_QUANT_K;
+    caps.max_tensors = GK_NPU_MAX_TENSORS;
+    caps.max_ops = GK_NPU_MAX_OPS;
+    caps.op_mask = gk_supported_op_mask();
+    caps.pcycles_now = gk_read_pcycles(0u);
+
+    gk_copy_bytes((uint8_t *)pra[0].buf.pv, (const uint8_t *)&caps, (uint32_t)sizeof(caps));
+    return GK_AEE_SUCCESS;
+}
+
+static __attribute__((noinline)) int32_t frpc_method_exec_graph(uint32_t inbufs,
+                                                                uint32_t outbufs,
+                                                                gk_remote_arg_t *pra) {
+    if (inbufs < 2u || outbufs < 1u) return GK_AEE_EBADPARM;
+    if (!pra[0].buf.pv || pra[0].buf.nLen != sizeof(gk_frpc_exec_req_t)) return GK_AEE_EBADPARM;
+    if (!pra[1].buf.pv || pra[1].buf.nLen < sizeof(gaokun_npu_graph_hdr_t) ||
+        pra[1].buf.nLen > GK_FRPC_MAX_PLAN_BYTES)
+        return GK_AEE_EBADPARM;
+    if (!pra[inbufs].buf.pv) return GK_AEE_EBADPARM;
+    if (pra[inbufs].buf.nLen < sizeof(gk_frpc_exec_resp_t)) return GK_AEE_EBUFFERTOOSMALL;
+
+    gk_frpc_exec_req_t req;
+    gk_copy_bytes((uint8_t *)&req, (const uint8_t *)pra[0].buf.pv, (uint32_t)sizeof(req));
+    if (req.magic != GK_FRPC_REQ_MAGIC || req.abi_version != GAOKUN_NPU_GRAPH_VERSION)
+        return GK_AEE_EBADPARM;
+    if (req.flags & ~GK_FRPC_EXEC_FLAGS_MASK) return GK_AEE_EBADPARM;
+
+    const uint32_t extra_vtcm = (req.flags & GK_FRPC_EXEC_FLAG_CALLER_VTCM) ? 1u : 0u;
+    if (outbufs < 1u + extra_vtcm) return GK_AEE_EBADPARM;
+    if (req.n_ext_in != inbufs - 2u || req.n_ext_out != outbufs - 1u - extra_vtcm)
+        return GK_AEE_EBADPARM;
+    const uint32_t n_ext_total = req.n_ext_in + req.n_ext_out;
+    if (n_ext_total > GK_FRPC_MAX_EXT_BUFS) return GK_AEE_EBADPARM;
+
+    const uint8_t *plan = (const uint8_t *)pra[1].buf.pv;
+    const uint32_t plan_bytes = (uint32_t)pra[1].buf.nLen;
+    uint8_t *resp_pv = (uint8_t *)pra[inbufs].buf.pv;
+    const uint32_t resp_bytes = (uint32_t)sizeof(gk_frpc_exec_resp_t);
+
+    if (gk_buf_overlaps_ptr(resp_pv, resp_bytes, pra[0].buf.pv, (uint32_t)sizeof(req)) ||
+        gk_buf_overlaps_ptr(resp_pv, resp_bytes, plan, plan_bytes)) {
+        return GK_AEE_EBADPARM;
+    }
+
+    gaokun_npu_buf_view_t ext_bufs[GK_FRPC_MAX_EXT_BUFS];
+    for (uint32_t i = 0u; i < req.n_ext_in; ++i) {
+        const size_t sz = pra[2u + i].buf.nLen;
+        if (!pra[2u + i].buf.pv || sz == 0u || sz > 0xFFFFFFFFULL) return GK_AEE_EBADPARM;
+        ext_bufs[i].data = (uint8_t *)pra[2u + i].buf.pv;
+        ext_bufs[i].size = (uint32_t)sz;
+        if (gk_buf_overlaps_ptr(resp_pv, resp_bytes, ext_bufs[i].data, ext_bufs[i].size))
+            return GK_AEE_EBADPARM;
+    }
+    for (uint32_t i = 0u; i < req.n_ext_out; ++i) {
+        const size_t sz = pra[inbufs + 1u + i].buf.nLen;
+        if (!pra[inbufs + 1u + i].buf.pv || sz == 0u || sz > 0xFFFFFFFFULL) return GK_AEE_EBADPARM;
+        uint8_t *optr = (uint8_t *)pra[inbufs + 1u + i].buf.pv;
+        const uint32_t osz = (uint32_t)sz;
+        if (gk_buf_overlaps_ptr(optr, osz, pra[0].buf.pv, (uint32_t)sizeof(req)) ||
+            gk_buf_overlaps_ptr(optr, osz, plan, plan_bytes) ||
+            gk_buf_overlaps_ptr(optr, osz, resp_pv, resp_bytes)) {
+            return GK_AEE_EBADPARM;
+        }
+        for (uint32_t j = 0u; j < req.n_ext_in; ++j) {
+            if (gk_buf_overlaps_ptr(optr, osz, ext_bufs[j].data, ext_bufs[j].size))
+                return GK_AEE_EBADPARM;
+        }
+        ext_bufs[req.n_ext_in + i].data = optr;
+        ext_bufs[req.n_ext_in + i].size = osz;
+    }
+
+    uint8_t *vtcm_ptr = NULL;
+    uint32_t vtcm_sz = 0u;
+    int acquired_static_vtcm = 0;
+
+    if (extra_vtcm) {
+        const uint32_t vidx = inbufs + 1u + req.n_ext_out;
+        const size_t vsz = pra[vidx].buf.nLen;
+        if (!pra[vidx].buf.pv || vsz == 0u || vsz > 0xFFFFFFFFULL) return GK_AEE_EBADPARM;
+        vtcm_ptr = (uint8_t *)pra[vidx].buf.pv;
+        vtcm_sz = (uint32_t)vsz;
+        if (gk_buf_overlaps_ptr(vtcm_ptr, vtcm_sz, pra[0].buf.pv, (uint32_t)sizeof(req)) ||
+            gk_buf_overlaps_ptr(vtcm_ptr, vtcm_sz, plan, plan_bytes) ||
+            gk_buf_overlaps_ptr(vtcm_ptr, vtcm_sz, resp_pv, resp_bytes)) {
+            return GK_AEE_EBADPARM;
+        }
+        for (uint32_t i = 0u; i < n_ext_total; ++i) {
+            if (gk_buf_overlaps_ptr(vtcm_ptr, vtcm_sz, ext_bufs[i].data, ext_bufs[i].size))
+                return GK_AEE_EBADPARM;
+        }
+    } else {
+        if (__atomic_exchange_n(&g_static_vtcm_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
+            return GK_AEE_EBADSTATE;
+        acquired_static_vtcm = 1;
+        vtcm_ptr = g_static_vtcm;
+        vtcm_sz = GK_FRPC_STATIC_VTCM_BYTES;
+    }
+
+    gaokun_npu_exec_ctx_t ctx;
+    ctx.ext_bufs = n_ext_total ? ext_bufs : NULL;
+    ctx.n_ext_bufs = n_ext_total;
+    ctx.vtcm = vtcm_ptr;
+    ctx.vtcm_size = vtcm_sz;
+
+    gk_frpc_exec_resp_t resp;
+    gk_zero_bytes((uint8_t *)&resp, resp_bytes);
+    resp.magic = GK_FRPC_RESP_MAGIC;
+    resp.abi_version = GAOKUN_NPU_GRAPH_VERSION;
+
+    int32_t rc = gk_npu_validate_graph(plan, plan_bytes, &ctx);
+    if (rc == GK_GRAPH_OK) {
+        const gaokun_npu_graph_hdr_t *hdr = (const gaokun_npu_graph_hdr_t *)plan;
+        const gaokun_npu_tensor_t *tensors =
+            (const gaokun_npu_tensor_t *)(plan + sizeof(gaokun_npu_graph_hdr_t));
+        const gaokun_npu_op_t *ops =
+            (const gaokun_npu_op_t *)(plan + sizeof(gaokun_npu_graph_hdr_t) +
+                                      hdr->n_tensors * sizeof(gaokun_npu_tensor_t));
+
+        /* Enforce read-only FastRPC inbufs: no op may write to ext_idx < n_ext_in. */
+        if ((hdr->flags & 1u) && req.n_ext_in > 0u &&
+            !(req.flags & GK_FRPC_EXEC_FLAG_ALLOW_INBUF0_PROF)) {
+            rc = GK_GRAPH_ERR_BOUNDS;
+        }
+        for (uint32_t i = 0u; rc == GK_GRAPH_OK && i < hdr->n_ops; ++i) {
+            const gaokun_npu_tensor_t *tout = &tensors[ops[i].out];
+            if (tout->loc == GK_TLOC_EXT_BUF && tout->ext_idx < req.n_ext_in) {
+                rc = GK_GRAPH_ERR_BOUNDS;
+            }
+        }
+        if (rc == GK_GRAPH_OK) {
+            const uint64_t t0 = gk_read_pcycles(0u);
+            rc = gk_npu_v68_exec_graph(plan, plan_bytes, &ctx);
+            const uint64_t t1 = gk_read_pcycles(hdr->n_ops);
+            if (rc == GK_GRAPH_OK) {
+                resp.ops_executed = hdr->n_ops;
+                resp.vtcm_used = hdr->vtcm_arena_bytes;
+                resp.total_pcycles = (t1 >= t0) ? (t1 - t0) : 0ULL;
+            }
+        }
+    }
+
+    if (acquired_static_vtcm) {
+        __atomic_store_n(&g_static_vtcm_busy, 0u, __ATOMIC_RELEASE);
+    }
+
+    resp.graph_rc = rc;
+    gk_copy_bytes(resp_pv, (const uint8_t *)&resp, resp_bytes);
+    return (rc == GK_GRAPH_OK) ? GK_AEE_SUCCESS : GK_AEE_EBADPARM;
+}
+
+GK_EXPORT int32_t gaokun_htp_v68_skel_invoke(uint32_t sc, gk_remote_arg_t *pra) {
+    if (GK_SC_INHANDLES(sc) != 0u || GK_SC_OUTHANDLES(sc) != 0u) return GK_AEE_EBADPARM;
+    const uint32_t method = GK_SC_METHOD(sc);
+    const uint32_t inbufs = GK_SC_INBUFS(sc);
+    const uint32_t outbufs = GK_SC_OUTBUFS(sc);
+    if ((inbufs + outbufs) > 0u && !pra) return GK_AEE_EBADPARM;
+
+    switch (method) {
+    case GK_FRPC_METHOD_ECHO:       return frpc_method_echo(inbufs, outbufs, pra);
+    case GK_FRPC_METHOD_GET_CAPS:   return frpc_method_get_caps(inbufs, outbufs, pra);
+    case GK_FRPC_METHOD_EXEC_GRAPH: return frpc_method_exec_graph(inbufs, outbufs, pra);
+    default:                        return GK_AEE_EUNSUPPORTED;
+    }
+}
+
+GK_EXPORT int32_t skel_handle_invoke(uint32_t sc, gk_remote_arg_t *pra) {
+    return gaokun_htp_v68_skel_invoke(sc, pra);
 }
