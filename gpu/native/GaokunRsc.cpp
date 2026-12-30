@@ -2,6 +2,7 @@
 // Linux rpmh-rsc.c and bcm-voter.c, SC8280XP DRV2. Active requests only.
 // The platform owns interrupt routing and cleanup after any uncertain command.
 #include "GaokunRsc.h"
+#include "GaokunGmuBw.h"
 #include "Profile.inc"
 
 namespace gaokun {
@@ -286,7 +287,7 @@ bool dcvsBudget(const Rsc &r, const Device &d, unsigned level) {
         r.drvId != 0x20400 || r.confirmed < 9 || !r.healthy || r.healthy(r.cookie) ||
         l.peak[0] < 1u || l.peak[0] > bcmMax || l.peak[1] < 1u || l.peak[1] > bcmMax ||
         !(l.peak[2] & 8u) ||
-        d.hfi.gpu_count != 9 || d.hfi.bandwidth_count != 1 ||
+        d.hfi.gpu_count != 9 || !gmu_bw::tableValid(d.hfi, SH0, MC0, ACV) ||
         !d.gmu.startup.completed || d.start.protocol.acknowledged_stages != 0xc6 ||
         d.hfi.gpu[level].hz != gpu_hz[level] || !gpu_peak[level])
         return false;

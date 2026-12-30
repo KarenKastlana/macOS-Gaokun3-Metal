@@ -41,6 +41,8 @@ HARNESS_CPP = r"""
 
 #include "GaokunRsc.h"
 #include "GaokunRscVoter.h"
+#include "GaokunGmuBw.h"
+#include "Profile.inc"
 #include "GaokunTouchStats.h"
 
 namespace gaokun {
@@ -238,7 +240,11 @@ int main() {
     dev.request.bcm[1] = {0x50004u, 1603u};
     dev.request.bcm[2] = {0x500acu, 8u};
     dev.hfi.gpu_count = 9u;
-    dev.hfi.bandwidth_count = 1u;
+    // Use the real table builder and board data for both the rollback and live modes.
+    auto bandwidth = [&](bool enabled) {
+        assert(gmu_bw::buildTable(dev.hfi, SH0, aux_SH0, MC0, aux_MC0, ACV, gpu_peak, enabled));
+    };
+    bandwidth(false);
     dev.gmu.startup.completed = 1u;
     dev.start.protocol.acknowledged_stages = 0xc6u;
     // Populate levels 1..6 matching board/a690-live.json corners
@@ -256,6 +262,13 @@ int main() {
     assert(voteRsc(rsc, Vote::Bandwidth, dev.request, dev.grant) == 0);
     assert(rsc.confirmed == 9u && rsc.stage == Rsc::Ready);
     assert(dcvsBudget(rsc, dev, 1u) && dcvsBudget(rsc, dev, 6u));
+
+    assert(dev.hfi.bandwidth_count == 1);
+    bandwidth(true);
+    assert(dev.hfi.bandwidth_count == 4 && dcvsBudget(rsc, dev, 6u));
+    dev.hfi.ddr_wait_mask = 1;
+    assert(!dcvsBudget(rsc, dev, 6u));
+    bandwidth(true);
 
     // Initialize GaokunRscVoter at stepMask=0 (0 extra TCS batches)
     hw.records.clear();
@@ -538,6 +551,9 @@ def write_stubs(work: Path) -> None:
         lines.append(f"static constexpr unsigned {short}Count={cnt}, {short}Address={db[name]['address']};")
     for name in ("MC0", "SH0", "ACV", "SN0", "SN4", "CE0", "CN0"):
         lines.append(f"static constexpr uint32_t {name}=0x{db[name]['address']:x};")
+    for name in ("SH0", "MC0"):
+        aux = bytes.fromhex(db[name]["aux_hex"])
+        lines.append(f"static constexpr uint8_t aux_{name}[] = {{{','.join(map(str, aux))}}};")
     lines.append("}")
     (work / "Profile.inc").write_text("\n".join(lines) + "\n")
 
@@ -686,7 +702,11 @@ unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *w
 #pragma once
 #include <stdint.h>
 typedef struct { uint64_t hz; uint32_t vote; } AdrenoHfiGpuEntry;
-typedef struct { uint32_t gpu_count, bandwidth_count; AdrenoHfiGpuEntry gpu[16]; } AdrenoHfiStartupConfig;
+typedef struct {
+    uint32_t gpu_count, bandwidth_count;
+    AdrenoHfiGpuEntry gpu[16];
+    uint32_t ddr_count, ddr_wait_mask, ddr_addresses[8], ddr_data[16][8];
+} AdrenoHfiStartupConfig;
 typedef struct { uint32_t dummy; } A690GmuConfig;
 typedef struct { struct { uint32_t completed; } startup; } A690GmuDevice;
 typedef struct { struct { uint32_t acknowledged_stages; } protocol; } A690GmuStartupResult;
@@ -717,6 +737,10 @@ typedef struct { uint32_t dummy; } ArmSmmu4KStreamResult;
     (work / "ArmSmmu4KTableMemory.h").write_text("#pragma once\n")
     (work / "QcomMdt.h").write_text("#pragma once\ntypedef struct { unsigned count; } QcomMdtImage;\n")
 
+    write_iokit_stubs(work)
+
+
+def write_iokit_stubs(work: Path) -> None:
     iokit = work / "IOKit"
     iokit.mkdir(parents=True, exist_ok=True)
     (iokit / "IOLib.h").write_text("#pragma once\n#include <stdio.h>\n#include <stdint.h>\n#include <stddef.h>\n")
