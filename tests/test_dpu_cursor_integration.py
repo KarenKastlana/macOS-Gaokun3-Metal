@@ -460,8 +460,16 @@ class DpuCursorIntegrationTest(unittest.TestCase):
                 "8192ULL*4096ULL",
                 "layer0RectSafeForCursorMode",
                 "swapIsBlank(swapKind)",
+                "const uint32_t fatalDrop=gaokun_hw_cursor_enabled()?(dropped & ~8U):dropped;",
+                "if(!swap || fatalDrop)return kIOReturnUnsupported;",
             ):
                 self.assertIn(marker, nld)
+            # Verify collectCompletionReports() masks kRequestDropReasons bit 3 (0x8)
+            # when hw-cursor is enabled so relbufinfo & swap_info notifications are not dropped.
+            ccr_pos = nld.index("IOReturn collectCompletionReports(")
+            fd_pos = nld.index("const uint32_t fatalDrop=gaokun_hw_cursor_enabled()?(dropped & ~8U):dropped;")
+            self.assertGreater(fd_pos, ccr_pos)
+            self.assertLess(fd_pos - ccr_pos, 400)
             # Verify CursorPlane & IOMFBNumLayers are published inside publishDisplayAttributes()
             # (before registerService() runs).
             pub_pos = nld.index("bool publishDisplayAttributes(")

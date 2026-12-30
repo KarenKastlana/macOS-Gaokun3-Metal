@@ -224,7 +224,17 @@
          if(fenceTimer)fenceTimer->cancelTimeout();
          if(latchTimer)latchTimer->cancelTimeout();
          if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-@@ -2285,16 +2429,32 @@
+@@ -2166,7 +2310,8 @@
+         const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));
+         uint32_t dropped=0;
+         if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);
+-        if(!swap || dropped)return kIOReturnUnsupported;
++        const uint32_t fatalDrop=gaokun_hw_cursor_enabled()?(dropped & ~8U):dropped;
++        if(!swap || fatalDrop)return kIOReturnUnsupported;
+         if(swapID && legacyRelbufInfoEnabled()) {
+             const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();
+             (void)native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);
+@@ -2285,16 +2430,32 @@
          if(enabled==1 && logicalPM && primary && bootMapping && request) {
              reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
              uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -260,7 +270,7 @@
                          ++rej3Log;
                          uint32_t rs[4]={},rd[4]={};
                          memcpy(rs,bytes+kRequestRect0,sizeof(rs));memcpy(rd,bytes+kRequestRect1,sizeof(rd));
-@@ -2325,7 +2485,35 @@
+@@ -2325,7 +2486,35 @@
                      }
                  }
              }
@@ -297,7 +307,7 @@
          if(!accepted && reason==2 && !surface && enabled==1) {
              // No surface in any slot and every updated layer disabled over black: present a blank screen.
              OSObject *none[4]={};memcpy(none,bytes+kRequestSurfaces,sizeof(none));
-@@ -2336,6 +2524,7 @@
+@@ -2336,6 +2525,7 @@
                  reason=5;accepted=true;
              }
          }
@@ -305,7 +315,7 @@
          if(accepted){
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
              handOffConsole();
-@@ -2460,7 +2649,7 @@
+@@ -2460,7 +2650,7 @@
          }
          OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
          OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
@@ -314,7 +324,7 @@
          OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
          bool done=false;
          do {
-@@ -2498,9 +2687,44 @@
+@@ -2498,9 +2688,44 @@
                     !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
              }
              if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
