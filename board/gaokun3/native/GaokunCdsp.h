@@ -59,6 +59,8 @@ constexpr uint32_t kFrpcHandleListener  = 3U;
 
 constexpr uint32_t kFrpcRmidAttach      = 0U;
 constexpr uint32_t kFrpcRmidRelease     = 1U;
+constexpr uint32_t kFrpcRmidMmap        = 4U;
+constexpr uint32_t kFrpcRmidMunmap      = 5U;
 constexpr uint32_t kFrpcRmidCreate      = 6U;
 constexpr uint32_t kFrpcRmidCreateAttr  = 7U;
 constexpr uint32_t kFrpcMidInit2        = 3U;
@@ -93,6 +95,8 @@ constexpr uint32_t kFrpcRelBytes        = 4096U;   // top 4 KiB reserved for INI
 
 constexpr uint32_t kFrpcInitFileLenMax  = 2U * 1024U * 1024U; // INIT_FILELEN_MAX = 2 MiB
 constexpr uint32_t kFrpcMaxBufBytes     = 128U * 1024U * 1024U; // 128 MiB per user DMA buf
+constexpr uint32_t kFrpcMaxMmapBytes    = 32U * 1024U * 1024U; // 32 MiB per apps_mem mmap req
+constexpr uint32_t kFrpcMaxMmapTotal    = 128U * 1024U * 1024U; // 128 MiB per-session mmap cap
 constexpr uint32_t kFrpcMaxListenerCap  = 65536U; // 64 KiB max listener reverse-RPC inbuf
 constexpr uint32_t kFrpcDefaultTimeoutMs = 5000U;
 constexpr uint32_t kFrpcMaxTimeoutMs     = 30000U;
@@ -262,6 +266,30 @@ struct FrpcInitCreateInbuf {
     uint32_t siglen;
 };
 static_assert(sizeof(FrpcInitCreateInbuf) == 24U, "FrpcInitCreateInbuf ABI size");
+
+// Linux fastrpc_req_mmap / fastrpc_req_munmap wire structs (ARM64 ABI,
+// verified against gaokun3-linux/drivers/misc/fastrpc.c:167-194, 2280-2295).
+struct FrpcMmapReqMsg {
+    int32_t  client_id;
+    uint32_t flags;
+    uint64_t vaddr;
+    int32_t  num;  // sizeof(FrpcPhyPage) == 16
+    uint32_t pad0;
+};
+static_assert(sizeof(FrpcMmapReqMsg) == 24U, "FrpcMmapReqMsg ABI size");
+
+struct FrpcMmapRspMsg {
+    uint64_t vaddr;
+};
+static_assert(sizeof(FrpcMmapRspMsg) == 8U, "FrpcMmapRspMsg ABI size");
+
+struct FrpcMunmapReqMsg {
+    int32_t  client_id;
+    uint32_t pad0;
+    uint64_t vaddr;
+    uint64_t size;
+};
+static_assert(sizeof(FrpcMunmapReqMsg) == 24U, "FrpcMunmapReqMsg ABI size");
 
 // Descriptor for one argument passed into packInvoke()
 struct FrpcArgSpec {
@@ -451,6 +479,16 @@ constexpr uint32_t computeUserPdInitMemAlign(uint32_t bytes) {
     uint32_t align = 1U << 20; // minimum 1 MiB
     constexpr uint32_t kMaxInitAlign = 16U * 1024U * 1024U;
     while (align < bytes && align < kMaxInitAlign) align <<= 1U;
+    return align;
+}
+
+// Power-of-two IOVA alignment for apps_mem (ADSP_MMAP_ADD_PAGES) DMA buffers:
+// starts at 16 KiB host page alignment, scaling up to 16 MiB for Hexagon TLB
+// large pages while staying inside IovaAllocator::kMaxAlign.
+constexpr uint32_t computeMmapAlign(uint32_t alignedBytes) {
+    uint32_t align = GAOKUN_CDSP_PAGE_ALIGN; // 16 KiB
+    constexpr uint32_t kMaxMmapAlign = 16U * 1024U * 1024U;
+    while (align < alignedBytes && align < kMaxMmapAlign) align <<= 1U;
     return align;
 }
 

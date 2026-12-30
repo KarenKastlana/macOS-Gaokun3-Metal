@@ -16,6 +16,7 @@ extern "C" {
 
 #define GAOKUN_CDSP_ABI_VERSION      0x00010000u
 #define GAOKUN_CDSP_USERCLIENT_ABI_DEFINED 1
+#define GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED   1
 #define GAOKUN_CDSP_SERVICE_NAME     "GaokunCdsp"
 #define GAOKUN_ANE_DRIVER_NAME       "H11ANEIn"
 
@@ -81,6 +82,8 @@ enum {
     GaokunCdspMethodDspQueueSignal  = 10u,
     GaokunCdspMethodAneDequeue      = 11u,
     GaokunCdspMethodAneComplete     = 12u,
+    GaokunCdspMethodReqMmap         = 13u,
+    GaokunCdspMethodReqMunmap       = 14u,
 };
 
 typedef struct __attribute__((packed, aligned(8))) {
@@ -128,6 +131,9 @@ GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_info_t) == 64u,
 #define GAOKUN_CDSP_LISTENER_TIMEOUT     1u
 #define GAOKUN_CDSP_LISTENER_CLOSED      2u
 #define GAOKUN_CDSP_LISTENER_ERR         3u
+
+/* ReqMmap (sel 13) flags (matching Linux uapi/misc/fastrpc.h) */
+#define GAOKUN_CDSP_MMAP_ADD_PAGES       0x1000u /* ADSP_MMAP_ADD_PAGES */
 
 /* Sel 1 (GaokunCdspMethodSessionInit): 32 B in -> 32 B out */
 typedef struct __attribute__((packed, aligned(8))) {
@@ -247,6 +253,45 @@ typedef struct __attribute__((packed, aligned(8))) {
 
 GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_listener_resp_t) == 24u,
                       "gaokun_cdsp_listener_resp_t ABI size must be 24 bytes");
+
+/* Sel 13 (GaokunCdspMethodReqMmap): 24 B in -> 24 B out */
+typedef struct __attribute__((packed, aligned(8))) {
+    uint32_t flags;    /* GAOKUN_CDSP_MMAP_ADD_PAGES (0x1000) */
+    uint32_t reserved; /* must be 0 */
+    uint64_t vaddrin;  /* must be 0 */
+    uint64_t size;     /* requested byte length (1 .. 32 MiB) */
+} gaokun_cdsp_req_mmap_req_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_req_mmap_req_t) == 24u,
+                      "gaokun_cdsp_req_mmap_req_t ABI size must be 24 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint64_t vaddrout;    /* DSP VA returned by FASTRPC_RMID_INIT_MMAP */
+    uint64_t mapped_size; /* 4 KiB-aligned DMA length mapped on DSP */
+    int32_t  dsp_retval;  /* FastRPC retval (0 = AEE_SUCCESS) */
+    uint32_t reserved;
+} gaokun_cdsp_req_mmap_resp_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_req_mmap_resp_t) == 24u,
+                      "gaokun_cdsp_req_mmap_resp_t ABI size must be 24 bytes");
+
+/* Sel 14 (GaokunCdspMethodReqMunmap): 24 B in -> 8 B out */
+typedef struct __attribute__((packed, aligned(8))) {
+    uint64_t vaddrout; /* DSP VA returned by ReqMmap */
+    uint64_t size;     /* original req size, mapped_size, or 0 to match by vaddrout */
+    uint64_t reserved; /* must be 0 */
+} gaokun_cdsp_req_munmap_req_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_req_munmap_req_t) == 24u,
+                      "gaokun_cdsp_req_munmap_req_t ABI size must be 24 bytes");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    int32_t  dsp_retval; /* FastRPC retval (0 = AEE_SUCCESS) */
+    uint32_t reserved;
+} gaokun_cdsp_req_munmap_resp_t;
+
+GK_CDSP_STATIC_ASSERT(sizeof(gaokun_cdsp_req_munmap_resp_t) == 8u,
+                      "gaokun_cdsp_req_munmap_resp_t ABI size must be 8 bytes");
 
 /* Apple H11ANEIn / ANEDriver selector=2 (ANE_ProgramSendRequest) payload */
 #define GAOKUN_ANE_MAX_SURFACES      255u

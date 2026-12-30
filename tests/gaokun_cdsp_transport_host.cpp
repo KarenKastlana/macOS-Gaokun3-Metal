@@ -314,6 +314,77 @@ void testDisjoint3WindowPackAndAdversarialBounds() {
     assert(computeUserPdInitMemAlign(4U * 1024U * 1024U) == 4U * 1024U * 1024U);
     assert(computeUserPdInitMemAlign(5U * 1024U * 1024U) == 8U * 1024U * 1024U);
     assert(computeUserPdInitMemAlign(8U * 1024U * 1024U) == 8U * 1024U * 1024U);
+    assert(computeMmapAlign(16U * 1024U) == 16U * 1024U);
+    assert(computeMmapAlign(64U * 1024U) == 64U * 1024U);
+    assert(computeMmapAlign(100U * 1024U) == 128U * 1024U);
+    assert(computeMmapAlign(1024U * 1024U) == 1024U * 1024U);
+    assert(computeMmapAlign(32U * 1024U * 1024U) == 16U * 1024U * 1024U);
+
+    // 5. Verify Window-1 FASTRPC_RMID_INIT_MMAP (2-in 1-out, num=16) &
+    //    FASTRPC_RMID_INIT_MUNMAP (1-in 0-out) wire packing leaves Window 0 & Window 2 intact!
+    std::vector<uint8_t> snapW0BeforeMmap(scratch.begin(), scratch.begin() + kFrpcFwdBytes);
+    std::vector<uint8_t> snapW2BeforeMmap(scratch.begin() + kFrpcRelOff, scratch.end());
+    FrpcMmapReqMsg mmapReq{};
+    mmapReq.client_id = 201;
+    mmapReq.flags = GAOKUN_CDSP_MMAP_ADD_PAGES;
+    mmapReq.vaddr = 0ULL;
+    mmapReq.num = static_cast<int32_t>(sizeof(FrpcPhyPage));
+    mmapReq.pad0 = 0U;
+    FrpcPhyPage mmapPage{kExtBufDsp, 4096ULL};
+    FrpcArgSpec mmapSpecs[3]{};
+    mmapSpecs[0].inlineIn = reinterpret_cast<const uint8_t *>(&mmapReq);
+    mmapSpecs[0].len = sizeof(mmapReq);
+    mmapSpecs[1].inlineIn = reinterpret_cast<const uint8_t *>(&mmapPage);
+    mmapSpecs[1].len = sizeof(mmapPage);
+    mmapSpecs[2].len = sizeof(FrpcMmapRspMsg);
+    FrpcMsg mmapMsg{};
+    FrpcPackedLayout mmapLay{};
+    assert(packInvoke(scratch.data() + kFrpcLstOff, kScratchDsp + kFrpcLstOff, kFrpcLstBytes,
+                      201, 201 + kFrpcListenerTidOff, true, 0x00040401ULL,
+                      kFrpcHandleInit, frpcScalars(kFrpcRmidMmap, 2U, 1U),
+                      mmapSpecs, 3U, mmapMsg, mmapLay));
+    assert(mmapMsg.client_id == 0 && mmapMsg.tid == 201 + kFrpcListenerTidOff);
+    assert(mmapMsg.handle == kFrpcHandleInit && mmapMsg.sc == frpcScalars(4U, 2U, 1U));
+    assert(mmapMsg.addr == kScratchDsp + kFrpcLstOff && mmapMsg.size == kFrpcPageSize);
+    assert(mmapLay.outLen[0] == sizeof(FrpcMmapRspMsg) && !mmapLay.outExternal[0]);
+    const auto *mmapRpra = reinterpret_cast<const FrpcRemoteArg *>(scratch.data() + kFrpcLstOff);
+    assert(mmapRpra[0].buf.len == 24U && mmapRpra[1].buf.len == 16U && mmapRpra[2].buf.len == 8U);
+    const uint32_t mmapIn0Off = static_cast<uint32_t>(mmapRpra[0].buf.pv - (kScratchDsp + kFrpcLstOff));
+    const uint32_t mmapIn1Off = static_cast<uint32_t>(mmapRpra[1].buf.pv - (kScratchDsp + kFrpcLstOff));
+    FrpcMmapReqMsg decodedMmap{};
+    FrpcPhyPage decodedPage{};
+    memcpy(&decodedMmap, scratch.data() + kFrpcLstOff + mmapIn0Off, sizeof(decodedMmap));
+    memcpy(&decodedPage, scratch.data() + kFrpcLstOff + mmapIn1Off, sizeof(decodedPage));
+    assert(decodedMmap.client_id == 201 && decodedMmap.flags == 0x1000U && decodedMmap.num == 16);
+    assert(decodedPage.addr == kExtBufDsp && decodedPage.size == 4096ULL);
+    assert(memcmp(scratch.data(), snapW0BeforeMmap.data(), kFrpcFwdBytes) == 0);
+    assert(memcmp(scratch.data() + kFrpcRelOff, snapW2BeforeMmap.data(), kFrpcRelBytes) == 0);
+
+    FrpcMunmapReqMsg munmapReq{};
+    munmapReq.client_id = 201;
+    munmapReq.pad0 = 0U;
+    munmapReq.vaddr = 0x80001000ULL;
+    munmapReq.size = 4096ULL;
+    FrpcArgSpec munmapSpec{};
+    munmapSpec.inlineIn = reinterpret_cast<const uint8_t *>(&munmapReq);
+    munmapSpec.len = sizeof(munmapReq);
+    FrpcMsg munmapMsg{};
+    FrpcPackedLayout munmapLay{};
+    assert(packInvoke(scratch.data() + kFrpcLstOff, kScratchDsp + kFrpcLstOff, kFrpcLstBytes,
+                      201, 201 + kFrpcListenerTidOff, true, 0x00050501ULL,
+                      kFrpcHandleInit, frpcScalars(kFrpcRmidMunmap, 1U, 0U),
+                      &munmapSpec, 1U, munmapMsg, munmapLay));
+    assert(munmapMsg.client_id == 0 && munmapMsg.tid == 201 + kFrpcListenerTidOff);
+    assert(munmapMsg.handle == kFrpcHandleInit && munmapMsg.sc == frpcScalars(5U, 1U, 0U));
+    assert(munmapMsg.addr == kScratchDsp + kFrpcLstOff && munmapMsg.size == kFrpcPageSize);
+    const auto *munmapRpra = reinterpret_cast<const FrpcRemoteArg *>(scratch.data() + kFrpcLstOff);
+    assert(munmapRpra[0].buf.len == 24U);
+    const uint32_t munmapIn0Off = static_cast<uint32_t>(munmapRpra[0].buf.pv - (kScratchDsp + kFrpcLstOff));
+    FrpcMunmapReqMsg decodedMunmap{};
+    memcpy(&decodedMunmap, scratch.data() + kFrpcLstOff + munmapIn0Off, sizeof(decodedMunmap));
+    assert(decodedMunmap.client_id == 201 && decodedMunmap.vaddr == 0x80001000ULL && decodedMunmap.size == 4096ULL);
+    assert(memcmp(scratch.data(), snapW0BeforeMmap.data(), kFrpcFwdBytes) == 0);
+    assert(memcmp(scratch.data() + kFrpcRelOff, snapW2BeforeMmap.data(), kFrpcRelBytes) == 0);
 }
 
 void testSessionDmaGuardAndSysctlFormatter() {

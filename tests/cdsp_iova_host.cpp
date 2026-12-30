@@ -75,6 +75,14 @@ void testAbiAndCbRegWhitelist() {
     static_assert(sizeof(gaokun_cdsp_invoke_resp_t) == 16U);
     static_assert(sizeof(gaokun_cdsp_listener_req_t) == 32U);
     static_assert(sizeof(gaokun_cdsp_listener_resp_t) == 24U);
+    static_assert(sizeof(gaokun_cdsp_req_mmap_req_t) == 24U);
+    static_assert(sizeof(gaokun_cdsp_req_mmap_resp_t) == 24U);
+    static_assert(sizeof(gaokun_cdsp_req_munmap_req_t) == 24U);
+    static_assert(sizeof(gaokun_cdsp_req_munmap_resp_t) == 8U);
+    static_assert(GaokunCdspMethodReqMmap == 13U);
+    static_assert(GaokunCdspMethodReqMunmap == 14U);
+    static_assert(GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED == 1);
+    static_assert(GAOKUN_CDSP_MMAP_ADD_PAGES == 0x1000U);
     static_assert(GAOKUN_CDSP_ATTR_UNSIGNED_MODULE == (1U << 3));
     static_assert(GAOKUN_CDSP_MAX_INVOKE_ARGS == 16U);
 }

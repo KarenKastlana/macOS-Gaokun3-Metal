@@ -77,6 +77,12 @@ int   gaokun_cdsp_session_invoke(void *opaque,
 int   gaokun_cdsp_session_listener_next(void *opaque,
                                         const gaokun_cdsp_listener_req_t *req,
                                         gaokun_cdsp_listener_resp_t *resp);
+int   gaokun_cdsp_session_req_mmap(void *opaque,
+                                   const gaokun_cdsp_req_mmap_req_t *req,
+                                   gaokun_cdsp_req_mmap_resp_t *resp);
+int   gaokun_cdsp_session_req_munmap(void *opaque,
+                                     const gaokun_cdsp_req_munmap_req_t *req,
+                                     gaokun_cdsp_req_munmap_resp_t *resp);
 IOReturn gaokun_cdsp_session_memory(void *opaque, uint32_t bufHandle,
                                     IOOptionBits *options,
                                     IOMemoryDescriptor **memory);
@@ -90,6 +96,7 @@ constexpr uint32_t kWakeGlink        = 1U << 0;
 constexpr uint32_t kWakeSmp2p        = 1U << 1;
 constexpr uint32_t kWakeTx           = 1U << 2;
 constexpr uint32_t kMaxSessionBufs   = 64U;
+constexpr uint32_t kMaxSessionMmaps  = 32U;
 constexpr uint32_t kLockResultBytes  = 0xc68U; // IOSurfaceRootUserClient SurfaceLookup result
 constexpr uint32_t kSurfaceRelease   = 1U;     // IOSurfaceRootUserClient::s_release_surface(surfaceId)
 constexpr uint32_t kSurfaceLookup    = 4U;
@@ -556,6 +563,18 @@ struct SessionBuf {
     uint8_t             *kernVa       = nullptr;
 };
 
+struct MmapBuf {
+    bool                      inUse      = false;
+    bool                      unmapping  = false;
+    uint64_t                  raddr      = 0ULL; // DSP VA returned by FASTRPC_RMID_INIT_MMAP
+    uint64_t                  reqSize    = 0ULL; // original userland req->size
+    uint32_t                  dspMapSize = 0U;   // 4 KiB-aligned size passed to INIT_MMAP/MUNMAP
+    uint32_t                  iova       = 0U;   // 32-bit SMMU IOVA
+    uint32_t                  mappedSize = 0U;   // 16 KiB-aligned SMMU + IOBuffer size
+    uint64_t                  dspAddr    = 0ULL; // ((cb_reg << 32) | iova)
+    IOBufferMemoryDescriptor *mem        = nullptr;
+};
+
 struct CdspSession {
     task_t   owner            = nullptr;
     int      ownerPid         = 0;
@@ -609,6 +628,8 @@ struct CdspSession {
     IOUserClient *surfaceHolder = nullptr;
 
     SessionBuf bufs[kMaxSessionBufs]{};
+    MmapBuf    mmaps[kMaxSessionMmaps]{};
+    uint64_t   mmapTotalBytes = 0ULL;
 
     SessionBuf *findBuf(uint32_t h) {
         if (h == 0U) return nullptr;
@@ -631,6 +652,25 @@ struct CdspSession {
     SessionBuf *allocBufSlot() {
         for (uint32_t i = 0U; i < kMaxSessionBufs; ++i) {
             if (!bufs[i].inUse) return &bufs[i];
+        }
+        return nullptr;
+    }
+
+    MmapBuf *allocMmapSlot() {
+        for (uint32_t i = 0U; i < kMaxSessionMmaps; ++i) {
+            if (!mmaps[i].inUse) return &mmaps[i];
+        }
+        return nullptr;
+    }
+
+    MmapBuf *findMmapSlot(uint64_t vaddrout, uint64_t size) {
+        if (vaddrout == 0ULL) return nullptr;
+        for (uint32_t i = 0U; i < kMaxSessionMmaps; ++i) {
+            if (mmaps[i].inUse && !mmaps[i].unmapping && mmaps[i].raddr == vaddrout &&
+                (size == 0ULL || size == mmaps[i].reqSize ||
+                 size == mmaps[i].dspMapSize || size == mmaps[i].mappedSize)) {
+                return &mmaps[i];
+            }
         }
         return nullptr;
     }
@@ -877,6 +917,15 @@ struct CdspSession {
                     bufs[i].kernVa = nullptr;
                 }
             }
+            for (uint32_t i = 0U; i < kMaxSessionMmaps; ++i) {
+                if (mmaps[i].inUse) {
+                    // Retain apps_mem IOBufferMemoryDescriptor wired until reboot!
+                    mmaps[i].inUse = false;
+                    mmaps[i].unmapping = false;
+                    mmaps[i].mem = nullptr;
+                }
+            }
+            mmapTotalBytes = 0ULL;
             // Keep surfaceClient alive if any IOSurface was quarantined so its pages stay pinned!
             if (surfaceBufCount == 0U) dropSurfaceClientsLocked();
             else {
@@ -915,6 +964,26 @@ struct CdspSession {
             }
             bufs[i] = {};
         }
+        if (!anyPoison) {
+            for (uint32_t i = 0U; i < kMaxSessionMmaps; ++i) {
+                if (!mmaps[i].inUse) continue;
+                if (unmapComputeIova(bank.handle, mmaps[i].iova, mmaps[i].mappedSize) != 0) {
+                    anyPoison = true;
+                    break;
+                }
+                __atomic_sub_fetch(&gMappedBytes, mmaps[i].mappedSize, __ATOMIC_RELAXED);
+                if (mmapTotalBytes >= mmaps[i].mappedSize) {
+                    mmapTotalBytes -= mmaps[i].mappedSize;
+                } else {
+                    mmapTotalBytes = 0ULL;
+                }
+                if (mmaps[i].mem) {
+                    mmaps[i].mem->complete();
+                    mmaps[i].mem->release();
+                }
+                mmaps[i] = {};
+            }
+        }
         if (!anyPoison && initMem) {
             if (unmapComputeIova(bank.handle, initIova, initSize) != 0) {
                 anyPoison = true;
@@ -951,6 +1020,28 @@ struct CdspSession {
         bool bankClean = false;
         if (anyPoison) {
             quarantineComputeBank(bank.handle, relRep);
+            // Detach remaining descriptors without releasing so they stay wired until reboot.
+            for (uint32_t i = 0U; i < kMaxSessionBufs; ++i) {
+                if (bufs[i].inUse) {
+                    OSSafeReleaseNULL(bufs[i].userMap);
+                    bufs[i].inUse = false;
+                    bufs[i].importRefs = 0U;
+                    bufs[i].mem = nullptr;
+                    bufs[i].kernMap = nullptr;
+                    bufs[i].kernVa = nullptr;
+                }
+            }
+            for (uint32_t i = 0U; i < kMaxSessionMmaps; ++i) {
+                if (mmaps[i].inUse) {
+                    mmaps[i].inUse = false;
+                    mmaps[i].unmapping = false;
+                    mmaps[i].mem = nullptr;
+                }
+            }
+            mmapTotalBytes = 0ULL;
+            scratchMem = nullptr;
+            scratchMap = nullptr;
+            initMem = nullptr;
         } else {
             bankClean = releaseComputeBank(bank.handle, relRep);
         }
@@ -3067,6 +3158,370 @@ extern "C" int gaokun_cdsp_session_listener_next(void *opaque,
     IOLockUnlock(sess->lock);
     IOLockUnlock(sess->lstLock);
     return retRc;
+}
+
+extern "C" int gaokun_cdsp_session_req_mmap(void *opaque,
+                                            const gaokun_cdsp_req_mmap_req_t *req,
+                                            gaokun_cdsp_req_mmap_resp_t *resp) {
+    auto *sess = static_cast<CdspSession *>(opaque);
+    if (!sess || !req || !resp) return -EINVAL;
+    memset(resp, 0, sizeof(*resp));
+    if (req->flags != GAOKUN_CDSP_MMAP_ADD_PAGES || req->reserved != 0U ||
+        req->vaddrin != 0ULL || req->size == 0ULL || req->size > kFrpcMaxMmapBytes) {
+        return -EINVAL;
+    }
+
+    const uint32_t rawBytes = static_cast<uint32_t>(req->size);
+    const uint32_t dspMapSize = frpcAlignUp(rawBytes, kFrpcPageSize);
+    uint32_t alignedSize = 0U;
+    if (dspMapSize < rawBytes || dspMapSize > kFrpcMaxMmapBytes ||
+        !IovaAllocator<256U>::alignUp16K(rawBytes, alignedSize) ||
+        alignedSize < dspMapSize) {
+        return -EINVAL;
+    }
+    const uint32_t mmapAlign = computeMmapAlign(alignedSize);
+    const bool forceNoCoh = (__atomic_load_n(&gForceNoCoh, __ATOMIC_RELAXED) != 0U);
+
+    // Runs on Window 1 (sess->lstLock, tid = listenerTid()) so apps_mem
+    // reverse-RPCs NEVER deadlock against an in-flight forward Invoke on Window 0.
+    IOLockLock(sess->lstLock);
+    IOLockLock(sess->lock);
+    if (sess->closing || !sess->bankBound || !sess->guard.attached ||
+        !sess->guard.isHealthy()) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EIO;
+    }
+    if (sess->listenerSlotId != 0U) {
+        // Window 1 is currently owned by a parked ListenerNext call!
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EBUSY;
+    }
+    if (sess->mmapTotalBytes > kFrpcMaxMmapTotal ||
+        alignedSize > kFrpcMaxMmapTotal - sess->mmapTotalBytes) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -ENOSPC;
+    }
+    MmapBuf *slot = sess->allocMmapSlot();
+    if (!slot) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -ENOSPC;
+    }
+
+    IOOptionBits opts = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
+    if (forceNoCoh) opts |= IOOptionBits(kIOMapWriteCombineCache);
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, opts, alignedSize, PAGE_SIZE);
+    if (!mem || mem->prepare() != kIOReturnSuccess) {
+        OSSafeReleaseNULL(mem);
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -ENOMEM;
+    }
+    if (forceNoCoh) {
+        IOMemoryMap *kmap = mem->createMappingInTask(
+            kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        if (!kmap || !kmap->getVirtualAddress()) {
+            OSSafeReleaseNULL(kmap);
+            mem->complete();
+            mem->release();
+            IOLockUnlock(sess->lock);
+            IOLockUnlock(sess->lstLock);
+            return -ENOMEM;
+        }
+        memset(reinterpret_cast<void *>(kmap->getVirtualAddress()), 0, alignedSize);
+        kmap->release();
+    } else {
+        void *kva = mem->getBytesNoCopy();
+        if (!kva) {
+            mem->complete();
+            mem->release();
+            IOLockUnlock(sess->lock);
+            IOLockUnlock(sess->lstLock);
+            return -ENOMEM;
+        }
+        memset(kva, 0, alignedSize);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    // Hexagon dlw loads .so .text pages into ADSP_MMAP_ADD_PAGES -> MUST clear
+    // SMMU Stage-1 PXN|UXN (ArmSmmu4KExecute) just like User PD init_mem!
+    uint32_t iova = 0U, mapped = 0U;
+    uint64_t dsp = 0ULL;
+    bool coh = true;
+    const int mrc = mapComputeDescriptor(
+        sess->bank.handle, mem, 0ULL, alignedSize,
+        false, forceNoCoh, mmapAlign,
+        iova, dsp, mapped, coh, /*executable=*/true);
+    if (mrc != 0) {
+        if (mrc == -EIO) {
+            sess->guard.smmuPoison = true;
+            // Keep DMA descriptor wired until reboot on SMMU poison!
+        } else {
+            mem->complete();
+            mem->release();
+        }
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return mrc;
+    }
+
+    // Build FASTRPC_RMID_INIT_MMAP (method 4, 2-in 1-out) wire payload matching
+    // Linux gaokun3-linux/drivers/misc/fastrpc.c:2282-2301 (num = sizeof(FrpcPhyPage) == 16).
+    FrpcMmapReqMsg reqMsg{};
+    reqMsg.client_id = sess->clientId;
+    reqMsg.flags = req->flags;
+    reqMsg.vaddr = 0ULL;
+    reqMsg.num = static_cast<int32_t>(sizeof(FrpcPhyPage));
+    reqMsg.pad0 = 0U;
+
+    FrpcPhyPage phyPage{dsp, dspMapSize};
+    FrpcArgSpec specs[3]{};
+    specs[0].inlineIn = reinterpret_cast<const uint8_t *>(&reqMsg);
+    specs[0].len = static_cast<uint32_t>(sizeof(reqMsg));
+    specs[1].inlineIn = reinterpret_cast<const uint8_t *>(&phyPage);
+    specs[1].len = static_cast<uint32_t>(sizeof(phyPage));
+    specs[2].len = static_cast<uint32_t>(sizeof(FrpcMmapRspMsg));
+
+    FrpcMsg msg{};
+    FrpcPackedLayout lay{};
+    if (!packInvoke(sess->scratchVa + kFrpcLstOff, sess->scratchDspAddr + kFrpcLstOff,
+                    kFrpcLstBytes, sess->clientId, sess->listenerTid(), true, 0ULL,
+                    kFrpcHandleInit, frpcScalars(kFrpcRmidMmap, 2U, 1U),
+                    specs, 3U, msg, lay)) {
+        if (unmapComputeIova(sess->bank.handle, iova, mapped) != 0) {
+            sess->guard.smmuPoison = true;
+            IOLockUnlock(sess->lock);
+            IOLockUnlock(sess->lstLock);
+            return -EIO;
+        }
+        mem->complete();
+        mem->release();
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EINVAL;
+    }
+
+    // Track DMA in sess->mmaps[] BEFORE unlocking so teardownSession() can
+    // cleanly reclaim or quarantine it if SessionClose races this RPC!
+    *slot = {};
+    slot->inUse = true;
+    slot->unmapping = true; // invisible to ReqMunmap until DSP returns vaddrout
+    slot->reqSize = req->size;
+    slot->dspMapSize = dspMapSize;
+    slot->iova = iova;
+    slot->mappedSize = mapped;
+    slot->dspAddr = dsp;
+    slot->mem = mem;
+    sess->mmapTotalBytes += mapped;
+    __atomic_add_fetch(&gMappedBytes, mapped, __ATOMIC_RELAXED);
+
+    if (!sess->scratchCoherent) {
+        cleanRangeToPoc(sess->scratchVa + kFrpcLstOff, lay.msgSize);
+    }
+    const uint32_t curPd = sess->pd;
+    ++sess->inflight;
+    IOLockUnlock(sess->lock);
+
+    int32_t dspRv = 0;
+    bool timedOut = false;
+    const int rpcRc = submitAndWaitRpc(curPd, msg, kFrpcDefaultTimeoutMs, dspRv, timedOut);
+
+    IOLockLock(sess->lock);
+    if (sess->inflight > 0U) --sess->inflight;
+    thread_wakeup(reinterpret_cast<event_t>(&sess->inflight));
+
+    if (timedOut) {
+        sess->guard.timedOut = true;
+        if (sess->bankBound) {
+            CdspBankFault flt{};
+            if (readComputeBankFault(sess->bank.handle, flt)) recordBankFault(flt);
+        }
+        // PR #135: leave slot tracked & DMA wired until reboot!
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return (rpcRc != 0) ? rpcRc : -ETIMEDOUT;
+    }
+    if (sess->closing || !sess->bankBound || !sess->scratchVa || !sess->guard.isHealthy()) {
+        if (rpcRc == 0 && dspRv == 0 && !sess->guard.released) {
+            sess->guard.timedOut = true;
+        }
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return (rpcRc != 0) ? rpcRc : -ECANCELED;
+    }
+    if (rpcRc != 0 || dspRv != 0) {
+        // Synchronous rejection (not timed out): reclaim SMMU IOVA & DMA immediately.
+        if (unmapComputeIova(sess->bank.handle, slot->iova, slot->mappedSize) != 0) {
+            sess->guard.smmuPoison = true;
+            IOLockUnlock(sess->lock);
+            IOLockUnlock(sess->lstLock);
+            return -EIO;
+        }
+        __atomic_sub_fetch(&gMappedBytes, slot->mappedSize, __ATOMIC_RELAXED);
+        if (sess->mmapTotalBytes >= slot->mappedSize) sess->mmapTotalBytes -= slot->mappedSize;
+        else sess->mmapTotalBytes = 0ULL;
+        slot->mem->complete();
+        slot->mem->release();
+        *slot = {};
+        if (rpcRc != 0) {
+            IOLockUnlock(sess->lock);
+            IOLockUnlock(sess->lstLock);
+            return rpcRc;
+        }
+        resp->dsp_retval = dspRv;
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return 0;
+    }
+
+    if (lay.outLen[0] < sizeof(FrpcMmapRspMsg)) {
+        // DSP returned rv == 0 with truncated rsp: keep slot tracked for safe teardown!
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EIO;
+    }
+    const uint8_t *out0 = sess->scratchVa + kFrpcLstOff + lay.outOff[0];
+    if (!sess->scratchCoherent) {
+        cleanRangeToPoc(out0, sizeof(FrpcMmapRspMsg));
+    }
+    const uint64_t vaddrout = readLe64(out0);
+    if (vaddrout == 0ULL) {
+        // DSP returned rv == 0 with null VA: keep slot tracked (never unmap under live PD!).
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EIO;
+    }
+
+    slot->raddr = vaddrout;
+    slot->unmapping = false;
+    resp->vaddrout = vaddrout;
+    resp->mapped_size = dspMapSize;
+    resp->dsp_retval = 0;
+    resp->reserved = 0U;
+    IOLockUnlock(sess->lock);
+    IOLockUnlock(sess->lstLock);
+    return 0;
+}
+
+extern "C" int gaokun_cdsp_session_req_munmap(void *opaque,
+                                              const gaokun_cdsp_req_munmap_req_t *req,
+                                              gaokun_cdsp_req_munmap_resp_t *resp) {
+    auto *sess = static_cast<CdspSession *>(opaque);
+    if (!sess || !req || !resp) return -EINVAL;
+    memset(resp, 0, sizeof(*resp));
+    if (req->vaddrout == 0ULL || req->reserved != 0ULL) return -EINVAL;
+
+    IOLockLock(sess->lstLock);
+    IOLockLock(sess->lock);
+    if (sess->closing || !sess->bankBound || !sess->guard.attached ||
+        !sess->guard.isHealthy()) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EIO;
+    }
+    if (sess->listenerSlotId != 0U) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EBUSY;
+    }
+    MmapBuf *slot = sess->findMmapSlot(req->vaddrout, req->size);
+    if (!slot) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -ENOENT;
+    }
+
+    // Build FASTRPC_RMID_INIT_MUNMAP (method 5, 1-in 0-out) matching
+    // Linux gaokun3-linux/drivers/misc/fastrpc.c:2185-2211.
+    FrpcMunmapReqMsg reqMsg{};
+    reqMsg.client_id = sess->clientId;
+    reqMsg.pad0 = 0U;
+    reqMsg.vaddr = slot->raddr;
+    reqMsg.size = slot->dspMapSize;
+
+    FrpcArgSpec spec{};
+    spec.inlineIn = reinterpret_cast<const uint8_t *>(&reqMsg);
+    spec.len = static_cast<uint32_t>(sizeof(reqMsg));
+
+    FrpcMsg msg{};
+    FrpcPackedLayout lay{};
+    if (!packInvoke(sess->scratchVa + kFrpcLstOff, sess->scratchDspAddr + kFrpcLstOff,
+                    kFrpcLstBytes, sess->clientId, sess->listenerTid(), true, 0ULL,
+                    kFrpcHandleInit, frpcScalars(kFrpcRmidMunmap, 1U, 0U),
+                    &spec, 1U, msg, lay)) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EINVAL;
+    }
+
+    slot->unmapping = true;
+    if (!sess->scratchCoherent) {
+        cleanRangeToPoc(sess->scratchVa + kFrpcLstOff, lay.msgSize);
+    }
+    const uint32_t curPd = sess->pd;
+    ++sess->inflight;
+    IOLockUnlock(sess->lock);
+
+    int32_t dspRv = 0;
+    bool timedOut = false;
+    const int rpcRc = submitAndWaitRpc(curPd, msg, kFrpcDefaultTimeoutMs, dspRv, timedOut);
+
+    IOLockLock(sess->lock);
+    if (sess->inflight > 0U) --sess->inflight;
+    thread_wakeup(reinterpret_cast<event_t>(&sess->inflight));
+
+    if (timedOut) {
+        sess->guard.timedOut = true;
+        if (sess->bankBound) {
+            CdspBankFault flt{};
+            if (readComputeBankFault(sess->bank.handle, flt)) recordBankFault(flt);
+        }
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return (rpcRc != 0) ? rpcRc : -ETIMEDOUT;
+    }
+    if (sess->closing || !sess->bankBound || !sess->scratchVa || !sess->guard.isHealthy()) {
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return (rpcRc != 0) ? rpcRc : -ECANCELED;
+    }
+    if (rpcRc != 0 || dspRv != 0) {
+        // DSP did not confirm unmap -> restore visibility and KEEP DMA mapped!
+        slot->unmapping = false;
+        if (rpcRc != 0) {
+            IOLockUnlock(sess->lock);
+            IOLockUnlock(sess->lstLock);
+            return rpcRc;
+        }
+        resp->dsp_retval = dspRv;
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return 0;
+    }
+
+    // DSP confirmed unmap (rv == 0): unmap SMMU IOVA and release host pages.
+    if (unmapComputeIova(sess->bank.handle, slot->iova, slot->mappedSize) != 0) {
+        sess->guard.smmuPoison = true;
+        IOLockUnlock(sess->lock);
+        IOLockUnlock(sess->lstLock);
+        return -EIO;
+    }
+    __atomic_sub_fetch(&gMappedBytes, slot->mappedSize, __ATOMIC_RELAXED);
+    if (sess->mmapTotalBytes >= slot->mappedSize) sess->mmapTotalBytes -= slot->mappedSize;
+    else sess->mmapTotalBytes = 0ULL;
+    slot->mem->complete();
+    slot->mem->release();
+    *slot = {};
+
+    resp->dsp_retval = 0;
+    resp->reserved = 0U;
+    IOLockUnlock(sess->lock);
+    IOLockUnlock(sess->lstLock);
+    return 0;
 }
 
 extern "C" IOReturn gaokun_cdsp_session_memory(void *opaque, uint32_t bufHandle,

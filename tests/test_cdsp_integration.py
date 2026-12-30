@@ -102,6 +102,12 @@ class CdspIntegrationTests(unittest.TestCase):
         self.assertIn("c == skipClient", cdsp_src)
         self.assertIn("importRefs", cdsp_src)
         self.assertIn("computeUserPdInitMemAlign", cdsp_src)
+        self.assertIn("computeMmapAlign", cdsp_src)
+        self.assertIn("gaokun_cdsp_session_req_mmap", cdsp_src)
+        self.assertIn("gaokun_cdsp_session_req_munmap", cdsp_src)
+        self.assertIn("kFrpcRmidMmap", cdsp_src)
+        self.assertIn("kFrpcRmidMunmap", cdsp_src)
+        self.assertIn("mmaps[i]", cdsp_src)
         self.assertIn("snapshotAnyCdspFault", cdsp_src)
         self.assertIn("IOSleep(25U)", cdsp_src)
         self.assertIn("kFrpcRelOff", cdsp_hdr)
@@ -124,6 +130,8 @@ class CdspIntegrationTests(unittest.TestCase):
         self.assertIn("GaokunCdspUserClient", svc)
         self.assertIn("GaokunCdspMethodImportIOSurface", svc)
         self.assertIn("GaokunCdspMethodListenerNext", svc)
+        self.assertIn("GaokunCdspMethodReqMmap", svc)
+        self.assertIn("GaokunCdspMethodReqMunmap", svc)
         self.assertIn("closeSessionSync()", svc)
 
     def test_full_userclient_abi_compiles_as_pure_c11(self):
@@ -141,14 +149,24 @@ int main(void) {
     gaokun_cdsp_invoke_resp_t vresp = {0};
     gaokun_cdsp_listener_req_t lreq = {0};
     gaokun_cdsp_listener_resp_t lresp = {0};
+    gaokun_cdsp_req_mmap_req_t mreq = {0};
+    gaokun_cdsp_req_mmap_resp_t mresp = {0};
+    gaokun_cdsp_req_munmap_req_t ureq = {0};
+    gaokun_cdsp_req_munmap_resp_t uresp = {0};
     assert(sizeof(info) == 64u);
     assert(sizeof(sreq) == 32u && sizeof(sresp) == 32u);
     assert(sizeof(areq) == 16u && sizeof(ireq) == 24u && sizeof(bresp) == 32u);
     assert(sizeof(vreq) == 400u && sizeof(vresp) == 16u);
     assert(sizeof(lreq) == 32u && sizeof(lresp) == 24u);
+    assert(sizeof(mreq) == 24u && sizeof(mresp) == 24u);
+    assert(sizeof(ureq) == 24u && sizeof(uresp) == 8u);
+    assert(GaokunCdspMethodReqMmap == 13u && GaokunCdspMethodReqMunmap == 14u);
     assert(GAOKUN_CDSP_USERCLIENT_ABI_DEFINED == 1);
+    assert(GAOKUN_CDSP_REQ_MMAP_ABI_DEFINED == 1);
+    assert(GAOKUN_CDSP_MMAP_ADD_PAGES == 0x1000u);
     (void)info; (void)sreq; (void)sresp; (void)areq; (void)ireq;
     (void)bresp; (void)vreq; (void)vresp; (void)lreq; (void)lresp;
+    (void)mreq; (void)mresp; (void)ureq; (void)uresp;
     return 0;
 }
 """

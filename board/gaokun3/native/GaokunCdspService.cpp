@@ -46,6 +46,12 @@ int   gaokun_cdsp_session_invoke(void *opaque,
 int   gaokun_cdsp_session_listener_next(void *opaque,
                                         const gaokun_cdsp_listener_req_t *req,
                                         gaokun_cdsp_listener_resp_t *resp);
+int   gaokun_cdsp_session_req_mmap(void *opaque,
+                                   const gaokun_cdsp_req_mmap_req_t *req,
+                                   gaokun_cdsp_req_mmap_resp_t *resp);
+int   gaokun_cdsp_session_req_munmap(void *opaque,
+                                     const gaokun_cdsp_req_munmap_req_t *req,
+                                     gaokun_cdsp_req_munmap_resp_t *resp);
 IOReturn gaokun_cdsp_session_memory(void *opaque, uint32_t bufHandle,
                                     IOOptionBits *options,
                                     IOMemoryDescriptor **memory);
@@ -325,6 +331,46 @@ public:
             gaokun_cdsp_listener_resp_t resp{};
             memcpy(&req, a->structureInput, sizeof(req));
             const int rc = gaokun_cdsp_session_listener_next(s, &req, &resp);
+            if (rc == 0) {
+                memcpy(a->structureOutput, &resp, sizeof(resp));
+                a->structureOutputSize = sizeof(resp);
+                result = kIOReturnSuccess;
+            } else {
+                result = errnoToIOReturn(rc);
+            }
+            break;
+        }
+        case GaokunCdspMethodReqMmap: {
+            if (a->scalarInputCount != 0U ||
+                !a->structureInput || a->structureInputSize != sizeof(gaokun_cdsp_req_mmap_req_t) ||
+                !a->structureOutput || a->structureOutputSize < sizeof(gaokun_cdsp_req_mmap_resp_t)) {
+                result = kIOReturnBadArgument;
+                break;
+            }
+            gaokun_cdsp_req_mmap_req_t req{};
+            gaokun_cdsp_req_mmap_resp_t resp{};
+            memcpy(&req, a->structureInput, sizeof(req));
+            const int rc = gaokun_cdsp_session_req_mmap(s, &req, &resp);
+            if (rc == 0) {
+                memcpy(a->structureOutput, &resp, sizeof(resp));
+                a->structureOutputSize = sizeof(resp);
+                result = kIOReturnSuccess;
+            } else {
+                result = errnoToIOReturn(rc);
+            }
+            break;
+        }
+        case GaokunCdspMethodReqMunmap: {
+            if (a->scalarInputCount != 0U ||
+                !a->structureInput || a->structureInputSize != sizeof(gaokun_cdsp_req_munmap_req_t) ||
+                !a->structureOutput || a->structureOutputSize < sizeof(gaokun_cdsp_req_munmap_resp_t)) {
+                result = kIOReturnBadArgument;
+                break;
+            }
+            gaokun_cdsp_req_munmap_req_t req{};
+            gaokun_cdsp_req_munmap_resp_t resp{};
+            memcpy(&req, a->structureInput, sizeof(req));
+            const int rc = gaokun_cdsp_session_req_munmap(s, &req, &resp);
             if (rc == 0) {
                 memcpy(a->structureOutput, &resp, sizeof(resp));
                 a->structureOutputSize = sizeof(resp);
