@@ -169,20 +169,32 @@ static void resetHw(uint32_t mdssVer = gaokun::dpu_cursor::kExpectedMdssVer) {
     std::fill(gSmmuCbMem.begin(), gSmmuCbMem.end(), 0U);
     std::fill(gCarveoutMem.begin(), gCarveoutMem.end(), 0U);
     gMdssMem[0] = mdssVer;
-    gDpuMem[(kCtl0Base + kCtlTopOff) / 4U]        = 0x00000010U;
+    gDpuMem[(kCtl0Base + kCtlTopOff) / 4U]        = 0xf0000000U;
     gDpuMem[(kCtl0Base + kCtlLayer0Off) / 4U]     = 0x01000005U;
     gDpuMem[(kCtl0Base + kCtlLayer1Off) / 4U]     = 0x01000028U;
     gDpuMem[(kCtl0Base + kCtlIntfActiveOff) / 4U] = kExpectedIntfActive;
     gDpuMem[(kCtl0Base + kCtlDscActiveOff) / 4U]  = kExpectedDscActive;
     gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U]  = kExpectedVigFetch;
-    gDpuMem[(kMdpSplitDispEnOff) / 4U]            = 0x00000001U;
+    gDpuMem[(kMdpSplitDispEnOff) / 4U]            = 0x00000000U;
+    gDpuMem[(kMdpIntrStatusOff) / 4U]             = 0x28000300U;
     gDpuMem[(kMdpDangerStatusOff) / 4U]           = 0x000000a0U;
-    gDpuMem[(kLmBase[0] + kLmOpModeOff) / 4U]     = 0x00000002U;
-    gDpuMem[(kLmBase[1] + kLmOpModeOff) / 4U]     = 0x80000002U;
+    gDpuMem[(kLmBase[0] + kLmOpModeOff) / 4U]     = 0x00000000U;
+    gDpuMem[(kLmBase[1] + kLmOpModeOff) / 4U]     = 0x80000000U;
     gDpuMem[(kLmBase[0] + kLmOutSizeOff) / 4U]    = kExpectedLmOutSize;
     gDpuMem[(kLmBase[1] + kLmOutSizeOff) / 4U]    = kExpectedLmOutSize;
-    gDpuMem[(kVig0Base + kSsppFetchCfgOff) / 4U]  = 0x00000087U;
-    gDpuMem[(kVig0Base + kSsppQosCtrlOff) / 4U]   = 0x00000001U;
+    gDpuMem[(kLmBase[0] + kLmBlendOpOff) / 4U]    = kBlendOpOpaqueBoot;
+    gDpuMem[(kLmBase[1] + kLmBlendOpOff) / 4U]    = kBlendOpOpaqueBoot;
+    gDpuMem[(kLmBase[0] + kLmBlendConstOff) / 4U] = kConstAlphaOpaque;
+    gDpuMem[(kLmBase[1] + kLmBlendConstOff) / 4U] = kConstAlphaOpaque;
+    gDpuMem[(kVig1Base + kSsppOutXyOff) / 4U]     = kExpectedVig1OutXy;
+    gDpuMem[(kCursorPipeBase + kSsppUbwcStaticOff) / 4U] = 0xc0000101U;
+    gDpuMem[(kCursorPipeBase + kSsppFetchCfgOff) / 4U]   = 0x00000087U;
+    gDpuMem[(kCursorPipeBase + kSsppDangerLutOff) / 4U]  = 0x0055aaffU;
+    gDpuMem[(kCursorPipeBase + kSsppSafeLutOff) / 4U]    = 0x0000f000U;
+    gDpuMem[(kCursorPipeBase + kSsppQosCtrlOff) / 4U]    = 0x00000001U;
+    gDpuMem[(kCursorPipeBase + kSsppCreqLut0Off) / 4U]   = 0x44556677U;
+    gDpuMem[(kCursorPipeBase + kSsppCreqLut1Off) / 4U]   = 0x00112233U;
+    gDpuMem[(kCursorPipeBase + kSsppCdpCntlOff) / 4U]    = 0x00000000U;
 
     // VBIF_RT boot state.
     gVbifMem[kVbifVerOff / 4U]         = 0x50000000U;
@@ -333,13 +345,22 @@ int main(int argc, char **argv) {
         int tok = 42;
         assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
                                        64U, 64U, 0U, 0U, 64U, 64U, 300, 780));
-        assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x3000cU);
-        assert((gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] & kAllowedFlushMask) == kAllowedFlushMask);
+        assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30008U);
+        assert((gDpuMem[(kCtl0Base + kCtlLayerExt2Off[0]) / 4U] & kCtlExt2Mask) == 0x60U);
+        assert((gDpuMem[(kCtl0Base + kCtlLayerExt2Off[1]) / 4U] & kCtlExt2Mask) == 0x60U);
+        assert(gDpuMem[(kLmBase[0] + kLmBlendOpOff) / 4U] == kBlendOpCoverage);
+        assert(gDpuMem[(kLmBase[1] + kLmBlendOpOff) / 4U] == kBlendOpCoverage);
+        assert(gDpuMem[(kLmBase[0] + kLmOpModeOff) / 4U] == 0x00000000U);
+        assert(gDpuMem[(kLmBase[1] + kLmOpModeOff) / 4U] == 0x80000000U);
+        assert(gDpuMem[(kCursorPipeBase + kSsppOutXyOff) / 4U] == ((304U << 16) | 784U));
+        assert(gDpuMem[(kCursorPipeBase + kSsppUbwcStaticOff) / 4U] == 0U);
+        assert((gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] & kAllowedFlushMask) == kStageFlush);
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
 
-        // Pure move -> 0 extra rotations.
+        // Pure move -> 0 extra rotations, SSPP_DMA3 pipe flush only.
         assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
                                        64U, 64U, 0U, 0U, 64U, 64U, 320, 780));
+        assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == kPipeFlushBit);
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
 
         // Same-VBlank coalesced stage -> 0 CTL_FLUSH written until Layer 0 takes pending bits!
@@ -347,7 +368,7 @@ int main(int argc, char **argv) {
                                       64U, 64U, 0U, 0U, 64U, 64U, 340, 780));
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == 0U);
         const uint32_t coal = gaokun_hw_cursor_take_pending_flush();
-        assert(coal == (kPipeFlushBit[0] | kPipeFlushBit[1]));
+        assert(coal == kPipeFlushBit);
         gaokun_hw_cursor_flush_pending(); // must be a no-op after take_pending_flush
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == 0U);
 
@@ -356,7 +377,7 @@ int main(int argc, char **argv) {
                                       64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == 0U);
         gaokun_hw_cursor_flush_pending();
-        assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == (kPipeFlushBit[0] | kPipeFlushBit[1]));
+        assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == kPipeFlushBit);
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
 
         char sbuf[384]{};
@@ -364,7 +385,8 @@ int main(int argc, char **argv) {
         assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
         assert(strstr(sbuf, "en=1 ok=1 rc=0 vis=1 flt=0") != nullptr);
         assert(strstr(sbuf, "shows=1 hides=0 moves=3 rots=1 splits=4 coal=1") != nullptr);
-        assert(strstr(sbuf, "mf=0 eg=0 cz=0") != nullptr);
+        assert(strstr(sbuf, "uflt=0 mf=0 eg=0 cz=0") != nullptr);
+        assert(strstr(sbuf, "d3=784,364") != nullptr);
         assert(strstr(sbuf, "glyph=24x32") != nullptr);
 
         // Diagnostic counters (mapFail, cropZero, emptyGlyph) surface in sysctl & IORegistry.
@@ -376,29 +398,41 @@ int main(int argc, char **argv) {
                                        64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
         assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
+        assert(gDpuMem[(kLmBase[0] + kLmBlendOpOff) / 4U] == kBlendOpOpaqueBoot);
+        assert(gDpuMem[(kLmBase[1] + kLmBlendOpOff) / 4U] == kBlendOpOpaqueBoot);
         memset(sbuf, 0, sizeof(sbuf));
         req = sysctl_req{sbuf, sizeof(sbuf), 0};
         assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
-        assert(strstr(sbuf, "mf=1 eg=1 cz=1") != nullptr);
-        assert(gPropCursor.find("mf=1 eg=1 cz=1") != std::string::npos);
+        assert(strstr(sbuf, "uflt=0 mf=1 eg=1 cz=1") != nullptr);
+        assert(gPropCursor.find("uflt=0 mf=1 eg=1 cz=1") != std::string::npos);
 
-        // Re-show glyph, then staged hide + coalesced take -> detaches DMA2/DMA3 cleanly.
+        // Re-show glyph, then staged hide + coalesced take -> detaches SSPP_DMA3 cleanly.
         assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
                                        64U, 64U, 0U, 0U, 64U, 64U, 360, 780));
         gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
         gaokun_hw_cursor_stage_hide();
         assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
         assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == 0U);
-        assert(gaokun_hw_cursor_take_pending_flush() == kAllowedFlushMask);
+        assert(gaokun_hw_cursor_take_pending_flush() == kStageFlush);
         assert(gPropCursor.find("vis=0") != std::string::npos);
         assert(gPropCursor.find("hides=2") != std::string::npos);
 
-        // Runtime topology fault -> latches fault and flips enabled() to false!
-        gDpuMem[(kCtl0Base + kCtlIntfActiveOff) / 4U] = 0U;
+        // Re-show, then inject INTF_1 underrun (BIT 26) -> auto-detaches DMA3 and latches fault!
+        assert(gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
+                                       64U, 64U, 0U, 0U, 64U, 64U, 320, 100));
+        gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] = 0U;
+        gDpuMem[kMdpIntrStatusOff / 4U] |= (1U << 26);
         assert(!gaokun_hw_cursor_update(&tok, glyph.data(), glyph.size() * 4ULL, 64U * 4ULL,
-                                        64U, 64U, 0U, 0U, 64U, 64U, 320, 780));
+                                        64U, 64U, 0U, 0U, 64U, 64U, 325, 100));
         assert(!gaokun_hw_cursor_enabled());
+        assert(gDpuMem[(kCtl0Base + kCtlFetchPipeOff) / 4U] == 0x30000U);
+        assert(gDpuMem[(kCtl0Base + kCtlLayerExt2Off[0]) / 4U] == 0U);
+        assert(gDpuMem[(kCtl0Base + kCtlLayerExt2Off[1]) / 4U] == 0U);
+        assert(gDpuMem[(kLmBase[0] + kLmBlendOpOff) / 4U] == kBlendOpOpaqueBoot);
+        assert(gDpuMem[(kLmBase[1] + kLmBlendOpOff) / 4U] == kBlendOpOpaqueBoot);
+        assert(gDpuMem[(kCtl0Base + kCtlFlushOff) / 4U] == kStageFlush);
         assert(gPropCursor.find("flt=1") != std::string::npos);
+        assert(gPropCursor.find("uflt=1") != std::string::npos);
         return 0;
     }
 
@@ -453,8 +487,8 @@ int main(int argc, char **argv) {
 
         // IORegistry property has full RO readout and zero TTBR sentinel leaks.
         assert(gPropCursor.find("en=0 ok=0 rc=6 mode=diag hw=80000000 cap=1 valid=1") != std::string::npos);
-        assert(gPropCursor.find("CTL top=10 l=1000005/1000028") != std::string::npos);
-        assert(gPropCursor.find("TOP split=1") != std::string::npos);
+        assert(gPropCursor.find("CTL top=f0000000 l=1000005/1000028") != std::string::npos);
+        assert(gPropCursor.find("TOP split=0") != std::string::npos);
         assert(gPropCursor.find("VIG0 ") != std::string::npos && gPropCursor.find("DMA2 ") != std::string::npos);
         assert(gPropCursor.find("DMA3 ") != std::string::npos && gPropCursor.find("LM0 ") != std::string::npos);
         assert(gPropCursor.find("VBIF ok=1 ver=50000000 am=30003/0") != std::string::npos);
@@ -630,7 +664,7 @@ class DpuCursorIntegrationTest(unittest.TestCase):
             # Verify GaokunPackedBus.inc coalesces pending cursor flush into Layer-0 CTL_FLUSH.
             packed_bus = (ROOT / "gpu/native/GaokunPackedBus.inc").read_text()
             self.assertIn("gaokun_hw_cursor_take_pending_flush", packed_bus)
-            self.assertIn("0x030200c0U", packed_bus)
+            self.assertIn("0x020200c0U", packed_bus)
 
     def test_boot_arg_whitelist_and_zero_daily_budget_delta(self):
         self.assertIn("gk-hw-cursor", device_package.EXPERIMENTS)

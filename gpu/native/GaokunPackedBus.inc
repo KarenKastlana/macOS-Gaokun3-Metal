@@ -2,8 +2,8 @@
 // Like the 60/120 switch, scoped to DPU0, never the SMMU or timing registers.
 extern "C" bool gaokun_can_await_flush(void);
 extern "C" __attribute__((weak)) uint32_t gaokun_hw_cursor_take_pending_flush(void) {return 0U;}
-// Orthogonal SSPP_DMA2/3 + LM_0/1 + CTL cursor flush mask (SSoT static_asserted in GaokunDpuCursor.cpp).
-static constexpr uint32_t kCursorCoalesceFlushMask = 0x030200c0U;
+// Orthogonal SSPP_DMA3 + LM_0/1 + CTL cursor flush mask (SSoT static_asserted in GaokunDpuCursor.cpp).
+static constexpr uint32_t kCursorCoalesceFlushMask = 0x020200c0U;
 struct PackedBus {
     IOMemoryMap *window=nullptr;
     static bool console() {

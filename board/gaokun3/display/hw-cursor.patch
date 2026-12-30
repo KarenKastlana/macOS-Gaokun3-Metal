@@ -144,7 +144,7 @@
 +        int32_t r1d[4]={};
 +        memcpy(r1s,bytes+kRequestRect0+16,sizeof(r1s));
 +        memcpy(r1d,bytes+kRequestRect1+16,sizeof(r1d));
-+        // Completely clipped off-screen by IOMobileFramebuffer kern_SwapSetLayer: detach DMA2/3.
++        // Completely clipped off-screen by IOMobileFramebuffer kern_SwapSetLayer: detach DMA3.
 +        if(r1s[2]==0U || r1s[3]==0U || r1d[2]<=0 || r1d[3]<=0) {
 +            gaokun_hw_cursor_note_diag(2U);
 +            static uint32_t cropZeroLogs=0U;

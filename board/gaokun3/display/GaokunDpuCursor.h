@@ -1,32 +1,34 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // GaokunDpuCursor.h: Pure-header, host-testable SC8280XP DPU 8.0 (0x80000000)
-// dual-LM hardware cursor overlay engine for macOS 27.3 Layer 1 swaps.
+// hardware source-split SSPP_DMA3 cursor overlay engine for macOS 27.3 Layer 1 swaps.
 //
-// Grounded strictly in gaokun3-linux (DPU 8.0 SC8280XP):
+// Grounded strictly in gaokun3-linux (DPU 8.0 SC8280XP) & live Batch 84 RO silicon readout:
 //   - drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_8_0_sc8280xp.h:
-//       SSPP_DMA2 = 0x28000 (LM_0, DMA_CURSOR_SDM845_MASK_SDMA)
-//       SSPP_DMA3 = 0x2a000 (LM_1, DMA_CURSOR_SDM845_MASK_SDMA)
-//       LM_0      = 0x44000, LM_1 = 0x45000 (sdm845_lm_sblk)
-//       sc8280xp_perf_data.danger_lut_tbl[0] = 0x0000000f
-//       sc8280xp_perf_data.safe_lut_tbl[0]   = 0x0000fe00
-//       sc8180x_qos_linear[0].lut            = 0x0000000000000357
-//   - drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c:
+//       SSPP_DMA3 = 0x2a000 (DMA_CURSOR_SDM845_MASK_SDMA, xin_id=13, CLK_CTRL 0x2c4=0x4404)
+//       LM_0      = 0x44000 (OP_MODE=0x0), LM_1 = 0x45000 (OP_MODE=0x80000000 SPLIT_LEFT_RIGHT)
+//       VIG0.OUT_XY = 0x0, VIG1.OUT_XY = 0x320 (800) -> pair-global source-split X in [0, 1600)
+//       INTF_1 underrun = MDP_SSPP_TOP0_INTR BIT(26), INTF_2 underrun = BIT(28)
+//   - drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c & dpu_plane.c & dpu_crtc.c:
 //       CTL_0 = 0x15000, CTL_FLUSH = 0x018 (W1S), CTL_FETCH_PIPE_ACTIVE = 0x0fc
-//       CTL_LAYER_EXT2(LM_0) = 0x070 (DMA2 RECT_0 bits [3:0])
-//       CTL_LAYER_EXT2(LM_1) = 0x074 (DMA3 RECT_0 bits [7:4])
-//       fetch_tbl[DMA2]=2, fetch_tbl[DMA3]=3; flush DMA2=BIT(24), DMA3=BIT(25),
-//       LM_0=BIT(6), LM_1=BIT(7), CTL=BIT(17).
+//       CTL_LAYER_EXT2(LM_0) = 0x070, CTL_LAYER_EXT2(LM_1) = 0x074:
+//         ctl_blend_config[SSPP_DMA3][0] = { idx=2, shift=4 } (bits [7:4]) mirrored
+//         symmetrically onto BOTH LM_0 and LM_1 under SPLIT_LEFT_RIGHT (dpu_crtc.c:575-577).
+//       fetch_tbl[SSPP_DMA3] = BIT(3) (0x8); flush SSPP_DMA3=BIT(25), LM_0=BIT(6),
+//       LM_1=BIT(7), CTL=BIT(17) -> stage flush 0x020200c0.
 //       DPU 8.0 (< 12) does NOT have CTL_PIPE_ACTIVE (0x12c) or CTL_LAYER_ACTIVE (0x130).
-//   - drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c & dpu_hw_catalog.c & dpu_crtc.c:
-//       DPU_STAGE_6 (enum 7) -> sdm845_lm_sblk.blendstage_base[6] = 0xb0,
-//       CTL_LAYER_EXT2 value = (7 + 1) = 8, LM_OP_MODE COLOR3_OUT bit = BIT(7),
-//       LM_BLEND6_OP (+0xb0) = 0x00000602 (straight-alpha DRM_MODE_BLEND_COVERAGE),
-//       LM_BLEND6_CONST_ALPHA (+0xb4) = 0x00ff0000 (DPU 4..11 8-bit combined alpha).
+//   - drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c & dpu_hw_catalog.c:
+//       Desktop VIG0/1 live at DPU_STAGE_3 (CTL=5, BLEND3 @ +0x68).
+//       Cursor stages directly above at DPU_STAGE_4 (enum 5 -> CTL=6, BLEND4 @ +0x80):
+//         LM_BLEND4_OP (+0x80) = 0x00000602 (straight-alpha DRM_MODE_BLEND_COVERAGE),
+//         LM_BLEND4_CONST_ALPHA (+0x84) = 0x00ff0000 (DPU 4..11 8-bit combined alpha).
+//       LM_OP_MODE is never mutated (UEFI leaves COLOR3_OUT=0, SPLIT_LEFT_RIGHT preserved).
 //
 // Portrait scanout geometry on HUAWEI MateBook E Go (gaokun3):
 //   Landscape UI (lx, ly) in [0, 2560) x [0, 1600) maps to Portrait DPU panel
 //   (px, py) = (1599 - ly, lx) in [0, 1600) x [0, 2560) (matches GaokunLandscape.h).
-//   LM_0 (SSPP_DMA2) scans px in [0, 800); LM_1 (SSPP_DMA3) scans px in [800, 1600).
+//   Under hardware source-split (SPLIT_LEFT_RIGHT), a single SSPP_DMA3 pipe takes
+//   pair-global OUT_XY = (py << 16) | px with px in [0, 1600); LM_0 renders [0, 800)
+//   and LM_1 internally subtracts 800 to render [800, 1600).
 //
 // Zero XNU headers, zero heap allocations, pure integer (-mgeneral-regs-only).
 #pragma once
@@ -40,7 +42,7 @@
 
 namespace gaokun::dpu_cursor {
 
-// Hardware bases & MMIO span (covers VIG0, CTL_0, SSPP_DMA2/3, LM_0/1).
+// Hardware bases & MMIO span (covers MDP_TOP, VIG0/1, CTL_0, SSPP_DMA2/3, LM_0/1).
 constexpr uint32_t kMdss0Base          = 0x0ae00000U;
 constexpr uint32_t kMdss0Len           = 0x00001000U;
 constexpr uint32_t kMdssHwVerOff       = 0x0000U;
@@ -53,21 +55,27 @@ constexpr uint32_t kDpu0CursorLen      = 0x00046000U; // covers LM_1 [0x45000, 0
 constexpr uint32_t kVbifRtBase         = 0x0aeb0000U;
 constexpr uint32_t kVbifRtLen          = 0x00001000U; // covers VBIF_VERSION..QOS_LVL_REMAP (<=0x5cc)
 
-// Display Reserved 36 MiB UEFI carveout: [0xc6200000, 0xc8600000).
-// UBWC4 Slot 0 occupies [0xc6200000, 0xc71b4000); Slot 1 occupies [0xc7200000, 0xc81b4000).
-// Static 2-slot double-buffered WC cursor carveout occupies [0xc8200000, 0xc8400000)
-// (2 x 1 MiB, 16 KiB aligned, strictly disjoint from UBWC4/RGB565/GOP, 2 MiB headroom below 0xc8600000).
-constexpr uint32_t kCarveoutSpanPa     = 0xc8200000U;
-constexpr uint32_t kSlotBytes          = 0x00100000U; // 1 MiB per slot (512 * 512 * 4)
+// Display Reserved carveout & Stage-2 CB126 proven-mapped cursor slots:
+//   - Boot GOP / RGB565 planes occupy [0xc6200000, 0xc71a0000).
+//   - UBWC4 Slot 0 occupies [0xc6200000, 0xc71b4000) (GPU maps exact 0xfb4000 B).
+//   - UBWC4 Slot 1 occupies [0xc7200000, 0xc81b4000) (GPU maps exact 0xfb4000 B).
+//   - Live VIG0/1 UBWC4 Slot 1 fetches prove Stage-2 CB126 maps the 2 MiB L2 block
+//     [0xc8000000, 0xc8200000). Placing the 2 x 128 KiB double-buffered WC cursor slots
+//     at [0xc81c0000, 0xc8200000) stays strictly disjoint from GOP/RGB565/UBWC4 (48 KiB
+//     guard above 0xc81b4000) AND strictly below the 32 MiB boundary (0xc8200000).
+constexpr uint32_t kCarveoutSpanPa     = 0xc81c0000U;
+constexpr uint32_t kSlotBytes          = 0x00020000U; // 128 KiB per slot (fits 160x160x4 = 100 KiB)
 constexpr uint32_t kSlotPa[2]          = {kCarveoutSpanPa, kCarveoutSpanPa + kSlotBytes};
-constexpr uint32_t kCarveoutSpanBytes  = 2U * kSlotBytes;
+constexpr uint32_t kCarveoutSpanBytes  = 2U * kSlotBytes; // 256 KiB total: [0xc81c0000, 0xc8200000)
+constexpr uint32_t kStage2ProvenEnd    = 0xc8200000U;
 
 constexpr uint32_t kUiWidth            = 2560U;
 constexpr uint32_t kUiHeight           = 1600U;
 constexpr uint32_t kPanelWidth         = 1600U;
 constexpr uint32_t kPanelHeight        = 2560U;
 constexpr uint32_t kPanelHalfW         = 800U;
-constexpr uint32_t kMaxDim             = 512U;
+constexpr uint32_t kMaxDim             = 160U; // macOS Retina cursors are 128x128; <=160x160 fits 128 KiB
+constexpr uint32_t kSmallLayer0Guard   = 512U; // guard Layer 0 against small cursor-sized swaps
 constexpr uint32_t kStrideAlign        = 64U;
 
 constexpr uint32_t alignStride(uint32_t widthPixels) {
@@ -79,22 +87,27 @@ constexpr uint32_t kMaxStride = alignStride(kMaxDim);
 static_assert((kSlotPa[0] & 0x3fffU) == 0U && (kSlotPa[1] & 0x3fffU) == 0U,
               "cursor carveout slots must be 16 KiB aligned");
 static_assert(uint64_t(kMaxStride) * kMaxDim <= kSlotBytes,
-              "max 512x512 cursor must fit inside one 1 MiB slot");
-static_assert(kSlotPa[1] + kSlotBytes == 0xc8400000U && 0xc8400000U < 0xc8600000U,
-              "cursor carveout must stay below UEFI 36 MiB Display Reserved end");
+              "max 160x160 cursor must fit inside one 128 KiB slot");
+static_assert(kSlotPa[0] >= 0xc81b4000U,
+              "cursor carveout must stay strictly above UBWC4 Slot 1 end (0xc81b4000)");
+static_assert(kSlotPa[1] + kSlotBytes == kStage2ProvenEnd && kStage2ProvenEnd < 0xc8600000U,
+              "cursor carveout must stay inside VIG0/1-proven Stage-2 CB126 32 MiB span");
 
 // SC8280XP DPU 8.0 sub-block bases (relative to kDpu0Base = 0x0ae01000).
-constexpr uint32_t kVig0Base           = 0x04000U; // read-only for boot FETCH_CONFIG/QOS_CTRL & diag
-constexpr uint32_t kVig1Base           = 0x06000U; // read-only for diag
+constexpr uint32_t kVig0Base           = 0x04000U; // read-only for diag
+constexpr uint32_t kVig1Base           = 0x06000U; // read-only for OUT_XY source-split check & diag
 constexpr uint32_t kCtl0Base           = 0x15000U;
-constexpr uint32_t kPipeBase[2]        = {0x28000U, 0x2a000U}; // SSPP_DMA2 (LM_0), SSPP_DMA3 (LM_1)
+constexpr uint32_t kDma2Base           = 0x28000U; // read-only for diag (0x2bc nibble 0x0)
+constexpr uint32_t kDma3Base           = 0x2a000U; // active single-pipe source-split cursor SSPP
+constexpr uint32_t kCursorPipeBase     = kDma3Base;
 constexpr uint32_t kLmBase[2]          = {0x44000U, 0x45000U}; // LM_0, LM_1
-constexpr uint32_t kDiagPipeBases[4]   = {kVig0Base, kVig1Base, kPipeBase[0], kPipeBase[1]};
+constexpr uint32_t kDiagPipeBases[4]   = {kVig0Base, kVig1Base, kDma2Base, kDma3Base};
 
-// MDP_TOP & INTF_1/2 read-only diagnostic offsets (dpu_hwio.h, dpu_8_0_sc8280xp.h, dpu_hw_interrupts.c).
+// MDP_TOP & INTF_1/2 read-only diagnostic & underrun-guard offsets (dpu_8_0_sc8280xp.h).
 constexpr uint32_t kMdpIntr2StatusOff  = 0x000cU; // INTR2_STATUS
 constexpr uint32_t kMdpIntrStatusOff   = 0x0014U; // INTR_STATUS (INTF_1 underrun=BIT(26), INTF_2=BIT(28))
-constexpr uint32_t kMdpClkCtrlOffs[4]  = {0x02acU, 0x02b4U, 0x02bcU, 0x02c4U}; // VIG0/DMA0, VIG1/DMA1, VIG2/DMA2, VIG3/DMA3
+constexpr uint32_t kMdpIntfUnderrunMask = (1U << 26) | (1U << 28); // 0x14000000
+constexpr uint32_t kMdpClkCtrlOffs[4]  = {0x02acU, 0x02b4U, 0x02bcU, 0x02c4U}; // VIG0/DMA0..VIG3/DMA3
 constexpr uint32_t kMdpSplitDispEnOff  = 0x02f4U; // SPLIT_DISPLAY_EN
 constexpr uint32_t kMdpDangerStatusOff = 0x0360U; // DANGER_STATUS
 constexpr uint32_t kMdpSafeStatusOff   = 0x0364U; // SAFE_STATUS
@@ -111,47 +124,47 @@ constexpr uint32_t kCtlDscActiveOff    = 0x0e8U;
 constexpr uint32_t kCtlIntfActiveOff   = 0x0f4U;
 constexpr uint32_t kCtlFetchPipeOff    = 0x0fcU;
 
-// CTL_0 expected desktop state & cursor masks.
+// CTL_0 expected desktop state & SSPP_DMA3 cursor masks.
 constexpr uint32_t kExpectedIntfActive = 0x00000006U; // INTF_1 | INTF_2
 constexpr uint32_t kExpectedDscActive  = 0x00000003U; // DSC_0 | DSC_1
 constexpr uint32_t kExpectedVigFetch   = 0x00030000U; // VIG0 (16) | VIG1 (17)
-constexpr uint32_t kFetchBit[2]        = {1U << 2, 1U << 3}; // DMA2 (2), DMA3 (3)
-constexpr uint32_t kCursorFetchMask    = kFetchBit[0] | kFetchBit[1]; // 0xc
+constexpr uint32_t kExpectedVig1OutXy  = kPanelHalfW; // 0x00000320 (pair-global x=800, y=0)
+constexpr uint32_t kCursorFetchBit     = 1U << 3;     // fetch_tbl[SSPP_DMA3] = BIT(3)
+constexpr uint32_t kCursorFetchMask    = kCursorFetchBit; // 0x8
 
-// CTL_0 W1S flush bits (strictly orthogonal to VIG0/1=0x3, DSPP=BIT(29), INTF=BIT(31)).
-constexpr uint32_t kPipeFlushBit[2]    = {1U << 24, 1U << 25}; // SSPP_DMA2, SSPP_DMA3
-constexpr uint32_t kLmFlushBit[2]      = {1U << 6,  1U << 7};  // LM_0, LM_1
-constexpr uint32_t kCtlFlushBit        = 1U << 17;             // CTL_FLUSH_MASK_CTL
-constexpr uint32_t kStageFlush[2]      = {
-    kPipeFlushBit[0] | kLmFlushBit[0] | kCtlFlushBit,
-    kPipeFlushBit[1] | kLmFlushBit[1] | kCtlFlushBit,
-};
-constexpr uint32_t kAnyPipeFlushMask   = kPipeFlushBit[0] | kPipeFlushBit[1];
-constexpr uint32_t kAllowedFlushMask   = kStageFlush[0] | kStageFlush[1];
+// CTL_0 W1S flush bits (strictly orthogonal to VIG0/1=0x3, DMA2=BIT(24), DSPP=BIT(29), INTF=BIT(31)).
+constexpr uint32_t kPipeFlushBit       = 1U << 25;    // SSPP_DMA3
+constexpr uint32_t kLmFlushMask        = (1U << 6) | (1U << 7); // LM_0 | LM_1
+constexpr uint32_t kCtlFlushBit        = 1U << 17;    // CTL_FLUSH_MASK_CTL
+constexpr uint32_t kStageFlush         = kPipeFlushBit | kLmFlushMask | kCtlFlushBit; // 0x020200c0
+constexpr uint32_t kAllowedFlushMask   = kStageFlush;
 
-static_assert((kAllowedFlushMask & (0x3U | (1U << 29) | (1U << 31))) == 0U,
-              "cursor flush mask must stay orthogonal to VIG0/1, DSPP PCC, and INTF");
+static_assert(kAllowedFlushMask == 0x020200c0U,
+              "SSPP_DMA3 stage flush mask must equal 0x020200c0");
+static_assert((kAllowedFlushMask & (0x3U | (1U << 24) | (1U << 29) | (1U << 31))) == 0U,
+              "cursor flush mask must stay orthogonal to VIG0/1, DMA2, DSPP PCC, and INTF");
 
-// Blend stage DPU_STAGE_6 (enum 7 -> sdm845_lm_sblk.blendstage_base[6] = 0xb0).
-constexpr uint32_t kStage              = 7U;
-constexpr uint32_t kCtlExt2Val         = (kStage + 1U) & 0xfU; // 8 (dpu_hw_ctl.c mix_ext = i + 1)
-constexpr uint32_t kCtlExt2Shift[2]    = {0U, 4U};             // DMA2 [3:0] on LM_0, DMA3 [7:4] on LM_1
-constexpr uint32_t kCtlExt2Mask[2]     = {0xfU << 0, 0xfU << 4};
+// Blend stage DPU_STAGE_4 (enum 5 -> sdm845_lm_sblk.blendstage_base[4] = 0x80),
+// immediately above UEFI desktop VIG0/1 at DPU_STAGE_3 (CTL=5, BLEND3 @ +0x68).
+constexpr uint32_t kStage              = 5U;          // DPU_STAGE_4
+constexpr uint32_t kCtlExt2Val         = (kStage + 1U) & 0xfU; // 6 (dpu_hw_ctl.c mix_ext = i + 1)
+constexpr uint32_t kCtlExt2Shift       = 4U;          // ctl_blend_config[SSPP_DMA3][0] = {2, 4}
+constexpr uint32_t kCtlExt2Mask        = 0xfU << kCtlExt2Shift; // bits [7:4] in BOTH LM_0 & LM_1 EXT2
 
 // LM_0 / LM_1 register offsets & DPU 8.0 straight-alpha coverage blend values.
-constexpr uint32_t kLmOpModeOff        = 0x000U;
+constexpr uint32_t kLmOpModeOff        = 0x000U;      // read-only (never written by v5!)
 constexpr uint32_t kLmOutSizeOff       = 0x004U;
 constexpr uint32_t kLmBorder0Off       = 0x008U;
 constexpr uint32_t kLmBorder1Off       = 0x010U;
-constexpr uint32_t kLmSplitRightBit    = 1U << 31; // SPLIT_LEFT_RIGHT (0 on LM_0, 1 on LM_1)
-constexpr uint32_t kLmColor3StageBit   = 1U << kStage; // BIT(7) for DPU_STAGE_6 on DPU < 12
+constexpr uint32_t kLmSplitRightBit    = 1U << 31;    // SPLIT_LEFT_RIGHT (0 on LM_0, 1 on LM_1)
 constexpr uint32_t kLmDiagBlendOffs[4] = {0x068U, 0x080U, 0x098U, 0x0b0U}; // BLEND3..BLEND6
-constexpr uint32_t kLmBlendStageOff    = 0x0b0U;
+constexpr uint32_t kLmBlendStageOff    = 0x080U;      // BLEND4 (DPU_STAGE_4)
 constexpr uint32_t kLmBlendOpOff       = kLmBlendStageOff + 0x00U;
 constexpr uint32_t kLmBlendConstOff    = kLmBlendStageOff + 0x04U; // DPU 4..11 8-bit combined alpha
-// DRM_MODE_BLEND_COVERAGE (macOS 27.3 Layer 1 cursor IOSurface stores unpremultiplied BGRA):
-// FG_ALPHA = FG_PIXEL (2 << 0), BG_ALPHA = FG_PIXEL (2 << 8) | BG_INV_ALPHA (1 << 10).
+// DRM_MODE_BLEND_COVERAGE (macOS 27.3 Layer 1 cursor IOSurface stores unpremultiplied BGRA,
+// verified in DRAM 0x06555555 / 0x2ac8c8c8): FG_ALPHA=FG_PIXEL(2<<0), BG_ALPHA=FG_PIXEL(2<<8)|BG_INV_ALPHA(1<<10).
 constexpr uint32_t kBlendOpCoverage    = 0x00000602U;
+constexpr uint32_t kBlendOpOpaqueBoot  = 0x00000400U; // UEFI boot BLEND4_OP (restored on detach)
 constexpr uint32_t kConstAlphaOpaque   = 0x00ff0000U; // (bg>>8) | ((fg>>8)<<16), fg=0xff, bg=0
 constexpr uint32_t kExpectedLmOutSize  = (kPanelHeight << 16) | kPanelHalfW;
 
@@ -203,26 +216,30 @@ static_assert(kLmBase[1] + kLmDiagBlendOffs[3] + 8U <= kDpu0CursorLen,
 static_assert(kIntfIntrStatusOff[1] + 4U <= kDpu0CursorLen,
               "INTF_2 interrupt status register must fit within kDpu0CursorLen");
 
-// SSPP linear BGRA8888 + SC8280XP linear QoS defaults.
+// SSPP linear BGRA8888 constants.
 constexpr uint32_t kFormatBgra         = 0x000237ffU; // linear BGRA8888 with SRCC3_EN (alpha)
 constexpr uint32_t kUnpackBgra         = 0x03020001U; // B, G, R, A byte order
 constexpr uint32_t kOpModePeOverride   = 0x80000000U; // MDSS_MDP_OP_PE_OVERRIDE (linear, no UBWC)
 constexpr uint32_t kUbwcErrClear       = 1U << 31;
 constexpr uint32_t kFourccBgra         = 0x42475241U; // 'BGRA'
 
+// UEFI boot SSPP_DMA3 RT QoS defaults (observed live on Batch 84 silicon) + saved LM BLEND4/underrun baseline.
 struct PipeDefaults {
-    uint32_t fetchConfig = 0x00000087U; // DPU_FETCH_CONFIG_RESET_VALUE
+    uint32_t fetchConfig = 0x00000087U; // DPU_FETCH_CONFIG_RESET_VALUE (linear)
     uint32_t qosCtrl     = 0x00000001U; // SSPP_QOS_CTRL_DANGER_SAFE_EN
-    uint32_t dangerLut   = 0x0000000fU; // sc8280xp_perf_data.danger_lut_tbl[0] (linear)
-    uint32_t safeLut     = 0x0000fe00U; // sc8280xp_perf_data.safe_lut_tbl[0] (linear)
-    uint32_t creqLut0    = 0x00000357U; // sc8180x_qos_linear[0].lut low 32b
-    uint32_t creqLut1    = 0x00000000U; // sc8180x_qos_linear[0].lut high 32b
-    uint32_t cdpCntl     = 0x00000009U; // CDP_PRELOAD_AHEAD_64 | CDP_ENABLE
+    uint32_t dangerLut   = 0x0055aaffU; // UEFI live DMA3 DANGER_LUT
+    uint32_t safeLut     = 0x0000f000U; // UEFI live DMA3 SAFE_LUT
+    uint32_t creqLut0    = 0x44556677U; // UEFI live DMA3 CREQ_LUT_0
+    uint32_t creqLut1    = 0x00112233U; // UEFI live DMA3 CREQ_LUT_1
+    uint32_t cdpCntl     = 0x00000000U; // UEFI live DMA3 CDP_CNTL
+    uint32_t savedBlendOp[2]    = {kBlendOpOpaqueBoot, kBlendOpOpaqueBoot};
+    uint32_t savedBlendAlpha[2] = {kConstAlphaOpaque, kConstAlphaOpaque};
+    uint32_t bootUnderrunBits   = 0U;   // MDP_INTR_STATUS & kMdpIntfUnderrunMask at boot
 };
 
 // Strict MMIO write allowlist enforced on every DPU0 register write.
-// Rejects any access to VIG0/1, DSPP, INTF, DSC, DPU >= 12 registers (0x12c/0x130),
-// out-of-range DMA addresses, or non-cursor CTL_FLUSH / CTL_FETCH_PIPE_ACTIVE bits.
+// Rejects any access to VIG0/1, DMA2, LM_OP_MODE, DSPP, INTF, DSC, DPU >= 12 registers
+// (0x12c/0x130), out-of-range DMA addresses, or non-cursor CTL_FLUSH / CTL_FETCH_PIPE_ACTIVE bits.
 constexpr bool cursorWriteAllowed(uint32_t off, uint32_t val) {
     if ((off & 3U) != 0U || off >= kDpu0CursorLen) return false;
 
@@ -233,74 +250,68 @@ constexpr bool cursorWriteAllowed(uint32_t off, uint32_t val) {
     if (off == kCtl0Base + kCtlFetchPipeOff) {
         return (val & ~kCursorFetchMask) == kExpectedVigFetch;
     }
-    if (off == kCtl0Base + kCtlLayerExt2Off[0]) {
-        const uint32_t nib = val & 0xfU;
-        return nib == 0U || nib == kCtlExt2Val;
-    }
-    if (off == kCtl0Base + kCtlLayerExt2Off[1]) {
-        const uint32_t nib = (val >> 4) & 0xfU;
+    if (off == kCtl0Base + kCtlLayerExt2Off[0] || off == kCtl0Base + kCtlLayerExt2Off[1]) {
+        const uint32_t nib = (val >> kCtlExt2Shift) & 0xfU;
         return nib == 0U || nib == kCtlExt2Val;
     }
 
-    // LM_0 / LM_1 stage-6 blend registers & LM_OP_MODE.
+    // LM_0 / LM_1 BLEND4 (+0x80/+0x84) ONLY — LM_OP_MODE is strictly read-only.
     for (unsigned s = 0U; s < 2U; ++s) {
         if (off >= kLmBase[s] && off < kLmBase[s] + 0x400U) {
             const uint32_t r = off - kLmBase[s];
-            if (r == kLmOpModeOff) {
-                const bool expectRight = (s == 1U);
-                return ((val & kLmSplitRightBit) != 0U) == expectRight;
+            if (r == kLmBlendOpOff) {
+                return val == 0U || val == kBlendOpOpaqueBoot || val == kBlendOpCoverage;
             }
-            if (r == kLmBlendOpOff) return val == 0U || val == kBlendOpCoverage;
             if (r == kLmBlendConstOff) return val == 0U || val == kConstAlphaOpaque;
             return false;
         }
     }
 
-    // SSPP_DMA2 / SSPP_DMA3 registers only.
-    for (unsigned s = 0U; s < 2U; ++s) {
-        if (off >= kPipeBase[s] && off < kPipeBase[s] + 0x200U) {
-            const uint32_t r = off - kPipeBase[s];
-            if (r == kSsppSrc0AddrOff) return val == kSlotPa[0] || val == kSlotPa[1];
-            if (r == kSsppSrc1AddrOff || r == kSsppSrc2AddrOff || r == kSsppSrc3AddrOff ||
-                r == kSsppYStride1Off || r == kSsppConstColorOff || r == kSsppMultirectOff) {
-                return val == 0U;
-            }
-            if (r == kSsppYStride0Off) return val >= 4U && val <= kMaxStride && (val & 3U) == 0U;
-            if (r == kSsppSrcSizeOff || r == kSsppOutSizeOff) {
+    // SSPP_DMA3 registers ONLY (SSPP_DMA2 is never written).
+    if (off >= kCursorPipeBase && off < kCursorPipeBase + 0x200U) {
+        const uint32_t r = off - kCursorPipeBase;
+        if (r == kSsppSrc0AddrOff) return val == kSlotPa[0] || val == kSlotPa[1];
+        if (r == kSsppSrc1AddrOff || r == kSsppSrc2AddrOff || r == kSsppSrc3AddrOff ||
+            r == kSsppYStride1Off || r == kSsppConstColorOff || r == kSsppExclRecCtlOff ||
+            r == kSsppUbwcStaticOff || r == kSsppDecimCfgOff || r == kSsppMultirectOff) {
+            return val == 0U;
+        }
+        if (r == kSsppYStride0Off) return val >= 4U && val <= kMaxStride && (val & 3U) == 0U;
+        if (r == kSsppSrcSizeOff || r == kSsppOutSizeOff) {
+            const uint32_t w = val & 0xffffU;
+            const uint32_t h = val >> 16;
+            return w >= 1U && w <= kMaxDim && w <= kPanelWidth &&
+                   h >= 1U && h <= kMaxDim && h <= kPanelHeight;
+        }
+        if (r == kSsppSrcXyOff) {
+            const uint32_t x = val & 0xffffU;
+            const uint32_t y = val >> 16;
+            return x < kMaxDim && y < kMaxDim;
+        }
+        if (r == kSsppOutXyOff) {
+            // Pair-global source-split coordinates: x in [0, 1600), y in [0, 2560).
+            const uint32_t x = val & 0xffffU;
+            const uint32_t y = val >> 16;
+            return x < kPanelWidth && y < kPanelHeight;
+        }
+        if (r == kSsppSrcFmtOff) return val == kFormatBgra;
+        if (r == kSsppUnpackOff) return val == kUnpackBgra;
+        if (r == kSsppOpModeOff) return val == kOpModePeOverride;
+        if (r == kSsppUbwcErrOff) return val == kUbwcErrClear;
+        if (r == kSsppFetchCfgOff || r == kSsppDangerLutOff || r == kSsppSafeLutOff ||
+            r == kSsppQosCtrlOff || r == kSsppCreqLut0Off || r == kSsppCreqLut1Off ||
+            r == kSsppCdpCntlOff) {
+            return true;
+        }
+        for (uint32_t ext : kSsppPixExtBases) {
+            if (r == ext || r == ext + 4U) return val == 0U;
+            if (r == ext + 8U) {
                 const uint32_t w = val & 0xffffU;
                 const uint32_t h = val >> 16;
-                return w >= 1U && w <= kMaxDim && w <= kPanelHalfW &&
-                       h >= 1U && h <= kMaxDim && h <= kPanelHeight;
+                return w >= 1U && w <= kMaxDim && h >= 1U && h <= kMaxDim;
             }
-            if (r == kSsppSrcXyOff) {
-                const uint32_t x = val & 0xffffU;
-                const uint32_t y = val >> 16;
-                return x < kMaxDim && y < kMaxDim;
-            }
-            if (r == kSsppOutXyOff) {
-                const uint32_t x = val & 0xffffU;
-                const uint32_t y = val >> 16;
-                return x < kPanelHalfW && y < kPanelHeight;
-            }
-            if (r == kSsppSrcFmtOff) return val == kFormatBgra;
-            if (r == kSsppUnpackOff) return val == kUnpackBgra;
-            if (r == kSsppOpModeOff) return val == kOpModePeOverride;
-            if (r == kSsppUbwcErrOff) return val == kUbwcErrClear;
-            if (r == kSsppFetchCfgOff || r == kSsppDangerLutOff || r == kSsppSafeLutOff ||
-                r == kSsppQosCtrlOff || r == kSsppCreqLut0Off || r == kSsppCreqLut1Off ||
-                r == kSsppCdpCntlOff) {
-                return true;
-            }
-            for (uint32_t ext : kSsppPixExtBases) {
-                if (r == ext || r == ext + 4U) return val == 0U;
-                if (r == ext + 8U) {
-                    const uint32_t w = val & 0xffffU;
-                    const uint32_t h = val >> 16;
-                    return w >= 1U && w <= kMaxDim && h >= 1U && h <= kMaxDim;
-                }
-            }
-            return false;
         }
+        return false;
     }
     return false;
 }
@@ -415,9 +426,9 @@ inline bool swapIsBlank(SwapKind k) {
 // Accepts:
 //   - Completely off-screen clipped cursor (kern_SwapSetLayer zeroes both r1s and r1d),
 //   - Full or edge-clipped / sub-rect 1:1 unscaled BGRA cursor (srcW==dstW && srcH==dstH)
-//     strictly inside [0, surfW] x [0, surfH].
-// Rejects non-BGRA, planar, >512x512, excessive stride, out-of-bounds crop, negative
-// extents, or scaled cursors (DMA2/3 has no scaler) so WindowServer composites them in SW.
+//     strictly inside [0, surfW] x [0, surfH] with surfW,surfH <= kMaxDim (160).
+// Rejects non-BGRA, planar, >kMaxDim, excessive stride, out-of-bounds crop, negative
+// extents, or scaled cursors (SSPP_DMA3 has no scaler) so WindowServer composites in SW.
 inline bool validateLayer1Geometry(uint64_t surfW, uint64_t surfH, uint64_t stride,
                                    uint64_t allocBytes, uint64_t descBytes,
                                    uint32_t format, uint32_t planes,
@@ -427,19 +438,19 @@ inline bool validateLayer1Geometry(uint64_t surfW, uint64_t surfH, uint64_t stri
                                    int32_t dstW, int32_t dstH) {
     if (format != kFourccBgra || planes != 0U) return false;
     if (surfW == 0U || surfH == 0U || surfW > kMaxDim || surfH > kMaxDim) return false;
-    constexpr uint64_t kMaxSrcStride = uint64_t(kMaxDim) * 4ULL * 16ULL; // 32 KiB max row pitch
+    constexpr uint64_t kMaxSrcStride = uint64_t(kMaxDim) * 4ULL * 16ULL; // 10 KiB max row pitch
     if ((stride & 3U) != 0U || stride < surfW * 4ULL || stride > kMaxSrcStride) return false;
     const uint64_t need = stride * surfH;
     if (allocBytes < need || descBytes < allocBytes) return false;
     if (dstX < -16384 || dstX > 16384 || dstY < -16384 || dstY > 16384) return false;
     if (dstW < 0 || dstH < 0) return false;
     // Completely clipped off-screen by IOMobileFramebuffer kern_SwapSetLayer (zeroed rects):
-    // accepted so applyCursorLayer() cleanly hides DMA2/3 instead of rejecting the swap.
+    // accepted so applyCursorLayer() cleanly hides SSPP_DMA3 instead of rejecting the swap.
     if (srcW == 0U && srcH == 0U && dstW == 0 && dstH == 0) {
         return srcX == 0U && srcY == 0U;
     }
     if (srcW == 0U || srcH == 0U || dstW <= 0 || dstH <= 0) return false;
-    // Require strict 1:1 unscaled mapping (SSPP_DMA2/3 has no QSEED scaler).
+    // Require strict 1:1 unscaled mapping (SSPP_DMA3 has no QSEED scaler).
     if (uint64_t(srcW) != uint64_t(dstW) || uint64_t(srcH) != uint64_t(dstH)) return false;
     if (uint64_t(srcX) + uint64_t(srcW) > surfW || uint64_t(srcY) + uint64_t(srcH) > surfH) {
         return false;
@@ -456,7 +467,7 @@ constexpr bool layer0RectSafeForCursorMode(uint32_t srW, uint32_t srH,
                                            unsigned ratio) {
     if (ratio != 0U) return true; // exact 1x or 2x full-screen desktop swap
     if (dispW == 0U || dispH == 0U) return false;
-    if (srW <= kMaxDim && srH <= kMaxDim) return false;
+    if (srW <= kSmallLayer0Guard && srH <= kSmallLayer0Guard) return false;
     if (drW < dispW / 2U && drH < dispH / 2U) return false;
     return true;
 }
@@ -555,17 +566,22 @@ inline bool rotate90CwBgra(volatile void *dst, uint64_t dstBytes, uint32_t &outR
 }
 
 // -----------------------------------------------------------------------------
-// Dual-LM DPU 8.0 target planner & hardware programming state machine
+// Single-pipe source-split DPU 8.0 target planner & hardware state machine
 // -----------------------------------------------------------------------------
-struct HalfTarget {
+struct Target {
     bool active = false;
     uint32_t addr = 0U;
     uint32_t stride = 0U;
     uint16_t srcX = 0U, srcY = 0U;
-    uint16_t outX = 0U, outY = 0U;
+    uint16_t outX = 0U, outY = 0U; // pair-global portrait coords: outX in [0, 1600), outY in [0, 2560)
     uint16_t w = 0U, h = 0U;
+    bool dirtyPixels = false;
 
-    bool operator==(const HalfTarget &o) const {
+    bool visible() const { return active; }
+    bool crossesSeam() const {
+        return active && outX < kPanelHalfW && (uint32_t(outX) + uint32_t(w)) > kPanelHalfW;
+    }
+    bool sameGeometry(const Target &o) const {
         if (!active && !o.active) return true;
         return active == o.active && addr == o.addr && stride == o.stride &&
                srcX == o.srcX && srcY == o.srcY &&
@@ -578,19 +594,10 @@ struct HalfTarget {
     uint32_t outXy()   const { return (uint32_t(outY) << 16) | outX; }
 };
 
-struct Target {
-    HalfTarget half[2]{};
-    bool dirtyPixels = false;
-
-    bool visible() const { return half[0].active || half[1].active; }
-    bool split()   const { return half[0].active && half[1].active; }
-    bool sameGeometry(const Target &o) const { return half[0] == o.half[0] && half[1] == o.half[1]; }
-};
-
 // Clip landscape glyph [panelX+gx, panelX+gx+gw) x [panelY+gy, panelY+gy+gh),
-// optionally intersected with source crop [cropX, cropX+cropW) x [cropY, cropY+cropH),
-// to [0, 2560) x [0, 1600), transform via (px, py) = (1599 - ly, lx) to portrait
-// [0, 1600) x [0, 2560), and split across seam px = 800 into DMA2 (LM_0) and DMA3 (LM_1).
+// intersected with IOMFB source crop [cropX, cropX+cropW) x [cropY, cropY+cropH),
+// to [0, 2560) x [0, 1600), and transform via (px, py) = (1599 - ly, lx) to pair-global
+// portrait [0, 1600) x [0, 2560) for single-pipe source-split SSPP_DMA3 across LM_0/LM_1.
 // The rotated slot buffer always holds the full unclipped glyph (rotW = gh, rotH = gw).
 inline Target planLandscapeCropped(uint32_t slotPa, uint32_t rotStride,
                                    int32_t panelX, int32_t panelY,
@@ -637,44 +644,23 @@ inline Target planLandscapeCropped(uint32_t slotPa, uint32_t rotStride,
     const int64_t rawPx0 = int64_t(kPanelWidth) - rawGlyphLy1;
     const int64_t rawPy0 = rawGlyphLx0;
 
-    // Portrait clipped bounding box [px0, px1) x [py0, py1).
+    // Pair-global portrait clipped bounding box [px0, px1) x [py0, py1) in [0, 1600) x [0, 2560).
     const int64_t px0 = int64_t(kPanelWidth) - ly1;
     const int64_t px1 = int64_t(kPanelWidth) - ly0;
     const int64_t py0 = lx0;
     const int64_t py1 = lx1;
     if (px0 >= px1 || py0 >= py1) return out;
 
-    const uint16_t h  = uint16_t(py1 - py0);
-    const uint16_t sy = uint16_t(py0 - rawPy0);
-    const uint16_t oy = uint16_t(py0);
-
-    // Left portrait half: LM_0 / SSPP_DMA2, px in [0, 800).
-    if (px0 < int64_t(kPanelHalfW)) {
-        const int64_t leftEnd = px1 < int64_t(kPanelHalfW) ? px1 : int64_t(kPanelHalfW);
-        if (leftEnd > px0) {
-            out.half[0] = HalfTarget{
-                true, slotPa, rotStride,
-                uint16_t(px0 - rawPx0), sy,
-                uint16_t(px0), oy,
-                uint16_t(leftEnd - px0), h,
-            };
-        }
-    }
-
-    // Right portrait half: LM_1 / SSPP_DMA3, px in [800, 1600), LM_1 local X = px - 800.
-    if (px1 > int64_t(kPanelHalfW)) {
-        const int64_t rightStart = px0 > int64_t(kPanelHalfW) ? px0 : int64_t(kPanelHalfW);
-        if (px1 > rightStart) {
-            out.half[1] = HalfTarget{
-                true, slotPa, rotStride,
-                uint16_t(rightStart - rawPx0), sy,
-                uint16_t(rightStart - int64_t(kPanelHalfW)), oy,
-                uint16_t(px1 - rightStart), h,
-            };
-        }
-    }
-
-    out.dirtyPixels = dirtyPixels && out.visible();
+    out.active      = true;
+    out.addr        = slotPa;
+    out.stride      = rotStride;
+    out.srcX        = uint16_t(px0 - rawPx0);
+    out.srcY        = uint16_t(py0 - rawPy0);
+    out.outX        = uint16_t(px0); // Pair-global X in [0, 1600): LM_1 internally subtracts 800
+    out.outY        = uint16_t(py0);
+    out.w           = uint16_t(px1 - px0);
+    out.h           = uint16_t(py1 - py0);
+    out.dirtyPixels = dirtyPixels;
     return out;
 }
 
@@ -687,19 +673,16 @@ inline Target planLandscape(uint32_t slotPa, uint32_t rotStride,
 }
 
 inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next) {
-    uint32_t mask = 0U;
-    for (unsigned s = 0U; s < 2U; ++s) {
-        if (!prevValid) {
-            if (next.half[s].active) mask |= kStageFlush[s];
-            continue;
-        }
-        if (prev.half[s].active != next.half[s].active) {
-            mask |= kStageFlush[s];
-        } else if (next.half[s].active && (!(prev.half[s] == next.half[s]) || next.dirtyPixels)) {
-            mask |= kPipeFlushBit[s];
-        }
+    if (!prevValid) {
+        return next.active ? kStageFlush : 0U;
     }
-    return mask;
+    if (prev.active != next.active) {
+        return kStageFlush;
+    }
+    if (next.active && (!prev.sameGeometry(next) || next.dirtyPixels)) {
+        return kPipeFlushBit;
+    }
+    return 0U;
 }
 
 struct ProbeSnapshot {
@@ -713,10 +696,12 @@ struct ProbeSnapshot {
     uint32_t ctlLayerExt2[2]{};
     uint32_t lmOpMode[2]{};
     uint32_t lmOutSize[2]{};
+    uint32_t vig1OutXy = 0U;
     PipeDefaults defaults{};
 };
 
-// Verify SC8280XP DPU 8.0 dual-LM desktop topology with idle DMA2/DMA3 and free stage 6.
+// Verify SC8280XP DPU 8.0 source-split dual-LM desktop topology with idle SSPP_DMA3
+// and snapshot UEFI boot DMA3 RT QoS, LM BLEND4 values, and MDP underrun baseline.
 template <typename MdssBus, typename DpuBus>
 inline bool probeHardware(const MdssBus &mdss, const DpuBus &dpu, ProbeSnapshot &out) {
     out = ProbeSnapshot{};
@@ -735,24 +720,52 @@ inline bool probeHardware(const MdssBus &mdss, const DpuBus &dpu, ProbeSnapshot 
     out.lmOpMode[1]     = dpu.read(kLmBase[1] + kLmOpModeOff);
     out.lmOutSize[0]    = dpu.read(kLmBase[0] + kLmOutSizeOff);
     out.lmOutSize[1]    = dpu.read(kLmBase[1] + kLmOutSizeOff);
+    out.vig1OutXy       = dpu.read(kVig1Base + kSsppOutXyOff);
     out.valid = true;
 
     const bool ctlOk = out.ctlIntfActive == kExpectedIntfActive &&
                        out.ctlDscActive == kExpectedDscActive &&
                        out.ctlFetchPipe == kExpectedVigFetch;
-    const bool ext2Free = ((out.ctlLayerExt2[0] & kCtlExt2Mask[0]) == 0U) &&
-                          ((out.ctlLayerExt2[1] & kCtlExt2Mask[1]) == 0U);
+    const bool ext2Free = ((out.ctlLayerExt2[0] & kCtlExt2Mask) == 0U) &&
+                          ((out.ctlLayerExt2[1] & kCtlExt2Mask) == 0U);
     const bool lmOk = out.lmOutSize[0] == kExpectedLmOutSize &&
                       out.lmOutSize[1] == kExpectedLmOutSize &&
                       out.lmOpMode[0] != UINT32_MAX && out.lmOpMode[1] != UINT32_MAX &&
                       ((out.lmOpMode[0] & kLmSplitRightBit) == 0U) &&
-                      ((out.lmOpMode[1] & kLmSplitRightBit) != 0U);
+                      ((out.lmOpMode[1] & kLmSplitRightBit) != 0U) &&
+                      out.vig1OutXy == kExpectedVig1OutXy;
 
+    // Preserve UEFI live SSPP_DMA3 RT QoS/CDP and LM BLEND4 values (never downgrade!).
     out.defaults = PipeDefaults{};
-    const uint32_t vigFetch = dpu.read(kVig0Base + kSsppFetchCfgOff);
-    const uint32_t vigQos   = dpu.read(kVig0Base + kSsppQosCtrlOff);
-    if (vigFetch != 0U && vigFetch != UINT32_MAX) out.defaults.fetchConfig = vigFetch;
-    if (vigQos != 0U && vigQos != UINT32_MAX) out.defaults.qosCtrl = vigQos;
+    const uint32_t d3Fetch = dpu.read(kCursorPipeBase + kSsppFetchCfgOff);
+    const uint32_t d3Dng   = dpu.read(kCursorPipeBase + kSsppDangerLutOff);
+    const uint32_t d3Safe  = dpu.read(kCursorPipeBase + kSsppSafeLutOff);
+    const uint32_t d3Qos   = dpu.read(kCursorPipeBase + kSsppQosCtrlOff);
+    const uint32_t d3Creq0 = dpu.read(kCursorPipeBase + kSsppCreqLut0Off);
+    const uint32_t d3Creq1 = dpu.read(kCursorPipeBase + kSsppCreqLut1Off);
+    const uint32_t d3Cdp   = dpu.read(kCursorPipeBase + kSsppCdpCntlOff);
+    if (d3Fetch != 0U && d3Fetch != UINT32_MAX) out.defaults.fetchConfig = d3Fetch;
+    if (d3Dng != 0U && d3Dng != UINT32_MAX)     out.defaults.dangerLut   = d3Dng;
+    if (d3Safe != 0U && d3Safe != UINT32_MAX)   out.defaults.safeLut     = d3Safe;
+    if (d3Qos != 0U && d3Qos != UINT32_MAX)     out.defaults.qosCtrl     = d3Qos;
+    if (d3Creq0 != 0U && d3Creq0 != UINT32_MAX) out.defaults.creqLut0    = d3Creq0;
+    if (d3Creq1 != UINT32_MAX)                  out.defaults.creqLut1    = d3Creq1;
+    if (d3Cdp != UINT32_MAX)                    out.defaults.cdpCntl     = d3Cdp;
+
+    for (unsigned s = 0U; s < 2U; ++s) {
+        const uint32_t bop = dpu.read(kLmBase[s] + kLmBlendOpOff);
+        const uint32_t bal = dpu.read(kLmBase[s] + kLmBlendConstOff);
+        if (bop == 0U || bop == kBlendOpOpaqueBoot || bop == kBlendOpCoverage) {
+            out.defaults.savedBlendOp[s] = bop;
+        }
+        if (bal == 0U || bal == kConstAlphaOpaque) {
+            out.defaults.savedBlendAlpha[s] = bal;
+        }
+    }
+    const uint32_t bootIntr = dpu.read(kMdpIntrStatusOff);
+    if (bootIntr != UINT32_MAX) {
+        out.defaults.bootUnderrunBits = bootIntr & kMdpIntfUnderrunMask;
+    }
 
     out.capable = ctlOk && ext2Free && lmOk;
     return out.capable;
@@ -930,13 +943,14 @@ inline bool probeDiag(const MdssRo &mdss, const DpuRo &dpu, const VbifRo *vbif,
     const bool ctlOk = out.ctlIntfActive == kExpectedIntfActive &&
                        out.ctlDscActive == kExpectedDscActive &&
                        out.ctlFetchPipe == kExpectedVigFetch;
-    const bool ext2Free = ((out.ctlLayerExt2[0] & kCtlExt2Mask[0]) == 0U) &&
-                          ((out.ctlLayerExt2[1] & kCtlExt2Mask[1]) == 0U);
+    const bool ext2Free = ((out.ctlLayerExt2[0] & kCtlExt2Mask) == 0U) &&
+                          ((out.ctlLayerExt2[1] & kCtlExt2Mask) == 0U);
     const bool lmOk = out.lm[0].outSize == kExpectedLmOutSize &&
                       out.lm[1].outSize == kExpectedLmOutSize &&
                       out.lm[0].opMode != UINT32_MAX && out.lm[1].opMode != UINT32_MAX &&
                       ((out.lm[0].opMode & kLmSplitRightBit) == 0U) &&
-                      ((out.lm[1].opMode & kLmSplitRightBit) != 0U);
+                      ((out.lm[1].opMode & kLmSplitRightBit) != 0U) &&
+                      out.pipe[1].outXy == kExpectedVig1OutXy;
     out.capable = ctlOk && ext2Free && lmOk;
     out.valid = true;
     return true;
@@ -1005,85 +1019,82 @@ inline size_t formatDiagSummary(const DiagSnapshot &d, const char *smmuLine, con
     return pos;
 }
 
-// Program SSPP_DMA2/3, LM_0/1 stage 6 blend/color3, and CTL_0 EXT2/FETCH_PIPE_ACTIVE.
-// Caller must invoke barrier() and write CTL_FLUSH with flushMask(prev, prevValid, next).
+// Program single-pipe source-split SSPP_DMA3, symmetric LM_0/LM_1 BLEND4 (+0x80),
+// and symmetric CTL_LAYER_EXT2(LM_0/LM_1) + CTL_FETCH_PIPE_ACTIVE.
+// Never mutates LM_OP_MODE. Caller must invoke barrier() and write CTL_FLUSH.
 template <typename DpuBus>
 inline void program(DpuBus &dpu, const Target &prev, bool prevValid,
                     const Target &next, const PipeDefaults &defs) {
-    for (unsigned s = 0U; s < 2U; ++s) {
-        const HalfTarget &p = prev.half[s];
-        const HalfTarget &n = next.half[s];
-        const bool wasActive = prevValid && p.active;
-        const uint32_t pipe = kPipeBase[s];
-        const uint32_t lm   = kLmBase[s];
+    const bool wasActive = prevValid && prev.active;
+    const uint32_t pipe  = kCursorPipeBase;
 
-        if (n.active) {
-            const bool start = !wasActive;
-            if (start) {
-                dpu.write(pipe + kSsppSrc1AddrOff, 0U);
-                dpu.write(pipe + kSsppSrc2AddrOff, 0U);
-                dpu.write(pipe + kSsppSrc3AddrOff, 0U);
-                dpu.write(pipe + kSsppYStride1Off, 0U);
-                dpu.write(pipe + kSsppMultirectOff, 0U);
-                dpu.write(pipe + kSsppConstColorOff, 0U);
-                dpu.write(pipe + kSsppFetchCfgOff, defs.fetchConfig);
-                dpu.write(pipe + kSsppDangerLutOff, defs.dangerLut);
-                dpu.write(pipe + kSsppSafeLutOff, defs.safeLut);
-                dpu.write(pipe + kSsppCreqLut0Off, defs.creqLut0);
-                dpu.write(pipe + kSsppCreqLut1Off, defs.creqLut1);
-                dpu.write(pipe + kSsppCdpCntlOff, defs.cdpCntl);
-                dpu.write(pipe + kSsppQosCtrlOff, defs.qosCtrl);
-                dpu.write(pipe + kSsppSrcFmtOff, kFormatBgra);
-                dpu.write(pipe + kSsppUnpackOff, kUnpackBgra);
-                dpu.write(pipe + kSsppOpModeOff, kOpModePeOverride);
-                dpu.write(pipe + kSsppUbwcErrOff, kUbwcErrClear);
-                for (uint32_t ext : kSsppPixExtBases) {
-                    dpu.write(pipe + ext, 0U);
-                    dpu.write(pipe + ext + 4U, 0U);
-                }
+    if (next.active) {
+        const bool start = !wasActive;
+        if (start) {
+            dpu.write(pipe + kSsppSrc1AddrOff, 0U);
+            dpu.write(pipe + kSsppSrc2AddrOff, 0U);
+            dpu.write(pipe + kSsppSrc3AddrOff, 0U);
+            dpu.write(pipe + kSsppYStride1Off, 0U);
+            dpu.write(pipe + kSsppMultirectOff, 0U);
+            dpu.write(pipe + kSsppConstColorOff, 0U);
+            dpu.write(pipe + kSsppExclRecCtlOff, 0U);
+            dpu.write(pipe + kSsppUbwcStaticOff, 0U);
+            dpu.write(pipe + kSsppDecimCfgOff, 0U);
+            dpu.write(pipe + kSsppFetchCfgOff, defs.fetchConfig);
+            dpu.write(pipe + kSsppDangerLutOff, defs.dangerLut);
+            dpu.write(pipe + kSsppSafeLutOff, defs.safeLut);
+            dpu.write(pipe + kSsppCreqLut0Off, defs.creqLut0);
+            dpu.write(pipe + kSsppCreqLut1Off, defs.creqLut1);
+            dpu.write(pipe + kSsppCdpCntlOff, defs.cdpCntl);
+            dpu.write(pipe + kSsppQosCtrlOff, defs.qosCtrl);
+            dpu.write(pipe + kSsppSrcFmtOff, kFormatBgra);
+            dpu.write(pipe + kSsppUnpackOff, kUnpackBgra);
+            dpu.write(pipe + kSsppOpModeOff, kOpModePeOverride);
+            dpu.write(pipe + kSsppUbwcErrOff, kUbwcErrClear);
+            for (uint32_t ext : kSsppPixExtBases) {
+                dpu.write(pipe + ext, 0U);
+                dpu.write(pipe + ext + 4U, 0U);
             }
-            if (start || p.addr != n.addr) dpu.write(pipe + kSsppSrc0AddrOff, n.addr);
-            if (start || p.stride != n.stride) dpu.write(pipe + kSsppYStride0Off, n.stride);
-            if (start || p.srcSize() != n.srcSize()) {
-                dpu.write(pipe + kSsppSrcSizeOff, n.srcSize());
-                for (uint32_t ext : kSsppPixExtBases) {
-                    dpu.write(pipe + ext + 8U, n.srcSize());
-                }
+        }
+        if (start || prev.addr != next.addr) dpu.write(pipe + kSsppSrc0AddrOff, next.addr);
+        if (start || prev.stride != next.stride) dpu.write(pipe + kSsppYStride0Off, next.stride);
+        if (start || prev.srcSize() != next.srcSize()) {
+            dpu.write(pipe + kSsppSrcSizeOff, next.srcSize());
+            for (uint32_t ext : kSsppPixExtBases) {
+                dpu.write(pipe + ext + 8U, next.srcSize());
             }
-            if (start || p.srcXy() != n.srcXy()) dpu.write(pipe + kSsppSrcXyOff, n.srcXy());
-            if (start || p.outSize() != n.outSize()) dpu.write(pipe + kSsppOutSizeOff, n.outSize());
-            if (start || p.outXy() != n.outXy()) dpu.write(pipe + kSsppOutXyOff, n.outXy());
+        }
+        if (start || prev.srcXy() != next.srcXy()) dpu.write(pipe + kSsppSrcXyOff, next.srcXy());
+        if (start || prev.outSize() != next.outSize()) dpu.write(pipe + kSsppOutSizeOff, next.outSize());
+        if (start || prev.outXy() != next.outXy()) dpu.write(pipe + kSsppOutXyOff, next.outXy());
 
-            if (start) {
-                dpu.write(lm + kLmBlendConstOff, kConstAlphaOpaque);
-                dpu.write(lm + kLmBlendOpOff, kBlendOpCoverage);
-                const uint32_t opMode = dpu.read(lm + kLmOpModeOff);
-                dpu.write(lm + kLmOpModeOff, opMode | kLmColor3StageBit);
+        if (start) {
+            for (unsigned s = 0U; s < 2U; ++s) {
+                dpu.write(kLmBase[s] + kLmBlendConstOff, kConstAlphaOpaque);
+                dpu.write(kLmBase[s] + kLmBlendOpOff, kBlendOpCoverage);
 
                 const uint32_t ext2 = dpu.read(kCtl0Base + kCtlLayerExt2Off[s]);
                 dpu.write(kCtl0Base + kCtlLayerExt2Off[s],
-                          (ext2 & ~kCtlExt2Mask[s]) | (kCtlExt2Val << kCtlExt2Shift[s]));
-
-                const uint32_t fetch = dpu.read(kCtl0Base + kCtlFetchPipeOff);
-                dpu.write(kCtl0Base + kCtlFetchPipeOff, fetch | kFetchBit[s]);
+                          (ext2 & ~kCtlExt2Mask) | (kCtlExt2Val << kCtlExt2Shift));
             }
-        } else if (wasActive) {
-            const uint32_t ext2 = dpu.read(kCtl0Base + kCtlLayerExt2Off[s]);
-            dpu.write(kCtl0Base + kCtlLayerExt2Off[s], ext2 & ~kCtlExt2Mask[s]);
-
-            const uint32_t opMode = dpu.read(lm + kLmOpModeOff);
-            dpu.write(lm + kLmOpModeOff, opMode & ~kLmColor3StageBit);
-            dpu.write(lm + kLmBlendOpOff, 0U);
-            dpu.write(lm + kLmBlendConstOff, 0U);
-
             const uint32_t fetch = dpu.read(kCtl0Base + kCtlFetchPipeOff);
-            dpu.write(kCtl0Base + kCtlFetchPipeOff, fetch & ~kFetchBit[s]);
+            dpu.write(kCtl0Base + kCtlFetchPipeOff, fetch | kCursorFetchBit);
         }
+    } else if (wasActive) {
+        for (unsigned s = 0U; s < 2U; ++s) {
+            const uint32_t ext2 = dpu.read(kCtl0Base + kCtlLayerExt2Off[s]);
+            dpu.write(kCtl0Base + kCtlLayerExt2Off[s], ext2 & ~kCtlExt2Mask);
+
+            dpu.write(kLmBase[s] + kLmBlendOpOff, defs.savedBlendOp[s]);
+            dpu.write(kLmBase[s] + kLmBlendConstOff, defs.savedBlendAlpha[s]);
+        }
+        const uint32_t fetch = dpu.read(kCtl0Base + kCtlFetchPipeOff);
+        dpu.write(kCtl0Base + kCtlFetchPipeOff, fetch & ~kCursorFetchBit);
     }
 }
 
 // Stateful single-lock cursor controller managing glyph cache, double-buffer slot
-// selection, live topology validation, and telemetry counters.
+// selection, live topology & INTF underrun validation, and telemetry counters.
 struct Controller {
     PipeDefaults defaults{};
     Target current{};
@@ -1091,7 +1102,7 @@ struct Controller {
     bool faultLatched = false;
 
     // Double-buffer slot tracking: never overwrite scannedSlot while a prior
-    // DMA2/3 pipe flush is still pending in CTL_FLUSH.
+    // SSPP_DMA3 pipe flush is still pending in CTL_FLUSH.
     uint8_t scannedSlot = 0U;
     uint8_t queuedSlot = 0U;
     bool slotValid = false;
@@ -1113,11 +1124,13 @@ struct Controller {
     uint32_t hides = 0U;
     uint32_t moves = 0U;
     uint32_t rots = 0U;
-    uint32_t splitHits = 0U;
+    uint32_t splitHits = 0U; // cursor straddling px=800 source-split seam
     uint32_t noOps = 0U;
     uint32_t coalesced = 0U;
     uint32_t fallbacks = 0U;
     uint32_t errs = 0U;
+    uint32_t underrunFaults = 0U;
+    uint32_t lastUnderrunIntr = 0U;
     uint32_t mapFails = 0U;
     uint32_t emptyGlyphs = 0U;
     uint32_t cropZeros = 0U;
@@ -1135,6 +1148,7 @@ struct Controller {
         const uint32_t ext1  = dpu.read(kCtl0Base + kCtlLayerExt2Off[1]);
         const uint32_t lm0   = dpu.read(kLmBase[0] + kLmOpModeOff);
         const uint32_t lm1   = dpu.read(kLmBase[1] + kLmOpModeOff);
+        const uint32_t vig1  = dpu.read(kVig1Base + kSsppOutXyOff);
         return intf == kExpectedIntfActive &&
                dsc == kExpectedDscActive &&
                fetch != UINT32_MAX &&
@@ -1142,7 +1156,35 @@ struct Controller {
                ext0 != UINT32_MAX && ext1 != UINT32_MAX &&
                lm0 != UINT32_MAX && lm1 != UINT32_MAX &&
                (lm0 & kLmSplitRightBit) == 0U &&
-               (lm1 & kLmSplitRightBit) != 0U;
+               (lm1 & kLmSplitRightBit) != 0U &&
+               vig1 == kExpectedVig1OutXy;
+    }
+
+    // Fail-safe runtime INTF_1/INTF_2 underrun guard (MDP_INTR_STATUS BIT(26)|BIT(28)).
+    // If a new underrun appears while SSPP_DMA3 is active, immediately detach DMA3 back
+    // to exact UEFI boot state, flush, and latch faultLatched to prevent any screen flashing.
+    template <typename DpuBus>
+    bool checkUnderrunAndDetach(DpuBus &dpu) {
+        if (!currentValid || !current.visible()) return true;
+        const uint32_t intr = dpu.read(kMdpIntrStatusOff);
+        if (intr == UINT32_MAX ||
+            ((intr & kMdpIntfUnderrunMask & ~defaults.bootUnderrunBits) != 0U)) {
+            lastUnderrunIntr = intr;
+            ++underrunFaults;
+            ++errs;
+            ++fallbacks;
+            faultLatched = true;
+            pendingFlush = 0U;
+            if (intr != UINT32_MAX) {
+                program(dpu, current, true, Target{}, defaults);
+                dpu.barrier();
+                dpu.write(kCtl0Base + kCtlFlushOff, kStageFlush);
+                dpu.barrier();
+                current = Target{};
+            }
+            return false;
+        }
+        return true;
     }
 
     template <typename DpuBus>
@@ -1156,6 +1198,9 @@ struct Controller {
             ++fallbacks;
             faultLatched = true;
             pendingFlush = 0U;
+            return false;
+        }
+        if (!checkUnderrunAndDetach(dpu)) {
             return false;
         }
         const uint32_t stepMask = flushMask(current, currentValid, next) & kAllowedFlushMask;
@@ -1210,6 +1255,9 @@ struct Controller {
             faultLatched = true;
             return false;
         }
+        if (!checkUnderrunAndDetach(dpu)) {
+            return false;
+        }
         dpu.barrier();
         dpu.write(kCtl0Base + kCtlFlushOff, mask);
         dpu.barrier();
@@ -1261,7 +1309,7 @@ struct Controller {
             return false;
         }
 
-        // Completely transparent cursor surface -> cleanly detach DMA2/3.
+        // Completely transparent cursor surface -> cleanly detach SSPP_DMA3.
         if (gb.empty()) {
             ++emptyGlyphs;
             return hide(dpu, deferFlush);
@@ -1289,6 +1337,9 @@ struct Controller {
                 pendingFlush = 0U;
                 return false;
             }
+            if (!checkUnderrunAndDetach(dpu)) {
+                return false;
+            }
             const uint32_t fl = dpu.read(kCtl0Base + kCtlFlushOff);
             if (fl == UINT32_MAX) {
                 ++errs;
@@ -1297,7 +1348,7 @@ struct Controller {
                 pendingFlush = 0U;
                 return false;
             }
-            if (((fl | pendingFlush) & kAnyPipeFlushMask) == 0U) {
+            if (((fl | pendingFlush) & kPipeFlushBit) == 0U) {
                 scannedSlot = queuedSlot;
             }
             useSlot = slotValid ? uint8_t(scannedSlot ^ 1U) : 0U;
@@ -1328,7 +1379,7 @@ struct Controller {
                                                  cropX, cropY, cropW, cropH,
                                                  dirtyPixels);
         if (!next.visible()) {
-            // Completely clipped outside [0, 2560) x [0, 1600) or crop rect: detach DMA2/3.
+            // Completely clipped outside [0, 2560) x [0, 1600) or crop rect: detach SSPP_DMA3.
             ++cropZeros;
             lastPanelX = panelX;
             lastPanelY = panelY;
@@ -1341,7 +1392,7 @@ struct Controller {
             lastPanelY = panelY;
             if (!wasVisible) ++shows;
             else ++moves;
-            if (next.split()) ++splitHits;
+            if (next.crossesSeam()) ++splitHits;
         }
         return ok;
     }

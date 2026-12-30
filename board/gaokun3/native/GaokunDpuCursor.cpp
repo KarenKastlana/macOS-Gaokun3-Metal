@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SC8280XP (gaokun3) DPU 8.0 SSPP_DMA2/DMA3 Layer-1 hardware cursor bridge.
+// SC8280XP (gaokun3) DPU 8.0 single-pipe source-split SSPP_DMA3 Layer-1 hardware cursor bridge.
 //
 // Default-ON on GK3_MAIN (0 B added to daily boot-args / GaokunProfile.def):
 //   - Emergency kill-switch: `gk-hw-cursor=0` disables completely before mapping
@@ -8,10 +8,12 @@
 //     VBIF_RT, and apps_smmu with `kIOMapReadOnly` only, performs zero MMIO
 //     writes, never publishes CursorPlane (MaxNumLayers=1), immediately unmaps
 //     all windows, and exposes the register + SMMU readout via `kern.gaokun_hw_cursor`.
-//   - Requires `gaokun-landscape=1` and exact SC8280XP DPU 8.0 dual-LM topology;
-//     fails closed to 1-layer on any mismatch or runtime topology fault.
+//   - Requires `gaokun-landscape=1` and exact SC8280XP DPU 8.0 source-split dual-LM
+//     topology (VIG1.OUT_XY=0x320, LM_1 SPLIT_LEFT_RIGHT=1); fails closed to 1-layer
+//     on any mismatch, runtime topology fault, or new INTF_1/2 underrun.
 //   - Pure integer 90 deg CW glyph rotation (-mgeneral-regs-only, zero FP/NEON)
-//     into the static 2-slot Write-Combined carveout [0xc8200000, 0xc8400000).
+//     into the 2 x 128 KiB Write-Combined carveout [0xc81c0000, 0xc8200000)
+//     strictly inside the VIG0/1-proven Stage-2 CB126 32 MiB span.
 //   - Exposes `GaokunDpuCursor` IORegistry property and read-only sysctl
 //     `kern.gaokun_hw_cursor`.
 #include "GaokunDpuCursor.h"
@@ -47,6 +49,9 @@ static_assert(gaokun::dpu_cursor::kCtlFlushOff == GaokunDpuProbe::kCtlFlushRegOf
 static_assert(gaokun::dpu_cursor::kCtlFetchPipeOff == GaokunDpuProbe::kCtlFetchPipeOff,
               "CTL_FETCH_PIPE_ACTIVE offset mismatch");
 static_assert(gaokun::dpu_cursor::kSlotPa[0] >=
+                  gaokun::dpu_ubwc_rot::fullUbwcBase(0U) + gaokun::ubwc4::kGaokunLandscapeLayout.totalBytes16K,
+              "cursor carveout overlaps landscape UBWC4 slot 0");
+static_assert(gaokun::dpu_cursor::kSlotPa[0] >=
                   gaokun::dpu_ubwc_rot::fullUbwcBase(1U) + gaokun::ubwc4::kGaokunLandscapeLayout.totalBytes16K,
               "cursor carveout overlaps landscape UBWC4 slot 1");
 static_assert(gaokun::dpu_cursor::kSlotPa[0] >=
@@ -54,12 +59,16 @@ static_assert(gaokun::dpu_cursor::kSlotPa[0] >=
               "cursor carveout overlaps portrait UBWC4 slot 1");
 static_assert(gaokun::dpu_cursor::kSlotPa[0] >= gaokun::packed::plane(2U),
               "cursor carveout overlaps RGB565 planes");
-static_assert(gaokun::dpu_cursor::kSlotPa[1] + gaokun::dpu_cursor::kSlotBytes <=
-                  GaokunDsiProbe::kCarveoutEnd,
-              "cursor carveout exceeds UEFI 36 MiB Display Reserved carveout");
+static_assert(gaokun::dpu_cursor::kSlotPa[0] >=
+                  GaokunDsiProbe::kCarveoutBase + 1600U * 2560U * 4U,
+              "cursor carveout overlaps UEFI boot GOP framebuffer");
+static_assert(gaokun::dpu_cursor::kSlotPa[1] + gaokun::dpu_cursor::kSlotBytes ==
+                  gaokun::dpu_cursor::kStage2ProvenEnd &&
+                  gaokun::dpu_cursor::kStage2ProvenEnd <= GaokunDsiProbe::kCarveoutEnd,
+              "cursor carveout must stay inside Stage-2 CB126 proven 32 MiB span");
 static_assert((gaokun::dpu_cursor::kAllowedFlushMask & gaokun::dpu_pcc::kCtlFlushDsppBit) == 0U,
               "cursor flush mask overlaps DSPP PCC flush bit");
-static_assert(gaokun::dpu_cursor::kAllowedFlushMask == 0x030200c0U,
+static_assert(gaokun::dpu_cursor::kAllowedFlushMask == 0x020200c0U,
               "cursor flush mask must match GaokunPackedBus coalescing mask");
 
 extern "C" {
@@ -309,8 +318,8 @@ void formatSummaryLocked(char *buf, size_t cap) {
     const bool vis = gCtrl.currentValid && gCtrl.current.visible();
     snprintf(buf, cap,
              "en=%u ok=%u rc=%u vis=%u flt=%u hw=%x ctl=%x/%x/%x "
-             "shows=%u hides=%u moves=%u rots=%u splits=%u coal=%u noop=%u fb=%u err=%u "
-             "mf=%u eg=%u cz=%u slot=%u pos=%d,%d glyph=%ux%u rotUs=%u/%u",
+             "shows=%u hides=%u moves=%u rots=%u splits=%u coal=%u noop=%u fb=%u err=%u uflt=%u "
+             "mf=%u eg=%u cz=%u slot=%u pos=%d,%d d3=%u,%u glyph=%ux%u rotUs=%u/%u",
              ready,
              gProbe.capable ? 1U : 0U,
              reason,
@@ -320,9 +329,12 @@ void formatSummaryLocked(char *buf, size_t cap) {
              gProbe.ctlIntfActive, gProbe.ctlDscActive, gProbe.ctlFetchPipe,
              gCtrl.shows, gCtrl.hides, gCtrl.moves, gCtrl.rots,
              gCtrl.splitHits, gCtrl.coalesced, gCtrl.noOps, gCtrl.fallbacks, gCtrl.errs,
+             gCtrl.underrunFaults,
              gCtrl.mapFails, gCtrl.emptyGlyphs, gCtrl.cropZeros,
              unsigned(gCtrl.queuedSlot),
              int(gCtrl.lastPanelX), int(gCtrl.lastPanelY),
+             vis ? unsigned(gCtrl.current.outX) : 0U,
+             vis ? unsigned(gCtrl.current.outY) : 0U,
              unsigned(gCtrl.cachedGlyph.w), unsigned(gCtrl.cachedGlyph.h),
              gCtrl.lastRotUs, gCtrl.maxRotUs);
 }
@@ -368,7 +380,7 @@ int sysctlHwCursor(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_hw_cursor,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             nullptr, 0, sysctlHwCursor, "A",
-            "SC8280XP DPU 8.0 SSPP_DMA2/DMA3 Layer-1 hardware cursor telemetry");
+            "SC8280XP DPU 8.0 SSPP_DMA3 Layer-1 hardware cursor telemetry");
 
 extern "C" bool gaokun_hw_cursor_init(void) {
     uint32_t cur = __atomic_load_n(&gInitState, __ATOMIC_ACQUIRE);
@@ -475,14 +487,16 @@ extern "C" bool gaokun_hw_cursor_init(void) {
     IOLockUnlock(gLock);
 
     __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
-    IOLog("GaokunDpuCursor: ready=%u rc=%u hw=%x ctl=%x/%x/%x lm=%x/%x out=%x/%x ext2=%x/%x\n",
+    IOLog("GaokunDpuCursor: ready=%u rc=%u hw=%x ctl=%x/%x/%x lm=%x/%x out=%x/%x vig1=%x ext2=%x/%x b4=%x/%x\n",
           ok ? 1U : 0U,
           __atomic_load_n(&gBootReason, __ATOMIC_RELAXED),
           snap.mdssHwVer,
           snap.ctlIntfActive, snap.ctlDscActive, snap.ctlFetchPipe,
           snap.lmOpMode[0], snap.lmOpMode[1],
           snap.lmOutSize[0], snap.lmOutSize[1],
-          snap.ctlLayerExt2[0], snap.ctlLayerExt2[1]);
+          snap.vig1OutXy,
+          snap.ctlLayerExt2[0], snap.ctlLayerExt2[1],
+          snap.defaults.savedBlendOp[0], snap.defaults.savedBlendOp[1]);
     return ok;
 }
 
@@ -511,7 +525,7 @@ static bool updateImpl(const void *surfaceId, const void *srcPixels,
     bool ok = false;
     bool logFault = false;
     bool logEmpty = false;
-    uint32_t faultErrs = 0U, faultFb = 0U;
+    uint32_t faultErrs = 0U, faultFb = 0U, faultUflt = 0U, faultIntr = 0U;
 
     IOLockLock(gLock);
     const uint32_t prevRots = gCtrl.rots;
@@ -540,6 +554,8 @@ static bool updateImpl(const void *surfaceId, const void *srcPixels,
             logFault = true;
             faultErrs = gCtrl.errs;
             faultFb = gCtrl.fallbacks;
+            faultUflt = gCtrl.underrunFaults;
+            faultIntr = gCtrl.lastUnderrunIntr;
         }
         publishLocked();
     } else if (gCtrl.shows != prevShows || gCtrl.hides != prevHides ||
@@ -557,8 +573,8 @@ static bool updateImpl(const void *surfaceId, const void *srcPixels,
               cropX, cropY, cropW, cropH, int(panelX), int(panelY));
     }
     if (logFault) {
-        IOLog("GaokunDpuCursor: runtime topology fault latched (err=%u fb=%u); falling back to SW\n",
-              faultErrs, faultFb);
+        IOLog("GaokunDpuCursor: runtime fault latched (err=%u fb=%u uflt=%u intr=%x); detached to SW\n",
+              faultErrs, faultFb, faultUflt, faultIntr);
     }
     return ok;
 }

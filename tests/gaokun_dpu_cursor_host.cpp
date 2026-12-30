@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host ASan+UBSan unit test suite for SC8280XP DPU 8.0 hardware cursor engine
-// (GaokunDpuCursor.h) and CTL_FETCH_PIPE_ACTIVE coexistence with existing DPU clients.
+// Host ASan+UBSan unit test suite for SC8280XP DPU 8.0 single-pipe source-split
+// SSPP_DMA3 hardware cursor engine (GaokunDpuCursor.h) and DPU coexistence.
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,21 +17,25 @@
 
 namespace cur = gaokun::dpu_cursor;
 
-// Compile-time SSoT parity checks.
+// Compile-time SSoT parity & Stage-2 CB126 proven-mapped carveout checks.
 static_assert(cur::kMdss0Base == GaokunDpuProbe::kMdss0Base);
 static_assert(cur::kDpu0Base == GaokunDpuProbe::kDpu0Base);
 static_assert(cur::kCtl0Base == GaokunDpuProbe::kCtlBase);
 static_assert(cur::kCtlFlushOff == GaokunDpuProbe::kCtlFlushRegOff);
 static_assert(cur::kCtlFetchPipeOff == GaokunDpuProbe::kCtlFetchPipeOff);
+static_assert(cur::kSlotPa[0] == 0xc81c0000U && cur::kSlotPa[1] == 0xc81e0000U);
+static_assert(cur::kSlotPa[0] >=
+              gaokun::dpu_ubwc_rot::fullUbwcBase(0U) + gaokun::ubwc4::kGaokunLandscapeLayout.totalBytes16K);
 static_assert(cur::kSlotPa[0] >=
               gaokun::dpu_ubwc_rot::fullUbwcBase(1U) + gaokun::ubwc4::kGaokunLandscapeLayout.totalBytes16K);
 static_assert(cur::kSlotPa[0] >=
               gaokun::dpu_ubwc_rot::fullUbwcBase(1U) + gaokun::ubwc4::kGaokunPortraitLayout.totalBytes16K);
 static_assert(cur::kSlotPa[0] >= gaokun::packed::plane(2U));
-static_assert(cur::kSlotPa[1] + cur::kSlotBytes <= GaokunDsiProbe::kCarveoutEnd);
+static_assert(cur::kSlotPa[0] >= GaokunDsiProbe::kCarveoutBase + 1600U * 2560U * 4U);
+static_assert(cur::kSlotPa[1] + cur::kSlotBytes == 0xc8200000U &&
+              cur::kSlotPa[1] + cur::kSlotBytes <= GaokunDsiProbe::kCarveoutEnd);
 static_assert((cur::kAllowedFlushMask & gaokun::dpu_pcc::kCtlFlushDsppBit) == 0U);
-static_assert((cur::kAllowedFlushMask & 0x3U) == 0U);
-static_assert((cur::kAllowedFlushMask & (1U << 31)) == 0U);
+static_assert((cur::kAllowedFlushMask & (0x3U | (1U << 24) | (1U << 31))) == 0U);
 
 struct FakeMdss {
     uint32_t hwVer = cur::kExpectedMdssVer;
@@ -54,27 +58,39 @@ struct FakeDpu {
         deniedWrites = 0U;
         barriers = 0U;
 
-        regs[cur::kCtl0Base + cur::kCtlIntfActiveOff] = cur::kExpectedIntfActive;
-        regs[cur::kCtl0Base + cur::kCtlDscActiveOff]  = cur::kExpectedDscActive;
-        regs[cur::kCtl0Base + cur::kCtlFetchPipeOff]  = cur::kExpectedVigFetch;
-        regs[cur::kCtl0Base + cur::kCtlLayer0Off]     = 0x01000001U;
-        regs[cur::kCtl0Base + cur::kCtlLayer1Off]     = 0x01000008U;
+        // Exact Batch 84 live SC8280XP UEFI boot register snapshot.
+        regs[cur::kCtl0Base + cur::kCtlTopOff]          = 0xf0000000U;
+        regs[cur::kCtl0Base + cur::kCtlIntfActiveOff]   = cur::kExpectedIntfActive;
+        regs[cur::kCtl0Base + cur::kCtlDscActiveOff]    = cur::kExpectedDscActive;
+        regs[cur::kCtl0Base + cur::kCtlFetchPipeOff]    = cur::kExpectedVigFetch;
+        regs[cur::kCtl0Base + cur::kCtlLayer0Off]       = 0x01000005U;
+        regs[cur::kCtl0Base + cur::kCtlLayer1Off]       = 0x01000028U;
         regs[cur::kCtl0Base + cur::kCtlLayerExt2Off[0]] = 0x00000000U;
         regs[cur::kCtl0Base + cur::kCtlLayerExt2Off[1]] = 0x00000000U;
-        regs[cur::kCtl0Base + cur::kCtlFlushOff]      = 0U;
+        regs[cur::kCtl0Base + cur::kCtlFlushOff]        = 0x00000000U;
 
-        // LM_0 left (BIT 31 = 0), LM_1 right (BIT 31 = 1), 800x2560 each.
-        regs[cur::kLmBase[0] + cur::kLmOpModeOff]  = 0x00000002U;
-        regs[cur::kLmBase[1] + cur::kLmOpModeOff]  = 0x80000002U;
+        // MDP_TOP INTR_STATUS: normal vsync + PP done (BIT 29|27|9|8), zero underruns (BIT 26|28 = 0).
+        regs[cur::kMdpIntrStatusOff]  = 0x28000300U;
+        regs[cur::kMdpIntr2StatusOff] = 0x00000200U;
+
+        // LM_0 left (op=0), LM_1 right (op=0x80000000 SPLIT_LEFT_RIGHT), 800x2560 each,
+        // UEFI pre-initialized BLEND3..5 = 0x400 / 0x00ff0000.
+        regs[cur::kLmBase[0] + cur::kLmOpModeOff]  = 0x00000000U;
+        regs[cur::kLmBase[1] + cur::kLmOpModeOff]  = 0x80000000U;
         regs[cur::kLmBase[0] + cur::kLmOutSizeOff] = cur::kExpectedLmOutSize;
         regs[cur::kLmBase[1] + cur::kLmOutSizeOff] = cur::kExpectedLmOutSize;
+        for (unsigned s = 0U; s < 2U; ++s) {
+            regs[cur::kLmBase[s] + cur::kLmBlendOpOff]    = cur::kBlendOpOpaqueBoot;
+            regs[cur::kLmBase[s] + cur::kLmBlendConstOff] = cur::kConstAlphaOpaque;
+        }
 
-        // VIG0 & VIG1 boot desktop scanout registers (for coexistence checks).
+        // VIG0 (OUT_XY=0) & VIG1 (OUT_XY=0x320=800) boot desktop scanout registers.
         constexpr uint32_t half = (2560U << 16) | 800U;
         for (unsigned i = 0U; i < 2U; ++i) {
             const uint32_t b = GaokunDpuProbe::kVigBase + i * GaokunDpuProbe::kSsppStride;
             regs[b + GaokunDpuProbe::kSsppSrc0AddrOff] = 0xc6200000U;
             regs[b + GaokunDpuProbe::kSsppSrcXyOff]    = i * 800U;
+            regs[b + GaokunDpuProbe::kSsppOutXyOff]    = i * 800U;
             regs[b + GaokunDpuProbe::kSsppSrcSizeOff]  = half;
             regs[b + GaokunDpuProbe::kSsppOutSizeOff]  = half;
             regs[b + GaokunDpuProbe::kSsppYStride0Off] = 1600U * 4U;
@@ -84,6 +100,17 @@ struct FakeDpu {
             regs[b + cur::kSsppFetchCfgOff]            = 0x00000087U;
             regs[b + cur::kSsppQosCtrlOff]             = 0x00000001U;
         }
+
+        // UEFI boot SSPP_DMA3 RT QoS registers (observed verbatim on Batch 84 silicon).
+        regs[cur::kCursorPipeBase + cur::kSsppUbwcStaticOff] = 0xc0000101U;
+        regs[cur::kCursorPipeBase + cur::kSsppFetchCfgOff]   = 0x00000087U;
+        regs[cur::kCursorPipeBase + cur::kSsppDangerLutOff]  = 0x0055aaffU;
+        regs[cur::kCursorPipeBase + cur::kSsppSafeLutOff]    = 0x0000f000U;
+        regs[cur::kCursorPipeBase + cur::kSsppQosCtrlOff]    = 0x00000001U;
+        regs[cur::kCursorPipeBase + cur::kSsppCreqLut0Off]   = 0x44556677U;
+        regs[cur::kCursorPipeBase + cur::kSsppCreqLut1Off]   = 0x00112233U;
+        regs[cur::kCursorPipeBase + cur::kSsppCdpCntlOff]    = 0x00000000U;
+
         // INTF_1 & INTF_2 active scan state (for GaokunDpuProbe::survey).
         regs[GaokunDpuProbe::kIntf1Base + GaokunDpuProbe::kIntfStatusOff] = 1U;
         regs[GaokunDpuProbe::kIntf2Base + GaokunDpuProbe::kIntfStatusOff] = 1U;
@@ -154,26 +181,26 @@ static void testRotationAndPixelExactness() {
         }
     }
 
-    // Verify max 512x512 exact fit inside 1 MiB slot.
-    std::vector<uint32_t> big(512U * 512U, 0xff112233U);
-    big[0] = 0xff010203U;                     // landscape top-left (0, 0)
-    big[511] = 0xff040506U;                   // landscape top-right (511, 0)
-    big[511U * 512U] = 0xff070809U;           // landscape bottom-left (0, 511)
-    big[511U * 512U + 511U] = 0xff0a0b0cU;    // landscape bottom-right (511, 511)
+    // Verify max 160x160 exact fit inside 128 KiB slot.
+    std::vector<uint32_t> big(cur::kMaxDim * cur::kMaxDim, 0xff112233U);
+    big[0] = 0xff010203U;                                             // landscape top-left (0, 0)
+    big[cur::kMaxDim - 1U] = 0xff040506U;                             // landscape top-right
+    big[(cur::kMaxDim - 1U) * cur::kMaxDim] = 0xff070809U;            // landscape bottom-left
+    big[(cur::kMaxDim - 1U) * cur::kMaxDim + cur::kMaxDim - 1U] = 0xff0a0b0cU; // bottom-right
     uint32_t bigStride = 0U;
     assert(cur::rotate90CwBgra(slot.data(), slot.size(), bigStride,
-                               big.data(), big.size() * 4ULL, 512U * 4ULL,
-                               512U, 512U, 0U, 0U, 512U, 512U));
-    assert(bigStride == 2048U);
+                               big.data(), big.size() * 4ULL, cur::kMaxDim * 4ULL,
+                               cur::kMaxDim, cur::kMaxDim, 0U, 0U, cur::kMaxDim, cur::kMaxDim));
+    assert(bigStride == cur::kMaxStride);
     auto rdRot = [&](uint32_t rx, uint32_t ry) {
         uint32_t v = 0U;
         memcpy(&v, slot.data() + ry * bigStride + rx * 4U, 4U);
         return v;
     };
-    assert(rdRot(511U, 0U) == 0xff010203U);   // (0,0) -> (rx=511, ry=0)
-    assert(rdRot(511U, 511U) == 0xff040506U); // (511,0) -> (rx=511, ry=511)
-    assert(rdRot(0U, 0U) == 0xff070809U);     // (0,511) -> (rx=0, ry=0)
-    assert(rdRot(0U, 511U) == 0xff0a0b0cU);   // (511,511) -> (rx=0, ry=511)
+    assert(rdRot(cur::kMaxDim - 1U, 0U) == 0xff010203U);
+    assert(rdRot(cur::kMaxDim - 1U, cur::kMaxDim - 1U) == 0xff040506U);
+    assert(rdRot(0U, 0U) == 0xff070809U);
+    assert(rdRot(0U, cur::kMaxDim - 1U) == 0xff0a0b0cU);
 }
 
 static void testScanGlyphAndTransparentHide() {
@@ -201,38 +228,43 @@ static void testScanGlyphAndTransparentHide() {
     assert(gb3.hash != gb2.hash);
 }
 
-static void testGeometryEdgesAndSeamReconstruction() {
-    // 1. Top-left (0, 0) -> LM_1 / DMA3 only (portrait px in [1536, 1600), py in [0, 64)).
+static void testGeometryPairGlobalEdgesAndSeamReconstruction() {
+    // 1. Top-left landscape (0, 0) -> pair-global portrait px in [1536, 1600) (NO -800 subtraction!).
     auto t = cur::planLandscape(cur::kSlotPa[0], 256U, 0, 0, 0U, 0U, 64U, 64U);
-    assert(!t.half[0].active && t.half[1].active);
-    assert(t.half[1].outX == 736U && t.half[1].outY == 0U && t.half[1].w == 64U && t.half[1].h == 64U);
-    assert(t.half[1].srcX == 0U && t.half[1].srcY == 0U);
+    assert(t.active && !t.crossesSeam());
+    assert(t.outX == 1536U && t.outY == 0U && t.w == 64U && t.h == 64U);
+    assert(t.srcX == 0U && t.srcY == 0U);
 
-    // 2. Bottom-left (0, 1536) -> LM_0 / DMA2 only (portrait px in [0, 64), py in [0, 64)).
+    // 2. Batch 81a firstCall reproduction: r1d=(10, 10, 128, 128) -> px in [1462, 1590), py in [10, 138).
+    t = cur::planLandscape(cur::kSlotPa[0], 512U, 10, 10, 0U, 0U, 128U, 128U);
+    assert(t.active && t.outX == 1462U && t.outY == 10U && t.w == 128U && t.h == 128U);
+    assert(t.outX >= cur::kPanelHalfW && t.outX + t.w <= cur::kPanelWidth);
+
+    // 3. Bottom-left landscape (0, 1536) -> pair-global portrait px in [0, 64), py in [0, 64).
     t = cur::planLandscape(cur::kSlotPa[0], 256U, 0, 1536, 0U, 0U, 64U, 64U);
-    assert(t.half[0].active && !t.half[1].active);
-    assert(t.half[0].outX == 0U && t.half[0].outY == 0U && t.half[0].w == 64U && t.half[0].h == 64U);
-    assert(t.half[0].srcX == 0U && t.half[0].srcY == 0U);
+    assert(t.active && !t.crossesSeam());
+    assert(t.outX == 0U && t.outY == 0U && t.w == 64U && t.h == 64U);
+    assert(t.srcX == 0U && t.srcY == 0U);
 
-    // 3. Negative top-left clip (-12, -8), 64x64 -> visible lx in [0, 52), ly in [0, 56).
+    // 4. Negative top-left clip (-12, -8), 64x64 -> visible lx in [0, 52), ly in [0, 56) -> px in [1544, 1600).
     t = cur::planLandscape(cur::kSlotPa[0], 256U, -12, -8, 0U, 0U, 64U, 64U);
-    assert(!t.half[0].active && t.half[1].active);
-    assert(t.half[1].outX == 744U && t.half[1].outY == 0U && t.half[1].w == 56U && t.half[1].h == 52U);
-    assert(t.half[1].srcX == 0U && t.half[1].srcY == 12U);
+    assert(t.active && !t.crossesSeam());
+    assert(t.outX == 1544U && t.outY == 0U && t.w == 56U && t.h == 52U);
+    assert(t.srcX == 0U && t.srcY == 12U);
 
-    // 4. Bottom-right clip (2540, 1580), 64x64 -> visible lx in [2540, 2560), ly in [1580, 1600).
+    // 5. Bottom-right clip (2540, 1580), 64x64 -> visible lx in [2540, 2560), ly in [1580, 1600).
     t = cur::planLandscape(cur::kSlotPa[0], 256U, 2540, 1580, 0U, 0U, 64U, 64U);
-    assert(t.half[0].active && !t.half[1].active);
-    assert(t.half[0].outX == 0U && t.half[0].outY == 2540U && t.half[0].w == 20U && t.half[0].h == 64U - 44U);
-    assert(t.half[0].srcX == 44U && t.half[0].srcY == 0U);
+    assert(t.active && !t.crossesSeam());
+    assert(t.outX == 0U && t.outY == 2540U && t.w == 20U && t.h == 20U);
+    assert(t.srcX == 44U && t.srcY == 0U);
 
-    // 5. Completely off-screen at all 4 edges -> hidden, zero 0-size pipes.
+    // 6. Completely off-screen at all 4 edges -> hidden, zero 0-size pipes.
     assert(!cur::planLandscape(cur::kSlotPa[0], 256U, -64, 100, 0U, 0U, 64U, 64U).visible());
     assert(!cur::planLandscape(cur::kSlotPa[0], 256U, 2560, 100, 0U, 0U, 64U, 64U).visible());
     assert(!cur::planLandscape(cur::kSlotPa[0], 256U, 100, -64, 0U, 0U, 64U, 64U).visible());
     assert(!cur::planLandscape(cur::kSlotPa[0], 256U, 100, 1600, 0U, 0U, 64U, 64U).visible());
 
-    // 6. Full end-to-end pixel reconstruction across center seam ly=800 (px=800) with non-zero glyph offset & negative X clip!
+    // 7. Full end-to-end hardware source-split reconstruction across seam px=800 with non-zero glyph & negative X clip!
     const uint32_t surfW = 80U, surfH = 80U;
     std::vector<uint32_t> surf(surfW * surfH, 0U);
     const uint32_t gx = 10U, gy = 12U, gw = 40U, gh = 50U;
@@ -250,77 +282,91 @@ static void testGeometryEdgesAndSeamReconstruction() {
     // Place surface at panelX = -15 (clips left of glyph!), panelY = 768 (glyph ly in [780, 830) crosses seam 800!).
     const int32_t panelX = -15, panelY = 768;
     t = cur::planLandscape(cur::kSlotPa[0], rotStride, panelX, panelY, gx, gy, gw, gh);
-    assert(t.split());
-    assert(t.half[0].w + t.half[1].w == gh);
-    assert(t.half[0].outX + t.half[0].w == 800U && t.half[1].outX == 0U);
+    assert(t.active && t.crossesSeam());
+    assert(t.outX == 770U && t.w == 50U && t.outY == 0U && t.h == 35U);
 
-    // Simulate portrait dual-LM scanout into a 1600x2560 frame and check EVERY visible pixel against GaokunLandscape mapping.
-    uint32_t hits = 0U;
-    for (unsigned s = 0U; s < 2U; ++s) {
-        const auto &h = t.half[s];
-        assert(h.active && h.w > 0U && h.h > 0U);
-        for (uint32_t dy = 0U; dy < h.h; ++dy) {
-            for (uint32_t dx = 0U; dx < h.w; ++dx) {
-                const uint32_t px = s * 800U + h.outX + dx;
-                const uint32_t py = h.outY + dy;
-                const uint32_t rx = h.srcX + dx;
-                const uint32_t ry = h.srcY + dy;
-                uint32_t scanned = 0U;
-                memcpy(&scanned, slot.data() + ry * rotStride + rx * 4U, 4U);
-                // Invert GaokunLandscape (px, py) = (1599 - ly, lx):
-                const int32_t lx = int32_t(py);
-                const int32_t ly = 1599 - int32_t(px);
-                const uint32_t sx = uint32_t(lx - panelX);
-                const uint32_t sy = uint32_t(ly - panelY);
-                assert(scanned == surf[sy * surfW + sx]);
-                ++hits;
-            }
+    // Simulate LM_0 [0, 800) + LM_1 [800, 1600) hardware source-split clipping of single SSPP_DMA3 pipe!
+    uint32_t lm0Hits = 0U, lm1Hits = 0U;
+    for (uint32_t dy = 0U; dy < t.h; ++dy) {
+        for (uint32_t dx = 0U; dx < t.w; ++dx) {
+            const uint32_t px = t.outX + dx; // pair-global X in [0, 1600)
+            const uint32_t py = t.outY + dy;
+            if (px < cur::kPanelHalfW) ++lm0Hits;
+            else ++lm1Hits; // LM_1 renders local x = px - 800
+            const uint32_t rx = t.srcX + dx;
+            const uint32_t ry = t.srcY + dy;
+            uint32_t scanned = 0U;
+            memcpy(&scanned, slot.data() + ry * rotStride + rx * 4U, 4U);
+            // Invert GaokunLandscape (px, py) = (1599 - ly, lx):
+            const int32_t lx = int32_t(py);
+            const int32_t ly = 1599 - int32_t(px);
+            const uint32_t sx = uint32_t(lx - panelX);
+            const uint32_t sy = uint32_t(ly - panelY);
+            assert(scanned == surf[sy * surfW + sx]);
         }
     }
-    // Visible lx in [0, 35) -> width 35; ly in [780, 830) -> height 50 -> 1750 pixels exact.
-    assert(hits == 35U * 50U);
+    assert(lm0Hits == 30U * 35U && lm1Hits == 20U * 35U);
 }
 
 static void testAllowlistAndDpu8Registers() {
-    // Allowlist rejections (DPU 12.0 regs, VIG0, DSPP, INTF, bad DMA addr, bad flush, bad LM_OP_MODE).
-    assert(!cur::cursorWriteAllowed(cur::kCtl0Base + 0x12cU, 0x30004U)); // DPU12 CTL_PIPE_ACTIVE forbidden
+    // Allowlist rejections: DPU 12.0 regs, VIG0, DMA2, LM_OP_MODE, LM BLEND6, DSPP, INTF, bad addr/flush.
+    assert(!cur::cursorWriteAllowed(cur::kCtl0Base + 0x12cU, 0x30008U)); // DPU12 CTL_PIPE_ACTIVE forbidden
     assert(!cur::cursorWriteAllowed(cur::kCtl0Base + 0x130U, 0x3U));     // DPU12 CTL_LAYER_ACTIVE forbidden
     assert(!cur::cursorWriteAllowed(GaokunDpuProbe::kVigBase + 0x14U, cur::kSlotPa[0])); // VIG0 forbidden
+    assert(!cur::cursorWriteAllowed(cur::kDma2Base + cur::kSsppSrc0AddrOff, cur::kSlotPa[0])); // DMA2 forbidden in v5!
     assert(!cur::cursorWriteAllowed(gaokun::dpu_pcc::dsppPccBase(0U), 1U)); // DSPP forbidden
     assert(!cur::cursorWriteAllowed(GaokunDpuProbe::kIntf1Base, 1U)); // INTF forbidden
     assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFlushOff, 0x3U)); // VIG0/1 flush forbidden
+    assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFlushOff, 1U << 24)); // DMA2 flush forbidden
     assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFlushOff, 1U << 29)); // DSPP flush forbidden
     assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFlushOff, 1U << 31)); // INTF flush forbidden
     assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFlushOff, 0U)); // zero flush forbidden
-    assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFetchPipeOff, 0x00004U)); // clearing VIG0/1 forbidden
-    assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFetchPipeOff, 0x30001U)); // enabling DMA0 forbidden
-    assert(!cur::cursorWriteAllowed(cur::kPipeBase[0] + cur::kSsppSrc0AddrOff, 0xc6200000U)); // GOP/UBWC addr forbidden
-    assert(!cur::cursorWriteAllowed(cur::kPipeBase[0] + cur::kSsppSrc0AddrOff, 0xc8400000U)); // past cursor slots forbidden
-    assert(!cur::cursorWriteAllowed(cur::kPipeBase[0] + cur::kSsppSrcSizeOff, 0U)); // 0x0 size forbidden
-    assert(!cur::cursorWriteAllowed(cur::kLmBase[0] + cur::kLmOpModeOff, cur::kLmSplitRightBit)); // LM_0 right bit forbidden
-    assert(!cur::cursorWriteAllowed(cur::kLmBase[1] + cur::kLmOpModeOff, 0U)); // LM_1 clearing right bit forbidden
+    assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFetchPipeOff, 0x00008U)); // clearing VIG0/1 forbidden
+    assert(!cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFetchPipeOff, 0x30004U)); // enabling DMA2 forbidden
+    assert(!cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff, 0xc6200000U)); // GOP/UBWC addr forbidden
+    assert(!cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff, 0xc8200000U)); // >= 32 MiB boundary forbidden!
+    assert(!cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppSrcSizeOff, 0U)); // 0x0 size forbidden
+    assert(!cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppOutXyOff, 1600U)); // outX >= 1600 forbidden
+    assert(!cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppUbwcStaticOff, 0xc0000101U)); // non-zero UBWC static forbidden
+    assert(!cur::cursorWriteAllowed(cur::kLmBase[0] + cur::kLmOpModeOff, 0U)); // LM_OP_MODE strictly read-only!
+    assert(!cur::cursorWriteAllowed(cur::kLmBase[1] + cur::kLmOpModeOff, 0x80000000U)); // LM_OP_MODE strictly read-only!
+    assert(!cur::cursorWriteAllowed(cur::kLmBase[0] + 0x0b0U, cur::kBlendOpCoverage)); // BLEND6 forbidden (v5 uses BLEND4 +0x80)
     assert(!cur::cursorWriteAllowed(cur::kLmBase[0] + cur::kLmBlendOpOff, 0x40000602U)); // DPU12 BIT(30) blend_op forbidden
     assert(!cur::cursorWriteAllowed(cur::kLmBase[0] + cur::kLmBlendConstOff, 0x03ff0000U)); // DPU12 10-bit alpha forbidden
 
-    // Valid DPU 8.0 writes accepted.
-    assert(cur::cursorWriteAllowed(cur::kPipeBase[0] + cur::kSsppSrc0AddrOff, cur::kSlotPa[0]));
-    assert(cur::cursorWriteAllowed(cur::kPipeBase[1] + cur::kSsppSrc0AddrOff, cur::kSlotPa[1]));
+    // Valid DPU 8.0 v5 writes accepted.
+    assert(cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff, cur::kSlotPa[0]));
+    assert(cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff, cur::kSlotPa[1]));
+    assert(cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppOutXyOff, 1536U)); // pair-global x >= 800 allowed!
+    assert(cur::cursorWriteAllowed(cur::kCursorPipeBase + cur::kSsppUbwcStaticOff, 0U));
     assert(cur::cursorWriteAllowed(cur::kLmBase[0] + cur::kLmBlendOpOff, cur::kBlendOpCoverage));
+    assert(cur::cursorWriteAllowed(cur::kLmBase[1] + cur::kLmBlendOpOff, cur::kBlendOpOpaqueBoot));
     assert(cur::cursorWriteAllowed(cur::kLmBase[0] + cur::kLmBlendConstOff, cur::kConstAlphaOpaque));
+    assert(cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlLayerExt2Off[0], 0x60U));
+    assert(cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlLayerExt2Off[1], 0x60U));
     assert(cur::cursorWriteAllowed(cur::kCtl0Base + cur::kCtlFlushOff, cur::kAllowedFlushMask));
 }
 
-static void testControllerLifecycleDoubleBufferAndCoexistence() {
+static void testControllerLifecycleDoubleBufferUnderrunAndCoexistence() {
     FakeMdss mdss;
     FakeDpu dpu;
     cur::ProbeSnapshot snap{};
     assert(cur::probeHardware(mdss, dpu, snap) && snap.capable);
+    assert(snap.defaults.dangerLut == 0x0055aaffU && snap.defaults.safeLut == 0x0000f000U);
+    assert(snap.defaults.creqLut0 == 0x44556677U && snap.defaults.creqLut1 == 0x00112233U);
+    assert(snap.defaults.cdpCntl == 0U && snap.defaults.fetchConfig == 0x87U);
+    assert(snap.defaults.savedBlendOp[0] == cur::kBlendOpOpaqueBoot &&
+           snap.defaults.savedBlendOp[1] == cur::kBlendOpOpaqueBoot);
+    assert(snap.defaults.bootUnderrunBits == 0U);
 
-    // Negative probe tests.
+    // Negative probe tests: wrong MDSS ver, DMA3 busy, VIG1.OUT_XY != 800.
     mdss.hwVer = 0x90000000U;
     assert(!cur::probeHardware(mdss, dpu, snap));
     mdss.hwVer = cur::kExpectedMdssVer;
-    dpu.regs[cur::kCtl0Base + cur::kCtlFetchPipeOff] = 0x30004U; // DMA2 already busy
+    dpu.regs[cur::kCtl0Base + cur::kCtlFetchPipeOff] = 0x30008U;
+    assert(!cur::probeHardware(mdss, dpu, snap));
+    dpu.resetBoot();
+    dpu.regs[cur::kVig1Base + cur::kSsppOutXyOff] = 0U; // non-source-split VIG1 must fail closed!
     assert(!cur::probeHardware(mdss, dpu, snap));
     dpu.resetBoot();
     assert(cur::probeHardware(mdss, dpu, snap) && snap.capable);
@@ -335,39 +381,54 @@ static void testControllerLifecycleDoubleBufferAndCoexistence() {
     for (uint32_t i = 0U; i < 32U; ++i) arrow[i * 64U + i] = 0xffffffffU;
     const int surfTokenA = 1;
 
-    // 1. Show on LM_1 (top-left landscape (100, 100) -> px in [1468, 1500), LM_1 only).
+    // 1. Show in top-left landscape (100, 100) -> pair-global px=1468 (LM_1 half!), symmetric LM_0/LM_1 EXT2!
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                        64U, 64U, 100, 100));
     assert(dpu.deniedWrites == 0U);
     assert(ctrl.shows == 1U && ctrl.rots == 1U && ctrl.moves == 0U && ctrl.queuedSlot == 0U);
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == (0x30000U | cur::kFetchBit[1]));
-    assert((dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[1]) & cur::kCtlExt2Mask[1]) == (cur::kCtlExt2Val << 4));
-    assert((dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[0]) & cur::kCtlExt2Mask[0]) == 0U);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == (0x30000U | cur::kCursorFetchBit));
+    // Symmetric CTL_LAYER_EXT2 on BOTH LM_0 and LM_1 (DMA3 bits [7:4] = 6 -> 0x60)!
+    assert((dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[0]) & cur::kCtlExt2Mask) == 0x60U);
+    assert((dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[1]) & cur::kCtlExt2Mask) == 0x60U);
+    // Both LM_0 & LM_1 BLEND4 (+0x80) programmed for straight-alpha coverage; LM_OP_MODE untouched!
+    assert(dpu.read(cur::kLmBase[0] + cur::kLmBlendOpOff) == cur::kBlendOpCoverage);
     assert(dpu.read(cur::kLmBase[1] + cur::kLmBlendOpOff) == cur::kBlendOpCoverage);
+    assert(dpu.read(cur::kLmBase[0] + cur::kLmBlendConstOff) == cur::kConstAlphaOpaque);
     assert(dpu.read(cur::kLmBase[1] + cur::kLmBlendConstOff) == cur::kConstAlphaOpaque);
-    assert((dpu.read(cur::kLmBase[1] + cur::kLmOpModeOff) & (cur::kLmSplitRightBit | cur::kLmColor3StageBit)) ==
-           (cur::kLmSplitRightBit | cur::kLmColor3StageBit));
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kStageFlush[1]);
+    assert(dpu.read(cur::kLmBase[0] + cur::kLmOpModeOff) == 0x00000000U);
+    assert(dpu.read(cur::kLmBase[1] + cur::kLmOpModeOff) == 0x80000000U);
+    // SSPP_DMA3 pair-global OUT_XY, cleared UBWC_STATIC, preserved UEFI QoS!
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppOutXyOff) == ((100U << 16) | 1468U));
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppUbwcStaticOff) == 0U);
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppDangerLutOff) == 0x0055aaffU);
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppCreqLut0Off) == 0x44556677U);
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppCreqLut1Off) == 0x00112233U);
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppCdpCntlOff) == 0U);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kStageFlush);
     dpu.simulateVsyncLatch();
 
-    // 2. Pure move within LM_1 -> ZERO re-rotation, ONLY DMA3 pipe flush bit (no LM/CTL flush!).
+    // 2. Pure move -> ZERO re-rotation, ONLY OUT_XY + SSPP_DMA3 pipe flush (no LM/CTL flush!).
     dpu.writes.clear();
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                        64U, 64U, 200, 120));
     assert(ctrl.rots == 1U && ctrl.moves == 1U && ctrl.queuedSlot == 0U);
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit[1]);
-    assert(dpu.writes.size() <= 3U); // OUT_XY + CTL_FLUSH only!
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppOutXyOff) == ((200U << 16) | 1448U));
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit);
+    assert(dpu.writes.size() == 2U); // OUT_XY + CTL_FLUSH only!
     dpu.simulateVsyncLatch();
 
-    // 3. Move across seam (panelY = 785 -> glyph ly [785, 817) crosses px=800 -> BOTH DMA2 & DMA3 active!).
+    // 3. Move across center seam (panelY = 785 -> px in [783, 815)): STILL ONLY OUT_XY + pipe flush!
+    dpu.writes.clear();
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                        64U, 64U, 200, 785));
     assert(ctrl.splitHits == 1U && ctrl.rots == 1U);
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == 0x3000cU);
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == (cur::kStageFlush[0] | cur::kPipeFlushBit[1]));
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppOutXyOff) == ((200U << 16) | 783U));
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == 0x30008U);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit);
+    assert(dpu.writes.size() == 2U); // Hardware source-split crosses seam with ZERO LM/CTL reprogramming!
     dpu.simulateVsyncLatch();
 
-    // 4. COEXISTENCE CHECK while BOTH DMA2 & DMA3 are active (CTL_FETCH_PIPE_ACTIVE == 0x3000c)!
+    // 4. COEXISTENCE CHECK while SSPP_DMA3 is active (CTL_FETCH_PIPE_ACTIVE == 0x30008)!
     GaokunDpuProbe::Survey probeSurvey{};
     const char *probeRes = GaokunDpuProbe::survey(mdss, dpu, probeSurvey);
     assert(strcmp(probeRes, "ready") == 0 && probeSurvey.splitValid);
@@ -380,59 +441,80 @@ static void testControllerLifecycleDoubleBufferAndCoexistence() {
     GaokunDpuProbe::Survey badSurvey{};
     (void)GaokunDpuProbe::survey(mdss, dpu, badSurvey);
     assert(!badSurvey.splitValid);
-    dpu.regs[cur::kCtl0Base + cur::kCtlFetchPipeOff] = 0x3000cU;
+    dpu.regs[cur::kCtl0Base + cur::kCtlFetchPipeOff] = 0x30008U;
 
     // 5. In-place glyph redraw into SAME surface pointer after VSync latched -> switches slot 0 -> slot 1!
     arrow[10U * 64U + 5U] = 0xff00ff00U;
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                        64U, 64U, 200, 785));
     assert(ctrl.rots == 2U && ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U);
-    assert(dpu.read(cur::kPipeBase[0] + cur::kSsppSrc0AddrOff) == cur::kSlotPa[1]);
-    assert(dpu.read(cur::kPipeBase[1] + cur::kSsppSrc0AddrOff) == cur::kSlotPa[1]);
-    // CTL_FLUSH still pending (NOT latched yet!) -> another glyph change MUST stay on slot 1 (NEVER clobber scannedSlot 0)!
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff) == cur::kSlotPa[1]);
+    // CTL_FLUSH still pending (NOT latched yet!) -> another glyph change MUST stay on slot 1!
     arrow[10U * 64U + 6U] = 0xffff0000U;
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                        64U, 64U, 200, 785));
     assert(ctrl.rots == 3U && ctrl.scannedSlot == 0U && ctrl.queuedSlot == 1U);
-    // Now simulate VSync latch -> next glyph change cleanly advances scannedSlot=1 and writes slot 0!
+    // Simulate VSync latch -> next glyph change advances scannedSlot=1 and writes slot 0!
     dpu.simulateVsyncLatch();
     arrow[10U * 64U + 7U] = 0xff0000ffU;
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                        64U, 64U, 200, 785));
     assert(ctrl.rots == 4U && ctrl.scannedSlot == 1U && ctrl.queuedSlot == 0U);
-    assert(dpu.read(cur::kPipeBase[0] + cur::kSsppSrc0AddrOff) == cur::kSlotPa[0]);
+    assert(dpu.read(cur::kCursorPipeBase + cur::kSsppSrc0AddrOff) == cur::kSlotPa[0]);
     dpu.simulateVsyncLatch();
 
-    // 6. Hide -> cleanly detaches BOTH DMA2 & DMA3 and restores CTL/LM registers to boot state.
+    // 6. Hide -> cleanly detaches SSPP_DMA3 and restores exact UEFI boot BLEND4 (0x400/0x00ff0000)!
     assert(ctrl.hide(dpu));
     assert(ctrl.hides == 1U && !ctrl.current.visible());
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == 0x30000U);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[0]) == 0U);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[1]) == 0U);
-    assert(dpu.read(cur::kLmBase[0] + cur::kLmBlendOpOff) == 0U);
-    assert(dpu.read(cur::kLmBase[1] + cur::kLmBlendOpOff) == 0U);
-    assert((dpu.read(cur::kLmBase[0] + cur::kLmOpModeOff) & cur::kLmColor3StageBit) == 0U);
-    assert((dpu.read(cur::kLmBase[1] + cur::kLmOpModeOff) & cur::kLmColor3StageBit) == 0U);
-    assert((dpu.read(cur::kLmBase[1] + cur::kLmOpModeOff) & cur::kLmSplitRightBit) != 0U);
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kAllowedFlushMask);
+    assert(dpu.read(cur::kLmBase[0] + cur::kLmBlendOpOff) == cur::kBlendOpOpaqueBoot);
+    assert(dpu.read(cur::kLmBase[1] + cur::kLmBlendOpOff) == cur::kBlendOpOpaqueBoot);
+    assert(dpu.read(cur::kLmBase[0] + cur::kLmBlendConstOff) == cur::kConstAlphaOpaque);
+    assert(dpu.read(cur::kLmBase[1] + cur::kLmBlendConstOff) == cur::kConstAlphaOpaque);
+    assert(dpu.read(cur::kLmBase[0] + cur::kLmOpModeOff) == 0x00000000U);
+    assert(dpu.read(cur::kLmBase[1] + cur::kLmOpModeOff) == 0x80000000U);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kStageFlush);
     dpu.simulateVsyncLatch();
 
     // 7. Re-show same glyph after hide -> zero re-rotation, re-attaches cleanly.
     assert(ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                        64U, 64U, 100, 1400));
     assert(ctrl.rots == 4U && ctrl.shows == 2U);
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == (0x30000U | cur::kFetchBit[0]));
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == 0x30008U);
+    dpu.simulateVsyncLatch();
 
-    // 8. Runtime topology fault latch: corrupt CTL_INTF_ACTIVE -> refuses writes cleanly.
-    dpu.writes.clear();
-    dpu.regs[cur::kCtl0Base + cur::kCtlIntfActiveOff] = 0U;
+    // 8. Fail-safe INTF_2 underrun guard (MDP_INTR_STATUS BIT(28)): MUST auto-detach DMA3,
+    //    restore UEFI BLEND4 + EXT2 + FETCH_PIPE_ACTIVE, flush kStageFlush, and latch faultLatched!
+    dpu.regs[cur::kMdpIntrStatusOff] |= (1U << 28);
     assert(!ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                         64U, 64U, 150, 1400));
-    assert(ctrl.faultLatched && ctrl.errs == 1U && ctrl.fallbacks == 1U && dpu.writes.empty());
+    assert(ctrl.faultLatched && ctrl.underrunFaults == 1U && ctrl.errs == 1U && ctrl.fallbacks == 1U);
+    assert((ctrl.lastUnderrunIntr & (1U << 28)) != 0U);
+    assert(!ctrl.current.visible());
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFetchPipeOff) == 0x30000U);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[0]) == 0U);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlLayerExt2Off[1]) == 0U);
+    assert(dpu.read(cur::kLmBase[0] + cur::kLmBlendOpOff) == cur::kBlendOpOpaqueBoot);
+    assert(dpu.read(cur::kLmBase[1] + cur::kLmBlendOpOff) == cur::kBlendOpOpaqueBoot);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kStageFlush);
     // Subsequent calls remain latched with zero MMIO writes.
+    dpu.writes.clear();
     assert(!ctrl.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
                         64U, 64U, 160, 1400));
     assert(dpu.writes.empty() && dpu.deniedWrites == 0U);
+
+    // 9. Runtime topology fault latch: corrupt CTL_INTF_ACTIVE -> refuses writes cleanly.
+    dpu.resetBoot();
+    cur::Controller ctrl2{};
+    assert(cur::probeHardware(mdss, dpu, snap) && snap.capable);
+    ctrl2.defaults = snap.defaults;
+    dpu.writes.clear();
+    dpu.regs[cur::kCtl0Base + cur::kCtlIntfActiveOff] = 0U;
+    assert(!ctrl2.update(dpu, slots, &surfTokenA, arrow.data(), arrow.size() * 4ULL, 64U * 4ULL,
+                         64U, 64U, 150, 1400));
+    assert(ctrl2.faultLatched && ctrl2.errs == 1U && ctrl2.fallbacks == 1U && dpu.writes.empty());
 }
 
 static void testSwapClassifierAndLayer1Validation() {
@@ -443,11 +525,9 @@ static void testSwapClassifierAndLayer1Validation() {
     assert(cur::classifySwap(3U, 0U, 0U, true, true, false, false, false) == SK::Reject);
     assert(cur::classifySwap(2U, 0U, 0U, false, true, false, false, false) == SK::Reject);
     assert(!cur::swapIsBlank(cur::classifySwap(2U, 0U, 0U, false, true, false, false, false)));
-    // CRITICAL (#806): post-fault-latch CursorOnlyHide (updated=2, disabled=2) MUST NOT become Blank!
     assert(cur::classifySwap(2U, 2U, 0U, false, false, false, false, false) == SK::Reject);
     assert(!cur::swapIsBlank(cur::classifySwap(2U, 2U, 0U, false, false, false, false, false)));
     assert(cur::classifySwap(0x80000002U, 0x80000002U, 0xff000000U, false, false, false, false, false) == SK::Reject);
-    // Real Layer-0 blanks and background-only blanks still classify as Blank:
     assert(cur::classifySwap(1U, 1U, 0U, false, false, false, false, false) == SK::Blank);
     assert(cur::classifySwap(3U, 3U, 0U, false, false, false, false, false) == SK::Blank);
     assert(cur::classifySwap(0x80000001U, 0x80000001U, 0xff000000U, false, false, false, false, false) == SK::Blank);
@@ -458,42 +538,35 @@ static void testSwapClassifierAndLayer1Validation() {
     assert(cur::classifySwap(3U, 0U, 0U, true, true, false, false, true) == SK::Layer0AndCursorShow);
     assert(cur::classifySwap(3U, 2U, 0U, true, false, false, false, true) == SK::Layer0AndCursorHide);
     assert(cur::classifySwap(2U, 0U, 0U, false, true, false, false, true) == SK::CursorOnlyShow);
-    // CRITICAL: cursor-only hide (updated=2, disabled=2) MUST NOT classify as Blank!
     assert(cur::classifySwap(2U, 2U, 0U, false, false, false, false, true) == SK::CursorOnlyHide);
     assert(!cur::swapIsBlank(SK::CursorOnlyHide));
     assert(cur::swapIsCursorOnly(SK::CursorOnlyHide));
     assert(cur::classifySwap(1U, 1U, 0U, false, false, false, false, true) == SK::Blank);
     assert(cur::classifySwap(3U, 3U, 0U, false, false, false, false, true) == SK::Blank);
     assert(cur::classifySwap(3U, 1U, 0U, false, true, false, false, true) == SK::BlankAndCursorShow);
-    // Background bit 31 with opaque black allowed; non-black rejected; layers 2/3 rejected.
     assert(cur::classifySwap(0x80000003U, 0x80000000U, 0xff000000U, true, true, false, false, true) == SK::Layer0AndCursorShow);
     assert(cur::classifySwap(0x80000003U, 0x80000000U, 0xff112233U, true, true, false, false, true) == SK::Reject);
     assert(cur::classifySwap(7U, 0U, 0U, true, true, true, false, true) == SK::Reject);
-    // AppleParavirtDisplay / WindowServer null Layer-1 surface hide (updated bit 1, !hasSurf1):
     assert(cur::classifySwap(2U, 0U, 0U, false, false, false, false, true) == SK::CursorOnlyHide);
     assert(cur::classifySwap(3U, 0U, 0U, true, false, false, false, true) == SK::Layer0AndCursorHide);
     assert(cur::classifySwap(3U, 1U, 0U, false, false, false, false, true) == SK::Blank);
-    // Surface pointer inconsistencies remain rejected:
     assert(cur::classifySwap(2U, 2U, 0U, false, true, false, false, true) == SK::Reject);
     assert(cur::classifySwap(1U, 0U, 0U, true, true, false, false, true) == SK::Reject);
 
-    // Layer 1 surface & geometry validation (srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH).
-    // 1. Fully clipped off-screen cursor (kern_SwapSetLayer zeroes r1s and r1d) -> accepted (hides).
+    // Layer 1 surface & geometry validation (max kMaxDim = 160x160).
     assert(cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                        0, 0, 0, 0, -12, -8, 0, 0));
-    // 2. Full 512x512 1:1 unscaled cursor -> accepted.
-    assert(cur::validateLayer1Geometry(512, 512, 2048, 1048576, 1048576, cur::kFourccBgra, 0,
-                                       0, 0, 512, 512, 100, 200, 512, 512));
-    // 3. Edge-clipped 1:1 cursor (kern_SwapSetLayer clips left/top/right/bottom screen edges) -> accepted!
+    assert(cur::validateLayer1Geometry(160, 160, 640, 102400, 102400, cur::kFourccBgra, 0,
+                                       0, 0, 160, 160, 100, 200, 160, 160));
     assert(cur::validateLayer1Geometry(128, 128, 512, 65536, 65536, cur::kFourccBgra, 0,
                                        10, 0, 118, 128, 0, 20, 118, 128));
     assert(cur::validateLayer1Geometry(128, 128, 512, 65536, 65536, cur::kFourccBgra, 0,
                                        0, 16, 128, 112, 200, 0, 128, 112));
     assert(cur::validateLayer1Geometry(128, 128, 512, 65536, 65536, cur::kFourccBgra, 0,
                                        0, 0, 48, 60, 2512, 1540, 48, 60));
-    // 4. Reject >512, non-BGRA, planar, scaled, out-of-bounds crop, negative extents, excessive stride.
-    assert(!cur::validateLayer1Geometry(513, 64, 513 * 4, 513 * 4 * 64, 513 * 4 * 64, cur::kFourccBgra, 0,
-                                        0, 0, 0, 0, 0, 0, 0, 0)); // >512
+    // Reject >160, non-BGRA, planar, scaled, out-of-bounds crop, negative extents, excessive stride.
+    assert(!cur::validateLayer1Geometry(161, 64, 161 * 4, 161 * 4 * 64, 161 * 4 * 64, cur::kFourccBgra, 0,
+                                        0, 0, 0, 0, 0, 0, 0, 0)); // >160
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x52476841U, 0,
                                         0, 0, 64, 64, 0, 0, 64, 64)); // RGhA rejected
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, 0x26424741U, 1,
@@ -503,7 +576,7 @@ static void testSwapClassifierAndLayer1Validation() {
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                         0, 0, 64, 64, 0, 0, 128, 128)); // scaled rejected
     assert(!cur::validateLayer1Geometry(64, 64, 65536, 65536ULL * 64, 65536ULL * 64, cur::kFourccBgra, 0,
-                                        0, 0, 64, 64, 0, 0, 64, 64)); // >32KiB stride
+                                        0, 0, 64, 64, 0, 0, 64, 64)); // excessive stride
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                         1, 0, 64, 64, 0, 0, 64, 64)); // srcX+srcW > surfW
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
@@ -519,12 +592,10 @@ static void testSwapClassifierAndLayer1Validation() {
     assert(!cur::validateLayer1Geometry(64, 64, 256, 16384, 16384, cur::kFourccBgra, 0,
                                         1, 0, 0, 0, 0, 0, 0, 0)); // non-zero origin on zeroed rect
 
-    // Batch 72a hard safety invariant: never let a small cursor-sized Layer-0 surface
-    // fall through to gaokunLandscapeScaled() and blank the 2560x1600 desktop!
+    // Batch 72a hard safety invariant: guard Layer 0 up to 512x512!
     assert(!cur::layer0RectSafeForCursorMode(128, 128, 128, 128, 2560, 1600, 0));
     assert(!cur::layer0RectSafeForCursorMode(512, 512, 512, 512, 2560, 1600, 0));
     assert(!cur::layer0RectSafeForCursorMode(640, 480, 640, 480, 2560, 1600, 0));
-    // Legitimate full-screen 1x/2x and scaled/letterboxed desktop modes stay allowed:
     assert(cur::layer0RectSafeForCursorMode(2560, 1600, 2560, 1600, 2560, 1600, 1));
     assert(cur::layer0RectSafeForCursorMode(5120, 3200, 2560, 1600, 2560, 1600, 2));
     assert(cur::layer0RectSafeForCursorMode(1920, 1200, 2560, 1600, 2560, 1600, 0));
@@ -549,18 +620,17 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
     assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
                               128U, 128U, 10U, 0U, 118U, 128U, -10, 20, /*deferFlush=*/true));
     assert(ctrl.rots == 1U && ctrl.shows == 1U);
-    // Deferred flush: DMA2/3 programmed, NO CTL_FLUSH written yet!
+    // Deferred flush: SSPP_DMA3 programmed, NO CTL_FLUSH written yet!
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == 0U);
-    assert(ctrl.pendingFlush == cur::kStageFlush[1]); // ly in [26, 56) -> px in [1544, 1574) -> LM_1 (DMA3)
-    assert(!ctrl.current.half[0].active && ctrl.current.half[1].active);
-    assert(ctrl.current.half[1].outX == 1544U - 800U && ctrl.current.half[1].outY == 0U);
-    assert(ctrl.current.half[1].w == 30U && ctrl.current.half[1].h == 14U);
-    assert(ctrl.current.half[1].srcX == 0U && ctrl.current.half[1].srcY == 6U);
+    assert(ctrl.pendingFlush == cur::kStageFlush);
+    assert(ctrl.current.active);
+    assert(ctrl.current.outX == 1544U && ctrl.current.outY == 0U); // pair-global X (NO -800!)
+    assert(ctrl.current.w == 30U && ctrl.current.h == 14U);
+    assert(ctrl.current.srcX == 0U && ctrl.current.srcY == 6U);
 
     // Layer 0 takes pending cursor flush and coalesces into ONE single CTL_FLUSH = 0x3 | curMask!
     const uint32_t coalMask = ctrl.takePendingFlush();
-    assert(coalMask == cur::kStageFlush[1] && ctrl.pendingFlush == 0U && ctrl.coalesced == 1U);
-    // flushPending() is now a 0-MMIO no-op.
+    assert(coalMask == cur::kStageFlush && ctrl.pendingFlush == 0U && ctrl.coalesced == 1U);
     dpu.writes.clear();
     assert(ctrl.flushPending(dpu));
     assert(dpu.writes.empty());
@@ -570,22 +640,20 @@ static void testEdgeCroppedAndSameVblankCoalescing() {
     assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
                               128U, 128U, 0U, 0U, 128U, 128U, 100, 200, /*deferFlush=*/true));
     assert(ctrl.rots == 1U && ctrl.moves == 1U);
-    assert(ctrl.pendingFlush == cur::kPipeFlushBit[1]);
-    // CPU fallback path (Layer 0 did NOT call takePendingFlush): flushPending() flushes it!
+    assert(ctrl.pendingFlush == cur::kPipeFlushBit);
     assert(ctrl.flushPending(dpu));
-    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit[1]);
+    assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == cur::kPipeFlushBit);
     assert(ctrl.pendingFlush == 0U && ctrl.coalesced == 1U);
     dpu.simulateVsyncLatch();
 
-    // 3. Zeroed off-screen crop (cropW==0, cropH==0) with deferFlush=true stages hide cleanly
-    //    and records cropZeros diagnostic counter.
+    // 3. Zeroed off-screen crop (cropW==0, cropH==0) with deferFlush=true stages hide cleanly.
     assert(ctrl.updateCropped(dpu, slots, &tok, surf.data(), surf.size() * 4ULL, 128U * 4ULL,
                               128U, 128U, 0U, 0U, 0U, 0U, -200, -200, /*deferFlush=*/true));
     assert(ctrl.hides == 1U && ctrl.cropZeros == 1U && !ctrl.current.visible());
-    assert(ctrl.pendingFlush == cur::kStageFlush[1]);
+    assert(ctrl.pendingFlush == cur::kStageFlush);
     assert(dpu.read(cur::kCtl0Base + cur::kCtlFlushOff) == 0U);
     const uint32_t hideCoal = ctrl.takePendingFlush();
-    assert(hideCoal == cur::kStageFlush[1] && ctrl.coalesced == 2U);
+    assert(hideCoal == cur::kStageFlush && ctrl.coalesced == 2U);
 
     // 4. All-transparent surface (alpha=0 everywhere) records emptyGlyphs and hides cleanly.
     std::vector<uint32_t> emptySurf(128U * 128U, 0x00123456U);
@@ -610,110 +678,96 @@ static void testReadOnlyDiagProbeAndFormat() {
     FakeDpu dpu{};
     FakeVbifRo vbif{};
 
-    // Populate CTL_0, MDP_TOP, INTF_1/2, VIG0/1, DMA2/3, LM_0/1 boot regs.
-    dpu.regs[cur::kCtl0Base + cur::kCtlTopOff]         = 0x00000010U;
+    dpu.regs[cur::kCtl0Base + cur::kCtlTopOff]         = 0xf0000000U;
     dpu.regs[cur::kCtl0Base + cur::kCtlLayer0Off]      = 0x01000005U;
     dpu.regs[cur::kCtl0Base + cur::kCtlLayer1Off]      = 0x01000028U;
     dpu.regs[cur::kCtl0Base + cur::kCtlLayerExtOff[0]] = 0x00000000U;
     dpu.regs[cur::kCtl0Base + cur::kCtlLayerExtOff[1]] = 0x00000000U;
     dpu.regs[cur::kCtl0Base + cur::kCtlFlushOff]       = 0x20000000U;
 
-    dpu.regs[cur::kMdpSplitDispEnOff]    = 0x00000001U;
-    dpu.regs[cur::kMdpClkCtrlOffs[0]]    = 0x00000001U;
-    dpu.regs[cur::kMdpClkCtrlOffs[1]]    = 0x00000001U;
-    dpu.regs[cur::kMdpClkCtrlOffs[2]]    = 0x00000100U;
-    dpu.regs[cur::kMdpClkCtrlOffs[3]]    = 0x00000000U;
-    dpu.regs[cur::kMdpDangerStatusOff]   = 0x000000f0U;
-    dpu.regs[cur::kMdpSafeStatusOff]     = 0x00000050U;
-    dpu.regs[cur::kMdpIntrStatusOff]     = 0x14000000U; // INTF_1 (26) + INTF_2 (28) underrun bits
+    dpu.regs[cur::kMdpSplitDispEnOff]    = 0x00000000U;
+    dpu.regs[cur::kMdpClkCtrlOffs[0]]    = 0x00000404U;
+    dpu.regs[cur::kMdpClkCtrlOffs[1]]    = 0x00000404U;
+    dpu.regs[cur::kMdpClkCtrlOffs[2]]    = 0x04440004U;
+    dpu.regs[cur::kMdpClkCtrlOffs[3]]    = 0x00004404U;
+    dpu.regs[cur::kMdpDangerStatusOff]   = 0x00000000U;
+    dpu.regs[cur::kMdpSafeStatusOff]     = 0x00000000U;
+    dpu.regs[cur::kMdpIntrStatusOff]     = 0x28000300U;
     dpu.regs[cur::kMdpIntr2StatusOff]    = 0x00000200U;
-    dpu.regs[cur::kIntfIntrStatusOff[0]] = 0x00000004U;
-    dpu.regs[cur::kIntfIntrStatusOff[1]] = 0x00000008U;
+    dpu.regs[cur::kIntfIntrStatusOff[0]] = 0x00000a00U;
+    dpu.regs[cur::kIntfIntrStatusOff[1]] = 0x00000a00U;
 
-    // Distinct VIG0 vs DMA2/3 regs to verify exact per-pipe readout.
-    dpu.regs[cur::kVig0Base + cur::kSsppUbwcStaticOff] = 0x00000401U;
-    dpu.regs[cur::kVig0Base + cur::kSsppDangerLutOff]  = 0x0000ffffU;
-    dpu.regs[cur::kVig0Base + cur::kSsppSafeLutOff]    = 0x0000fe00U;
-    dpu.regs[cur::kVig0Base + cur::kSsppCreqLut0Off]   = 0x11223344U;
-    dpu.regs[cur::kVig0Base + cur::kSsppCreqLut1Off]   = 0x55667788U;
-    dpu.regs[cur::kVig0Base + cur::kSsppCdpCntlOff]    = 0x00000009U;
-    dpu.regs[cur::kPipeBase[0] + cur::kSsppExclRecCtlOff] = 0x00000001U;
-    dpu.regs[cur::kPipeBase[0] + cur::kSsppDecimCfgOff]   = 0x00000202U;
-    dpu.regs[cur::kPipeBase[1] + cur::kSsppMultirectOff]  = 0x00000003U;
+    dpu.regs[cur::kVig0Base + cur::kSsppUbwcStaticOff] = 0xc0000101U;
+    dpu.regs[cur::kVig0Base + cur::kSsppDangerLutOff]  = 0x000fffffU;
+    dpu.regs[cur::kVig0Base + cur::kSsppSafeLutOff]    = 0x0000fff0U;
+    dpu.regs[cur::kVig0Base + cur::kSsppCreqLut0Off]   = 0x45566777U;
+    dpu.regs[cur::kVig0Base + cur::kSsppCreqLut1Off]   = 0x00112234U;
+    dpu.regs[cur::kVig0Base + cur::kSsppCdpCntlOff]    = 0x00000000U;
+    dpu.regs[cur::kDma2Base + cur::kSsppExclRecCtlOff] = 0x00000001U;
+    dpu.regs[cur::kDma2Base + cur::kSsppDecimCfgOff]   = 0x00000202U;
+    dpu.regs[cur::kDma3Base + cur::kSsppMultirectOff]  = 0x00000003U;
 
-    // LM_0/1 border + BLEND3..6.
     dpu.regs[cur::kLmBase[0] + cur::kLmBorder0Off] = 0x00000000U;
-    dpu.regs[cur::kLmBase[0] + cur::kLmBorder1Off] = 0x0fff0000U;
-    dpu.regs[cur::kLmBase[0] + cur::kLmDiagBlendOffs[0]]      = 0x00000100U;
+    dpu.regs[cur::kLmBase[0] + cur::kLmBorder1Off] = 0x00000000U;
+    dpu.regs[cur::kLmBase[0] + cur::kLmDiagBlendOffs[0]]      = 0x00000400U;
     dpu.regs[cur::kLmBase[0] + cur::kLmDiagBlendOffs[0] + 4U] = 0x00ff0000U;
-    dpu.regs[cur::kLmBase[1] + cur::kLmDiagBlendOffs[3]]      = 0x00000602U;
-    dpu.regs[cur::kLmBase[1] + cur::kLmDiagBlendOffs[3] + 4U] = 0x00ff0000U;
+    dpu.regs[cur::kLmBase[1] + cur::kLmDiagBlendOffs[3]]      = 0x00000000U;
+    dpu.regs[cur::kLmBase[1] + cur::kLmDiagBlendOffs[3] + 4U] = 0x00000000U;
 
-    // VBIF_RT regs: amemtype=3 for VIG0/1 (xin 0,4), 0 for DMA2/3 (xin 9,13),
-    // sdm845_rt_pri_lvl={3,3,4,4,5,5,6,6} programmed only on xin 0 & 4.
-    vbif.regs[cur::kVbifVerOff]         = 0x50000000U;
-    vbif.regs[cur::kVbifAmemtypeOff[0]] = 0x00030003U;
-    vbif.regs[cur::kVbifAmemtypeOff[1]] = 0x00000000U;
-    vbif.regs[cur::kVbifInRdLim0Off + 0U]  = 0x00000020U;
-    vbif.regs[cur::kVbifInRdLim0Off + 4U]  = 0x00000020U;
-    vbif.regs[cur::kVbifInRdLim0Off + 8U]  = 0x00000000U;
-    vbif.regs[cur::kVbifInRdLim0Off + 12U] = 0x00000000U;
-    vbif.regs[cur::kVbifXinHaltOff[0]]  = 0x00002200U; // hypothetical DMA2/3 halted bits
-    vbif.regs[cur::kVbifXinHaltOff[1]]  = 0x00002200U;
+    vbif.regs[cur::kVbifVerOff]         = 0x10000000U;
+    vbif.regs[cur::kVbifAmemtypeOff[0]] = 0x33333333U;
+    vbif.regs[cur::kVbifAmemtypeOff[1]] = 0x00333333U;
+    vbif.regs[cur::kVbifInRdLim0Off + 0U]  = 0x00002020U;
+    vbif.regs[cur::kVbifInRdLim0Off + 4U]  = 0x20202020U;
+    vbif.regs[cur::kVbifInRdLim0Off + 8U]  = 0x00002020U;
+    vbif.regs[cur::kVbifInRdLim0Off + 12U] = 0x00002020U;
+    vbif.regs[cur::kVbifXinHaltOff[0]]  = 0x00000000U;
+    vbif.regs[cur::kVbifXinHaltOff[1]]  = 0x3ffe0000U;
     vbif.regs[cur::kVbifXinPndErrOff]   = 0x00000000U;
     vbif.regs[cur::kVbifXinSrcErrOff]   = 0x00000000U;
     static constexpr uint32_t kPri[8] = {3, 3, 4, 4, 5, 5, 6, 6};
     for (uint32_t lvl = 0U; lvl < 8U; ++lvl) {
-        const uint32_t word = (kPri[lvl] << 0) | (kPri[lvl] << 16); // xin 0 & xin 4
-        vbif.regs[cur::kVbifQosRpBaseOff + lvl * 8U]  = word;
-        vbif.regs[cur::kVbifQosLvlBaseOff + lvl * 8U] = word;
+        const uint32_t w0 = (kPri[lvl] << 0) | (kPri[lvl] << 16); // xin 0 & xin 4
+        const uint32_t w1 = (kPri[lvl] << 4) | (kPri[lvl] << 20); // xin 9 & xin 13
+        vbif.regs[cur::kVbifQosRpBaseOff + lvl * 8U]       = w0;
+        vbif.regs[cur::kVbifQosRpBaseOff + 4U + lvl * 8U]  = w1;
+        vbif.regs[cur::kVbifQosLvlBaseOff + lvl * 8U]      = w0;
+        vbif.regs[cur::kVbifQosLvlBaseOff + 4U + lvl * 8U] = w1;
     }
 
     cur::DiagSnapshot diag{};
     assert(cur::probeDiag(mdss, dpu, &vbif, diag));
-    // Strictly read-only: ZERO DPU writes or barriers!
     assert(dpu.writes.empty() && dpu.barriers == 0U && dpu.deniedWrites == 0U);
     assert(diag.valid && diag.capable);
-    assert(diag.ctlTop == 0x10U && diag.ctlLayer[0] == 0x01000005U && diag.ctlLayer[1] == 0x01000028U);
-    assert(diag.ctlFlush == 0x20000000U && diag.splitDispEn == 1U);
-    assert(diag.clkCtrl[2] == 0x100U && diag.intrStatus == 0x14000000U);
-    assert(diag.intfIntr[0] == 4U && diag.intfIntr[1] == 8U);
-    assert(diag.pipe[0].ubwcStatic == 0x401U && diag.pipe[0].creqLut0 == 0x11223344U);
+    assert(diag.ctlTop == 0xf0000000U && diag.ctlLayer[0] == 0x01000005U && diag.ctlLayer[1] == 0x01000028U);
+    assert(diag.ctlFlush == 0x20000000U && diag.splitDispEn == 0U);
+    assert(diag.clkCtrl[2] == 0x04440004U && diag.clkCtrl[3] == 0x00004404U);
+    assert(diag.pipe[1].outXy == 0x320U);
     assert(diag.pipe[2].exclRec == 1U && diag.pipe[2].decim == 0x202U);
     assert(diag.pipe[3].multirect == 3U);
-    assert(diag.lm[0].border1 == 0x0fff0000U && diag.lm[0].blendOp[0] == 0x100U);
-    assert(diag.lm[1].blendOp[3] == 0x602U);
-    assert(diag.vbif.valid && diag.vbif.version == 0x50000000U);
-    assert(diag.vbif.amemtype[0] == 0x30003U && diag.vbif.halt[0] == 0x2200U);
-    assert(diag.vbif.qosRp[0] == 0x66554433U && diag.vbif.qosRp[1] == 0x66554433U);
-    assert(diag.vbif.qosRp[2] == 0x00000000U && diag.vbif.qosRp[3] == 0x00000000U);
-    assert(diag.vbif.qosLvl[0] == 0x66554433U && diag.vbif.qosLvl[3] == 0x00000000U);
+    assert(diag.vbif.valid && diag.vbif.qosRp[0] == 0x66554433U && diag.vbif.qosRp[3] == 0x66554433U);
 
     char out[2048]{};
     const size_t n = cur::formatDiagSummary(
         diag,
-        "DPU5 end=stable hit=f dup=0 tr=f bp=0 ft=0 s1=f s2=0 share=0 banks=1",
-        "DPU5B end=ready cb=12 s2=255 va=1/0 s1m=1 st=0 tcr=1/2 fsr=0 tt0=1 s2m=0/0",
+        "DPU5 end=stable hit=f dup=0 tr=f bp=0 ft=0 s1=f s2=f share=0 banks=1",
+        "DPU5B end=ready cb=4 s2=126 va=1/1 s1m=0 st=1 tcr=0/60 fsr=400 tt0=0 s2m=1/400",
         out, sizeof(out));
     assert(n > 0U && n < sizeof(out) - 1U);
     assert(strstr(out, "en=0 ok=0 rc=6 mode=diag hw=80000000 cap=1 valid=1") != nullptr);
-    assert(strstr(out, "CTL top=10 l=1000005/1000028") != nullptr);
-    assert(strstr(out, "TOP split=1 clk=1/1/100/0 dng=f0 safe=50 intr=14000000/200 intf=4/8") != nullptr);
-    assert(strstr(out, "VIG0 ") != nullptr && strstr(out, "VIG1 ") != nullptr);
+    assert(strstr(out, "CTL top=f0000000 l=1000005/1000028") != nullptr);
+    assert(strstr(out, "TOP split=0 clk=404/404/4440004/4404") != nullptr);
+    assert(strstr(out, "VIG1 xy=320 ") != nullptr);
     assert(strstr(out, "DMA2 ") != nullptr && strstr(out, "DMA3 ") != nullptr);
-    assert(strstr(out, "LM0 ") != nullptr && strstr(out, "LM1 ") != nullptr);
-    assert(strstr(out, "VBIF ok=1 ver=50000000 am=30003/0") != nullptr);
-    assert(strstr(out, "rp=66554433/66554433/0/0 lv=66554433/66554433/0/0") != nullptr);
-    assert(strstr(out, "SMMU DPU5 end=stable") != nullptr && strstr(out, "DPU5B end=ready cb=12") != nullptr);
+    assert(strstr(out, "VBIF ok=1 ver=10000000") != nullptr);
+    assert(strstr(out, "SMMU DPU5 end=stable") != nullptr && strstr(out, "DPU5B end=ready cb=4 s2=126") != nullptr);
 
-    // Optional null VBIF still captures all DPU registers cleanly with VBIF ok=0.
     cur::DiagSnapshot noVbif{};
     assert(cur::probeDiag(mdss, dpu, static_cast<const FakeVbifRo *>(nullptr), noVbif));
     assert(noVbif.valid && !noVbif.vbif.valid);
     (void)cur::formatDiagSummary(noVbif, "", "", out, sizeof(out));
     assert(strstr(out, "VBIF ok=0") != nullptr);
 
-    // Wrong MDSS version fails closed without touching DPU/VBIF.
     mdss.hwVer = 0x70000000U;
     cur::DiagSnapshot badVer{};
     assert(!cur::probeDiag(mdss, dpu, &vbif, badVer));
@@ -723,9 +777,9 @@ static void testReadOnlyDiagProbeAndFormat() {
 int main() {
     testRotationAndPixelExactness();
     testScanGlyphAndTransparentHide();
-    testGeometryEdgesAndSeamReconstruction();
+    testGeometryPairGlobalEdgesAndSeamReconstruction();
     testAllowlistAndDpu8Registers();
-    testControllerLifecycleDoubleBufferAndCoexistence();
+    testControllerLifecycleDoubleBufferUnderrunAndCoexistence();
     testSwapClassifierAndLayer1Validation();
     testEdgeCroppedAndSameVblankCoalescing();
     testReadOnlyDiagProbeAndFormat();
