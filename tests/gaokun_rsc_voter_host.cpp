@@ -547,6 +547,45 @@ void testOrphanGdscPolicy() {
     assert(r7.status == Status::IoError && writes == 0u);
 }
 
+void testPanelHzUpshiftFailureRollbackAndRetry() {
+    RscVoterCore v;
+    v.init(makeConfig(), 8u, 9u, 2u, {kBcmMaxVote, kBcmMaxVote},
+           {kBcmMaxVote, kBcmMaxVote}, kAcvEnableMask, kStepAll, 60u);
+    UncoreDemand quiet{};
+    quiet.panelHz = 60u;
+    quiet.perfValid = true;
+    quiet.eKHz = 300000u;
+    quiet.pKHz = 825600u;
+    quiet.l3KHz = 960000u;
+    quiet.gpuLevel = 1u;
+    quiet.gpuIfpcActive = true;
+    quiet.gpuOobHeld = false;
+    v.updateDemand(quiet);
+    assert(v.sync([](const PlannedBatch &) { return 0; }) == 0);
+    assert(v.lastPanelHz == 60u && !v.panelSwitchPin120 &&
+           v.committed.mc0.avg == kMc0Display60Avg && v.committed.mc0.peak == kMc0Display60Peak);
+
+    // Inject -60 on 60->120 Hz upshift -> roll back pin & lastPanelHz while retaining faulted=true.
+    const uint32_t prevHz = v.lastPanelHz;
+    const bool prevPin = v.panelSwitchPin120;
+    v.notifyPanelHz(120u);
+    assert(v.panelSwitchPin120 && v.lastPanelHz == 120u);
+    const int rc = v.sync([](const PlannedBatch &) { return -60; });
+    assert(rc == -60 && v.faulted && v.stats.lastError == -60);
+    v.panelSwitchPin120 = (prevHz == 120u) ? prevPin : false;
+    v.refreshDisplay(prevHz);
+    assert(!v.panelSwitchPin120 && v.lastPanelHz == 60u);
+    assert(v.committed.mc0.avg == kMc0Display60Avg && v.committed.mc0.peak == kMc0Display60Peak);
+    assert(!v.budgetSatisfies(0u, 0u, 1u)); // faulted -> fail closed
+
+    // Subsequent clean 120 Hz retry succeeds, clears fault, and commits 469/5580.
+    v.notifyPanelHz(120u);
+    assert(v.sync([](const PlannedBatch &) { return 0; }) == 0);
+    assert(!v.faulted && v.lastPanelHz == 120u && v.panelSwitchPin120);
+    assert(v.committed.mc0.avg == kMc0Display120Avg && v.committed.mc0.peak == kMc0Display120Peak);
+    assert(v.budgetSatisfies(0u, 0u, 1u));
+}
+
 } // namespace
 
 int main() {
@@ -557,6 +596,7 @@ int main() {
     testPartialFailureAndRecovery();
     testConcurrentContention();
     testOrphanGdscPolicy();
+    testPanelHzUpshiftFailureRollbackAndRetry();
     printf("PASS gaokun_rsc_voter_host\n");
     return 0;
 }

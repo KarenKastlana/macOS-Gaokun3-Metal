@@ -411,9 +411,18 @@ int notifyPanelHz(const Rsc &owner, const Device &d, uint32_t panelHz) {
     if (!lock) return -62;
     Drv2LockGuard guard(lock);
     if (!gVoter.initialized) return 0; // Pre-voter cold-boot envelope already holds MC0 at max.
+    const uint32_t prevHz = gVoter.lastPanelHz;
+    const bool prevPin = gVoter.panelSwitchPin120;
     gVoter.notifyPanelHz(panelHz);
     if (!(gVoter.stepMask & rsc::kStepMc0Sh0)) return 0;
-    return syncVoterLocked(owner);
+    const int rc = syncVoterLocked(owner);
+    if (rc && panelHz == 120u) {
+        // Upshift failed before DPU/DSI writes: clear pre-upshift pin and restore
+        // prior display floor (retaining faulted=true / lastError=rc for diagnostics).
+        gVoter.panelSwitchPin120 = (prevHz == 120u) ? prevPin : false;
+        gVoter.refreshDisplay(prevHz);
+    }
+    return rc;
 }
 
 int setUncoreStepMask(const Rsc &owner, const Device &d, uint32_t mask,

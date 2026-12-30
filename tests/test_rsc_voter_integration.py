@@ -41,6 +41,7 @@ HARNESS_CPP = r"""
 
 #include "GaokunRsc.h"
 #include "GaokunRscVoter.h"
+#include "GaokunTouchStats.h"
 
 namespace gaokun {
 bool verifyCmdDb(const uint8_t *data, size_t bytes) {
@@ -347,6 +348,88 @@ int main() {
         const int len = formatRscStatus(statusBuf, sizeof(statusBuf));
         assert(len > 0 && len < 400);
         assert(strstr(statusBuf, "mask=f ") != nullptr && strstr(statusBuf, "hz=60 ") != nullptr);
+    }
+
+    // PR #155 review regression: injected TCS failure (-60) on 60->120 Hz upshift at
+    // mask=0xf MUST:
+    //   1) return -60 with fault=1, hz=60 (rolled back), mc0=235/3277, pin cleared;
+    //   2) cause both runtime (applyRuntimeRate) and first-time (gaokun_refresh_idle)
+    //      callers to abort BEFORE any DPU/DSI write, preserve 60 Hz, and finish request;
+    //   3) allow clean retry once fault clears -> fault=0, hz=120, mc0=469/5580;
+    //   4) retain high bandwidth (469/5580) on unconfirmed downshift (applied==0).
+    {
+        char hzBuf[512]{};
+        // (1) Runtime 60->120 Hz switch with injected wait_for_cmpl failure (-60):
+        GaokunRuntimeRate rt{};
+        rt.enable();
+        assert(rt.hz() == 60u && rt.request(120u));
+        const unsigned next = rt.claim(false);
+        assert(next == 120u);
+        unsigned dpuWrites = 0u;
+        hw.injectWaitCmpl.store(0);
+        const int rc = notifyPanelHz(rsc, dev, 120u);
+        assert(rc == -60);
+        if (rc != 0) {
+            rt.complete(60u, 7u); // mirrors applyRuntimeRate abort path
+        } else {
+            ++dpuWrites;
+        }
+        assert(dpuWrites == 0u);
+        assert(rt.hz() == 60u && !rt.pending() && rt.last == 7u);
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "fault=1 ") != nullptr && strstr(hzBuf, "last=-60") != nullptr &&
+               strstr(hzBuf, "mc0=235/3277 ") != nullptr && strstr(hzBuf, "hz=60 ") != nullptr);
+        assert(!dcvsBudget(rsc, dev, 1u));
+        // Prove pre-upshift pin was cleared: quiet 60 Hz demand poll does NOT push 120 Hz!
+        hw.records.clear();
+        assert(updateUncoreDemand(rsc, dev, quiet) == 0);
+        assert(hw.records.empty());
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=235/3277 ") != nullptr && strstr(hzBuf, "hz=60 ") != nullptr);
+
+        // (2) First-time handoff (gaokun_refresh_idle) with injected failure (-60):
+        GaokunPanelHandoff ho{};
+        assert(ho.request(true) && ho.claim(0, false));
+        hw.injectWaitCmpl.store(0);
+        const int rcHo = notifyPanelHz(rsc, dev, 120u);
+        assert(rcHo == -60);
+        if (rcHo != 0) {
+            ho.finish(true); // mirrors gaokun_refresh_idle abort path (0 DPU writes, known 60 Hz)
+        } else {
+            ++dpuWrites;
+        }
+        assert(dpuWrites == 0u && ho.done() && ho.verified);
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "fault=1 ") != nullptr && strstr(hzBuf, "mc0=235/3277 ") != nullptr &&
+               strstr(hzBuf, "hz=60 ") != nullptr);
+
+        // (3) Clean retry on runtime 60->120 Hz succeeds, clears fault, commits 469/5580:
+        assert(rt.request(120u) && rt.claim(false) == 120u);
+        hw.records.clear();
+        assert(notifyPanelHz(rsc, dev, 120u) == 0);
+        ++dpuWrites;
+        rt.complete(120u, 0u);
+        assert(dpuWrites == 1u && rt.hz() == 120u && !rt.pending());
+        assert(hw.records.size() == 1u && hw.records[0].addr[0] == 0x50000u);
+        assert(dcvsBudget(rsc, dev, 1u) && dcvsBudget(rsc, dev, 6u));
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "fault=0 ") != nullptr && strstr(hzBuf, "mc0=469/5580 ") != nullptr &&
+               strstr(hzBuf, "hz=120 ") != nullptr);
+
+        // (4) Unconfirmed downshift (applied == 0) MUST NOT call notifyPanelHz(60u), retaining 469/5580:
+        assert(rt.request(60u) && rt.claim(false) == 60u);
+        const unsigned applied = 0u; // unverified rollback
+        rt.complete(applied, 3u);
+        hw.records.clear();
+        if (applied == 60u) assert(notifyPanelHz(rsc, dev, 60u) == 0);
+        assert(hw.records.empty());
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=469/5580 ") != nullptr && strstr(hzBuf, "hz=120 ") != nullptr);
+
+        // Restore clean 60 Hz quiet state for the remaining tests below.
+        assert(notifyPanelHz(rsc, dev, 60u) == 0);
+        assert(formatRscStatus(hzBuf, sizeof(hzBuf)) > 0);
+        assert(strstr(hzBuf, "mc0=235/3277 ") != nullptr && strstr(hzBuf, "hz=60 ") != nullptr);
     }
 
     // Error-path lock-release proofs: inject -60, -52, -61 and verify ZERO lock leak!
@@ -694,10 +777,21 @@ class TestRscVoterIntegration(unittest.TestCase):
         for oid in ("gaokun_rsc", "gaokun_uncore_mask", "gaokun_gdsc"):
             self.assertIn(f"OID_AUTO, {oid},", SYSCTL_C)
 
-        # 6. 60 -> 120 Hz MC0 raise strictly precedes switchTo120Hz; 60 Hz drop follows complete().
+        # 6. 60 -> 120 Hz MC0 raise returns int, aborts BEFORE any DPU/DSI write on error in BOTH
+        #    applyRuntimeRate and gaokun_refresh_idle, and 60 Hz drop strictly follows confirmed 60 Hz.
+        self.assertIn("extern \"C\" int gaokun_rsc_notify_panel_hz(unsigned hz)", DESKTOP_CPP)
+        self.assertIn("return gaokun::notifyPanelHz(s->platform->rsc,*s->device,hz);", DESKTOP_CPP)
+        self.assertIn("kStepMc0Sh0)) ? -90 : 0;", DESKTOP_CPP)
+        self.assertIn("extern \"C\" __attribute__((weak)) int gaokun_rsc_notify_panel_hz(unsigned hz)", SESSION_CPP)
         fn_body = SESSION_CPP.split("static bool applyRuntimeRate(", 1)[1].split("void gaokun_refresh_idle(", 1)[0]
+        self.assertLess(fn_body.index("gaokun_rsc_notify_panel_hz(120u)"), fn_body.index("gaokun_panel_lease(true)"))
+        self.assertLess(fn_body.index("gRuntimeRate.complete(60u,7u);"), fn_body.index("gaokun_panel_lease(true)"))
         self.assertLess(fn_body.index("gaokun_rsc_notify_panel_hz(120u)"), fn_body.index("switchTo120Hz("))
-        self.assertLess(fn_body.index("gRuntimeRate.complete(applied,code)"), fn_body.index("if(applied==60)gaokun_rsc_notify_panel_hz(60u)"))
+        self.assertLess(fn_body.index("gRuntimeRate.complete(applied,code)"), fn_body.index("if(applied==60)(void)gaokun_rsc_notify_panel_hz(60u)"))
+        idle_body = SESSION_CPP.split("void gaokun_refresh_idle(", 1)[1].split("bool gaokun_refresh_lost_touch()", 1)[0]
+        self.assertLess(idle_body.index("gaokun_rsc_notify_panel_hz(120u)"), idle_body.index("switchTo120Hz("))
+        self.assertLess(idle_body.index("gPanelHandoff.finish(true);"), idle_body.index("switchTo120Hz("))
+        self.assertIn("end=rsc-floor", idle_body)
         self.assertIn('UNCORE_POWER = "gkpw"', DEVICE_PKG_PY)
         self.assertIn("UNCORE_POWER", DEVICE_PKG_PY.split("EXPERIMENTS = (", 1)[1].split(")", 1)[0])
         self.assertIn("key not in (WIFI_JOIN, UNCORE_POWER)", DEVICE_PKG_PY)
