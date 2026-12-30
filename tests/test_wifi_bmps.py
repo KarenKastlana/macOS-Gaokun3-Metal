@@ -285,10 +285,25 @@ class WifiBmpsTests(unittest.TestCase):
             "  g_local.dynamic_ps_forced_timeout = -1;\n"
             "  assert(nw_cfg80211_set_power_save(1, 0) == -ENODEV);\n"
             "  primary = &g_dev; g_dev.registered = true; g_dev.running = false;\n"
-            "  /* Interface down: stores clamped 100 ms on wdev without firing WMI */\n"
+            "  /* Default opt-in OFF boot: nw_wifi_set_power_save(0, 1500) leaves hw=0, zero WMI calls before and after association */\n"
             "  u32 seq0 = nw_wifi_ps_seq();\n"
+            "  assert(nw_wifi_set_power_save(0, 1500) == 0);\n"
+            "  u32 seq_def_q = nw_wifi_ps_seq(); assert(seq_def_q > seq0);\n"
+            "  run_stub();\n"
+            "  u32 seq_def_done = nw_wifi_ps_seq(); assert(seq_def_done > seq_def_q);\n"
+            "  assert(g_wdev.ps == false && g_wdev.ps_timeout == 1500 && g_wmi_mode_calls == 0 && g_wmi_param_calls == 0);\n"
+            "  g_dev.running = true; g_assoc_auth = true;\n"
+            "  ieee80211_recalc_ps_vif(&g_sdata);\n"
+            "  assert(nw_wifi_set_power_save(0, 1500) == 0);\n"
+            "  run_stub();\n"
+            "  u32 seq_def_assoc = nw_wifi_ps_seq(); assert(seq_def_assoc > seq_def_done);\n"
+            "  nw_wifi_ps_status_get(&st);\n"
+            "  assert(st.want_enabled == 0 && st.hw_enabled == 0 && st.hw_timeout_ms == 0 && st.pending == 0);\n"
+            "  assert(g_wdev.ps == false && g_wmi_mode_calls == 0 && g_wmi_param_calls == 0 && g_notify_calls == 0);\n"
+            "  g_dev.running = false; g_assoc_auth = false;\n"
+            "  /* Interface down with opt-in: stores clamped 100 ms on wdev without firing WMI */\n"
             "  assert(nw_wifi_set_power_save(1, 0) == 0);\n"
-            "  u32 seq1 = nw_wifi_ps_seq(); assert(seq1 > seq0);\n"
+            "  u32 seq1 = nw_wifi_ps_seq(); assert(seq1 > seq_def_assoc);\n"
             "  run_stub();\n"
             "  u32 seq2 = nw_wifi_ps_seq(); assert(seq2 > seq1);\n"
             "  assert(g_wdev.ps == true && g_wdev.ps_timeout == 100 && g_wmi_mode_calls == 0);\n"
@@ -410,6 +425,7 @@ class WifiBmpsTests(unittest.TestCase):
         out = adapt_net_ps(adapt_net(stub))
         for token in (
             '#include "GaokunWifiPs.h"',
+            'uint32_t psArg = 0;',
             'PE_parse_boot_argn("gk-wifi-ps"',
             'gaokun_wifi_ps::decodeApple80211Mode',
             'gPsPolicy.effectiveAppleMode()',

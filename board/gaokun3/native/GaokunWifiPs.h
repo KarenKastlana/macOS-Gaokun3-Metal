@@ -114,15 +114,23 @@ inline bool decodeApple80211Mode(uint32_t reqLen, const void *reqData,
 
 struct Policy {
     bool killSwitched = false;
-    bool enabled = true;
-    uint32_t appleMode = kAppleMode80211;
+    bool enabled = false;
+    bool appleIoctlAllowed = false;
+    uint32_t appleMode = kAppleModeOff;
     uint32_t timeoutMs = kDefaultInactivityMs;
 
-    // Default-ON (0 B daily boot-args). Emergency kill-switch: gk-wifi-ps=0.
+    // Default-OFF opt-in (0 B daily boot-args):
+    //   - omitted:      killSwitched=false, enabled=false, appleIoctlAllowed=false
+    //                   (zero wake-latency cost; airportd kPowerSave ioctls cannot
+    //                   silently enable BMPS until opted in via sysctl).
+    //   - gk-wifi-ps=1: opt-in enabled at boot (1500 ms default).
+    //   - gk-wifi-ps=0: hard emergency kill-switch (ENODEV on sysctl writes).
     void init(bool bootArgPresent, uint32_t bootArgValue) {
         killSwitched = bootArgPresent && bootArgValue == 0u;
-        enabled = !killSwitched;
-        appleMode = killSwitched ? kAppleModeOff : kAppleMode80211;
+        const bool optIn = bootArgPresent && bootArgValue != 0u;
+        enabled = optIn;
+        appleIoctlAllowed = optIn;
+        appleMode = optIn ? kAppleMode80211 : kAppleModeOff;
         timeoutMs = kDefaultInactivityMs;
     }
 
@@ -134,9 +142,9 @@ struct Policy {
     int applyAppleMode(uint32_t mode, bool *outChanged) {
         if (outChanged) *outChanged = false;
         if (mode > kAppleModeMax) return EINVAL;
-        if (killSwitched) {
-            // Keep hardware BMPS hard-disabled under emergency kill-switch,
-            // while still succeeding the ioctl so macOS airportd stays happy.
+        if (killSwitched || !appleIoctlAllowed) {
+            // Keep hardware BMPS disabled when kill-switched or not opted in,
+            // while succeeding the ioctl so macOS airportd stays happy.
             enabled = false;
             appleMode = kAppleModeOff;
             return 0;
@@ -156,6 +164,7 @@ struct Policy {
         if (val != 0 && val != 1) return EINVAL;
         const bool wantEnabled = val != 0;
         const bool changed = (wantEnabled != enabled);
+        appleIoctlAllowed = wantEnabled;
         enabled = wantEnabled;
         appleMode = wantEnabled ? (appleMode ? appleMode : kAppleMode80211) : kAppleModeOff;
         if (outChanged) *outChanged = changed;

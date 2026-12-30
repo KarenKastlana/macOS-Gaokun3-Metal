@@ -90,32 +90,66 @@ void testDecodeApple80211Mode() {
 }
 
 void testBootDefaultAndKillSwitch() {
-    // Default-ON when gk-wifi-ps boot-arg is omitted (0 B daily boot-args).
-    // Hardware floor remains 100 ms; daily default is 1500 ms.
+    // Default-OFF opt-in when gk-wifi-ps boot-arg is omitted (0 B daily boot-args).
+    // Hardware floor remains 100 ms; daily timeout default is 1500 ms.
     Policy p{};
     p.init(false, 0u);
     assert(!p.killSwitched);
-    assert(p.enabled);
-    assert(p.effectiveAppleMode() == kAppleMode80211);
+    assert(!p.enabled);
+    assert(!p.appleIoctlAllowed);
+    assert(p.effectiveAppleMode() == kAppleModeOff);
     assert(kMinInactivityMs == 100u && kDefaultInactivityMs == 1500u);
     assert(p.timeoutMs == 1500u);
 
-    // Explicit gk-wifi-ps=1 also enables default BMPS.
+    // When gk-wifi-ps is omitted, airportd kPowerSave ioctls MUST NOT silently enable BMPS.
+    bool changed = true;
+    assert(p.applyAppleMode(kAppleMode80211, &changed) == 0 && !changed);
+    assert(!p.enabled && !p.appleIoctlAllowed && p.effectiveAppleMode() == kAppleModeOff);
+    assert(p.applyAppleMode(kAppleModeFast, &changed) == 0 && !changed);
+    assert(!p.enabled && p.effectiveAppleMode() == kAppleModeOff);
+    assert(p.applyAppleMode(kAppleModeMax, &changed) == 0 && !changed);
+    assert(!p.enabled && p.effectiveAppleMode() == kAppleModeOff);
+    assert(p.applyAppleMode(4u, &changed) == EINVAL);
+
+    // Tuning timeout via sysctl before opting in keeps BMPS disabled.
+    assert(p.applySysctlTimeoutMs(500, &changed) == 0 && changed && p.timeoutMs == 500u);
+    assert(!p.enabled && !p.appleIoctlAllowed);
+
+    // Runtime opt-in via sysctl=1 enables BMPS with configured timeout and unlocks kPowerSave.
+    assert(p.applySysctlEnable(1, &changed) == 0 && changed);
+    assert(p.enabled && p.appleIoctlAllowed && p.effectiveAppleMode() == kAppleMode80211);
+    assert(p.timeoutMs == 500u);
+    assert(p.applyAppleMode(kAppleModeFast, &changed) == 0 && !changed && p.effectiveAppleMode() == kAppleModeFast);
+
+    // Runtime disable via sysctl=0 turns BMPS off and re-blocks airportd kPowerSave(1).
+    assert(p.applySysctlEnable(0, &changed) == 0 && changed);
+    assert(!p.enabled && !p.appleIoctlAllowed && p.effectiveAppleMode() == kAppleModeOff);
+    assert(p.applyAppleMode(kAppleMode80211, &changed) == 0 && !changed);
+    assert(!p.enabled && !p.appleIoctlAllowed && p.effectiveAppleMode() == kAppleModeOff);
+
+    // Explicit gk-wifi-ps=1 enables BMPS at boot (1500 ms default).
     p.init(true, 1u);
     assert(!p.killSwitched);
     assert(p.enabled);
+    assert(p.appleIoctlAllowed);
     assert(p.effectiveAppleMode() == kAppleMode80211);
     assert(p.timeoutMs == 1500u);
+
+    // Even if airportd already set mode=0 while opted in, explicit sysctl=0 still re-blocks airportd.
+    assert(p.applyAppleMode(kAppleModeOff, &changed) == 0 && changed && !p.enabled && p.appleIoctlAllowed);
+    assert(p.applySysctlEnable(0, &changed) == 0 && !changed && !p.enabled && !p.appleIoctlAllowed);
+    assert(p.applyAppleMode(kAppleMode80211, &changed) == 0 && !changed && !p.enabled);
 
     // Emergency kill-switch gk-wifi-ps=0 hard-disables BMPS.
     p.init(true, 0u);
     assert(p.killSwitched);
     assert(!p.enabled);
+    assert(!p.appleIoctlAllowed);
     assert(p.effectiveAppleMode() == kAppleModeOff);
     assert(p.timeoutMs == 1500u);
 
     // Under kill-switch, Apple80211 kPowerSave SET stays disabled without failing airportd.
-    bool changed = true;
+    changed = true;
     assert(p.applyAppleMode(kAppleMode80211, &changed) == 0);
     assert(!changed);
     assert(!p.enabled);
@@ -131,10 +165,10 @@ void testBootDefaultAndKillSwitch() {
 
 void testNormalTransitionsAndBounds() {
     Policy p{};
-    p.init(false, 0u);
+    p.init(true, 1u);
     bool changed = false;
 
-    // Apple80211 kPowerSave OFF -> ON -> FAST -> MAX -> invalid.
+    // Apple80211 kPowerSave OFF -> ON -> FAST -> MAX -> invalid (when opted in).
     assert(p.applyAppleMode(kAppleModeOff, &changed) == 0);
     assert(changed && !p.enabled && p.effectiveAppleMode() == 0u);
     assert(p.applyAppleMode(kAppleModeOff, &changed) == 0 && !changed);
@@ -152,10 +186,10 @@ void testNormalTransitionsAndBounds() {
     // Sysctl enable/disable bounds.
     assert(p.applySysctlEnable(-1, &changed) == EINVAL);
     assert(p.applySysctlEnable(2, &changed) == EINVAL);
-    assert(p.applySysctlEnable(0, &changed) == 0 && changed && !p.enabled);
+    assert(p.applySysctlEnable(0, &changed) == 0 && changed && !p.enabled && !p.appleIoctlAllowed);
     assert(p.effectiveAppleMode() == 0u);
     assert(p.applySysctlEnable(0, &changed) == 0 && !changed);
-    assert(p.applySysctlEnable(1, &changed) == 0 && changed && p.enabled);
+    assert(p.applySysctlEnable(1, &changed) == 0 && changed && p.enabled && p.appleIoctlAllowed);
     assert(p.effectiveAppleMode() == kAppleMode80211);
 
     // Sysctl inactivity timeout strictly rejects 0, negative, <100, and >10000.
@@ -173,8 +207,19 @@ void testNormalTransitionsAndBounds() {
 }
 
 void testSummaryFormatting() {
+    // Omitted boot-arg default-OFF summary: ks=0 en=0 hw=0 mode=0 to=1500 on=0 off=0.
+    Policy defPol{};
+    defPol.init(false, 0u);
+    nw_wifi_ps_status defHw{};
+    defHw.want_timeout_ms = 1500u;
+    char buf[kSummaryBufferBytes]{};
+    const int nDef = defPol.formatSummary(buf, sizeof(buf), defHw, true, true);
+    assert(nDef > 0 && static_cast<size_t>(nDef) <= sizeof(buf));
+    assert(strcmp(buf,
+                  "ks=0 en=0 hw=0 pend=0 mode=0 to=1500 hwto=0 radio=1 assoc=1 on=0 off=0 err=0 rc=0") == 0);
+
     Policy p{};
-    p.init(false, 0u);
+    p.init(true, 1u);
     nw_wifi_ps_status hw{};
     hw.want_enabled = 1u;
     hw.hw_enabled = 1u;
@@ -186,7 +231,6 @@ void testSummaryFormatting() {
     hw.error_count = 0u;
     hw.last_err = 0;
 
-    char buf[kSummaryBufferBytes]{};
     const int n = p.formatSummary(buf, sizeof(buf), hw, true, true);
     assert(n > 0 && static_cast<size_t>(n) <= sizeof(buf));
     assert(strcmp(buf,
@@ -194,7 +238,7 @@ void testSummaryFormatting() {
 
     // Worst-case extreme field widths MUST still fit inside kSummaryBufferBytes.
     Policy extreme{};
-    extreme.init(false, 0u);
+    extreme.init(true, 1u);
     bool changed = false;
     assert(extreme.applyAppleMode(kAppleModeMax, &changed) == 0);
     assert(extreme.applySysctlTimeoutMs(kMaxInactivityMs, &changed) == 0);
@@ -352,7 +396,7 @@ void testStaLifecycleModel() {
 
 void testPropertySyncConvergence() {
     Policy p{};
-    p.init(false, 0u);
+    p.init(true, 1u);
     nw_wifi_ps_status hw{};
     hw.want_enabled = 1u;
     hw.hw_enabled = 1u;

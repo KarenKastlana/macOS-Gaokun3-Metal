@@ -345,15 +345,18 @@ def adapt_net(src):
 
 
 def adapt_net_ps(src):
-    """Wire WCN6855 WMI STA BMPS (default-ON, emergency kill-switch gk-wifi-ps=0)
-    into the already-adapted Gts8WifiNet.cpp:
-    1. Parse gk-wifi-ps boot-arg (default 1 = enabled, 0 = hard kill-switch) on
-       sheng_wifi_net_start() and queue nw_wifi_set_power_save() onto the worker.
-    2. Wire Apple80211 kPowerSave (type 5) SET & GET using GaokunWifiPs.h.
-    3. Publish live BMPS status via IORegistry (GaokunWifiPs) and sysctls
-       kern.gaokun_wifi_ps (RD summary), kern.gaokun_wifi_ps_enable (root RW),
-       and kern.gaokun_wifi_ps_timeout_ms (root RW, strictly clamped [100..10000],
-       rejecting 0 with EINVAL; ENODEV when kill-switched).
+    """Wire opt-in WCN6855 WMI STA BMPS (default-OFF when gk-wifi-ps is omitted,
+    opt-in via gk-wifi-ps=1 or kern.gaokun_wifi_ps_enable=1, hard kill-switch
+    via gk-wifi-ps=0) into the already-adapted Gts8WifiNet.cpp:
+    1. Parse gk-wifi-ps boot-arg (omitted = opt-in OFF, 1 = opt-in ON, 0 = hard
+       kill-switch) on sheng_wifi_net_start() and queue initial nw_wifi_set_power_save().
+    2. Wire Apple80211 kPowerSave (type 5) SET & GET using GaokunWifiPs.h (gated
+       on opt-in so airportd cannot silently enable BMPS when gk-wifi-ps is omitted).
+    3. Publish live BMPS status via single-publisher worker-thread IORegistry
+       (GaokunWifiPs) and sysctls kern.gaokun_wifi_ps (RD summary),
+       kern.gaokun_wifi_ps_enable (root RW), and kern.gaokun_wifi_ps_timeout_ms
+       (root RW, strictly clamped [100..10000], rejecting 0 with EINVAL; ENODEV
+       when kill-switched).
     """
     hdr_old = '#include "WifiScanPolicy.h"\n'
     hdr_new = (
@@ -472,7 +475,7 @@ def adapt_net_ps(src):
     start_new = (
         '  gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);\n'
         '  {\n'
-        '    uint32_t psArg = 1;\n'
+        '    uint32_t psArg = 0;\n'
         '    const bool hasPsArg = PE_parse_boot_argn("gk-wifi-ps", &psArg, sizeof psArg);\n'
         '    lck_mtx_lock(gLock);\n'
         '    gPsPolicy.init(hasPsArg, psArg);\n'
