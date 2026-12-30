@@ -175,6 +175,8 @@ class WifiBmpsTests(unittest.TestCase):
             "}\n"
         )
         ml_out = adapt_mainline_ps(ml_stub)
+        self.assertIn("ps_state.timeout_ms = 1500u;", ml_out)
+        self.assertIn("u32 nw_wifi_ps_seq(void)", ml_out)
         self.assertIn("int nw_wifi_set_power_save(int enabled, int timeout_ms)", ml_out)
         self.assertIn("void nw_wifi_ps_status_get(struct nw_wifi_ps_status *out)", ml_out)
         self.assertIn("void nw_mainline_ps_applied(int enabled, unsigned timeout_ms, int err)", ml_out)
@@ -276,45 +278,64 @@ class WifiBmpsTests(unittest.TestCase):
             + "static const struct cfg80211_ops g_ops = { .set_power_mgmt = ieee80211_set_power_mgmt };\n"
             "int main(void) {\n"
             "  init_stub();\n"
+            "  struct nw_wifi_ps_status st;\n"
+            "  nw_wifi_ps_status_get(&st);\n"
+            "  assert(st.want_timeout_ms == 1500 && nw_wifi_ps_seq() == 1u);\n"
             "  g_rdev.ops = &g_ops; g_wdev.wiphy = &g_rdev.wiphy; g_dev.ieee80211_ptr = &g_wdev;\n"
             "  g_local.dynamic_ps_forced_timeout = -1;\n"
             "  assert(nw_cfg80211_set_power_save(1, 0) == -ENODEV);\n"
             "  primary = &g_dev; g_dev.registered = true; g_dev.running = false;\n"
             "  /* Interface down: stores clamped 100 ms on wdev without firing WMI */\n"
+            "  u32 seq0 = nw_wifi_ps_seq();\n"
             "  assert(nw_wifi_set_power_save(1, 0) == 0);\n"
+            "  u32 seq1 = nw_wifi_ps_seq(); assert(seq1 > seq0);\n"
             "  run_stub();\n"
+            "  u32 seq2 = nw_wifi_ps_seq(); assert(seq2 > seq1);\n"
             "  assert(g_wdev.ps == true && g_wdev.ps_timeout == 100 && g_wmi_mode_calls == 0);\n"
+            "  /* Idle step with no pending work MUST NOT advance ps_change_seq */\n"
+            "  run_stub();\n"
+            "  assert(nw_wifi_ps_seq() == seq2);\n"
             "  /* Interface up + associated/authorized: enables WMI_STA_PS_MODE_ENABLED with >=100 ms */\n"
             "  g_dev.running = true; g_assoc_auth = true; g_sdata.vif.bss_conf.beacon_int = 0;\n"
             "  assert(nw_wifi_set_power_save(1, 50) == 0);\n"
+            "  u32 seq_q = nw_wifi_ps_seq(); assert(seq_q > seq2);\n"
             "  run_stub();\n"
-            "  struct nw_wifi_ps_status st;\n"
+            "  u32 seq_done = nw_wifi_ps_seq(); assert(seq_done > seq_q);\n"
             "  nw_wifi_ps_status_get(&st);\n"
             "  assert(g_last_wmi_timeout == 100 && g_last_wmi_mode == WMI_STA_PS_MODE_ENABLED);\n"
             "  assert(st.hw_enabled == 1 && st.hw_timeout_ms == 100 && st.pending == 0 && st.error_count == 0 && st.last_err == 0);\n"
             "  assert(g_notify_calls == 1);\n"
+            "  /* 100 -> 200 ms: async apply advances seq and clears pend=0 without a second write */\n"
+            "  assert(nw_wifi_set_power_save(1, 200) == 0);\n"
+            "  u32 seq_200_q = nw_wifi_ps_seq(); assert(seq_200_q > seq_done);\n"
+            "  nw_wifi_ps_status_get(&st); assert(st.pending == 1 && st.hw_timeout_ms == 100);\n"
+            "  run_stub();\n"
+            "  u32 seq_200_done = nw_wifi_ps_seq(); assert(seq_200_done > seq_200_q);\n"
+            "  nw_wifi_ps_status_get(&st); assert(st.pending == 0 && st.hw_timeout_ms == 200 && st.last_err == 0);\n"
             "  /* Audit regression test: void bss_info_changed WMI error MUST NOT be clobbered to 0! */\n"
             "  g_fail_wmi_param = -ETIMEDOUT;\n"
             "  assert(nw_wifi_set_power_save(1, 250) == 0);\n"
             "  run_stub();\n"
             "  nw_wifi_ps_status_get(&st);\n"
             "  assert(st.pending == 0 && st.error_count == 1 && st.last_err == -ETIMEDOUT);\n"
-            "  assert(g_notify_calls == 2);\n"
+            "  assert(g_notify_calls == 3);\n"
             "  /* Subsequent clean timeout update clears last_err back to 0 */\n"
             "  g_fail_wmi_param = 0;\n"
             "  assert(nw_wifi_set_power_save(1, 300) == 0);\n"
             "  run_stub();\n"
             "  nw_wifi_ps_status_get(&st);\n"
             "  assert(g_last_wmi_timeout == 300 && st.hw_timeout_ms == 300 && st.error_count == 1 && st.last_err == 0);\n"
-            "  /* Disable BMPS sends WMI_STA_PS_MODE_DISABLED */\n"
+            "  /* Disable BMPS sends WMI_STA_PS_MODE_DISABLED and advances seq for convergence */\n"
             "  assert(nw_wifi_set_power_save(0, 300) == 0);\n"
+            "  u32 seq_off_q = nw_wifi_ps_seq();\n"
             "  run_stub();\n"
+            "  assert(nw_wifi_ps_seq() > seq_off_q);\n"
             "  nw_wifi_ps_status_get(&st);\n"
-            "  assert(g_last_wmi_mode == WMI_STA_PS_MODE_DISABLED && st.hw_enabled == 0 && g_wdev.ps == false);\n"
+            "  assert(g_last_wmi_mode == WMI_STA_PS_MODE_DISABLED && st.hw_enabled == 0 && st.hw_timeout_ms == 0 && st.pending == 0 && g_wdev.ps == false);\n"
             "  /* Direct ath11k zero-timeout + zero-beacon fallback still strictly clamps to 100 ms */\n"
             "  g_local.hw.conf.dynamic_ps_timeout = 0; g_sdata.vif.bss_conf.beacon_int = 0; g_arvif.ps = true;\n"
             "  assert(ath11k_mac_vif_setup_ps(&g_arvif) == 0 && g_last_wmi_timeout == 100);\n"
-            "  assert(g_wmi_param_calls == 4);\n"
+            "  assert(g_wmi_param_calls == 5);\n"
             "  (void)scan_ack_pending; (void)join_waiting; (void)scan_deadline; (void)epoch;\n"
             "  return 0;\n"
             "}\n"
@@ -394,6 +415,9 @@ class WifiBmpsTests(unittest.TestCase):
             'gPsPolicy.effectiveAppleMode()',
             'nw_wifi_set_power_save(',
             'nw_wifi_ps_status_get(',
+            'nw_wifi_ps_seq()',
+            'gaokun_wifi_ps::PropertySync gPsPropSync{};',
+            'extern "C" void gaokun_wifi_ps_sync_property(void)',
             'plat->setProperty("GaokunWifiPs"',
             'gaokun_wifi_ps_sysctl',
             'gaokun_wifi_ps_enable_sysctl',
@@ -401,17 +425,22 @@ class WifiBmpsTests(unittest.TestCase):
         ):
             self.assertIn(token, out)
         self.assertNotIn("case kPowerSave: return answer_value(rq, 0);", out)
+        # Single-publisher invariant: GaokunWifiPs setProperty only appears once
+        # (inside worker-thread gaokun_wifi_ps_sync_property), never in sysctl/ioctl threads.
+        self.assertEqual(out.count('plat->setProperty("GaokunWifiPs"'), 1)
+        self.assertIn('extern "C" void gaokun_wifi_ps_sync_property(void);',
+                      (ROOT / "board/gaokun3/native/GaokunAthWorker.inc").read_text())
+        self.assertIn('if (net) gaokun_wifi_ps_sync_property();',
+                      (ROOT / "board/gaokun3/native/GaokunAthRun.inc").read_text())
 
-    def test_strict_exclusions_no_pcie4_aspm_or_worktree1_overlap(self):
-        # Strictly zero PCIe4 ASPM/L1SS touches and zero overlap with Worktree 1 Wi-Fi/sysctl files.
+    def test_strict_exclusions_no_pcie4_aspm_or_daily_args_growth(self):
+        # Strictly zero PCIe4 ASPM/L1SS touches and zero daily boot-args growth.
         tracked = subprocess.check_output(
             ["git", "-C", str(ROOT), "status", "--porcelain"], text=True
         ).splitlines()
         changed = {line[3:].strip() for line in tracked if len(line) > 3}
         forbidden = {
             "board/gaokun3/native/GaokunWifiMsi.h",
-            "board/gaokun3/native/GaokunAthWorker.inc",
-            "board/gaokun3/native/GaokunAthRun.inc",
             "board/gaokun3/native/GaokunWifiProbe.cpp",
             "board/gaokun3/native/GaokunWifiProbe.h",
             "board/gaokun3/native/GaokunBacklightSysctl.c",

@@ -6,7 +6,9 @@
 // Hardware invariant (Linux drivers/net/wireless/ath/ath11k/mac.c:1240):
 // QCA6390/WCN6855 firmware rejects WMI_STA_PS_PARAM_INACTIVITY_TIME == 0.
 // Every timeout passed to WMI MUST be strictly clamped to [100, 10000] ms
-// (default 100 ms, NEVER 0).
+// (hardware floor 100 ms, NEVER 0; daily default 1500 ms to avoid DTIM wake
+// latency penalties on intermittent 360-860 ms traffic while still entering
+// deep BMPS during genuine idle).
 #ifndef GAOKUN_WIFI_PS_H
 #define GAOKUN_WIFI_PS_H
 
@@ -33,6 +35,7 @@ struct nw_wifi_ps_status {
 
 int nw_wifi_set_power_save(int enabled, int timeout_ms);
 void nw_wifi_ps_status_get(struct nw_wifi_ps_status *out);
+uint32_t nw_wifi_ps_seq(void);
 
 #ifdef __cplusplus
 }
@@ -50,7 +53,7 @@ void nw_wifi_ps_status_get(struct nw_wifi_ps_status *out);
 namespace gaokun_wifi_ps {
 
 constexpr uint32_t kMinInactivityMs = 100u;
-constexpr uint32_t kDefaultInactivityMs = 100u;
+constexpr uint32_t kDefaultInactivityMs = 1500u;
 constexpr uint32_t kMaxInactivityMs = 10000u;
 
 // Apple80211 APPLE80211_IOC_POWERSAVE (type 5) modes:
@@ -194,6 +197,36 @@ struct Policy {
             static_cast<int>(hw.last_err));
         if (n < 0 || static_cast<size_t>(n) >= cap) return -1;
         return n + 1;
+    }
+};
+
+// Single-publisher worker-thread tracker for IORegistry GaokunWifiPs convergence.
+// Callers check needsCheck(hwSeq, uiSeq) with two atomic loads on the fast path;
+// when dirty, they snapshot state AFTER reading (hwSeq, uiSeq), format the summary,
+// publish only if differs(summary) is true, and call commit() after publishing.
+struct PropertySync {
+    bool published = false;
+    uint32_t lastHwSeq = 0u;
+    uint32_t lastUiSeq = 0u;
+    char lastSummary[kSummaryBufferBytes] = {};
+
+    bool needsCheck(uint32_t hwSeq, uint32_t uiSeq) const {
+        return !published || hwSeq != lastHwSeq || uiSeq != lastUiSeq;
+    }
+
+    bool differs(const char *summary) const {
+        if (!summary) return false;
+        return !published || strncmp(lastSummary, summary, sizeof(lastSummary)) != 0;
+    }
+
+    void commit(uint32_t hwSeq, uint32_t uiSeq, const char *summary) {
+        if (!summary) return;
+        lastHwSeq = hwSeq;
+        lastUiSeq = uiSeq;
+        const size_t len = strnlen(summary, sizeof(lastSummary) - 1u);
+        memcpy(lastSummary, summary, len);
+        lastSummary[len] = '\0';
+        published = true;
     }
 };
 

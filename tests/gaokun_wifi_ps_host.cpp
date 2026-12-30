@@ -91,26 +91,28 @@ void testDecodeApple80211Mode() {
 
 void testBootDefaultAndKillSwitch() {
     // Default-ON when gk-wifi-ps boot-arg is omitted (0 B daily boot-args).
+    // Hardware floor remains 100 ms; daily default is 1500 ms.
     Policy p{};
     p.init(false, 0u);
     assert(!p.killSwitched);
     assert(p.enabled);
     assert(p.effectiveAppleMode() == kAppleMode80211);
-    assert(p.timeoutMs == 100u);
+    assert(kMinInactivityMs == 100u && kDefaultInactivityMs == 1500u);
+    assert(p.timeoutMs == 1500u);
 
     // Explicit gk-wifi-ps=1 also enables default BMPS.
     p.init(true, 1u);
     assert(!p.killSwitched);
     assert(p.enabled);
     assert(p.effectiveAppleMode() == kAppleMode80211);
-    assert(p.timeoutMs == 100u);
+    assert(p.timeoutMs == 1500u);
 
     // Emergency kill-switch gk-wifi-ps=0 hard-disables BMPS.
     p.init(true, 0u);
     assert(p.killSwitched);
     assert(!p.enabled);
     assert(p.effectiveAppleMode() == kAppleModeOff);
-    assert(p.timeoutMs == 100u);
+    assert(p.timeoutMs == 1500u);
 
     // Under kill-switch, Apple80211 kPowerSave SET stays disabled without failing airportd.
     bool changed = true;
@@ -139,7 +141,7 @@ void testNormalTransitionsAndBounds() {
 
     assert(p.applyAppleMode(kAppleModeFast, &changed) == 0);
     assert(changed && p.enabled && p.effectiveAppleMode() == kAppleModeFast);
-    assert(p.timeoutMs == 100u);
+    assert(p.timeoutMs == 1500u);
 
     // Switching between two enabled Apple80211 modes preserves enabled state cleanly.
     assert(p.applyAppleMode(kAppleModeMax, &changed) == 0);
@@ -161,9 +163,10 @@ void testNormalTransitionsAndBounds() {
     assert(p.applySysctlTimeoutMs(-1, &changed) == EINVAL);
     assert(p.applySysctlTimeoutMs(99, &changed) == EINVAL);
     assert(p.applySysctlTimeoutMs(10001, &changed) == EINVAL);
-    assert(p.timeoutMs == 100u);
+    assert(p.timeoutMs == 1500u);
 
-    assert(p.applySysctlTimeoutMs(100, &changed) == 0 && !changed);
+    assert(p.applySysctlTimeoutMs(1500, &changed) == 0 && !changed);
+    assert(p.applySysctlTimeoutMs(100, &changed) == 0 && changed && p.timeoutMs == 100u);
     assert(p.applySysctlTimeoutMs(250, &changed) == 0 && changed && p.timeoutMs == 250u);
     assert(p.applySysctlTimeoutMs(10000, &changed) == 0 && changed && p.timeoutMs == 10000u);
     assert(p.applySysctlTimeoutMs(100, &changed) == 0 && changed && p.timeoutMs == 100u);
@@ -176,8 +179,8 @@ void testSummaryFormatting() {
     hw.want_enabled = 1u;
     hw.hw_enabled = 1u;
     hw.pending = 0u;
-    hw.want_timeout_ms = 100u;
-    hw.hw_timeout_ms = 100u;
+    hw.want_timeout_ms = 1500u;
+    hw.hw_timeout_ms = 1500u;
     hw.enable_count = 3u;
     hw.disable_count = 2u;
     hw.error_count = 0u;
@@ -187,7 +190,7 @@ void testSummaryFormatting() {
     const int n = p.formatSummary(buf, sizeof(buf), hw, true, true);
     assert(n > 0 && static_cast<size_t>(n) <= sizeof(buf));
     assert(strcmp(buf,
-                  "ks=0 en=1 hw=1 pend=0 mode=1 to=100 hwto=100 radio=1 assoc=1 on=3 off=2 err=0 rc=0") == 0);
+                  "ks=0 en=1 hw=1 pend=0 mode=1 to=1500 hwto=1500 radio=1 assoc=1 on=3 off=2 err=0 rc=0") == 0);
 
     // Worst-case extreme field widths MUST still fit inside kSummaryBufferBytes.
     Policy extreme{};
@@ -347,6 +350,101 @@ void testStaLifecycleModel() {
     assert(m.hw.hw_enabled == 1u && m.hw.hw_timeout_ms == 250u);
 }
 
+void testPropertySyncConvergence() {
+    Policy p{};
+    p.init(false, 0u);
+    nw_wifi_ps_status hw{};
+    hw.want_enabled = 1u;
+    hw.hw_enabled = 1u;
+    hw.pending = 0u;
+    hw.want_timeout_ms = 100u;
+    hw.hw_timeout_ms = 100u;
+    hw.enable_count = 1u;
+    bool ch = false;
+    assert(p.applySysctlTimeoutMs(100, &ch) == 0 && ch);
+
+    PropertySync sync{};
+    uint32_t hwSeq = 1u, uiSeq = 1u;
+    unsigned publishCount = 0u;
+    char published[kSummaryBufferBytes]{};
+    auto tick = [&](bool allocOk = true) {
+        if (!sync.needsCheck(hwSeq, uiSeq)) return;
+        char buf[kSummaryBufferBytes]{};
+        assert(p.formatSummary(buf, sizeof(buf), hw, true, true) > 0);
+        if (!sync.differs(buf)) {
+            sync.commit(hwSeq, uiSeq, buf);
+            return;
+        }
+        if (allocOk) {
+            memcpy(published, buf, sizeof(published));
+            ++publishCount;
+            sync.commit(hwSeq, uiSeq, buf);
+        }
+    };
+
+    // Initial boot publish.
+    assert(sync.needsCheck(hwSeq, uiSeq));
+    tick();
+    assert(publishCount == 1u);
+    assert(strstr(published, "pend=0 mode=1 to=100 hwto=100") != nullptr);
+
+    // Unchanged polls do zero publishes and zero checks.
+    assert(!sync.needsCheck(hwSeq, uiSeq));
+    tick();
+    tick();
+    assert(publishCount == 1u);
+
+    // 100 -> 200 ms: step 1 queues pend=1; step 2 worker finishes WMI (hwSeq++),
+    // converging GaokunWifiPs to pend=0 hwto=200 WITHOUT any second sysctl write!
+    assert(p.applySysctlTimeoutMs(200, &ch) == 0 && ch);
+    hw.want_timeout_ms = 200u;
+    hw.pending = 1u;
+    ++hwSeq;
+    ++uiSeq;
+    tick();
+    assert(publishCount == 2u);
+    assert(strstr(published, "pend=1 mode=1 to=200 hwto=100") != nullptr);
+
+    hw.pending = 0u;
+    hw.hw_timeout_ms = 200u;
+    hw.enable_count = 2u;
+    ++hwSeq;  // worker completion only; uiSeq unchanged
+    tick();
+    assert(publishCount == 3u);
+    assert(strstr(published, "pend=0 mode=1 to=200 hwto=200") != nullptr);
+
+    // Spurious sequence bump with identical formatted text does ZERO publishes.
+    ++hwSeq;
+    assert(sync.needsCheck(hwSeq, uiSeq));
+    tick();
+    assert(publishCount == 3u);
+    assert(!sync.needsCheck(hwSeq, uiSeq));
+
+    // Disable 1 -> 0: converges from hw=1 pend=1 to hw=0 hwto=0 pend=0 without a second write!
+    assert(p.applySysctlEnable(0, &ch) == 0 && ch);
+    hw.want_enabled = 0u;
+    hw.pending = 1u;
+    ++hwSeq;
+    ++uiSeq;
+    tick();
+    assert(publishCount == 4u);
+    assert(strstr(published, "en=0 hw=1 pend=1") != nullptr);
+
+    hw.hw_enabled = 0u;
+    hw.hw_timeout_ms = 0u;
+    hw.pending = 0u;
+    hw.disable_count = 1u;
+    ++hwSeq;
+    // Simulate transient OOM on first tick -> MUST retry on next tick!
+    tick(/*allocOk=*/false);
+    assert(publishCount == 4u);
+    assert(sync.needsCheck(hwSeq, uiSeq));
+    tick(/*allocOk=*/true);
+    assert(publishCount == 5u);
+    assert(strstr(published, "en=0 hw=0 pend=0 mode=0 to=200 hwto=0") != nullptr);
+    assert(!sync.needsCheck(hwSeq, uiSeq));
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +454,7 @@ int main() {
     testNormalTransitionsAndBounds();
     testSummaryFormatting();
     testStaLifecycleModel();
+    testPropertySyncConvergence();
     puts("PASS gaokun_wifi_ps_host");
     return 0;
 }

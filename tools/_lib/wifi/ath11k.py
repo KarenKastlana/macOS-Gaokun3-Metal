@@ -452,12 +452,14 @@ def adapt_mainline_ps(src):
             "  u32 timeout_ms, hw_timeout_ms, revision;\n"
             "  u32 enable_count, disable_count, error_count;\n"
             "  s32 last_err;\n"
-            "} ps_state;\n",
+            "} ps_state;\n"
+            "static u32 ps_change_seq;\n",
         ),
         (
             "  memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;\n",
             "  memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;\n"
-            "  memset(&ps_state, 0, sizeof(ps_state)); ps_state.timeout_ms = 100u;\n",
+            "  memset(&ps_state, 0, sizeof(ps_state)); ps_state.timeout_ms = 1500u;\n"
+            "  __atomic_store_n(&ps_change_seq, 1u, __ATOMIC_RELEASE);\n",
         ),
         (
             "void nw_wifi_power(int enabled) {\n"
@@ -473,6 +475,10 @@ def adapt_mainline_ps(src):
             "  join_waiting = false;\n"
             "  if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }\n"
             "  clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);\n"
+            "  __atomic_add_fetch(&ps_change_seq, 1u, __ATOMIC_RELEASE);\n"
+            "}\n"
+            "u32 nw_wifi_ps_seq(void) {\n"
+            "  return __atomic_load_n(&ps_change_seq, __ATOMIC_ACQUIRE);\n"
             "}\n"
             "int nw_wifi_set_power_save(int enabled, int timeout_ms) {\n"
             "  if (timeout_ms < 100) timeout_ms = 100;\n"
@@ -484,6 +490,7 @@ def adapt_mainline_ps(src):
             "  ps_state.pending = true;\n"
             "  ps_state.revision++;\n"
             "  lx_shared_spin_unlock(&boundary_lock);\n"
+            "  __atomic_add_fetch(&ps_change_seq, 1u, __ATOMIC_RELEASE);\n"
             "  return 0;\n"
             "}\n"
             "void nw_wifi_ps_status_get(struct nw_wifi_ps_status *out) {\n"
@@ -514,6 +521,7 @@ def adapt_mainline_ps(src):
             "    ps_state.last_err = err;\n"
             "  }\n"
             "  lx_shared_spin_unlock(&boundary_lock);\n"
+            "  __atomic_add_fetch(&ps_change_seq, 1u, __ATOMIC_RELEASE);\n"
             "}\n",
         ),
         (
@@ -521,7 +529,8 @@ def adapt_mainline_ps(src):
             "      lx_shared_spin_lock(&boundary_lock);\n"
             "      if (radio.revision == power_revision) radio.pending = false;\n"
             "      if (!power_enabled) { ps_state.hw_enabled = false; ps_state.hw_timeout_ms = 0u; }\n"
-            "      lx_shared_spin_unlock(&boundary_lock);\n",
+            "      lx_shared_spin_unlock(&boundary_lock);\n"
+            "      if (!power_enabled) __atomic_add_fetch(&ps_change_seq, 1u, __ATOMIC_RELEASE);\n",
         ),
         (
             "  struct ui_request pending;\n",
@@ -534,7 +543,7 @@ def adapt_mainline_ps(src):
             "  lx_shared_spin_unlock(&boundary_lock);\n"
             "  if (ps_pending && !ps_radio_busy) {\n"
             "    int ps_res = nw_cfg80211_set_power_save(ps_enabled ? 1 : 0, (int)ps_timeout_ms);\n"
-            "    bool ps_wmi_err = false; s32 ps_wmi_rc = 0;\n"
+            "    bool ps_wmi_err = false, ps_seq_bump = false; s32 ps_wmi_rc = 0;\n"
             "    lx_shared_spin_lock(&boundary_lock);\n"
             "    if (!ps_res) {\n"
             "      if (ps_state.revision == ps_revision) ps_state.pending = false;\n"
@@ -544,12 +553,15 @@ def adapt_mainline_ps(src):
             "        ps_wmi_err = true;\n"
             "        ps_wmi_rc = ps_state.last_err;\n"
             "      }\n"
+            "      ps_seq_bump = true;\n"
             "    } else if (ps_res != -ENODEV && ps_res != -EBUSY) {\n"
             "      if (ps_state.revision == ps_revision) ps_state.pending = false;\n"
             "      ps_state.error_count++;\n"
             "      ps_state.last_err = ps_res;\n"
+            "      ps_seq_bump = true;\n"
             "    }\n"
             "    lx_shared_spin_unlock(&boundary_lock);\n"
+            "    if (ps_seq_bump) __atomic_add_fetch(&ps_change_seq, 1u, __ATOMIC_RELEASE);\n"
             "    if (!ps_res && !ps_wmi_err)\n"
             "      lx_log(6, \"wifi: sta ps %s (%u ms)\", ps_enabled ? \"enabled\" : \"disabled\", ps_timeout_ms);\n"
             "    else if (ps_wmi_err)\n"
