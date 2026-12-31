@@ -2,7 +2,7 @@
 
 Huawei MateBook E Go · SC8280XP · Adreno 690 · WCN6855 · 2560×1600 dual DSI.
 
-On the `dev` branch, the default build (`make image-all` / `make build` / [`.github/workflows/build-tablet-image.yml`](.github/workflows/build-tablet-image.yml)) enables all verified subsystems below using [board/gaokun3/daily.flags](board/gaokun3/daily.flags). Note: all hardware subsystems below are tablet-verified on `rework` (`macOS 27.3 / 26C62`); `dev` (`macOS 27.3.1 / 26C91`) has full host + iDroid compile/ABI/PAC/APFS verification and awaits final cold-boot sign-off on tablet hardware before replacing `rework`. See [REPRODUCE.md](REPRODUCE.md) for cloud build, Linux flashing, and local build steps.
+On the `main` branch, the default build (`make image-all` / `make build` / [`.github/workflows/build-tablet-image.yml`](.github/workflows/build-tablet-image.yml)) enables all verified subsystems below using [board/gaokun3/daily.flags](board/gaokun3/daily.flags). Note: all hardware subsystems below are tablet-verified on the archived `archive/rework` branch (`macOS 27.3 / 26C62`); `main` (`macOS 27.3.1 / 26C91`) has since replaced it and has been cold-boot verified on tablet hardware (126.63 GiB grown APFS, 8 cores, 120 Hz, audio/mic, H.264/HEVC/VP9 hardware decode). See [REPRODUCE.md](REPRODUCE.md) for cloud build, Linux flashing, and local build steps.
 
 | Subsystem | Status on `dev` (`26C91`) | Notes and remaining limits |
 | --- | --- | --- |
