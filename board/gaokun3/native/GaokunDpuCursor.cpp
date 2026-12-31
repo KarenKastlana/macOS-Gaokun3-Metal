@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SC8280XP (gaokun3) DPU 8.0 single-pipe source-split SSPP_DMA3 Layer-1 hardware cursor bridge.
 //
-// Default-ON on GK3_MAIN (0 B added to daily boot-args / GaokunProfile.def):
-//   - Emergency kill-switch: `gk-hw-cursor=0` disables completely before mapping
-//     any MMIO or carveout so NativeLegacyDisplay stays strictly 1-layer.
+// Default-OFF on GK3_MAIN (0 B added to daily boot-args / GaokunProfile.def):
+//   - Opt-in: `gk-hw-cursor=1` enables the DMA3 Layer-1 cursor. With the boot-arg
+//     omitted (or `gk-hw-cursor=0`) nothing is mapped before returning, so
+//     NativeLegacyDisplay stays strictly 1-layer with SkyLight's SW cursor.
+//     Default-OFF because under the current `vmm-present=1` board config SkyLight
+//     (SLCADisplay::supports_hardware_cursor) keeps the HW cursor pinned after a
+//     runtime fault, so the SW pointer only returns after a WindowServer restart.
 //   - Strictly read-only diagnostic mode: `gk-hw-cursor=2` maps MDSS0, DPU0,
 //     VBIF_RT, and apps_smmu with `kIOMapReadOnly` only, performs zero MMIO
 //     writes, never publishes CursorPlane (MaxNumLayers=1), immediately unmaps
@@ -407,15 +411,16 @@ extern "C" bool gaokun_hw_cursor_init(void) {
         return false;
     }
 
-    unsigned arg = 1U; // Default-ON on GK3_MAIN (0 B daily boot-args delta); 0=off, 2=RO diag.
-    (void)GK_BOOT_ARG("gk-hw-cursor", &arg, sizeof(arg));
+    unsigned arg = 0U; // Default-OFF (0 B daily boot-args delta); 1=opt-in, 0=off, 2=RO diag.
+    const bool hasArg = GK_BOOT_ARG("gk-hw-cursor", &arg, sizeof(arg));
     unsigned land = 0U;
     (void)GK_BOOT_ARG("gaokun-landscape", &land, sizeof(land));
 
     if (arg == 0U) {
         __atomic_store_n(&gBootReason, 1U, __ATOMIC_RELEASE);
         __atomic_store_n(&gInitState, 2U, __ATOMIC_RELEASE);
-        IOLog("GaokunDpuCursor: disabled via gk-hw-cursor=0\n");
+        if (hasArg) IOLog("GaokunDpuCursor: disabled via gk-hw-cursor=0\n");
+        else IOLog("GaokunDpuCursor: disabled by default (set gk-hw-cursor=1 to enable)\n");
         return false;
     }
     if (arg == 2U) {

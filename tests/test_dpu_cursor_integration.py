@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Integration tests for SC8280XP DPU 8.0 hardware cursor bridge (Power P2-A):
 1. Compiles real board/gaokun3/native/GaokunDpuCursor.cpp under ASan+UBSan against host IOKit/XNU shims
-   verifying default-ON boot, gk-hw-cursor=0 kill-switch, gaokun-landscape=0 fail-closed, topology
+   verifying default-OFF boot, gk-hw-cursor=1 opt-in, gk-hw-cursor=0 kill-switch, gaokun-landscape=0 fail-closed, topology
    mismatch fail-closed, seam-split update/hide, IORegistry GaokunDpuCursor, kern.gaokun_hw_cursor
    sysctl output, and runtime fault latching.
 2. Verifies board/gaokun3/display/hw-cursor.patch applies cleanly to UniXNU GopFramebuffer after
@@ -317,8 +317,24 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (mode == "default_off") {
+        // No gk-hw-cursor boot-arg: default-OFF, zero MMIO/carveout maps, strictly 1-layer.
+        resetHw();
+        gBootArgs["gaokun-landscape"] = 1U;
+        assert(!gaokun_hw_cursor_init());
+        assert(!gaokun_hw_cursor_enabled());
+        assert(!gaokun_hw_cursor_was_published());
+        assert(gMapCalls == 0 && gLiveMaps == 0);
+        char sbuf[256]{};
+        sysctl_req req{sbuf, sizeof(sbuf), 0};
+        assert(gRegisteredCursorOid->handler(gRegisteredCursorOid, nullptr, 0, &req) == 0);
+        assert(strstr(sbuf, "en=0") != nullptr && strstr(sbuf, "rc=1") != nullptr);
+        return 0;
+    }
+
     if (mode == "non_landscape") {
         resetHw();
+        gBootArgs["gk-hw-cursor"] = 1U;
         gBootArgs["gaokun-landscape"] = 0U;
         assert(!gaokun_hw_cursor_init());
         assert(!gaokun_hw_cursor_enabled());
@@ -328,6 +344,7 @@ int main(int argc, char **argv) {
 
     if (mode == "bad_topo") {
         resetHw(0x90000000U); // non-SC8280XP DPU
+        gBootArgs["gk-hw-cursor"] = 1U;
         gBootArgs["gaokun-landscape"] = 1U;
         assert(!gaokun_hw_cursor_init());
         assert(!gaokun_hw_cursor_enabled());
@@ -338,7 +355,8 @@ int main(int argc, char **argv) {
 
     if (mode == "active") {
         resetHw();
-        gBootArgs["gaokun-landscape"] = 1U; // NOTE: NO gk-hw-cursor boot-arg -> default ON!
+        gBootArgs["gk-hw-cursor"] = 1U; // explicit opt-in (default-OFF)
+        gBootArgs["gaokun-landscape"] = 1U;
         assert(gaokun_hw_cursor_init());
         assert(gaokun_hw_cursor_enabled());
         assert(gaokun_hw_cursor_was_published());
@@ -492,6 +510,7 @@ int main(int argc, char **argv) {
         // #806 Blocker #3 regression: thread 2 calling gaokun_hw_cursor_init() while
         // thread 1 holds gInitState == 1 MUST wait for gInitState == 2 and return true!
         resetHw();
+        gBootArgs["gk-hw-cursor"] = 1U;
         gBootArgs["gaokun-landscape"] = 1U;
         gStallInitOnFirstMap.store(true, std::memory_order_release);
         gEnteredFirstMap.store(false, std::memory_order_release);
@@ -626,7 +645,7 @@ class DpuCursorIntegrationTest(unittest.TestCase):
             r = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, msg=f"Compile failed:\n{r.stderr}\n{r.stdout}")
 
-            for mode in ("killswitch", "non_landscape", "bad_topo", "active", "concurrent_init", "diag_ro", "unknown_arg"):
+            for mode in ("default_off", "killswitch", "non_landscape", "bad_topo", "active", "concurrent_init", "diag_ro", "unknown_arg"):
                 run = subprocess.run([str(exe), mode], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, msg=f"Mode {mode} failed:\n{run.stderr}\n{run.stdout}")
 
