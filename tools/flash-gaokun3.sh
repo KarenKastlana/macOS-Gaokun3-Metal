@@ -6,6 +6,9 @@
 # tables or writes to any disk. Pass --yes explicitly to perform partitioning/flashing.
 #
 # Examples:
+#   # 0. Interactive guided mode (simply run without arguments in a terminal, or pass -i/--interactive):
+#   sudo ./flash-gaokun3.sh
+#
 #   # 1. Auto-partition from unallocated free space anywhere on disk (read-only preview):
 #   sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
 #
@@ -40,6 +43,9 @@ BACKUP_DIR=""
 NO_BACKUP=0
 IDENTITY_FILE=""
 NO_IDENTITY=0
+INTERACTIVE_MODE=0
+INTERACTIVE_CONFIRM=0
+EQUIV_CMD=""
 FLASH_LANG_OPT="auto"
 FLASH_LANG="en"
 
@@ -99,6 +105,9 @@ usage() {
   if [ "$FLASH_LANG" = "zh" ]; then
     cat <<'EOF'
 用法:
+  交互向导模式（最省心：终端直接运行脚本不带参数，或显式传 -i / --interactive）:
+    sudo flash-gaokun3.sh [-i | --interactive] [--dir <镜像目录>] [--lang <auto|en|zh>]
+
   方式一（推荐，从未分配空闲空间自动分区并完整刷写，盘首/盘中/盘尾均可）:
     sudo flash-gaokun3.sh --auto-partition [--expand-tail] --disk <整盘设备> [--gap <编号>] [选项]
 
@@ -111,6 +120,7 @@ usage() {
 默认运行在【只读预检模式】（不会修改 GPT 分区表或写入任何磁盘）。确认方案无误后加 --yes 执行写入。
 
 选项:
+  -i, --interactive                 进入交互式刷写向导：自动探测磁盘、分区、空闲区与镜像目录，引导选择并先做只读预检
   --auto-partition                  在 --disk 的未分配空闲空间中自动划分 1 GiB MAC27EFI (EF00) 与 macOS (AF0A)
                                     不触碰现有 Windows/Linux 分区，空闲空间位于盘首、盘中或盘尾均可
   --expand-tail, --fill-gap         配合 --auto-partition 使用：将选中空闲区剩余空间一并划给 macOS 并原地扩容 APFS（上限 1354 GiB）
@@ -135,6 +145,9 @@ EOF
   else
     cat <<'EOF'
 Usage:
+  Interactive guided mode (easiest: run with no arguments in a terminal, or pass -i / --interactive):
+    sudo flash-gaokun3.sh [-i | --interactive] [--dir <IMAGE_DIR>] [--lang <auto|en|zh>]
+
   Auto-partition from unallocated free space anywhere on disk (start, middle, or tail):
     sudo flash-gaokun3.sh --auto-partition [--expand-tail] --disk <DISK_DEV> [--gap <N>] [options]
 
@@ -147,6 +160,7 @@ Usage:
 Default mode is READ-ONLY PREFLIGHT (no disk or GPT changes). Pass --yes to write.
 
 Options:
+  -i, --interactive                 Launch interactive guided wizard: auto-scans disks, free gaps & images, then runs read-only preflight first
   --auto-partition                  Auto-carve 1 GiB MAC27EFI (EF00) + macOS (AF0A) from unallocated GPT free space
                                     on --disk without touching existing partitions (start, middle, or tail of disk)
   --expand-tail, --fill-gap         With --auto-partition: allocate the full selected free gap to macOS and grow APFS in place (up to 1354 GiB)
@@ -173,6 +187,7 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    -i|--interactive) INTERACTIVE_MODE=1; shift ;;
     --auto-partition) AUTO_PARTITION=1; shift ;;
     --expand-tail|--fill-gap) EXPAND_TAIL=1; shift ;;
     --grow-macos) GROW_MACOS=1; shift ;;
@@ -224,6 +239,849 @@ while [ $# -gt 0 ]; do
       exit 2 ;;
   esac
 done
+
+# Auto-enter interactive mode when invoked in an interactive terminal with no operation/target flags.
+if [ "$INTERACTIVE_MODE" -eq 0 ] && [ "$AUTO_PARTITION" -eq 0 ] && [ "$GROW_MACOS" -eq 0 ] && \
+   [ "$ESP_ONLY" -eq 0 ] && [ "$EXPAND_TAIL" -eq 0 ] && [ "$RELABEL_GPT" -eq 0 ] && [ "$DO_WRITE" -eq 0 ] && \
+   [ -z "$DISK_DEV" ] && [ -z "$ESP_DEV" ] && [ -z "$MACOS_DEV" ] && [ -z "$GAP_CHOICE" ] && [ -z "$MAX_GIB" ]; then
+  if [ -t 0 ]; then
+    INTERACTIVE_MODE=1
+  fi
+fi
+
+if [ "$INTERACTIVE_MODE" -eq 1 ]; then
+  if [ "$DO_WRITE" -eq 1 ]; then
+    err "--interactive cannot be combined with --yes (interactive mode always runs read-only preflight first and asks for confirmation)." \
+        "--interactive 不能与 --yes 同时使用（交互模式始终先执行只读预检，通过后再交互确认写入）。"
+    exit 2
+  fi
+  if [ "$AUTO_PARTITION" -eq 1 ] || [ "$GROW_MACOS" -eq 1 ] || [ "$ESP_ONLY" -eq 1 ] || \
+     [ "$EXPAND_TAIL" -eq 1 ] || [ "$RELABEL_GPT" -eq 1 ] || \
+     [ -n "$DISK_DEV" ] || [ -n "$ESP_DEV" ] || [ -n "$MACOS_DEV" ] || [ -n "$GAP_CHOICE" ] || [ -n "$MAX_GIB" ]; then
+    err "--interactive cannot be combined with mode/device flags; pass only --interactive [--dir <DIR>] [--lang <auto|en|zh>] [--dry-run]." \
+        "--interactive 不能与其他模式/设备参数混用；可配合使用的参数为 --dir、--lang、--dry-run、--identity、--no-identity、--backup-dir、--no-backup。"
+    exit 2
+  fi
+  command -v python3 >/dev/null 2>&1 || {
+    err "missing required tool 'python3'" "缺少必需工具 'python3'。"
+    exit 1
+  }
+  WIZARD_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  WIZARD_OUT="$(mktemp /tmp/gk3-wizard.XXXXXX)"
+  WIZARD_RC=0
+  WIZARD_PY="$(mktemp /tmp/gk3-wizard-py.XXXXXX)"
+  cat > "$WIZARD_PY" <<'PY'
+from __future__ import annotations
+import json
+import os
+import pathlib
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import uuid
+
+out_path = pathlib.Path(sys.argv[1])
+init_img_dir = sys.argv[2]
+script_dir = sys.argv[3]
+init_no_backup = sys.argv[4] == "1"
+explicit_dry_run = sys.argv[5] == "1"
+lang_opt = sys.argv[6]
+identity_file = sys.argv[7]
+no_identity = sys.argv[8] == "1"
+backup_dir = sys.argv[9]
+
+ZH = os.environ.get("FLASH_LANG") == "zh"
+ESP_BYTES = 1 << 30
+MAX_APFS_BYTES = 1354 << 30
+ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+APFS_TYPE = "7C3457EF-0000-11AA-AA11-00306543ECAC"
+MSR_TYPE = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"
+WIN_TYPE = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+WIN_REC_TYPE = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"
+
+def t(en: str, zh: str) -> str:
+    return zh if ZH else en
+
+def gib(b: int) -> str:
+    return f"{b / (1 << 30):.2f} GiB"
+
+def align_up(v: int, a: int) -> int:
+    return ((v + a - 1) // a) * a
+
+def align_down(v: int, a: int) -> int:
+    return (v // a) * a
+
+def part_path(disk: str, slot: int) -> str:
+    if disk and disk[-1].isdigit():
+        return f"{disk}p{slot}"
+    return f"{disk}{slot}"
+
+def type_label(tguid: str, name: str) -> str:
+    u = tguid.upper()
+    if u == ESP_TYPE:
+        return "MAC27EFI" if name.upper() == "MAC27EFI" else "EFI"
+    if u == APFS_TYPE:
+        return "macOS APFS" if name == "macOS" else "APFS"
+    if u == MSR_TYPE:
+        return "Win-MSR"
+    if u == WIN_TYPE:
+        return "Win/Data"
+    if u == WIN_REC_TYPE:
+        return "Win-Rec"
+    if u == LINUX_TYPE:
+        return "Linux"
+    return u[:8]
+
+def probe_img_dir(d_str: str) -> dict:
+    d = pathlib.Path(d_str).resolve()
+    res = {
+        "path": str(d),
+        "raw_input": d_str,
+        "exists": d.is_dir(),
+        "has_layout": False,
+        "has_esp": False,
+        "has_sums": False,
+        "shared_mode": "none",
+        "shared_count": 0,
+        "has_identity": False,
+        "has_grow": False,
+        "need_bytes": 64 << 30,
+        "container": "",
+        "os_build": "",
+    }
+    if not d.is_dir():
+        return res
+    lay_p = d / "layout.json"
+    if lay_p.is_file():
+        try:
+            lay = json.loads(lay_p.read_text("utf-8"))
+            res["has_layout"] = True
+            res["need_bytes"] = int(lay.get("bytes") or (64 << 30))
+            res["container"] = str(lay.get("container") or lay.get("container_uuid") or "")
+            res["os_build"] = str(lay.get("os") or lay.get("build") or "")
+        except Exception:
+            pass
+    res["has_esp"] = (d / "MAC27EFI.img.zst").is_file()
+    res["has_sums"] = (d / "SHA256SUMS").is_file()
+    if (d / "Shared.raw.zst").is_file():
+        res["shared_mode"] = "single"
+        res["shared_count"] = 1
+    else:
+        parts = sorted(p for p in d.glob("Shared.raw.zst.part-*") if p.is_file())
+        if parts:
+            res["shared_mode"] = "split"
+            res["shared_count"] = len(parts)
+    sd = pathlib.Path(script_dir)
+    res["has_identity"] = (d / "identity.py").is_file() or (sd / "identity.py").is_file()
+    res["has_grow"] = (d / "grow_apfs.py").is_file() or (sd / "grow_apfs.py").is_file()
+    return res
+
+def scan_gpt_disk(dev_path: str, model: str, size_bytes: int, need_bytes: int) -> dict:
+    info = {
+        "dev": dev_path,
+        "model": model,
+        "bytes": size_bytes,
+        "gpt_ok": False,
+        "gpt_err": "",
+        "parts": [],
+        "esp_matches": [],
+        "macos_matches": [],
+        "gaps": [],
+        "grow_plan": None,
+    }
+    try:
+        with open(dev_path, "rb") as f:
+            if size_bytes <= 0:
+                f.seek(0, os.SEEK_END)
+                size_bytes = f.tell()
+                info["bytes"] = size_bytes
+            f.seek(512)
+            hdr = f.read(92)
+            if len(hdr) < 92 or hdr[:8] != b"EFI PART":
+                info["gpt_err"] = t("no GPT header", "非 GPT 分区表")
+                return info
+            first_u = struct.unpack_from("<Q", hdr, 40)[0]
+            last_u = struct.unpack_from("<Q", hdr, 48)[0]
+            pe_lba = struct.unpack_from("<Q", hdr, 72)[0]
+            pe_cnt = struct.unpack_from("<I", hdr, 80)[0]
+            pe_sz = struct.unpack_from("<I", hdr, 84)[0]
+            if pe_sz < 128 or pe_cnt == 0 or pe_cnt > 1024:
+                info["gpt_err"] = t("invalid GPT entry table", "GPT 表项无效")
+                return info
+            f.seek(pe_lba * 512)
+            raw_ent = f.read(pe_cnt * pe_sz)
+    except PermissionError:
+        info["gpt_err"] = t("permission denied (run with sudo)", "无读取权限（请使用 sudo 运行）")
+        return info
+    except OSError as exc:
+        info["gpt_err"] = str(exc)
+        return info
+
+    info["gpt_ok"] = True
+    parts = []
+    for i in range(pe_cnt):
+        ent = raw_ent[i * pe_sz : (i + 1) * pe_sz]
+        if len(ent) < 128 or ent[:16] == b"\x00" * 16:
+            continue
+        tguid = str(uuid.UUID(bytes_le=ent[:16])).upper()
+        lo = struct.unpack_from("<Q", ent, 32)[0]
+        hi = struct.unpack_from("<Q", ent, 40)[0]
+        if hi < lo:
+            continue
+        name = ent[56:128].decode("utf-16le", "ignore").rstrip("\x00")
+        slot = i + 1
+        pbytes = (hi - lo + 1) * 512
+        pinfo = {
+            "slot": slot,
+            "dev": part_path(dev_path, slot),
+            "lo": lo,
+            "hi": hi,
+            "bytes": pbytes,
+            "type": tguid,
+            "type_label": type_label(tguid, name),
+            "name": name,
+        }
+        parts.append(pinfo)
+        if tguid == ESP_TYPE and name.upper() == "MAC27EFI":
+            info["esp_matches"].append(pinfo)
+        if tguid == APFS_TYPE and name == "macOS":
+            info["macos_matches"].append(pinfo)
+
+    parts.sort(key=lambda p: p["lo"])
+    info["parts"] = parts
+
+    # Detect qualifying unallocated gaps >= 1 GiB + need_bytes
+    min_sectors = (ESP_BYTES + need_bytes) // 512
+    raw_gaps = []
+    cur = first_u
+    for p in parts:
+        if p["lo"] > cur:
+            raw_gaps.append((cur, p["lo"] - 1))
+        if p["hi"] + 1 > cur:
+            cur = p["hi"] + 1
+    if cur <= last_u:
+        raw_gaps.append((cur, last_u))
+
+    gap_idx = 0
+    for glo, ghi in raw_gaps:
+        alo = align_up(glo, 2048)
+        ahi = align_down(ghi + 1, 2048) - 1
+        if ahi < alo:
+            continue
+        avail_s = ahi - alo + 1
+        if avail_s < min_sectors:
+            continue
+        gap_idx += 1
+        avail_b = avail_s * 512
+        if not parts:
+            pos = t("whole disk", "整盘空闲")
+        elif ghi < parts[0]["lo"]:
+            pos = t("start of disk", "盘首空闲区")
+        elif glo > parts[-1]["hi"]:
+            pos = t("tail of disk", "盘尾空闲区")
+        else:
+            pos = t("middle gap", "盘中空闲区")
+        max_macos_b = min(avail_b - ESP_BYTES, MAX_APFS_BYTES)
+        max_macos_b = (max_macos_b // 4096) * 4096
+        info["gaps"].append({
+            "index": gap_idx,
+            "lo": alo,
+            "hi": ahi,
+            "bytes": avail_b,
+            "max_macos_bytes": max_macos_b,
+            "pos": pos,
+        })
+
+    # Detect contiguous trailing free space right after unique existing macOS partition
+    if len(info["macos_matches"]) == 1:
+        mp = info["macos_matches"][0]
+        next_lo = last_u + 1
+        for p in parts:
+            if p["slot"] != mp["slot"] and p["lo"] > mp["hi"]:
+                next_lo = min(next_lo, p["lo"])
+        max_hi = align_down(next_lo, 8) - 1
+        cap_hi = mp["lo"] + (MAX_APFS_BYTES // 512) - 1
+        eff_hi = min(max_hi, cap_hi)
+        if eff_hi > mp["hi"]:
+            added_b = (eff_hi - mp["hi"]) * 512
+            if added_b >= (16 << 20):
+                info["grow_plan"] = {
+                    "part": mp,
+                    "old_bytes": mp["bytes"],
+                    "new_bytes": (eff_hi - mp["lo"] + 1) * 512,
+                    "added_bytes": added_b,
+                }
+    return info
+
+def discover_disks(need_bytes: int) -> list[dict]:
+    disks = []
+    override = os.environ.get("GK3_FLASH_SCAN_DISKS", "").strip()
+    if override:
+        for item in re.split(r"[:,]", override):
+            p = item.strip()
+            if not p or not os.path.exists(p):
+                continue
+            sz = 0
+            try:
+                sz = int(subprocess.check_output(["blockdev", "--getsize64", p], text=True, stderr=subprocess.DEVNULL).strip())
+            except Exception:
+                try:
+                    sz = os.path.getsize(p)
+                except OSError:
+                    sz = 0
+            disks.append(scan_gpt_disk(p, "test-disk", sz, need_bytes))
+        return disks
+
+    sys_block = pathlib.Path("/sys/block")
+    if sys_block.is_dir():
+        names = []
+        for entry in sorted(sys_block.iterdir()):
+            n = entry.name
+            if re.match(r"^(loop|ram|zram|sr|dm-|md|fd)", n):
+                continue
+            if not (pathlib.Path("/dev") / n).exists():
+                continue
+            names.append(n)
+        names.sort(key=lambda n: (0 if n.startswith("nvme") else 1, n))
+        for n in names:
+            dev = f"/dev/{n}"
+            sz = 0
+            try:
+                sz = int((sys_block / n / "size").read_text().strip()) * 512
+            except Exception:
+                pass
+            if sz <= 0:
+                continue
+            model = ""
+            for mp in (sys_block / n / "device/model", sys_block / n / "device/name"):
+                if mp.is_file():
+                    model = mp.read_text(errors="ignore").strip()
+                    if model:
+                        break
+            disks.append(scan_gpt_disk(dev, model, sz, need_bytes))
+    return disks
+
+def _read_line_unbuffered() -> str | None:
+    # Read byte-by-byte so no input beyond this line is consumed; the shell
+    # confirmation prompt after the wizard must still see the remaining stdin.
+    buf = bytearray()
+    while True:
+        ch = os.read(0, 1)
+        if not ch:
+            return bytes(buf).decode("utf-8", "replace") if buf else None
+        if ch == b"\n":
+            return bytes(buf).decode("utf-8", "replace")
+        buf += ch
+
+def ask(prompt: str, default: str = "") -> str:
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    raw = _read_line_unbuffered()
+    if raw is None:
+        return default
+    raw = raw.strip()
+    return raw if raw != "" else default
+
+def ask_choice(prompt: str, valid: list[str], default: str) -> str:
+    valid_set = {v.lower() for v in valid}
+    while True:
+        ans = ask(prompt, default).lower()
+        if ans in valid_set:
+            return ans
+        print(t(f"  Invalid choice '{ans}'. Enter one of: {', '.join(valid)}",
+                f"  无效选项 '{ans}'，请输入以下之一: {', '.join(valid)}"))
+
+def build_equiv_cmd(sel: dict) -> str:
+    parts = ["sudo", "./flash-gaokun3.sh"]
+    mode = sel["mode"]
+    if mode == "auto":
+        parts.append("--auto-partition")
+        if sel.get("expand_tail"):
+            parts.append("--expand-tail")
+        parts += ["--disk", sel["disk_dev"]]
+        if sel.get("gap_choice"):
+            parts += ["--gap", str(sel["gap_choice"])]
+        if sel.get("max_gib"):
+            parts += ["--max-gib", str(sel["max_gib"])]
+        parts += ["--dir", sel["img_dir"]]
+    elif mode == "esp-only":
+        parts += ["--esp-dev", sel["esp_dev"], "--esp-only", "--dir", sel["img_dir"]]
+        if sel.get("macos_dev"):
+            parts += ["--macos-dev", sel["macos_dev"]]
+        if sel.get("no_backup"):
+            parts.append("--no-backup")
+        elif backup_dir:
+            parts += ["--backup-dir", backup_dir]
+    elif mode == "grow":
+        parts.append("--grow-macos")
+        if sel.get("disk_dev"):
+            parts += ["--disk", sel["disk_dev"]]
+        elif sel.get("macos_dev"):
+            parts += ["--macos-dev", sel["macos_dev"]]
+        if sel.get("max_gib"):
+            parts += ["--max-gib", str(sel["max_gib"])]
+    elif mode == "manual":
+        parts += ["--esp-dev", sel["esp_dev"], "--macos-dev", sel["macos_dev"], "--dir", sel["img_dir"]]
+        if sel.get("relabel_gpt"):
+            parts.append("--relabel-gpt")
+    if identity_file and mode in ("auto", "esp-only", "manual"):
+        parts += ["--identity", identity_file]
+    if no_identity and mode in ("auto", "esp-only", "manual"):
+        parts.append("--no-identity")
+    if lang_opt and lang_opt != "auto":
+        parts += ["--lang", lang_opt]
+    return " ".join(shlex.quote(p) for p in parts)
+
+# Probe image directory (prefer init_img_dir; fall back to script_dir if init_img_dir lacks layout.json)
+img_info = probe_img_dir(init_img_dir)
+if not img_info["has_layout"] and os.path.abspath(init_img_dir) != os.path.abspath(script_dir):
+    alt = probe_img_dir(script_dir)
+    if alt["has_layout"]:
+        img_info = alt
+        init_img_dir = script_dir
+
+disks = discover_disks(img_info["need_bytes"])
+need_bytes = img_info["need_bytes"]
+
+print("========================================================================")
+print(t("  Gaokun3 macOS 27.3.1 (26C91) Interactive Flash Wizard  [Preflight First]",
+        "  Gaokun3 macOS 27.3.1 (26C91) 交互式刷写向导  [默认先执行只读预检]"))
+print("========================================================================")
+if os.geteuid() != 0 and os.environ.get("GK3_FLASH_ALLOW_NONROOT") != "1":
+    print(t("Note: Running as non-root. GPT scan & actual writing require root (sudo ./flash-gaokun3.sh).",
+            "提示: 当前为非 root 用户，底层 GPT 空闲区探测与实际写入需要 sudo（建议用 sudo ./flash-gaokun3.sh 运行）。"))
+
+# 1. Show image directory probe
+print()
+print(t("[1] Detected Image Directory:", "[1] 当前镜像目录检测:"))
+print(f"    {img_info['path']}")
+if img_info["has_layout"]:
+    esp_st = "OK" if img_info["has_esp"] else t("MISSING", "缺失")
+    if img_info["shared_mode"] == "single":
+        sh_st = "Shared.raw.zst (OK)"
+    elif img_info["shared_mode"] == "split":
+        sh_st = f"Shared.raw.zst.part-* ({img_info['shared_count']} parts, OK)"
+    else:
+        sh_st = t("not found (OK for --esp-only / --grow-macos)", "未找到（仅 --esp-only / --grow-macos 无需此文件）")
+    id_st = "OK" if img_info["has_identity"] else t("missing", "缺失")
+    gr_st = "OK" if img_info["has_grow"] else t("missing", "缺失")
+    print(t(f"    layout.json : {gib(need_bytes)} container {img_info['container']}",
+            f"    layout.json : 基础镜像 {gib(need_bytes)}，容器 {img_info['container']}"))
+    print(f"    MAC27EFI    : {esp_st}  |  Shared.raw : {sh_st}")
+    print(f"    identity.py : {id_st}  |  grow_apfs.py : {gr_st}")
+else:
+    print(t("    layout.json not found here (you can enter the release folder path below; --grow-macos does not need images).",
+            "    未在当前目录找到 layout.json（稍后可手动输入镜像目录；若只做 --grow-macos 无损扩容则无需镜像文件）。"))
+
+# 2. Show detected disks & partitions & free gaps
+print()
+print(t("[2] Detected Disks, Partitions & Free Space:", "[2] 当前磁盘、分区与可用空闲区:"))
+all_parts: list[dict] = []
+qualifying_disks: list[dict] = []
+esp_candidates: list[dict] = []
+grow_candidates: list[dict] = []
+
+if not disks:
+    print(t("    (No Linux block disks auto-detected; you can still type device paths manually.)",
+            "    （未自动探测到 Linux 块设备；仍可在下方手动输入设备路径。）"))
+else:
+    for idx, d in enumerate(disks, 1):
+        mod_s = f" [{d['model']}]" if d["model"] else ""
+        print(f"    [{idx}] {d['dev']} ({gib(d['bytes'])}){mod_s}")
+        if not d["gpt_ok"]:
+            print(f"        ! {d['gpt_err']}")
+            continue
+        if d["parts"]:
+            for p in d["parts"]:
+                all_parts.append(p)
+                nm = f" '{p['name']}'" if p["name"] else ""
+                print(f"        - {p['dev']}  ({p['type_label']:<10} {gib(p['bytes']):>10}){nm}")
+        else:
+            print(t("        - (empty GPT disk)", "        - （空 GPT 磁盘，尚无分区）"))
+        if d["gaps"]:
+            qualifying_disks.append(d)
+            for g in d["gaps"]:
+                print(t(
+                    f"        * FREE GAP #{g['index']}: {g['pos']} — {gib(g['bytes'])} available (macOS up to {gib(g['max_macos_bytes'])})",
+                    f"        * 可用空闲区 #{g['index']}: {g['pos']} — 共 {gib(g['bytes'])}（可划给 macOS 最高 {gib(g['max_macos_bytes'])}）",
+                ))
+        else:
+            print(t(
+                f"        * No unallocated gap >= {gib(ESP_BYTES + need_bytes)} found.",
+                f"        * 未检测到 >= {gib(ESP_BYTES + need_bytes)} 的未分配空闲区。",
+            ))
+        for ep in d["esp_matches"]:
+            esp_candidates.append((d, ep))
+        if d["grow_plan"] is not None:
+            gp = d["grow_plan"]
+            grow_candidates.append((d, gp))
+            print(t(
+                f"        * GROWABLE macOS: {gp['part']['dev']} {gib(gp['old_bytes'])} -> {gib(gp['new_bytes'])} (+{gib(gp['added_bytes'])})",
+                f"        * 可无损扩容 macOS: {gp['part']['dev']} 当前 {gib(gp['old_bytes'])} -> 可扩至 {gib(gp['new_bytes'])}（+{gib(gp['added_bytes'])}）",
+            ))
+
+# 3. Choose operation mode
+print()
+print(t("[3] Select Operation Mode:", "[3] 请选择操作模式:"))
+hint_auto = ""
+if qualifying_disks:
+    d0 = qualifying_disks[0]
+    g0 = d0["gaps"][0]
+    hint_auto = t(f"  [detected: {d0['dev']} {g0['pos']} {gib(g0['bytes'])}]",
+                  f"  [检测到: {d0['dev']} {g0['pos']} {gib(g0['bytes'])}]")
+hint_esp = ""
+if esp_candidates:
+    hint_esp = t(f"  [detected: {esp_candidates[0][1]['dev']}]",
+                 f"  [检测到: {esp_candidates[0][1]['dev']}]")
+hint_grow = ""
+if grow_candidates:
+    gd, gg = grow_candidates[0]
+    hint_grow = t(f"  [detected: {gg['part']['dev']} +{gib(gg['added_bytes'])}]",
+                  f"  [检测到: {gg['part']['dev']} 可增 +{gib(gg['added_bytes'])}]")
+
+print(t(f"    [1] Auto-partition & full install (--auto-partition) — safe for Windows/Linux{hint_auto}",
+        f"    [1] 全新自动分区并完整刷写 (--auto-partition) — 不动 Windows/Linux{hint_auto}"))
+print(t(f"    [2] Update MAC27EFI kernel/drivers only (--esp-only) — keeps macOS data & identity{hint_esp}",
+        f"    [2] 仅更新 MAC27EFI 内核/驱动 (--esp-only) — 保留现有 macOS 数据与设备三码{hint_esp}"))
+print(t(f"    [3] Losslessly expand existing macOS (--grow-macos) — no reflash, no data loss{hint_grow}",
+        f"    [3] 无损扩容现有 macOS 分区 (--grow-macos) — 原地扩满尾部空闲区，不重刷不丢数据{hint_grow}"))
+print(t("    [4] Flash to pre-created manual partitions (--esp-dev + --macos-dev)",
+        "    [4] 刷入已手动建好的指定分区 (--esp-dev + --macos-dev)"))
+print(t("    [0] Quit", "    [0] 退出"))
+
+if esp_candidates and not qualifying_disks:
+    default_mode = "2"
+elif grow_candidates and not qualifying_disks:
+    default_mode = "3"
+elif qualifying_disks:
+    default_mode = "1"
+elif esp_candidates:
+    default_mode = "2"
+else:
+    default_mode = "1"
+
+mode_choice = ask_choice(
+    t(f"Choose mode [1-4, 0=quit] (default {default_mode}): ",
+      f"请选择操作编号 [1-4，0=退出]（默认 {default_mode}）: "),
+    ["0", "1", "2", "3", "4", "q"],
+    default_mode,
+)
+if mode_choice in ("0", "q"):
+    print(t("Cancelled. No changes made.", "已退出，未对磁盘做任何修改。"))
+    sys.exit(10)
+
+def prompt_img_dir(require_shared: bool) -> str:
+    cur = init_img_dir
+    while True:
+        info = probe_img_dir(cur)
+        ok = info["has_layout"] and info["has_esp"] and (not require_shared or info["shared_mode"] != "none")
+        hint = t("OK", "文件齐全") if ok else t("incomplete", "文件不完整")
+        ans = ask(
+            t(f"Image directory (--dir) [{cur} ({hint})]: ",
+              f"镜像目录 (--dir) [{cur}（{hint}）]: "),
+            cur,
+        )
+        info2 = probe_img_dir(ans)
+        if not info2["exists"]:
+            print(t(f"  Directory not found: {ans}", f"  目录不存在: {ans}"))
+            cur = ans
+            continue
+        if not info2["has_layout"] or not info2["has_esp"]:
+            print(t(f"  Warning: {ans} is missing layout.json or MAC27EFI.img.zst.",
+                    f"  提示: {ans} 缺少 layout.json 或 MAC27EFI.img.zst。"))
+        if require_shared and info2["shared_mode"] == "none":
+            print(t(f"  Warning: {ans} is missing Shared.raw.zst (or Shared.raw.zst.part-*).",
+                    f"  提示: {ans} 缺少 Shared.raw.zst（或分卷 Shared.raw.zst.part-*）。"))
+        return ans
+
+def prompt_disk(preferred: list[dict]) -> tuple[str, dict | None]:
+    pool = preferred if preferred else disks
+    if pool:
+        print()
+        print(t("Available disks:", "可选整盘设备:"))
+        for i, d in enumerate(pool, 1):
+            extra = ""
+            if d["gaps"]:
+                extra = t(f", {len(d['gaps'])} qualifying gap(s)", f"，{len(d['gaps'])} 段可用空闲区")
+            elif d["grow_plan"]:
+                extra = t(f", growable +{gib(d['grow_plan']['added_bytes'])}", f"，可扩容 +{gib(d['grow_plan']['added_bytes'])}")
+            print(f"    [{i}] {d['dev']} ({gib(d['bytes'])}{extra})")
+        while True:
+            ans = ask(
+                t(f"Select disk [1-{len(pool)}] or type path (default 1 = {pool[0]['dev']}): ",
+                  f"选择磁盘编号 [1-{len(pool)}] 或直接输入设备路径（默认 1 = {pool[0]['dev']}）: "),
+                "1",
+            )
+            if ans.isdigit() and 1 <= int(ans) <= len(pool):
+                d = pool[int(ans) - 1]
+                return d["dev"], d
+            if ans.startswith("/"):
+                matched = next((x for x in disks if x["dev"] == ans), None)
+                return ans, matched
+            print(t("  Enter a valid number or /dev/... path.", "  请输入有效编号或 /dev/... 设备路径。"))
+    while True:
+        ans = ask(t("Enter target whole-disk path (e.g. /dev/nvme0n1): ",
+                    "请输入目标整盘路径（例如 /dev/nvme0n1）: "))
+        if ans.startswith("/"):
+            return ans, None
+        print(t("  Please enter a valid device path starting with '/'.", "  请输入以 '/' 开头的有效设备路径。"))
+
+def prompt_partition(label_en: str, label_zh: str, preferred_dev: str = "") -> tuple[str, dict | None]:
+    if all_parts:
+        print()
+        print(t(f"Available partitions for {label_en}:", f"可选分区（用于 {label_zh}）:"))
+        default_idx = ""
+        for i, p in enumerate(all_parts, 1):
+            mark = ""
+            if preferred_dev and p["dev"] == preferred_dev:
+                default_idx = str(i)
+                mark = t("  <-- recommended", "  <-- 推荐")
+            nm = f" '{p['name']}'" if p["name"] else ""
+            print(f"    [{i}] {p['dev']} ({p['type_label']}, {gib(p['bytes'])}){nm}{mark}")
+        def_hint = f" (default {default_idx} = {preferred_dev})" if default_idx else ""
+        def_hint_zh = f"（默认 {default_idx} = {preferred_dev}）" if default_idx else ""
+        while True:
+            ans = ask(
+                t(f"Select {label_en} [1-{len(all_parts)}] or type path{def_hint}: ",
+                  f"选择 {label_zh} 编号 [1-{len(all_parts)}] 或直接输入路径{def_hint_zh}: "),
+                default_idx,
+            )
+            if ans.isdigit() and 1 <= int(ans) <= len(all_parts):
+                p = all_parts[int(ans) - 1]
+                return p["dev"], p
+            if ans.startswith("/"):
+                matched = next((x for x in all_parts if x["dev"] == ans), None)
+                return ans, matched
+            print(t("  Enter a valid number or /dev/... path.", "  请输入有效编号或 /dev/... 分区路径。"))
+    while True:
+        ans = ask(t(f"Enter {label_en} path (e.g. /dev/nvme0n1p7): ",
+                    f"请输入 {label_zh} 分区路径（例如 /dev/nvme0n1p7）: "), preferred_dev)
+        if ans.startswith("/"):
+            return ans, None
+        print(t("  Please enter a valid partition path starting with '/'.", "  请输入以 '/' 开头的有效分区路径。"))
+
+sel: dict = {
+    "mode": "",
+    "disk_dev": "",
+    "esp_dev": "",
+    "macos_dev": "",
+    "gap_choice": "",
+    "expand_tail": False,
+    "max_gib": "",
+    "relabel_gpt": False,
+    "no_backup": init_no_backup,
+    "img_dir": init_img_dir,
+}
+
+if mode_choice == "1":
+    sel["mode"] = "auto"
+    sel["img_dir"] = prompt_img_dir(require_shared=True)
+    new_info = probe_img_dir(sel["img_dir"])
+    if new_info["has_layout"] and new_info["need_bytes"] != need_bytes:
+        need_bytes = new_info["need_bytes"]
+        disks = discover_disks(need_bytes)
+        qualifying_disks = [d for d in disks if d["gaps"]]
+    disk_dev, disk_obj = prompt_disk(qualifying_disks)
+    sel["disk_dev"] = disk_dev
+    chosen_gap = None
+    if disk_obj and disk_obj["gaps"]:
+        if len(disk_obj["gaps"]) == 1:
+            chosen_gap = disk_obj["gaps"][0]
+            print(t(f"  Auto-selected free gap #1: {chosen_gap['pos']} ({gib(chosen_gap['bytes'])})",
+                    f"  已自动选中唯一可用空闲区 #1: {chosen_gap['pos']}（{gib(chosen_gap['bytes'])}）"))
+        else:
+            print()
+            print(t("Multiple qualifying free gaps found:", "检测到多段可用空闲区:"))
+            for g in disk_obj["gaps"]:
+                print(t(f"    [{g['index']}] {g['pos']} — {gib(g['bytes'])} (macOS up to {gib(g['max_macos_bytes'])})",
+                        f"    [{g['index']}] {g['pos']} — 共 {gib(g['bytes'])}（macOS 最高可用 {gib(g['max_macos_bytes'])}）"))
+            g_ans = ask_choice(
+                t(f"Select free gap [1-{len(disk_obj['gaps'])}] (default 1): ",
+                  f"请选择空闲区编号 [1-{len(disk_obj['gaps'])}]（默认 1）: "),
+                [str(g["index"]) for g in disk_obj["gaps"]],
+                "1",
+            )
+            sel["gap_choice"] = g_ans
+            chosen_gap = disk_obj["gaps"][int(g_ans) - 1]
+    print()
+    print(t("macOS APFS capacity option:", "macOS 分区容量选项:"))
+    max_hint = gib(chosen_gap["max_macos_bytes"]) if chosen_gap else t("full free gap (<= 1354 GiB)", "整段空闲区（<= 1354 GiB）")
+    base_hint = gib(need_bytes)
+    print(t(f"    [1] Expand APFS to fill the entire free gap (--expand-tail -> {max_hint}) [Recommended]",
+            f"    [1] 刷完后原地无损扩满整段空闲区（--expand-tail -> 约 {max_hint}）[推荐]"))
+    print(t(f"    [2] Keep base image size only ({base_hint}; can expand losslessly later via --grow-macos)",
+            f"    [2] 仅使用基础镜像大小（{base_hint}，日后随时可用 --grow-macos 无损扩容）"))
+    print(t("    [3] Expand up to a custom GiB cap (--expand-tail --max-gib <N>)",
+            "    [3] 扩容到自定义容量上限（--expand-tail --max-gib <N>）"))
+    cap_default = "1" if (chosen_gap is None or chosen_gap["max_macos_bytes"] > need_bytes) else "2"
+    cap_choice = ask_choice(
+        t(f"Choose capacity option [1-3] (default {cap_default}): ",
+          f"请选择容量策略 [1-3]（默认 {cap_default}）: "),
+        ["1", "2", "3"],
+        cap_default,
+    )
+    if cap_choice == "1":
+        sel["expand_tail"] = True
+    elif cap_choice == "3":
+        sel["expand_tail"] = True
+        min_gib = max(1, (need_bytes + (1 << 30) - 1) // (1 << 30))
+        while True:
+            mg = ask(t(f"Enter max macOS size in integer GiB ({min_gib}..1354): ",
+                       f"请输入 macOS 目标容量上限（整数 GiB，范围 {min_gib}..1354）: "))
+            if mg.isdigit() and min_gib <= int(mg) <= 1354:
+                sel["max_gib"] = mg
+                break
+            print(t(f"  Please enter an integer between {min_gib} and 1354.",
+                    f"  请输入 {min_gib} 到 1354 之间的整数。"))
+
+elif mode_choice == "2":
+    sel["mode"] = "esp-only"
+    sel["img_dir"] = prompt_img_dir(require_shared=False)
+    pref_esp = esp_candidates[0][1]["dev"] if esp_candidates else ""
+    esp_dev, _ = prompt_partition("MAC27EFI partition", "MAC27EFI 分区", pref_esp)
+    sel["esp_dev"] = esp_dev
+    if not init_no_backup:
+        bk = ask_choice(
+            t("Backup existing MAC27EFI before overwriting? [Y/n] (default Y): ",
+              "覆盖前是否先备份旧 MAC27EFI？[Y/n]（默认 Y）: "),
+            ["y", "yes", "n", "no"],
+            "y",
+        )
+        sel["no_backup"] = bk in ("n", "no")
+
+elif mode_choice == "3":
+    sel["mode"] = "grow"
+    grow_disks = [d for d, _ in grow_candidates]
+    disk_dev, disk_obj = prompt_disk(grow_disks)
+    sel["disk_dev"] = disk_dev
+    if disk_obj and disk_obj["grow_plan"]:
+        gp = disk_obj["grow_plan"]
+        print(t(
+            f"  Detected growable macOS: {gp['part']['dev']} {gib(gp['old_bytes'])} -> {gib(gp['new_bytes'])} (+{gib(gp['added_bytes'])})",
+            f"  检测到可扩容分区: {gp['part']['dev']} 当前 {gib(gp['old_bytes'])} -> 扩满可达 {gib(gp['new_bytes'])}（+{gib(gp['added_bytes'])}）",
+        ))
+    mg = ask(
+        t("Cap target macOS size at N GiB (--max-gib), or press Enter to fill all trailing space: ",
+          "是否限制扩容上限（整数 GiB，直接回车默认扩满全部紧邻尾部空闲区）: "),
+        "",
+    )
+    while mg != "" and (not mg.isdigit() or int(mg) < 1 or int(mg) > 1354):
+        print(t("  Enter an integer between 1 and 1354, or press Enter for no cap.",
+                "  请输入 1 到 1354 之间的整数，或直接回车不限制。"))
+        mg = ask(t("Max GiB (Enter = fill all): ", "目标上限 GiB（回车=扩满）: "), "")
+    sel["max_gib"] = mg
+
+elif mode_choice == "4":
+    sel["mode"] = "manual"
+    sel["img_dir"] = prompt_img_dir(require_shared=True)
+    pref_esp = esp_candidates[0][1]["dev"] if esp_candidates else ""
+    pref_mac = disks[0]["macos_matches"][0]["dev"] if (disks and disks[0]["macos_matches"]) else ""
+    esp_dev, esp_obj = prompt_partition("MAC27EFI partition", "MAC27EFI 分区", pref_esp)
+    mac_dev, mac_obj = prompt_partition("macOS APFS partition", "macOS APFS 分区", pref_mac)
+    sel["esp_dev"] = esp_dev
+    sel["macos_dev"] = mac_dev
+    need_relabel = False
+    if esp_obj and (esp_obj["type"] != ESP_TYPE or esp_obj["name"].upper() != "MAC27EFI"):
+        need_relabel = True
+    if mac_obj and (mac_obj["type"] != APFS_TYPE or mac_obj["name"] != "macOS"):
+        need_relabel = True
+    if need_relabel:
+        rl = ask_choice(
+            t("Selected partitions do not yet have EF00/'MAC27EFI' + AF0A/'macOS' GPT labels. Authorize --relabel-gpt? [y/N]: ",
+              "所选分区当前 GPT 类型或名称还不是 EF00/'MAC27EFI' + AF0A/'macOS'。是否授权 --relabel-gpt 自动修正标签？[y/N]: "),
+            ["y", "yes", "n", "no"],
+            "n",
+        )
+        sel["relabel_gpt"] = rl in ("y", "yes")
+
+equiv = build_equiv_cmd(sel)
+sel["equiv_cmd"] = equiv
+print()
+print("------------------------------------------------------------------------")
+print(t("Equivalent CLI command (read-only preflight):", "等效命令行（只读预检）:"))
+print(f"  {equiv}")
+print(t("Starting READ-ONLY PREFLIGHT now (no disk or GPT changes yet)...",
+        "正在启动【只读预检】（此时不会对磁盘或 GPT 做任何修改）..."))
+print("------------------------------------------------------------------------")
+out_path.write_text(json.dumps(sel), encoding="utf-8")
+PY
+  python3 -B "$WIZARD_PY" "$WIZARD_OUT" "$IMG_DIR" "$WIZARD_SCRIPT_DIR" "$NO_BACKUP" "$EXPLICIT_DRY_RUN" "$FLASH_LANG_OPT" "$IDENTITY_FILE" "$NO_IDENTITY" "$BACKUP_DIR" || WIZARD_RC=$?
+  rm -f "$WIZARD_PY"
+  if [ "$WIZARD_RC" -eq 10 ]; then
+    rm -f "$WIZARD_OUT"
+    exit 0
+  elif [ "$WIZARD_RC" -ne 0 ]; then
+    rm -f "$WIZARD_OUT"
+    exit "$WIZARD_RC"
+  fi
+  _WMODE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$WIZARD_OUT")"
+  IMG_DIR="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["img_dir"])' "$WIZARD_OUT")"
+  DISK_DEV="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["disk_dev"])' "$WIZARD_OUT")"
+  ESP_DEV="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["esp_dev"])' "$WIZARD_OUT")"
+  MACOS_DEV="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["macos_dev"])' "$WIZARD_OUT")"
+  GAP_CHOICE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["gap_choice"])' "$WIZARD_OUT")"
+  MAX_GIB="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["max_gib"])' "$WIZARD_OUT")"
+  EQUIV_CMD="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["equiv_cmd"])' "$WIZARD_OUT")"
+  [ "$(python3 -c 'import json,sys; print(1 if json.load(open(sys.argv[1]))["expand_tail"] else 0)' "$WIZARD_OUT")" -eq 1 ] && EXPAND_TAIL=1
+  [ "$(python3 -c 'import json,sys; print(1 if json.load(open(sys.argv[1]))["relabel_gpt"] else 0)' "$WIZARD_OUT")" -eq 1 ] && RELABEL_GPT=1
+  [ "$(python3 -c 'import json,sys; print(1 if json.load(open(sys.argv[1]))["no_backup"] else 0)' "$WIZARD_OUT")" -eq 1 ] && NO_BACKUP=1
+  rm -f "$WIZARD_OUT"
+  case "$_WMODE" in
+    auto) AUTO_PARTITION=1 ;;
+    esp-only) ESP_ONLY=1 ;;
+    grow) GROW_MACOS=1 ;;
+    manual) ;;
+  esac
+  unset _WMODE WIZARD_OUT WIZARD_RC WIZARD_SCRIPT_DIR WIZARD_PY
+  if [ "$EXPLICIT_DRY_RUN" -eq 0 ]; then
+    INTERACTIVE_CONFIRM=1
+  fi
+fi
+
+interactive_confirm_write() {
+  local action_en="$1"
+  local action_zh="$2"
+  if [ "$DO_WRITE" -ne 0 ]; then
+    return 0
+  fi
+  if [ "$INTERACTIVE_CONFIRM" -eq 1 ] && [ "$EXPLICIT_DRY_RUN" -eq 0 ]; then
+    if [ "$(id -u)" -ne 0 ] && [ "${GK3_FLASH_ALLOW_NONROOT:-0}" != "1" ]; then
+      msg "[preflight] Read-only check passed, but root (sudo) is required to write. Run:" \
+          "[预检] 只读预检已通过，但写入块设备需要 root 权限。请使用 sudo 运行:"
+      [ -n "$EQUIV_CMD" ] && printf '  %s --yes\n' "$EQUIV_CMD"
+      exit 0
+    fi
+    printf '\n'
+    if [ "$FLASH_LANG" = "zh" ]; then
+      printf '以上只读预检已全部通过。确认立即执行【%s】？\n' "$action_zh"
+      printf '输入 yes 确认执行，直接回车或输入其他内容取消 [N]: '
+    else
+      printf 'All read-only preflight checks PASSED. Proceed with [%s] now?\n' "$action_en"
+      printf "Type 'yes' to confirm, or press Enter to cancel [N]: "
+    fi
+    local _ans=""
+    read -r _ans || _ans=""
+    case "$_ans" in
+      yes|YES|Yes)
+        DO_WRITE=1
+        return 0
+        ;;
+      *)
+        msg "[cancelled] Aborted by user. No disk or GPT changes were made." \
+            "[已取消] 用户已取消操作，未对磁盘或 GPT 做任何修改。"
+        if [ -n "$EQUIV_CMD" ]; then
+          msg "To execute later without interactive prompts, run:" "如需稍后直接执行，可运行:"
+          printf '  %s --yes\n' "$EQUIV_CMD"
+        fi
+        exit 0
+        ;;
+    esac
+  fi
+  return 1
+}
 
 if [ "$DO_WRITE" -eq 1 ] && [ "$EXPLICIT_DRY_RUN" -eq 1 ]; then
   err "--yes and --dry-run cannot be used together." "--yes 与 --dry-run 不能同时使用。"
@@ -642,9 +1500,11 @@ else:
 PY
 
   if [ "$DO_WRITE" -eq 0 ]; then
-    msg "[preflight] Read-only grow check passed. No disk or GPT changes were made. Re-run with --yes to expand." \
-        "[预检] 无损扩容只读预检已通过，未对磁盘或 GPT 做任何修改。确认无误后请加传 --yes 执行扩容。"
-    exit 0
+    if ! interactive_confirm_write "lossless APFS expansion" "无损扩容 macOS 分区与 APFS 容器"; then
+      msg "[preflight] Read-only grow check passed. No disk or GPT changes were made. Re-run with --yes to expand." \
+          "[预检] 无损扩容只读预检已通过，未对磁盘或 GPT 做任何修改。确认无误后请加传 --yes 执行扩容。"
+      exit 0
+    fi
   fi
 
   msg "[gpt] Extending $MACOS_DEV (p${GROW_SLOT}) end sector ${GROW_OLD_HI} -> ${GROW_NEW_HI} (preserving start LBA and GUID)..." \
@@ -2228,9 +3088,11 @@ else:
 PY
 
 if [ "$DO_WRITE" -eq 0 ]; then
-  msg "[preflight] Read-only check passed. No disk or GPT changes were made. Re-run with --yes to flash." \
-      "[预检] 只读预检已通过，未对磁盘或 GPT 做任何修改。确认无误后请加传 --yes 执行刷写。"
-  exit 0
+  if ! interactive_confirm_write "partitioning and flashing" "分区与写入磁盘"; then
+    msg "[preflight] Read-only check passed. No disk or GPT changes were made. Re-run with --yes to flash." \
+        "[预检] 只读预检已通过，未对磁盘或 GPT 做任何修改。确认无误后请加传 --yes 执行刷写。"
+    exit 0
+  fi
 fi
 
 # Prepare final personalized ESP image BEFORE modifying GPT or writing any block device.

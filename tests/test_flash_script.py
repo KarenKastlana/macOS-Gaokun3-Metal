@@ -325,7 +325,8 @@ exec "{real_dd}" "${{args[@]}}"
         if not shutil.which("sha256sum"):
             self._write_tool("sha256sum", 'exec shasum -a 256 "$@"')
 
-    def _run(self, *args: str, extra_env: dict[str, str] | None = None, strip_path: bool = False) -> subprocess.CompletedProcess:
+    def _run(self, *args: str, extra_env: dict[str, str] | None = None, strip_path: bool = False,
+             input_text: str | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env["LC_ALL"] = "C"
         env["LANG"] = "C"
@@ -345,7 +346,35 @@ exec "{real_dd}" "${{args[@]}}"
             env["PATH"] = f"{self.mock_bin}:{base_path}:{env.get('PATH', '')}"
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env)
+        return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env,
+                              input=input_text, stdin=None if input_text is not None else subprocess.DEVNULL)
+
+    def test_interactive_wizard_esp_only_cancel_and_confirm(self) -> None:
+        env = {"GK3_FLASH_SCAN_DISKS": str(self.disk)}
+        # Mode 4 (manual) -> img dir, ESP, macOS; Enter on confirmation cancels.
+        base = f"4\n{self.img_dir}\n{self.esp_part}\n{self.mac_part}\n"
+        answers = base + "\n"
+        r = self._run("-i", "--no-identity", extra_env=env, input_text=answers)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("Interactive Flash Wizard", r.stdout)
+        self.assertIn("Equivalent CLI command", r.stdout)
+        self.assertIn("--esp-dev", r.stdout)
+        self.assertIn("ALL CHECKS PASSED", r.stdout)
+        self.assertIn("Aborted by user", r.stdout)
+        self.assertFalse(self.log_file.exists(), "cancelled wizard must not write")
+        # Quit immediately.
+        q = self._run("-i", extra_env=env, input_text="0\n")
+        self.assertEqual(q.returncode, 0, q.stderr + q.stdout)
+        self.assertIn("No changes made", q.stdout)
+        # Chinese UI and conflict with --yes.
+        z = self._run("-i", "--lang", "zh", extra_env=env, input_text="0\n")
+        self.assertIn("交互式刷写向导", z.stdout)
+        c = self._run("-i", "--yes", extra_env=env, input_text="0\n")
+        self.assertEqual(c.returncode, 2)
+        # Confirm with 'yes' performs the write.
+        w = self._run("-i", "--no-identity", extra_env=env, input_text=base + "yes\n")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        self.assertIn("dd_write", self.log_file.read_text())
 
     def test_default_documented_command_is_readonly_preflight(self) -> None:
         res = self._run(
