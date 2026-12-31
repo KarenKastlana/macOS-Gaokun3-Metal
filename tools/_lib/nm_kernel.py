@@ -177,10 +177,10 @@ ROTATE_INPUTS = {
     "GaokunUbwc4Pack.ll": ("gpu/display", "045560be8a7ea72a82c63e0e8fffa931ca88ee3d8c70997738e4bcf0825e6ca4"),
     "GaokunUbwc4IR3.inc": (".build/native/ubwc4", "05e507f87847a61dae1f89b7867c1886835f08805c6144b3d24b2aa0f85e3b5d"),
     "GaokunPackedIR3.inc": (".build/native/rotate565", "319a8b7279ce5011e658675e5b661530e364da42c668bf2c09f1fa107913b702"),
-    # Rebuilt with pinned Mesa 85fda3b3 + patches/mesa-ir3-sched-blur-spill.patch (barrier-capped
-    # LDS kernels pass full host 65,536 FP16 + 4,096,000-pixel bit-exact & PM4 differential checks).
-    "GaokunPackedBgraIR3.inc": (".build/native/rotate565_bgra", "4d8b26a9cef4cf57d34a92a00157ee10de9395008f6fdc1bca65dce414685154"),
-    "GaokunPackedTiledIR3.inc": (".build/native/rotate565_tiled", "c545628ea045968b0c410410ea4efd289997494363ad3e00f1e5ef49d423bbae"),
+    # Rebuilt in the standalone rework with the pinned Mesa 85fda3b3 + UniXNU 733ec93 patch set; the copied
+    # parent hashes were produced from an older local Mesa patch baseline. Both host differential tests pass.
+    "GaokunPackedBgraIR3.inc": (".build/native/rotate565_bgra", "4e704fc33a1bda15fe16326ee3e1e6cee00a2dbd5ca517b6686955bdee673785"),
+    "GaokunPackedTiledIR3.inc": (".build/native/rotate565_tiled", "1eaf9fecf42fbe601bc4af3ffe8308106710e8c246157b8328d399d23456c87c"),
     "GaokunRotate.ll": (".build/native/rotate", "d867fb57138e23c4c49c3449c99b9fd75edb4bffe732f724dad0c803cc5e34c7"),
     "GaokunRotateIR3.inc": (".build/native/rotate", "ff9aff528107e502d55867326cdd6841793e8d7b232e091d5f5b73b1dc9b1982"),
     "NativeHalfCodes.h": (".build/src/GopFramebuffer", "a7271b437deb79b1c5e2fc59e6d06a70ba07edca7155ba408222de978c48dcef"),

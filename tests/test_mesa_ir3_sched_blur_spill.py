@@ -35,6 +35,7 @@ MPSIMAGE_MTLB = Path("/System/Library/Frameworks/MetalPerformanceShaders.framewo
 BLUR_KERNELS_ZERO_SPILL = (
     "downsample_8_compute",
     "downsample_8_compute_final",
+    "downsample_blur_4_compute",
     "narrow_blur_27_compute",
     "narrow_blur_27_compute_final",
     "narrow_blur_23_compute",
@@ -52,25 +53,34 @@ PROBE_CPP = r'''
 #include <string>
 #include <vector>
 
-static int count_spills(const char *disasm) {
+struct DisasmStats {
     int spills = 0;
-    if (!disasm) return 0;
+    int sy = 0;
+    int ss = 0;
+};
+
+static DisasmStats parse_disasm(const char *disasm) {
+    DisasmStats st{};
+    if (!disasm) return st;
     for (const char *p = disasm; *p; ) {
         const char *nl = std::strchr(p, '\n');
         std::string line = nl ? std::string(p, nl - p) : std::string(p);
         if (line.find("stp.") != std::string::npos || line.find("ldp.") != std::string::npos) {
-            ++spills;
+            ++st.spills;
         }
+        if (line.find("(sy)") != std::string::npos) ++st.sy;
+        if (line.find("(ss)") != std::string::npos) ++st.ss;
         if (!nl) break;
         p = nl + 1;
     }
-    return spills;
+    return st;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
     const char *filter = (argc >= 3 && argv[2][0]) ? argv[2] : nullptr;
     int max_entries = (argc >= 4) ? std::atoi(argv[3]) : 5000;
+    uint32_t fc_mode = (argc >= 5) ? static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 0)) : 0u;
     std::ifstream ifs(argv[1], std::ios::binary | std::ios::ate);
     if (!ifs) return 2;
     std::vector<uint8_t> buf(ifs.tellg());
@@ -89,6 +99,8 @@ int main(int argc, char **argv) {
         fcs[k].index = k;
         fcs[k].type = NM_AIR_FC_UINT32;
         fcs[k].size = 16;
+        uint32_t v = (fc_mode == 0u) ? 0u : 1u;
+        std::memcpy(fcs[k].data, &v, sizeof(v));
     }
 
     int tried = 0, ok = 0, spill_shaders = 0, total_spills = 0;
@@ -108,6 +120,10 @@ int main(int argc, char **argv) {
                     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
                     NM_AIR_FLAG_CAPTURE_DISASM |
                     (fn.type == NM_AIR_STAGE_FRAGMENT ? NM_AIR_FLAG_FS_DESC_SET_1 : 0u);
+        if (fc_mode != 0u) {
+            req.func_constants = fcs;
+            req.func_constant_count = 64u;
+        }
         NmAirCompiledShader sh{};
         NmAirStatus st = nm_air_compile(comp, &req, &sh);
         if (st == NM_AIR_ERR_MISSING_REQUIRED_FC) {
@@ -119,20 +135,16 @@ int main(int argc, char **argv) {
         }
         if (st == NM_AIR_OK) {
             ++ok;
-            const int sp = count_spills(sh.disasm_utf8);
-            if (sp > 0) ++spill_shaders;
-            total_spills += sp;
+            const DisasmStats ds = parse_disasm(sh.disasm_utf8);
+            if (ds.spills > 0) ++spill_shaders;
+            total_spills += ds.spills;
             total_dw += static_cast<long long>(sh.reflection.sizedwords);
-            if (sp > 0 || fn.name.find("downsample") != std::string::npos ||
-                fn.name.find("narrow_blur") != std::string::npos ||
-                fn.name.find("variable_blur") != std::string::npos) {
-                if (!first_detail) std::printf(",");
-                first_detail = false;
-                std::printf("\"%s\":{\"dw\":%u,\"r\":%d,\"w\":%u,\"pvt\":%u,\"spills\":%d}",
-                            fn.name.c_str(), sh.reflection.sizedwords,
-                            sh.reflection.max_full_reg, sh.reflection.max_waves,
-                            sh.reflection.pvtmem_size_bytes, sp);
-            }
+            if (!first_detail) std::printf(",");
+            first_detail = false;
+            std::printf("\"%s\":{\"t\":%u,\"dw\":%u,\"r\":%d,\"w\":%u,\"pvt\":%u,\"spills\":%d,\"sy\":%d,\"ss\":%d}",
+                        fn.name.c_str(), fn.type, sh.reflection.sizedwords,
+                        sh.reflection.max_full_reg, sh.reflection.max_waves,
+                        sh.reflection.pvtmem_size_bytes, ds.spills, ds.sy, ds.ss);
         }
         nm_air_shader_free(&sh);
     }
@@ -165,18 +177,22 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
             '#include "ir3_ra.h"',
             "#undef d",
             "#undef di",
+            "bool reduce_pressure;",
             "int live, live_limit;",
-            "ctx->live += live_effect(instr);",
-            "if (!is_meta(instr) && sched_check_src_cond(instr, is_outstanding_ss, ctx))",
-            "ctx->first_outstanding_ss_index = ctx->ss_index;",
-            "if (!is_meta(instr) && sched_check_src_cond(instr, is_outstanding_sy, ctx))",
-            "ctx->first_outstanding_sy_index = ctx->sy_index;",
+            "if (ctx->reduce_pressure)",
+            "ctx->live += live_effect(ctx, instr);",
+            "elems *= (dst->flags & IR3_REG_HALF) ? 1u : 2u;",
             "nearest_end(struct ir3_instruction *instr, bool past_fetch)",
-            "(unsigned)nearest_use(n->instr)",
-            "if (ctx->live < ctx->live_limit)",
-            "ctx->live_limit = ir3_ra_get_reg_file_limits(v).full / 2 * 3 / 4;",
+            "if (!ctx->reduce_pressure || ctx->live < ctx->live_limit)",
+            "ir3_sched_pass(struct ir3 *ir, bool reduce_pressure, int live_limit)",
+            "ir3_exceeds_reg_limits(struct ir3 *ir, struct ir3_shader_variant *v,",
+            "ir3_calc_liveness(NULL, ir)",
+            "ir3_calc_pressure(v, live, &max_pressure)",
+            "ret = ir3_sched_pass(ir, true, limit_pressure.full / 2);",
         ):
             self.assertIn(marker, text)
+        self.assertNotIn("first_outstanding_ss_index = ctx->ss_index;", text)
+        self.assertNotIn("first_outstanding_sy_index = ctx->sy_index;", text)
 
     @unittest.skipUnless(
         (MESA_SRC / "src/freedreno/ir3/ir3_sched.c").is_file(),
@@ -228,7 +244,7 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
         self.assertIn('BUILD / "build/mesa-tu"', plugin_py)
 
         nm_air_py = (ROOT / "tools/_lib/nm_air_a690.py").read_text(encoding="utf-8")
-        self.assertIn('"gk3-ir3-a690-cp-s1-" if direct_constants else "gk3-ir3-a690-s1-"', nm_air_py)
+        self.assertIn('"gk3-ir3-a690-cp-s2-" if direct_constants else "gk3-ir3-a690-s2-"', nm_air_py)
         self.assertIn("ensure_mesa_ir3_patches(", nm_air_py)
         self.assertTrue(PATCH_SPILL_OOM.is_file())
 
@@ -466,19 +482,20 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
 
             env = air.compiler_env()
 
-            def run_probe(exe: Path, mtlb: Path, flt: str = "", limit: int = 5000) -> dict:
+            def run_probe(exe: Path, mtlb: Path, flt: str = "", limit: int = 5000, fc: int = 0) -> dict:
                 out = subprocess.check_output(
-                    [str(exe), str(mtlb), flt, str(limit)], env=env, text=True
+                    [str(exe), str(mtlb), flt, str(limit), str(fc)], env=env, text=True
                 )
                 return json.loads(out)
 
-            # 3. Verify QuartzCore A/B blur spill elimination + overall code reduction.
+            # 3. Verify QuartzCore A/B: 8/8 spilling shaders -> 0 spills (-100%),
+            #    and ZERO regressions across ALL fragment shaders and key non-spilling CS.
             qc_base = run_probe(probe_base, QUARTZCORE_MTLB)
             qc_pat = run_probe(probe_patched, QUARTZCORE_MTLB)
             self.assertEqual(qc_pat["ok"], qc_base["ok"])
             self.assertGreaterEqual(qc_base["spill_shaders"], 8)
-            self.assertLessEqual(qc_pat["spill_shaders"], 1)
-            self.assertLessEqual(qc_pat["total_spills"] * 10, qc_base["total_spills"])
+            self.assertEqual(qc_pat["spill_shaders"], 0)
+            self.assertEqual(qc_pat["total_spills"], 0)
             self.assertLess(qc_pat["total_dw"], qc_base["total_dw"])
             for fn in BLUR_KERNELS_ZERO_SPILL:
                 self.assertIn(fn, qc_base["details"])
@@ -488,17 +505,33 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
                 self.assertEqual(qc_pat["details"][fn]["spills"], 0, fn)
                 self.assertEqual(qc_pat["details"][fn]["pvt"], 0, fn)
                 self.assertLessEqual(qc_pat["details"][fn]["r"], 7, fn)
-                self.assertEqual(qc_pat["details"][fn]["w"], 8, fn)
+                self.assertGreaterEqual(qc_pat["details"][fn]["w"], 8, fn)
 
-            # 4. Verify zero compile or spill regressions across SkyLight, RenderBox, CoreImage.
+            # Every QuartzCore fragment shader and non-spilling APL/blur shader must
+            # remain bit-identical to stock Mesa (zero extra (sy)/(ss)/wave stalls).
+            for fn, bv in qc_base["details"].items():
+                if bv["t"] == 1 or fn in ("compute_apl_fast", "narrow_blur_15_compute", "narrow_blur_19_compute"):
+                    self.assertEqual(qc_pat["details"][fn], bv, f"unexpected diff on {fn}")
+
+            # Extreme fixed_frag_lph (fc=1) must not regress in (sy) waits or spills.
+            ff_base = run_probe(probe_base, QUARTZCORE_MTLB, "fixed_frag_lph", 10, 1)
+            ff_pat = run_probe(probe_patched, QUARTZCORE_MTLB, "fixed_frag_lph", 10, 1)
+            for fn, bv in ff_base["details"].items():
+                pv = ff_pat["details"][fn]
+                self.assertLessEqual(pv["sy"], bv["sy"], fn)
+                self.assertLessEqual(pv["spills"], bv["spills"], fn)
+
+            # 4. Verify zero compile, spill, or schedule diffs across SkyLight, RenderBox, CoreImage.
             for mtlb in (SKYLIGHT_MTLB, RENDERBOX_MTLB, COREIMAGE_MTLB):
                 b = run_probe(probe_base, mtlb)
                 p = run_probe(probe_patched, mtlb)
                 self.assertEqual(p["ok"], b["ok"], mtlb.name)
                 self.assertEqual(p["spill_shaders"], 0, mtlb.name)
                 self.assertEqual(p["total_spills"], 0, mtlb.name)
+                self.assertEqual(p["details"], b["details"], mtlb.name)
 
-            # 5. Verify MPSImage kUpsample kernels drop to 0 spills (when present on macOS).
+            # 5. Verify MPSImage kUpsample kernels drop to 0 spills (10->0, 170->0)
+            #    with zero changes on non-spilling kernels.
             if MPSIMAGE_MTLB.is_file():
                 mps_base = run_probe(probe_base, MPSIMAGE_MTLB, "Upsample", 100)
                 mps_pat = run_probe(probe_patched, MPSIMAGE_MTLB, "Upsample", 100)
@@ -507,6 +540,9 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
                 self.assertEqual(mps_pat["spill_shaders"], 0)
                 self.assertEqual(mps_pat["total_spills"], 0)
                 self.assertLess(mps_pat["total_dw"], mps_base["total_dw"])
+                for fn, bv in mps_base["details"].items():
+                    if bv["spills"] == 0:
+                        self.assertEqual(mps_pat["details"][fn], bv, fn)
 
     @unittest.skipUnless(
         (MESA_SRC / "src/freedreno/ir3/ir3_sched.c").is_file()

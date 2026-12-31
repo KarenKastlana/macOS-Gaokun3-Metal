@@ -151,8 +151,8 @@ def stage_compiler_policy(cabi, pipeline, *, direct_constants=False):
             cabi = replace_once(cabi, f'env_off("{key}")', "true" if value == "0" else "false")
     # The legacy v34 early return bypasses the normal tag builder. Namespace
     # the final revision instead, including the separate c0 upload ABI and
-    # Mesa ir3_sched spill-reduction revision (s1) so air-v3 caches refresh.
-    prefix = "gk3-ir3-a690-cp-s1-" if direct_constants else "gk3-ir3-a690-s1-"
+    # Mesa ir3_sched spill-triggered pass revision (s2) so air-v3 caches refresh.
+    prefix = "gk3-ir3-a690-cp-s2-" if direct_constants else "gk3-ir3-a690-s2-"
     cabi = replace_once(cabi, "    return sRev.c_str();",
                         f'    static const std::string revision = "{prefix}" + sRev;\n'
                         '    return revision.c_str();')
