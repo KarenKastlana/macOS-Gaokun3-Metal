@@ -687,6 +687,7 @@ PY
       "[APFS] 正在原地无损扩展 $MACOS_DEV 上的 APFS 容器..."
   python3 -B "$GROW_TOOL" grow "$MACOS_DEV" --target-bytes "$GROW_NEW_BYTES" --expect-container "$GROW_CONTAINER"
   sync
+  blockdev --flushbufs "$GROW_DISK" >/dev/null 2>&1 || true
   msg "[done] Lossless macOS partition & APFS container expansion succeeded! Reboot into macOS to use the new capacity." \
       "[完成] macOS 分区与 APFS 容器无损扩容成功！重启进入 macOS 即可直接使用新容量。"
   exit 0
@@ -2485,6 +2486,8 @@ if [ "$ESP_ONLY" -eq 0 ]; then
     msg "[apfs] Expanding APFS container on $MACOS_DEV in place to fill partition..." \
         "[APFS] 正在原地无损扩容 $MACOS_DEV 上的 APFS 容器以填满分区..."
     python3 -B "$GROW_TOOL" grow "$MACOS_DEV" --target-bytes "$MACOS_TARGET_BYTES" --expect-container "$CONTAINER_UUID"
+    sync
+    blockdev --flushbufs "$ESP_DISK" >/dev/null 2>&1 || true
   fi
   msg "[verify] Read-back verifying APFS NXSB superblock on $MACOS_DEV..." \
       "[校验] 正在回读校验 $MACOS_DEV 的 APFS NXSB 超级块..."
