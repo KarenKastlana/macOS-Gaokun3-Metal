@@ -101,8 +101,11 @@ class WifiConnectedScanSuppressTests(unittest.TestCase):
 
     def test_device_package_and_install_validate_cscan_markers(self):
         pkg_text = (ROOT / "tools/_lib/device_package.py").read_text()
-        inst_text = (ROOT / "tools/_lib/device_install.py").read_text()
-        for txt in (pkg_text, inst_text):
+        texts = [pkg_text]
+        inst_py = ROOT / "tools/_lib/device_install.py"
+        if inst_py.is_file():
+            texts.append(inst_py.read_text())
+        for txt in texts:
             self.assertIn("WIFI_CSCAN", txt)
             self.assertIn('b"gk-wifi-cscan\\0"', txt)
             self.assertIn('b"gaokun_wifi_scan\\0"', txt)

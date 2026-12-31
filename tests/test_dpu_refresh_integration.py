@@ -116,8 +116,6 @@ class TestDpuRefreshOrderedDownshift(unittest.TestCase):
         import os
         import sys
         env = dict(os.environ)
-        if not (ROOT / ".build/26C62/layout.json").is_file():
-            env.setdefault("GK3_OS", "26C5035r")
         sp.run(
             [
                 sys.executable, "-c",

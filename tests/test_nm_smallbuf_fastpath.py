@@ -166,9 +166,10 @@ class SmallBufFastPathTests(unittest.TestCase):
                 self.assertIn("PASS GaokunSmallBufViewCache", out)
 
     @unittest.skipUnless(
-        (air.NM / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").is_file()
+        sys.platform == "darwin"
+        and (air.NM / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").is_file()
         and (air.NM / "rust/native-metal-v2-ffi/src/lib.rs").is_file(),
-        "requires pinned NativeMetal sources",
+        "requires macOS Xcode toolchain and pinned NativeMetal sources",
     )
     def test_stage_tree_safety_invariants_and_arm64e_syntax(self):
         with tempfile.TemporaryDirectory() as td:

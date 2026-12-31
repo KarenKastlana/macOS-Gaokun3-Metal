@@ -190,7 +190,7 @@ int main() {
     def test_esp_export_wrong_panel_leaves_no_output(self):
         self._export_panel([], None)
 
-    def _export_panel(self, options, expected, *, build="26C62"):
+    def _export_panel(self, options, expected, *, build=package.release_os.BUILD):
         def _efi_stub(subsystem: int, payload: bytes = b"") -> bytes:
             hdr = bytearray(160)
             hdr[0:2] = b"MZ"

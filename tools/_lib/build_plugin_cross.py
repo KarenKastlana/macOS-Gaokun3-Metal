@@ -218,6 +218,7 @@ def stage_and_cross(work: Path, sdk: Path, *, sync_video_planes: bool = True) ->
     print("[plugin-cross] PASS Rust arm64e staticlib + PAC renames", flush=True)
 
     # 3. Cross-compile the 14 Mesa arm64e compiler archives natively on Linux.
+    import nm_air_a690 as air_a690
     mesa_src = (up / ".cache/mesa-work").resolve()
     mesa_out = work / "mesa-arm64e"
     clang = str(llvm_tool("clang"))
@@ -229,6 +230,7 @@ def stage_and_cross(work: Path, sdk: Path, *, sync_video_planes: bool = True) ->
     if os.environ.get("GK3_PRESTAGED_MESA") == "1" and all(a.is_file() for a in mesa_archives):
         print(f"[plugin-cross] Reusing prestaged Mesa {len(mesa_archives)} arm64e archives", flush=True)
     else:
+        air_a690.ensure_mesa_ir3_patches(mesa_src)
         if not (mesa_out / "build.ninja").is_file():
             cross_file = work / "mesa-macos27.cross"
             flags = ["-target", "arm64e-apple-macos27.0", "-isysroot", str(sdk), "-fstack-protector-strong"]

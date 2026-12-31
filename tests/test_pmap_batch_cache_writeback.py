@@ -49,8 +49,6 @@ class TestPmapBatchCacheWriteback(unittest.TestCase):
         self.assertIn('"pmap-batch-cache-writeback.patch"', dev_text)
 
         env = dict(os.environ)
-        if not (ROOT / ".build/26C62/layout.json").is_file():
-            env.setdefault("GK3_OS", "26C5035r")
         subprocess.run(
             [
                 sys.executable,

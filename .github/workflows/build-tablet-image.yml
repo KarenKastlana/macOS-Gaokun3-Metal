@@ -353,19 +353,20 @@ jobs:
           import json, pathlib, subprocess, sys
           sys.path.insert(0, "tools")
           sys.path.insert(0, "tools/_lib")
-          import fetch
+          import fetch, nm_air_a690 as air
           # Stage pinned & patched Mesa source tree (verify commit + patch digests via stamp)
           import hashlib, shutil
           up = fetch.upstream_root() / "UniXNU-latest"
           pins = json.loads((up / "scripts/data/adreno-compiler-inputs.json").read_text())
           mesa_src = up / ".cache/mesa-work"
-          spill = pathlib.Path("patches/mesa-ir3-spill-oom.patch")
+          local_patches = [pathlib.Path(rel) for rel, _ in air.MESA_IR3_PATCHES]
           stamp_h = hashlib.sha256()
           stamp_h.update(pins["mesa"]["commit"].encode("ascii"))
           for patch in pins["patches"]:
               stamp_h.update(b"\0" + patch.encode("utf-8") + b"\0" + (up / patch).read_bytes())
-          if spill.is_file():
-              stamp_h.update(b"\0local-spill\0" + spill.read_bytes())
+          for lp in local_patches:
+              if lp.is_file():
+                  stamp_h.update(b"\0local:" + lp.as_posix().encode("utf-8") + b"\0" + lp.read_bytes())
           want_stamp = stamp_h.hexdigest()
           stamp_file = mesa_src / ".gk3-mesa-stamp"
           if not (mesa_src / ".git").is_dir() or not stamp_file.is_file() or stamp_file.read_text().strip() != want_stamp:
@@ -378,8 +379,9 @@ jobs:
               subprocess.run(["git", "-C", mesa_src, "checkout", "--detach", "FETCH_HEAD"], check=True)
               for patch in pins["patches"]:
                   subprocess.run(["git", "-C", mesa_src, "apply", str(up / patch)], check=True)
-              if spill.is_file():
-                  subprocess.run(["git", "-C", mesa_src, "apply", str(spill.resolve())], check=True)
+              for lp in local_patches:
+                  if lp.is_file():
+                      subprocess.run(["git", "-C", mesa_src, "apply", str(lp.resolve())], check=True)
               stamp_file.write_text(want_stamp + "\n", encoding="utf-8")
               print(f"Staged fresh Mesa source tree (stamp={want_stamp[:12]})")
           else:

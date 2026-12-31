@@ -658,16 +658,7 @@ class DpuCursorIntegrationTest(unittest.TestCase):
             shutil.copytree(gop_src, stage, ignore=shutil.ignore_patterns(".git", "__pycache__"))
             Z = ROOT / "board/gaokun3"
             for patch in (
-                "display/scale.patch",
-                "display/landscape.patch",
-                "display/producer-fence.patch",
-                "display/hw-color.patch",
-                "display/parallel-present.patch",
-                "display/gpu-fence.patch",
-                "display/frame-trace.patch",
-                "display/interrupt-wake.patch",
-                "display/live-rotate.patch",
-                "display/swap-dispatch.patch",
+                "display/gaokun3-display.patch",
                 "display/dcvs-fence-complete.patch",
                 "display/hw-cursor.patch",
             ):

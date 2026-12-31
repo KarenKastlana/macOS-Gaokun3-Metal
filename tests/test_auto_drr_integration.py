@@ -528,8 +528,6 @@ int main() {
 
     def test_device_package_and_install_gate_gk_drr(self):
         env = dict(os.environ)
-        if not (ROOT / ".build/26C62/layout.json").is_file():
-            env.setdefault("GK3_OS", "26C5035r")
         sp.run(
             [
                 sys.executable,
@@ -574,16 +572,7 @@ int main() {
         if not gop_src.is_dir():
             self.skipTest(".build/src/GopFramebuffer not present in worktree")
         patches = (
-            "scale.patch",
-            "landscape.patch",
-            "producer-fence.patch",
-            "hw-color.patch",
-            "parallel-present.patch",
-            "gpu-fence.patch",
-            "frame-trace.patch",
-            "interrupt-wake.patch",
-            "live-rotate.patch",
-            "swap-dispatch.patch",
+            "gaokun3-display.patch",
             "dcvs-fence-complete.patch",
             "hw-cursor.patch",
         )

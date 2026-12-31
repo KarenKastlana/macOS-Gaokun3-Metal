@@ -399,6 +399,7 @@ class MakeSharedApfsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "without verified com.apple.rootless"):
             msa.verify_restricted_rootless_invariant("System", msa.SF_RESTRICTED, b"", b"")
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS hdiutil, fsck_apfs, and libSystem")
     def test_rootless_xattr_roundtrip_on_apfs_image(self) -> None:
         """Verify zero-sudo com.apple.rootless xattr persistence across detach/remount and fsck_apfs -n."""
         import plistlib
