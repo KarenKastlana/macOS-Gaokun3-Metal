@@ -195,6 +195,8 @@ def modules(tree, out, cc):
                 compile_obj(SOURCE / "GaokunPmPolicy.cpp"),
                 compile_obj(SOURCE / "GaokunDpuPcc.cpp"),
                 compile_obj(SOURCE / "GaokunDpuCursor.cpp"),
+                compile_obj(SOURCE / "GaokunAutoDrr.cpp"),
+                compile_obj(SOURCE / "GaokunAutoDrrSysctl.c"),
                 compile_obj(SOURCE / "GaokunThermal.cpp", True),
                 compile_obj(SOURCE / "GaokunDisplayReport.cpp", True),
                 compile_obj(out / "GaokunButtons.cpp"),
@@ -316,6 +318,7 @@ def xnu_base_patches(*, assertions=False):
             "thermal-stp-backoff.patch",
             "cpu-recount-usage.patch",
             "vm-bind-group-unbind.patch",
+            "pmap-batch-cache-writeback.patch",
             "desktop-metal.patch",
             "05-macos-lockdown-mode-state-public.patch",
             "native-isa.patch",
@@ -328,6 +331,7 @@ def xnu_base_patches(*, assertions=False):
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
             "scanout.patch",
+            "arm64-inner-shareable-normal-memory.patch",
             "scoped-bindfs-launch-constraint.patch",
         )
     )

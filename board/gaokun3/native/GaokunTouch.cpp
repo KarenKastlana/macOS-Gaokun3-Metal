@@ -43,13 +43,23 @@ kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void gaokun_touch_init_class(void) __asm__("__GLOBAL__sub_I_GaokunTouch.cpp");
 void gaokun_touch_start(void);
 void gaokun_input_activity(void);
+__attribute__((weak)) void gaokun_pen_activity(void) { gaokun_input_activity(); }
 #if GK3_MAIN
 uint32_t gaokun_ec_is_lid_closed(void);
+bool gaokun_pen_active_for_drr(void);
+uint32_t gaokun_touch_active_contacts(void);
 #endif
 }
 GaokunTouchStats gTouch{};
+static uint32_t gTouchActiveContacts = 0u;
 #if GK3_MAIN
 #include "GaokunPen.inc"
+extern "C" bool gaokun_pen_active_for_drr(void) {
+    return ego_pen::recentForIdleHold();
+}
+extern "C" uint32_t gaokun_touch_active_contacts(void) {
+    return __atomic_load_n(&gTouchActiveContacts, __ATOMIC_ACQUIRE);
+}
 #endif
 class GaokunTouch : public IOHIDDevice {
     OSDeclareDefaultStructors(GaokunTouch)
@@ -860,6 +870,7 @@ bool runSpi() {
             if(active && GaokunTouchStats::get(gTouch.ready))
                 touch->frame(0,nullptr,nullptr,nullptr,true);
             active=false;
+            __atomic_store_n(&gTouchActiveContacts, 0u, __ATOMIC_RELEASE);
 #if GK3_MAIN
             palmFilter.reset();
 #endif
@@ -929,6 +940,7 @@ bool runSpi() {
                     } else touch->frame(0,nullptr,nullptr,nullptr,true);
                 }
                 active=false;
+                __atomic_store_n(&gTouchActiveContacts, 0u, __ATOMIC_RELEASE);
                 palmFilter.reset();
                 if(filterOn==1) for(auto &f:filters) f.reset();
             } else
@@ -1044,6 +1056,7 @@ bool runSpi() {
 #endif
             }
             active=count!=0;
+            __atomic_store_n(&gTouchActiveContacts, count>0 ? uint32_t(count) : 0u, __ATOMIC_RELEASE);
             }
         }
 #if GK3_MAIN
@@ -1149,6 +1162,7 @@ bool runSpi() {
 #endif
     }
     active=false;
+    __atomic_store_n(&gTouchActiveContacts, 0u, __ATOMIC_RELEASE);
     if(filterOn==1) for(auto &f:filters) f.reset();
     gaokun::closeSpi();
 #if GK3_MAIN
