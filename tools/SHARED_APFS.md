@@ -24,5 +24,5 @@ python3 tools/make_shared_apfs.py --from-cache --gib 64
 
 ## 内置分区与外置试启动说明
 
-- **写入内置分区**：目标 `macOS` 分区字节数必须正好等于 `GiB × 1,073,741,824`，且 GPT 分区类型为 `Apple_APFS`（`7C3457EF-0000-11AA-AA11-00306543ECAC`）。刷入可直接使用 [`tools/flash-gaokun3.sh`](flash-gaokun3.sh)。更换镜像后请使用配套的 `layout.json` 重建内核与 `System.vroot`。
+- **写入内置分区与后续无损扩容**：首次写入后可用 [`tools/flash-gaokun3.sh`](flash-gaokun3.sh) 配合 `--auto-partition --expand-tail` 一步把空闲空间全部扩入 APFS，或随时在 Linux 下运行 `--grow-macos` 将已有 `64 GiB` 分区无损原地扩容至紧邻尾部的未分配空间（上限 `1354 GiB`，无需重刷或重编内核）。更换基础镜像时请使用配套 `layout.json` 重建内核与 `System.vroot`。
 - **外置 USB-C 试启动盘**：把完整 `Shared.raw` 放到外置 exFAT 分区根目录（分区容量大于镜像大小），搭配 `python3 tools/build_efi.py --usb` 与 `gaokun-usb-store=2`，详见 [docs/USB-TRIAL-BOOT.md](../docs/USB-TRIAL-BOOT.md)。

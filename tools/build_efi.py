@@ -104,11 +104,23 @@ def main():
                 raise RuntimeError("unexpected UniXNU config path")
             dec.write_text(text.replace(old, old.replace("unixnu.toml", efi_pair.USB_MENU)))
         archive(darwin, db["commit"], root / "drivers/DarwinBoot")
+        usb = ROOT / "efi/usb"
+        shutil.copyfile(usb / "GaokunGop.h", root / "drivers/DarwinBoot/DarwinBootPkg/Driver/GaokunGop.h")
         if args.usb:
-            usb = ROOT / "efi/usb"
-            for name in ("UsbRead.h", "GaokunGop.h"):
-                shutil.copyfile(usb / name, root / "drivers/DarwinBoot/DarwinBootPkg/Driver" / name)
+            shutil.copyfile(usb / "UsbRead.h", root / "drivers/DarwinBoot/DarwinBootPkg/Driver/UsbRead.h")
             sp.run(["git", "apply", str(usb / "loader.patch")], cwd=root, check=True)
+        else:
+            # MateBook E Go DisplayDxe reports FrameBufferBase=0 in 2560x1600 shadow mode
+            # when booted directly via firmware F12; apply the same bounded GOP fallback.
+            db_c = root / "drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c"
+            text = db_c.read_text()
+            old_inc = '#include "BootVideo.h"\n'
+            old_call = "  return DarwinBootVideoFromGop (Gop, Video);\n"
+            if text.count(old_inc) != 1 or text.count(old_call) != 1:
+                raise RuntimeError("unexpected DarwinBoot.c GOP hook layout")
+            text = text.replace(old_inc, old_inc + '#include "GaokunGop.h"\n', 1)
+            text = text.replace(old_call, "  return GaokunUsbBootVideo (Gop, Video);\n", 1)
+            db_c.write_text(text)
         archive(edk, mu["commit"], base)
         for dep in DEPS:
             rev = sp.check_output(git(edk, "rev-parse", mu["commit"] + ":" + dep), text=True).strip()

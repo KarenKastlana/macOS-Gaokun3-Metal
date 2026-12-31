@@ -9,14 +9,14 @@
 #   # 1. Auto-partition from unallocated free space anywhere on disk (read-only preview):
 #   sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
 #
-#   # 2. Auto-partition + full install (carves 1 GiB MAC27EFI + macOS from free space):
-#   sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir . --yes
+#   # 2. Auto-partition + full install (add --expand-tail to also grow APFS into all remaining gap space):
+#   sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir . --yes
 #
-#   # 3. Manual partitions (read-only preflight, writes nothing):
+#   # 3. Lossless post-install expansion into contiguous free space after macOS (no reflash):
+#   sudo ./flash-gaokun3.sh --grow-macos --disk /dev/nvme0n1 --yes
+#
+#   # 4. Manual partitions (read-only preflight, writes nothing):
 #   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir .
-#
-#   # 4. Manual partitions full install:
-#   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir . --yes
 #
 #   # 5. Kernel/driver update only (verifies existing APFS container, backs up old EFI):
 #   sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir . --yes
@@ -27,6 +27,9 @@ ESP_DEV=""
 MACOS_DEV=""
 DISK_DEV=""
 AUTO_PARTITION=0
+EXPAND_TAIL=0
+GROW_MACOS=0
+MAX_GIB=""
 GAP_CHOICE=""
 IMG_DIR="."
 ESP_ONLY=0
@@ -97,9 +100,12 @@ usage() {
     cat <<'EOF'
 用法:
   方式一（推荐，从未分配空闲空间自动分区并完整刷写，盘首/盘中/盘尾均可）:
-    sudo flash-gaokun3.sh --auto-partition --disk <整盘设备> [--gap <编号>] [选项]
+    sudo flash-gaokun3.sh --auto-partition [--expand-tail] --disk <整盘设备> [--gap <编号>] [选项]
 
-  方式二（使用已手动建好的分区）:
+  方式二（已安装 64 GiB macOS 后，随时无损扩容到紧邻尾部的未分配空闲空间，不重刷）:
+    sudo flash-gaokun3.sh --grow-macos [--disk <整盘设备> | --macos-dev <APFS分区>] [--max-gib <GiB>] [--yes]
+
+  方式三（使用已手动建好的分区，或仅更新 EFI 内核）:
     sudo flash-gaokun3.sh --esp-dev <EFI分区> [--macos-dev <APFS分区> | --esp-only] [选项]
 
 默认运行在【只读预检模式】（不会修改 GPT 分区表或写入任何磁盘）。确认方案无误后加 --yes 执行写入。
@@ -107,7 +113,10 @@ usage() {
 选项:
   --auto-partition                  在 --disk 的未分配空闲空间中自动划分 1 GiB MAC27EFI (EF00) 与 macOS (AF0A)
                                     不触碰现有 Windows/Linux 分区，空闲空间位于盘首、盘中或盘尾均可
-  --disk <DEV>                      配合 --auto-partition 使用的目标整盘设备（例如 /dev/nvme0n1）
+  --expand-tail, --fill-gap         配合 --auto-partition 使用：将选中空闲区剩余空间一并划给 macOS 并原地扩容 APFS（上限 1354 GiB）
+  --grow-macos                      独立无损扩容模式：将现有 macOS 分区及 APFS 容器扩展至紧邻其后的未分配空间（不丢数据）
+  --max-gib <N>                     配合 --expand-tail 或 --grow-macos 使用：限制 macOS 目标容量上限为 N GiB
+  --disk <DEV>                      配合 --auto-partition 或 --grow-macos 使用的目标整盘设备（例如 /dev/nvme0n1）
   --gap <N>                         当磁盘存在多段可用空闲空间时，选择第 N 段（从 1 开始，按预检输出编号）
   --esp-dev <DEV>, --esp <DEV>      手动指定目标 1 GiB FAT32 MAC27EFI 分区（例如 /dev/nvme0n1p5）
   --macos-dev <DEV>, --macos <DEV>  手动指定目标 Apple_APFS macOS 分区（例如 /dev/nvme0n1p6）
@@ -127,9 +136,12 @@ EOF
     cat <<'EOF'
 Usage:
   Auto-partition from unallocated free space anywhere on disk (start, middle, or tail):
-    sudo flash-gaokun3.sh --auto-partition --disk <DISK_DEV> [--gap <N>] [options]
+    sudo flash-gaokun3.sh --auto-partition [--expand-tail] --disk <DISK_DEV> [--gap <N>] [options]
 
-  Manual pre-created partitions:
+  Lossless post-install expansion into contiguous unallocated space right after macOS:
+    sudo flash-gaokun3.sh --grow-macos [--disk <DISK_DEV> | --macos-dev <APFS_PART>] [--max-gib <GiB>] [--yes]
+
+  Manual pre-created partitions or ESP-only update:
     sudo flash-gaokun3.sh --esp-dev <ESP_PART> [--macos-dev <APFS_PART> | --esp-only] [options]
 
 Default mode is READ-ONLY PREFLIGHT (no disk or GPT changes). Pass --yes to write.
@@ -137,7 +149,10 @@ Default mode is READ-ONLY PREFLIGHT (no disk or GPT changes). Pass --yes to writ
 Options:
   --auto-partition                  Auto-carve 1 GiB MAC27EFI (EF00) + macOS (AF0A) from unallocated GPT free space
                                     on --disk without touching existing partitions (start, middle, or tail of disk)
-  --disk <DEV>                      Target whole disk for --auto-partition (e.g. /dev/nvme0n1)
+  --expand-tail, --fill-gap         With --auto-partition: allocate the full selected free gap to macOS and grow APFS in place (up to 1354 GiB)
+  --grow-macos                      Standalone lossless mode: extend existing macOS partition & APFS container into contiguous trailing free space
+  --max-gib <N>                     With --expand-tail or --grow-macos: cap final macOS size at N GiB
+  --disk <DEV>                      Target whole disk for --auto-partition or --grow-macos (e.g. /dev/nvme0n1)
   --gap <N>                         Select 1-indexed qualifying free gap when multiple gaps exist on --disk
   --esp-dev <DEV>, --esp <DEV>      Target 1 GiB FAT32 MAC27EFI partition (e.g. /dev/nvme0n1p5)
   --macos-dev <DEV>, --macos <DEV>  Target Apple_APFS macOS partition (e.g. /dev/nvme0n1p6)
@@ -159,6 +174,12 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --auto-partition) AUTO_PARTITION=1; shift ;;
+    --expand-tail|--fill-gap) EXPAND_TAIL=1; shift ;;
+    --grow-macos) GROW_MACOS=1; shift ;;
+    --max-gib)
+      [ $# -ge 2 ] || { err "--max-gib requires a positive integer GiB value." "--max-gib 需要指定一个正整数 GiB 值。"; exit 2; }
+      [ -z "$MAX_GIB" ] || { err "duplicate --max-gib option." "重复指定了 --max-gib 参数。"; exit 2; }
+      MAX_GIB="$2"; shift 2 ;;
     --disk)
       [ $# -ge 2 ] || { err "--disk requires a whole-disk device path." "--disk 需要指定整盘设备路径。"; exit 2; }
       [ -z "$DISK_DEV" ] || { err "duplicate --disk option." "重复指定了 --disk 参数。"; exit 2; }
@@ -220,7 +241,35 @@ if [ -n "$GAP_CHOICE" ]; then
   esac
 fi
 
-if [ "$AUTO_PARTITION" -eq 1 ]; then
+if [ -n "$MAX_GIB" ]; then
+  case "$MAX_GIB" in
+    ""|*[!0-9]*|0)
+      err "--max-gib must be a positive integer (<= 1354), got '$MAX_GIB'." "--max-gib 必须为正整数（<= 1354），当前输入为 '$MAX_GIB'。"
+      exit 2 ;;
+  esac
+  if [ "$MAX_GIB" -gt 1354 ]; then
+    err "--max-gib cannot exceed 1354 GiB (APFS single-page internal-pool limit)." "--max-gib 不能超过 1354 GiB（APFS 单页内部池上限）。"
+    exit 2
+  fi
+fi
+
+if [ "$GROW_MACOS" -eq 1 ]; then
+  if [ "$AUTO_PARTITION" -eq 1 ] || [ "$ESP_ONLY" -eq 1 ] || [ "$EXPAND_TAIL" -eq 1 ] || [ "$RELABEL_GPT" -eq 1 ] || [ -n "$ESP_DEV" ] || [ -n "$GAP_CHOICE" ]; then
+    err "--grow-macos cannot be combined with --auto-partition, --expand-tail, --esp-only, --esp-dev, --gap, or --relabel-gpt." \
+        "--grow-macos 不能与 --auto-partition、--expand-tail、--esp-only、--esp-dev、--gap 或 --relabel-gpt 同时使用。"
+    exit 2
+  fi
+  if [ -z "$DISK_DEV" ] && [ -z "$MACOS_DEV" ]; then
+    err "--grow-macos requires --disk <DISK_DEV> (e.g. /dev/nvme0n1) or --macos-dev <APFS_PART>." \
+        "--grow-macos 需要指定 --disk <整盘设备>（如 /dev/nvme0n1）或 --macos-dev <macOS 分区>。"
+    exit 2
+  fi
+  if [ -n "$DISK_DEV" ] && [ -n "$MACOS_DEV" ]; then
+    err "pass either --disk or --macos-dev with --grow-macos, not both." \
+        "--grow-macos 请只传 --disk 或 --macos-dev 其中之一，不要同时指定。"
+    exit 2
+  fi
+elif [ "$AUTO_PARTITION" -eq 1 ]; then
   if [ -z "$DISK_DEV" ]; then
     err "--auto-partition requires --disk <DISK_DEV> (e.g. --disk /dev/nvme0n1)." "--auto-partition 必须配合 --disk <整盘设备> 使用（例如 --disk /dev/nvme0n1）。"
     usage >&2
@@ -239,6 +288,10 @@ if [ "$AUTO_PARTITION" -eq 1 ]; then
     exit 2
   fi
 else
+  if [ "$EXPAND_TAIL" -eq 1 ] || [ -n "$MAX_GIB" ]; then
+    err "--expand-tail and --max-gib require --auto-partition or --grow-macos." "--expand-tail 和 --max-gib 需配合 --auto-partition 或 --grow-macos 使用。"
+    exit 2
+  fi
   if [ -n "$DISK_DEV" ] || [ -n "$GAP_CHOICE" ]; then
     err "--disk and --gap are only valid together with --auto-partition." "--disk 和 --gap 仅在启用 --auto-partition 时有效。"
     exit 2
@@ -260,8 +313,11 @@ if [ "$DO_WRITE" -eq 1 ] && [ "$(id -u)" -ne 0 ] && [ "${GK3_FLASH_ALLOW_NONROOT
   exit 1
 fi
 
-REQ_TOOLS=(python3 lsblk blockdev findmnt zstd dd sha256sum)
-if [ "$RELABEL_GPT" -eq 1 ] || [ "$AUTO_PARTITION" -eq 1 ]; then
+REQ_TOOLS=(python3 lsblk blockdev findmnt dd sha256sum)
+if [ "$GROW_MACOS" -eq 0 ]; then
+  REQ_TOOLS+=(zstd)
+fi
+if [ "$RELABEL_GPT" -eq 1 ] || [ "$AUTO_PARTITION" -eq 1 ] || [ "$GROW_MACOS" -eq 1 ]; then
   REQ_TOOLS+=(sgdisk)
 fi
 for cmd in "${REQ_TOOLS[@]}"; do
@@ -356,6 +412,292 @@ if [ -f "$IMG_DIR/identity.py" ]; then
   IDENTITY_TOOL="$IMG_DIR/identity.py"
 elif [ -f "$SCRIPT_DIR/identity.py" ]; then
   IDENTITY_TOOL="$SCRIPT_DIR/identity.py"
+fi
+
+GROW_TOOL=""
+if [ -f "$IMG_DIR/grow_apfs.py" ]; then
+  GROW_TOOL="$IMG_DIR/grow_apfs.py"
+elif [ -f "$SCRIPT_DIR/grow_apfs.py" ]; then
+  GROW_TOOL="$SCRIPT_DIR/grow_apfs.py"
+fi
+
+if [ "$GROW_MACOS" -eq 1 ]; then
+  [ -n "$GROW_TOOL" ] || {
+    err "missing grow_apfs.py alongside $IMG_DIR or $SCRIPT_DIR." \
+        "在 $IMG_DIR 或 $SCRIPT_DIR 中未找到 grow_apfs.py。"
+    exit 1
+  }
+  if [ -n "$DISK_DEV" ]; then
+    check_whole_disk "$DISK_DEV"
+    GROW_DISK="$DISK_DEV"
+    GROW_NUM=""
+  else
+    check_block_and_unmounted "$MACOS_DEV"
+    GROW_DISK="$(part_parent_disk "$MACOS_DEV")"
+    GROW_NUM="$(part_number "$MACOS_DEV")"
+  fi
+
+  msg "[preflight] Inspecting GPT and APFS container on $GROW_DISK for lossless macOS expansion..." \
+      "[预检] 正在检查 $GROW_DISK 的 GPT 分区表与现有 macOS APFS 容器（无损扩容模式）..."
+
+  GROW_PLAN="$(python3 - "$GROW_DISK" "${GROW_NUM:-}" "${MAX_GIB:-}" "$GROW_TOOL" <<'PY'
+from __future__ import annotations
+import importlib.util, json, os, stat, struct, subprocess, sys, uuid, zlib
+from pathlib import Path
+
+ZH = os.environ.get("FLASH_LANG") == "zh"
+def fail(en: str, zh: str) -> None:
+    print(f"错误: {zh}" if ZH else f"Error: {en}", file=sys.stderr)
+    sys.exit(1)
+
+disk = Path(sys.argv[1])
+slot_arg = int(sys.argv[2]) if sys.argv[2] else None
+max_gib = int(sys.argv[3]) if sys.argv[3] else None
+grow_tool_path = Path(sys.argv[4])
+
+APFS_TYPE = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC").bytes_le
+MAX_APFS_BYTES = 1354 << 30
+ALIGN_SECTORS = 2048
+
+if stat.S_ISBLK(disk.stat().st_mode):
+    ss = int(subprocess.check_output(["blockdev", "--getss", str(disk)], text=True).strip())
+    if ss != 512:
+        fail(f"unsupported logical sector size {ss}", f"不支持的逻辑扇区大小 {ss}")
+    disk_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(disk)], text=True).strip())
+else:
+    disk_bytes = disk.stat().st_size
+disk_blocks = disk_bytes // 512
+
+try:
+    with disk.open("rb") as f:
+        def read_at(lba: int, size: int = 512) -> bytes:
+            f.seek(lba * 512)
+            d = f.read(size)
+            if len(d) != size:
+                fail(f"short GPT read at LBA {lba}", f"读取 LBA {lba} 处 GPT 失败")
+            return d
+        mbr = read_at(0)
+        if mbr[510:512] != b"\x55\xaa" or not any(
+            mbr[i + 4] == 0xEE and struct.unpack_from("<I", mbr, i + 8)[0] == 1 for i in range(446, 510, 16)
+        ):
+            fail(f"missing protective MBR on {disk}", f"{disk} 缺少保护性 MBR")
+
+        def read_gpt(cur_lba: int, alt_lba: int):
+            h = bytearray(read_at(cur_lba))
+            if h[:8] != b"EFI PART":
+                fail("missing GPT signature", "缺少 GPT 签名")
+            hsz, hcrc = struct.unpack_from("<II", h, 12)
+            h[16:20] = b"\0\0\0\0"
+            if (zlib.crc32(h[:hsz]) & 0xFFFFFFFF) != hcrc:
+                fail("corrupt GPT header CRC", "GPT 头 CRC 校验损坏")
+            cl, al, first, last, dguid, tbl, cnt, stride, acrc = struct.unpack_from("<QQQQ16sQIII", h, 24)
+            if (cl, al) != (cur_lba, alt_lba) or stride != 128 or not (0 < cnt <= 1024):
+                fail("invalid GPT header geometry", "GPT 头布局无效")
+            ents = read_at(tbl, cnt * stride)
+            if (zlib.crc32(ents) & 0xFFFFFFFF) != acrc:
+                fail("corrupt GPT array CRC", "GPT 分区数组 CRC 校验损坏")
+            return first, last, cnt, ents
+
+        pri = read_gpt(1, disk_blocks - 1)
+        bak = read_gpt(disk_blocks - 1, 1)
+        if pri != bak:
+            fail("primary and backup GPT copies disagree", "主/备 GPT 不一致")
+        first_usable, last_usable, part_count, ents = pri
+except PermissionError:
+    fail(f"cannot read GPT from {disk} (run with sudo)", f"无权读取 {disk} 的 GPT（请使用 sudo 运行）")
+
+parts = []
+by_slot = {}
+for idx in range(part_count):
+    ent = ents[idx * 128 : (idx + 1) * 128]
+    pt = ent[:16]
+    if pt == b"\0" * 16:
+        continue
+    pguid = str(uuid.UUID(bytes_le=ent[16:32])).upper()
+    lo, hi = struct.unpack_from("<QQ", ent, 32)
+    nm = ent[56:128].decode("utf-16le", "ignore").rstrip("\0")
+    slot = idx + 1
+    parts.append((slot, lo, hi, pt, nm, pguid))
+    by_slot[slot] = (lo, hi, pt, nm, pguid)
+
+parts_sorted = sorted(parts, key=lambda x: x[1])
+for a, b in zip(parts_sorted, parts_sorted[1:]):
+    if a[2] >= b[1]:
+        fail(f"overlapping GPT partitions p{a[0]} and p{b[0]}", f"GPT 分区 p{a[0]} 与 p{b[0]} 存在重叠")
+
+if slot_arg is None:
+    apfs_slots = [s for s, _, _, pt, nm, _ in parts if pt == APFS_TYPE and nm == "macOS"]
+    if len(apfs_slots) != 1:
+        fail(
+            f"expected exactly 1 Apple_APFS 'macOS' partition on {disk}, found {len(apfs_slots)} (slots={apfs_slots})",
+            f"{disk} 上预期恰好存在 1 个名为 'macOS' 的 Apple_APFS 分区，实际找到 {len(apfs_slots)} 个（槽位={apfs_slots}）",
+        )
+    slot = apfs_slots[0]
+else:
+    if slot_arg not in by_slot:
+        fail(f"partition slot p{slot_arg} not found on {disk}", f"{disk} 上未找到分区槽位 p{slot_arg}")
+    slot = slot_arg
+
+m_lo, m_hi, m_type, m_name, m_pguid = by_slot[slot]
+if m_type != APFS_TYPE or m_name != "macOS":
+    fail(
+        f"p{slot} is not an Apple_APFS 'macOS' partition (name={m_name!r})",
+        f"p{slot} 不是名为 'macOS' 的 Apple_APFS 分区（当前名称={m_name!r}）",
+    )
+
+cur_sectors = m_hi - m_lo + 1
+cur_bytes = cur_sectors * 512
+
+# Find contiguous unallocated space immediately following p{slot}
+next_lo = last_usable + 1
+for s, lo, hi, _, _, _ in parts_sorted:
+    if lo > m_hi:
+        next_lo = lo
+        break
+
+max_hi_free = next_lo - 1
+# Align end sector down so partition length is a clean 1 MiB (or 4 KiB) multiple
+avail_total_sectors = max_hi_free - m_lo + 1
+aligned_sectors = (avail_total_sectors // ALIGN_SECTORS) * ALIGN_SECTORS
+if aligned_sectors <= cur_sectors:
+    aligned_sectors = (avail_total_sectors // 8) * 8
+
+cap_bytes = min(MAX_APFS_BYTES, (max_gib << 30) if max_gib is not None else MAX_APFS_BYTES)
+cap_sectors = cap_bytes // 512
+target_sectors = min(aligned_sectors, cap_sectors)
+if target_sectors <= cur_sectors:
+    free_tail_mib = max(0, (max_hi_free - m_hi) * 512) / (1 << 20)
+    fail(
+        f"no growable contiguous free space after p{slot} (current {cur_bytes / (1<<30):.2f} GiB, trailing free {free_tail_mib:.1f} MiB)",
+        f"p{slot} 之后没有可供扩容的连续未分配空间（当前 {cur_bytes / (1<<30):.2f} GiB，紧邻空闲 {free_tail_mib:.1f} MiB）",
+    )
+
+new_hi = m_lo + target_sectors - 1
+target_bytes = target_sectors * 512
+leftover_bytes = (max_hi_free - new_hi) * 512
+
+print(json.dumps({
+    "disk": str(disk),
+    "disk_bytes": disk_bytes,
+    "slot": slot,
+    "pguid": m_pguid,
+    "lo": m_lo,
+    "old_hi": m_hi,
+    "new_hi": new_hi,
+    "old_bytes": cur_bytes,
+    "new_bytes": target_bytes,
+    "added_bytes": target_bytes - cur_bytes,
+    "leftover_bytes": leftover_bytes,
+    "untouched": [
+        {"slot": s, "lo": lo, "hi": hi, "bytes": (hi - lo + 1) * 512, "name": nm or "(unnamed)"}
+        for s, lo, hi, _, nm, _ in parts_sorted if s != slot
+    ],
+}))
+PY
+)"
+
+  GROW_SLOT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["slot"])' "$GROW_PLAN")"
+  GROW_LO="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["lo"])' "$GROW_PLAN")"
+  GROW_OLD_HI="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["old_hi"])' "$GROW_PLAN")"
+  GROW_NEW_HI="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["new_hi"])' "$GROW_PLAN")"
+  GROW_PGUID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pguid"])' "$GROW_PLAN")"
+  GROW_NEW_BYTES="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["new_bytes"])' "$GROW_PLAN")"
+  if [ -z "$MACOS_DEV" ]; then
+    MACOS_DEV="$(part_dev_path "$GROW_DISK" "$GROW_SLOT")"
+  fi
+  check_block_and_unmounted "$MACOS_DEV"
+
+  # Dry-run APFS internal-pool/spaceman validation BEFORE touching GPT!
+  GROW_DRY="$(python3 -B "$GROW_TOOL" grow "$MACOS_DEV" --target-bytes "$GROW_NEW_BYTES" --dry-run --json)"
+  GROW_CONTAINER="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["container_uuid"])' "$GROW_DRY")"
+
+  python3 - "$GROW_PLAN" "$GROW_DRY" "$MACOS_DEV" <<'PY'
+import json, os, sys
+ZH = os.environ.get("FLASH_LANG") == "zh"
+plan = json.loads(sys.argv[1])
+dry = json.loads(sys.argv[2])
+dev = sys.argv[3]
+def gib(b: int) -> str:
+    return f"{b / (1 << 30):.2f} GiB"
+
+print("无损扩容预检汇总（所有校验均已通过）:" if ZH else "Lossless APFS grow preflight (ALL CHECKS PASSED):")
+if ZH:
+    print(f"  目标整盘  : {plan['disk']}（总容量 {gib(plan['disk_bytes'])}）")
+    print("  保持不动  :")
+    for u in plan["untouched"]:
+        print(f"              - p{u['slot']} '{u['name']}' | LBA {u['lo']}..{u['hi']} ({gib(u['bytes'])})")
+    print(f"  扩容分区  : {dev} (p{plan['slot']}, GUID {plan['pguid']})")
+    print(f"  扇区变化  : LBA {plan['lo']}..{plan['old_hi']} -> {plan['lo']}..{plan['new_hi']}（起点不变，仅向后延伸）")
+    print(f"  容量变化  : {gib(plan['old_bytes'])} -> {gib(plan['new_bytes'])}（新增 +{gib(plan['added_bytes'])}，剩余未分配 {gib(plan['leftover_bytes'])}）")
+    print(f"  APFS 容器 : {dry['container_uuid']}（共 {len(dry['volumes'])} 卷，chunks {dry['old_chunks']}->{dry['new_chunks']}，数据无损保留）")
+else:
+    print(f"  Disk      : {plan['disk']} ({gib(plan['disk_bytes'])})")
+    print("  Untouched :")
+    for u in plan["untouched"]:
+        print(f"              - p{u['slot']} '{u['name']}' | LBA {u['lo']}..{u['hi']} ({gib(u['bytes'])})")
+    print(f"  Target    : {dev} (p{plan['slot']}, GUID {plan['pguid']})")
+    print(f"  Sectors   : LBA {plan['lo']}..{plan['old_hi']} -> {plan['lo']}..{plan['new_hi']} (start unchanged)")
+    print(f"  Capacity  : {gib(plan['old_bytes'])} -> {gib(plan['new_bytes'])} (+{gib(plan['added_bytes'])}, leftover {gib(plan['leftover_bytes'])})")
+    print(f"  Container : {dry['container_uuid']} ({len(dry['volumes'])} volumes, chunks {dry['old_chunks']}->{dry['new_chunks']}, lossless)")
+PY
+
+  if [ "$DO_WRITE" -eq 0 ]; then
+    msg "[preflight] Read-only grow check passed. No disk or GPT changes were made. Re-run with --yes to expand." \
+        "[预检] 无损扩容只读预检已通过，未对磁盘或 GPT 做任何修改。确认无误后请加传 --yes 执行扩容。"
+    exit 0
+  fi
+
+  msg "[gpt] Extending $MACOS_DEV (p${GROW_SLOT}) end sector ${GROW_OLD_HI} -> ${GROW_NEW_HI} (preserving start LBA and GUID)..." \
+      "[GPT] 正在向后扩展 $MACOS_DEV（p${GROW_SLOT}）结束扇区 ${GROW_OLD_HI} -> ${GROW_NEW_HI}（保持起始 LBA 与分区 GUID 不变）..."
+  sgdisk \
+    -d "${GROW_SLOT}" \
+    -n "${GROW_SLOT}:${GROW_LO}:${GROW_NEW_HI}" \
+    -u "${GROW_SLOT}:${GROW_PGUID}" \
+    -t "${GROW_SLOT}:af0a" \
+    -c "${GROW_SLOT}:macOS" \
+    "$GROW_DISK" >/dev/null
+
+  if command -v partprobe >/dev/null 2>&1; then
+    partprobe "$GROW_DISK" >/dev/null 2>&1 || true
+  fi
+  if [ "${GK3_FLASH_TEST_MOCK_DEV:-0}" != "1" ]; then
+    if command -v partx >/dev/null 2>&1; then
+      partx -u "$GROW_DISK" >/dev/null 2>&1 || true
+    fi
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm settle --timeout=10 >/dev/null 2>&1 || true
+    fi
+    # Wait up to 10s for kernel blockdev size to reflect the extended GPT partition
+    tries=0
+    while [ "$tries" -lt 40 ]; do
+      got_sz="$(blockdev --getsize64 "$MACOS_DEV" 2>/dev/null || echo 0)"
+      [ "$got_sz" -eq "$GROW_NEW_BYTES" ] && break
+      sleep 0.25
+      tries=$((tries + 1))
+    done
+    got_sz="$(blockdev --getsize64 "$MACOS_DEV")"
+    if [ "$got_sz" -ne "$GROW_NEW_BYTES" ]; then
+      err "kernel still sees $MACOS_DEV as $got_sz bytes after GPT resize (expected $GROW_NEW_BYTES); reboot Linux and re-run --grow-macos." \
+          "GPT 扩展后内核仍显示 $MACOS_DEV 为 $got_sz 字节（预期 $GROW_NEW_BYTES）；请重启 Linux 后重试。"
+      exit 1
+    fi
+  fi
+
+  msg "[apfs] Growing APFS container on $MACOS_DEV in place..." \
+      "[APFS] 正在原地无损扩展 $MACOS_DEV 上的 APFS 容器..."
+  python3 -B "$GROW_TOOL" grow "$MACOS_DEV" --target-bytes "$GROW_NEW_BYTES" --expect-container "$GROW_CONTAINER"
+  sync
+  msg "[done] Lossless macOS partition & APFS container expansion succeeded! Reboot into macOS to use the new capacity." \
+      "[完成] macOS 分区与 APFS 容器无损扩容成功！重启进入 macOS 即可直接使用新容量。"
+  exit 0
+fi
+
+if [ "$EXPAND_TAIL" -eq 1 ]; then
+  [ -n "$GROW_TOOL" ] || {
+    err "missing grow_apfs.py alongside $IMG_DIR or $SCRIPT_DIR (required by --expand-tail)." \
+        "在 $IMG_DIR 或 $SCRIPT_DIR 中未找到 grow_apfs.py（--expand-tail 必需）。"
+    exit 1
+  }
 fi
 
 [ -f "$ESP_IMG" ] || { err "missing $ESP_IMG" "缺少文件 $ESP_IMG"; exit 1; }
@@ -691,7 +1033,7 @@ fi
 # and GPT non-overlap / free-gap planning / type / label checks.
 msg "[preflight] Verifying checksums, compressed streams, APFS NXSB, and GPT metadata..." \
     "[预检] 正在校验 SHA-256、压缩镜像流、APFS NXSB 与 GPT 分区表..."
-PREFLIGHT_INFO="$(python3 - "$IMG_DIR" "${ESP_DEV:-}" "${MACOS_DEV:-}" "$ESP_DISK" "${ESP_NUM:-}" "${MACOS_NUM:-}" "$ESP_ONLY" "$RELABEL_GPT" "$AUTO_PARTITION" "${GAP_CHOICE:-}" <<'PY'
+PREFLIGHT_INFO="$(python3 - "$IMG_DIR" "${ESP_DEV:-}" "${MACOS_DEV:-}" "$ESP_DISK" "${ESP_NUM:-}" "${MACOS_NUM:-}" "$ESP_ONLY" "$RELABEL_GPT" "$AUTO_PARTITION" "${GAP_CHOICE:-}" "$EXPAND_TAIL" "${MAX_GIB:-}" <<'PY'
 from __future__ import annotations
 import hashlib
 import json
@@ -717,12 +1059,15 @@ esp_only = sys.argv[7] == "1"
 relabel_gpt = sys.argv[8] == "1"
 auto_partition = sys.argv[9] == "1"
 gap_choice = int(sys.argv[10]) if sys.argv[10] else None
+expand_tail = sys.argv[11] == "1"
+max_gib_cap = int(sys.argv[12]) if sys.argv[12] else None
 
 ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 APFS_TYPE = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC").bytes_le
 ESP_BYTES = 1073741824
 ESP_SECTORS = ESP_BYTES // 512
 ALIGN_SECTORS = 2048  # 1 MiB alignment
+MAX_APFS_BYTES = 1354 << 30
 
 def T(en: str, zh: str) -> str:
     return zh if ZH else en
@@ -801,9 +1146,9 @@ def check_nxsb(block: bytes, expected_bytes: int, expected_container: str, label
             f"{label}: APFS 容器 UUID {got_uuid} 与 layout.json 中的 {expected_container.upper()} 不一致",
         )
 
-def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, label: str) -> None:
+def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, label: str, *, container_bytes: int | None = None) -> None:
     """Strictly verify all 4 APFS volume UUIDs (os, data, app, systemos) via container checkpoint + OMAP + APSB."""
-    total_blocks = layout_obj["bytes"] // 4096
+    total_blocks = (layout_obj["bytes"] if container_bytes is None else container_bytes) // 4096
     with dev_path.open("rb") as f:
         def read_blk(paddr: int) -> bytes:
             if paddr < 0 or paddr >= total_blocks:
@@ -1281,7 +1626,16 @@ try:
             new_esp_lo = chosen["aligned_lo"]
             new_esp_hi = new_esp_lo + ESP_SECTORS - 1
             new_macos_lo = new_esp_hi + 1
-            new_macos_hi = new_macos_lo + macos_sectors - 1
+            if expand_tail:
+                avail_mac_secs = chosen["raw_hi"] - new_macos_lo + 1
+                aligned_mac_secs = (avail_mac_secs // ALIGN_SECTORS) * ALIGN_SECTORS
+                if aligned_mac_secs < macos_sectors:
+                    aligned_mac_secs = (avail_mac_secs // 8) * 8
+                cap_bytes = min(MAX_APFS_BYTES, (max_gib_cap << 30) if max_gib_cap is not None else MAX_APFS_BYTES)
+                final_mac_secs = max(macos_sectors, min(aligned_mac_secs, cap_bytes // 512))
+            else:
+                final_mac_secs = macos_sectors
+            new_macos_hi = new_macos_lo + final_mac_secs - 1
             assert first_usable <= new_esp_lo <= new_esp_hi < new_macos_lo <= new_macos_hi <= last_usable
             assert chosen["raw_lo"] <= new_esp_lo and new_macos_hi <= chosen["raw_hi"]
             for s, lo, hi, _, _ in parts_sorted:
@@ -1313,6 +1667,8 @@ try:
                 "macos_slot": new_macos_slot,
                 "macos_lo": new_macos_lo,
                 "macos_hi": new_macos_hi,
+                "macos_target_bytes": final_mac_secs * 512,
+                "expand_apfs": final_mac_secs > macos_sectors,
                 "leftover_bytes": (chosen["raw_hi"] - new_macos_hi) * 512,
             }
         else:
@@ -1332,10 +1688,17 @@ try:
                 if macos_num not in by_slot:
                     fail(f"macOS partition slot {macos_num} not found in GPT on {esp_disk}", f"{esp_disk} 的 GPT 中未找到 macOS 分区槽位 p{macos_num}")
                 m_lo, m_hi, m_type, m_name = by_slot[macos_num]
-                if (m_hi - m_lo + 1) * 512 != need_bytes:
+                m_part_bytes = (m_hi - m_lo + 1) * 512
+                if esp_only:
+                    if m_part_bytes < need_bytes or m_part_bytes > MAX_APFS_BYTES or (m_part_bytes % 4096) != 0:
+                        fail(
+                            f"GPT partition p{macos_num} size {m_part_bytes} B incompatible with layout.json >= {need_bytes} B",
+                            f"GPT 分区 p{macos_num} 大小为 {m_part_bytes} 字节，不满足 >= {need_bytes} 字节（4 KiB 对齐）要求",
+                        )
+                elif m_part_bytes != need_bytes:
                     fail(
-                        f"GPT partition p{macos_num} size {(m_hi - m_lo + 1) * 512} B != layout.json {need_bytes} B",
-                        f"GPT 分区 p{macos_num} 大小为 {(m_hi - m_lo + 1) * 512} 字节，与 layout.json 要求的 {need_bytes} 字节不符",
+                        f"GPT partition p{macos_num} size {m_part_bytes} B != layout.json {need_bytes} B",
+                        f"GPT 分区 p{macos_num} 大小为 {m_part_bytes} 字节，与 layout.json 要求的 {need_bytes} 字节不符",
                     )
                 if m_type != APFS_TYPE or m_name != "macOS":
                     gpt_needs_relabel = True
@@ -1376,16 +1739,17 @@ try:
                     )
                 discovered_macos_slot = eff_apfs[0]
                 m_lo, m_hi, _, _ = by_slot[discovered_macos_slot]
-                if (m_hi - m_lo + 1) * 512 != need_bytes:
+                existing_macos_bytes = (m_hi - m_lo + 1) * 512
+                if existing_macos_bytes < need_bytes or existing_macos_bytes > MAX_APFS_BYTES or (existing_macos_bytes % 4096) != 0:
                     fail(
-                        f"existing macOS partition p{discovered_macos_slot} size {(m_hi - m_lo + 1) * 512} B "
-                        f"!= layout.json {need_bytes} B; refusing to overwrite EFI",
-                        f"现有 macOS 分区 p{discovered_macos_slot} 大小为 {(m_hi - m_lo + 1) * 512} 字节，"
-                        f"与 layout.json 要求的 {need_bytes} 字节不符；拒绝覆盖 EFI",
+                        f"existing macOS partition p{discovered_macos_slot} size {existing_macos_bytes} B "
+                        f"incompatible with layout.json >= {need_bytes} B; refusing to overwrite EFI",
+                        f"现有 macOS 分区 p{discovered_macos_slot} 大小为 {existing_macos_bytes} 字节，"
+                        f"不满足 layout.json 要求的 >= {need_bytes} 字节（4 KiB 对齐）；拒绝覆盖 EFI",
                     )
                 f.seek(m_lo * 512)
-                check_nxsb(f.read(4096), need_bytes, norm_layout["container"], f"existing APFS p{discovered_macos_slot}")
-                check_apfs_volumes(esp_disk, m_lo * 512, norm_layout, f"existing APFS p{discovered_macos_slot}")
+                check_nxsb(f.read(4096), existing_macos_bytes, norm_layout["container"], f"existing APFS p{discovered_macos_slot}")
+                check_apfs_volumes(esp_disk, m_lo * 512, norm_layout, f"existing APFS p{discovered_macos_slot}", container_bytes=existing_macos_bytes)
 except PermissionError:
     fail(
         f"cannot read GPT from {esp_disk} (run preflight with sudo to verify GPT & APFS headers)",
@@ -1407,14 +1771,14 @@ if esp_only:
     assert esp_dev is not None
     if macos_dev is not None:
         got_size = int(subprocess.check_output(["blockdev", "--getsize64", str(macos_dev)], text=True).strip())
-        if got_size != need_bytes:
+        if got_size < need_bytes or got_size > MAX_APFS_BYTES or (got_size % 4096) != 0:
             fail(
-                f"existing {macos_dev} size {got_size} B != layout.json {need_bytes} B; refusing to overwrite EFI",
-                f"现有 {macos_dev} 大小为 {got_size} 字节，与 layout.json 要求的 {need_bytes} 字节不符；拒绝覆盖 EFI",
+                f"existing {macos_dev} size {got_size} B incompatible with layout.json >= {need_bytes} B; refusing to overwrite EFI",
+                f"现有 {macos_dev} 大小为 {got_size} 字节，不满足 layout.json >= {need_bytes} 字节（4 KiB 对齐）；拒绝覆盖 EFI",
             )
         with macos_dev.open("rb") as f:
-            check_nxsb(f.read(4096), need_bytes, norm_layout["container"], f"existing {macos_dev}")
-        check_apfs_volumes(macos_dev, 0, norm_layout, f"existing {macos_dev}")
+            check_nxsb(f.read(4096), got_size, norm_layout["container"], f"existing {macos_dev}")
+        check_apfs_volumes(macos_dev, 0, norm_layout, f"existing {macos_dev}", container_bytes=got_size)
     elif discovered_macos_slot is None:
         fail(
             "--esp-only could not verify existing APFS container; pass --macos-dev <DEV>",
@@ -1578,6 +1942,8 @@ ESP_LO=""
 ESP_HI=""
 MACOS_LO=""
 MACOS_HI=""
+MACOS_TARGET_BYTES="$NEED_BYTES"
+EXPAND_APFS_AFTER_FLASH=0
 if [ "$AUTO_PARTITION" -eq 1 ]; then
   ESP_NUM="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["esp_slot"])' "$PREFLIGHT_INFO")"
   ESP_LO="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["esp_lo"])' "$PREFLIGHT_INFO")"
@@ -1585,6 +1951,8 @@ if [ "$AUTO_PARTITION" -eq 1 ]; then
   MACOS_NUM="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["macos_slot"])' "$PREFLIGHT_INFO")"
   MACOS_LO="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["macos_lo"])' "$PREFLIGHT_INFO")"
   MACOS_HI="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["macos_hi"])' "$PREFLIGHT_INFO")"
+  MACOS_TARGET_BYTES="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["auto_plan"]["macos_target_bytes"])' "$PREFLIGHT_INFO")"
+  EXPAND_APFS_AFTER_FLASH="$(python3 -c 'import json,sys; print(1 if json.loads(sys.argv[1])["auto_plan"]["expand_apfs"] else 0)' "$PREFLIGHT_INFO")"
   ESP_DEV="$(part_dev_path "$ESP_DISK" "$ESP_NUM")"
   MACOS_DEV="$(part_dev_path "$ESP_DISK" "$MACOS_NUM")"
 fi
@@ -1805,8 +2173,10 @@ if auto_partition and ap is not None:
             f"  选用空闲区: 第 {ap['gap_index']}/{ap['gap_total_qualifying']} 段 — {ap['gap_pos']} "
             f"| 可用 {gib(ap['gap_avail_bytes'])}，划分后剩余未分配 {gib(ap['leftover_bytes'])}"
         )
+        target_b = ap.get("macos_target_bytes", need_bytes)
+        grow_note = f" -> 自动原地扩容至 {gib(target_b)}" if ap.get("expand_apfs") else ""
         print(f"  新建 EFI  : {esp_dev} (槽位 p{ap['esp_slot']}, EF00/'MAC27EFI', LBA {ap['esp_lo']}..{ap['esp_hi']}, 1.00 GiB) <- {esp_img}")
-        print(f"  新建 macOS: {macos_dev} (槽位 p{ap['macos_slot']}, AF0A/'macOS', LBA {ap['macos_lo']}..{ap['macos_hi']}, {gib(need_bytes)}, 容器 {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
+        print(f"  新建 macOS: {macos_dev} (槽位 p{ap['macos_slot']}, AF0A/'macOS', LBA {ap['macos_lo']}..{ap['macos_hi']}, {gib(target_b)}, 容器 {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode}){grow_note}")
         print(f"  设备身份  : {id_summary}")
         print("  GPT 修改  : 将在未分配空间中自动创建上述 2 个分区（仅在加传 --yes 时执行）")
     else:
@@ -1821,8 +2191,10 @@ if auto_partition and ap is not None:
             f"  Free gap  : #{ap['gap_index']}/{ap['gap_total_qualifying']} — {ap['gap_pos']} "
             f"(available {gib(ap['gap_avail_bytes'])}, leftover after install {gib(ap['leftover_bytes'])})"
         )
+        target_b = ap.get("macos_target_bytes", need_bytes)
+        grow_note = f" -> auto-grow APFS in place to {gib(target_b)}" if ap.get("expand_apfs") else ""
         print(f"  MAC27EFI  : {esp_dev} (NEW slot p{ap['esp_slot']}, EF00/'MAC27EFI', LBA {ap['esp_lo']}..{ap['esp_hi']}, 1073741824 bytes) <- {esp_img}")
-        print(f"  macOS     : {macos_dev} (NEW slot p{ap['macos_slot']}, AF0A/'macOS', LBA {ap['macos_lo']}..{ap['macos_hi']}, {need_bytes} bytes, container {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
+        print(f"  macOS     : {macos_dev} (NEW slot p{ap['macos_slot']}, AF0A/'macOS', LBA {ap['macos_lo']}..{ap['macos_hi']}, {target_b} bytes, container {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode}){grow_note}")
         print(f"  Identity  : {id_summary}")
         print("  GPT edit  : auto-create 2 partitions in unallocated space (on --yes)")
 else:
@@ -1962,7 +2334,7 @@ if [ "$AUTO_PARTITION" -eq 1 ]; then
     "$ESP_DISK" >/dev/null
   reload_partition_table "$ESP_DISK"
   wait_for_new_partition "$ESP_DEV" 1073741824
-  wait_for_new_partition "$MACOS_DEV" "$NEED_BYTES"
+  wait_for_new_partition "$MACOS_DEV" "$MACOS_TARGET_BYTES"
 
   # Re-verify primary & backup GPT CRCs and exact newly created slots before writing data
   python3 - "$ESP_DISK" "$ESP_NUM" "$ESP_LO" "$ESP_HI" "$MACOS_NUM" "$MACOS_LO" "$MACOS_HI" <<'PY'
@@ -2109,9 +2481,14 @@ if [ "$ESP_ONLY" -eq 0 ]; then
   else
     cat "$IMG_DIR"/Shared.raw.zst.part-* | zstd -dc | dd of="$MACOS_DEV" bs=4M conv=fsync status=progress
   fi
+  if [ "$EXPAND_APFS_AFTER_FLASH" -eq 1 ]; then
+    msg "[apfs] Expanding APFS container on $MACOS_DEV in place to fill partition..." \
+        "[APFS] 正在原地无损扩容 $MACOS_DEV 上的 APFS 容器以填满分区..."
+    python3 -B "$GROW_TOOL" grow "$MACOS_DEV" --target-bytes "$MACOS_TARGET_BYTES" --expect-container "$CONTAINER_UUID"
+  fi
   msg "[verify] Read-back verifying APFS NXSB superblock on $MACOS_DEV..." \
       "[校验] 正在回读校验 $MACOS_DEV 的 APFS NXSB 超级块..."
-  python3 - "$MACOS_DEV" "$NEED_BYTES" "$CONTAINER_UUID" <<'PY'
+  python3 - "$MACOS_DEV" "$MACOS_TARGET_BYTES" "$CONTAINER_UUID" <<'PY'
 import os, struct, sys, uuid
 ZH = os.environ.get("FLASH_LANG") == "zh"
 dev, need_bytes, want = sys.argv[1], int(sys.argv[2]), sys.argv[3].upper()

@@ -227,8 +227,8 @@ const char *probeGptQueue(QueueT &q, Report &r, uint32_t *pages, bool requireLog
     // Enable writes ONLY on the unique, non-overlapping Apple_APFS "macOS-Data" container
     // when explicitly requested by gaokun-nvme-rw=1 and verified to hold NXSB superblock.
     if (!r.rwRequested) return "shared-store-disabled";
-    if (rwBlocks!=kSharedImageSectors) return "store-size";
-    if (r.rwRequested && r.partitions <= kMaxParts && r.rwMatches == 1 && rwSlot && rwBlocks==kSharedImageSectors) {
+    if (!sharedStoreSizeAllowed(rwBlocks)) return "store-size";
+    if (r.rwRequested && r.partitions <= kMaxParts && r.rwMatches == 1 && rwSlot && sharedStoreSizeAllowed(rwBlocks)) {
         bool overlap = false;
         for (uint32_t i = 0; i < r.partitions; ++i) {
             const auto &p = r.parts[i];

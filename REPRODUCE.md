@@ -50,21 +50,33 @@
 - `Shared.raw.zst`（或其分片 `Shared.raw.zst.part-*`，仅 `private-artifact` / `rclone-remote` 模式产出）
 - `flash-gaokun3.sh` 与 `SHA256SUMS`
 
-在平板进入 Ubuntu ARM64 系统（`flash-gaokun3.sh` 会根据 `LC_ALL`/`LANG` 自动切换中英文提示，也可用 `--lang zh` 或 `--lang en` 手动指定；需要安装 `gdisk`、`zstd`、`mtools` 与 `parted`）：
+在平板进入 Linux（Ubuntu ARM64 / Fedora ARM64 均可；`flash-gaokun3.sh` 会根据 `LC_ALL`/`LANG` 自动切换中英文提示，也可用 `--lang zh` 或 `--lang en` 手动指定），先安装所需工具：
 
-把下载好的压缩包、分片（如有）、`layout.json`、`SHA256SUMS`、`Shared.raw.zst.sha256`、`identity.py` 与 `flash-gaokun3.sh` 放到同一目录。脚本**默认是只读预检**（不传 `--yes` 不会改表或写盘），会自动校验全部文件与分片 SHA-256、流式解压完整性、解压后精确容量、APFS `NXSB` 容器 UUID 与主/备 GPT CRC：
+```bash
+# Ubuntu / Debian:
+sudo apt update && sudo apt install -y gdisk zstd mtools parted
+# Fedora:
+sudo dnf install -y gdisk zstd mtools parted
+```
+
+把下载好的压缩包、分片（如有）、`layout.json`、`SHA256SUMS`、`Shared.raw.zst.sha256`、`identity.py`、`grow_apfs.py` 与 `flash-gaokun3.sh` 放到同一目录。脚本**默认是只读预检**（不传 `--yes` 不会改表或写盘），会自动校验全部文件与分片 SHA-256、流式解压完整性、解压后精确容量、APFS `NXSB` 容器 UUID 与主/备 GPT CRC：
 
 1. **方式 A（推荐）：从未分配空闲空间自动分区并刷写（盘首 / 盘中 / 盘尾均可）**
    - 只要内置 NVMe 的**任意位置**留出至少 `1 GiB + layout.json 容量`（默认 `65 GiB`）的**未分配空间**（例如在 Windows 磁盘管理中压缩卷，或在 Linux 救援盘用 GParted 收缩分区），**不需要手算扇区或手动建分区**；即使当前 Linux 根分区挂载在同一块 NVMe 上也可安全新增分区且**绝不触碰现有 Windows/Linux 分区**：
      ```bash
      chmod +x flash-gaokun3.sh
-     # 1) 只读预检（默认，不改 GPT、不写盘；展示保持不动的现有分区与规划的新分区位置）
-     sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
-     # 2) 确认方案无误后显式加 --yes 执行自动分区、个性化三码、写入与回读校验
-     sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir . --yes
+     # 1) 只读预检（默认，不改 GPT、不写盘；如希望一步把选中空闲区全部划给 macOS 并原地扩容 APFS，加上 --expand-tail）
+     sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir .
+     # 2) 确认方案无误后显式加 --yes 执行自动分区、个性化三码、写入、原地扩容与回读校验
+     sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir . --yes
      ```
-   - 若磁盘同时存在多段满足容量的未分配空间，脚本会列出所有可选区间并拒绝猜测，按提示加传 `--gap <编号>`（如 `--gap 2`）即可。
-   - 若选用的空闲空间大于 `65 GiB`（例如预留了 `128 GiB`），划分完 `1 GiB MAC27EFI + 64 GiB macOS` 后剩余空间会保持未分配状态紧邻 `macOS` 分区尾部，后续可随时在 macOS 终端或磁盘工具里按需扩容或新建数据分区。
+   - 若磁盘同时存在多段满足容量的未分配空间，脚本会列出所有可选区间并拒绝猜测，按提示加传 `--gap <编号>`（如 `--gap 2`）即可；如只想先按原始 `64 GiB` 刷入、以后再扩，去掉 `--expand-tail` 即可（也可传 `--max-gib <N>` 限制最大扩容上限，最高支持 `1354 GiB`）。
+   - **后续随时无损扩容（不重刷、不丢数据、无需重编内核）**：如果你先刷了 `64 GiB`（或日后收缩了紧邻其后的分区腾出了未分配空间），在 Linux 下随时运行下面两行即可把 `macOS` 分区与 APFS 容器原地无损延伸到尾部未分配空间（同样默认先只读预检，确认后再加 `--yes`）：
+     ```bash
+     sudo ./flash-gaokun3.sh --grow-macos --disk /dev/nvme0n1
+     sudo ./flash-gaokun3.sh --grow-macos --disk /dev/nvme0n1 --yes
+     ```
+     > 注意：由于 `GaokunNvme` 驱动为保护 Windows/Linux 分区只向 macOS 暴露单个 `macOS` 分区、不暴露整盘 GPT，因此扩容必须在 Linux 下通过 `--grow-macos`（或 `--expand-tail`）执行，不能在 macOS 磁盘工具里直接拉大分区。
 
 2. **方式 B：使用已手动建好的分区（或重刷已有 macOS 分区）**
    - 目标分区需满足：`MAC27EFI` 恰好 `1 GiB`（`1,073,741,824` 字节，`EF00`），`macOS` 恰好等于 `layout.json` 的 `bytes`（默认 `64 GiB`，`AF0A` / `7C3457EF-0000-11AA-AA11-00306543ECAC`）：
@@ -253,7 +265,7 @@ python3 tools/esp_export.py \
   --output .build/esp-export
 ```
 
-如需打包成整块 1 GiB FAT32 镜像（与云端产物一致，可直接用 `tools/flash-gaokun3.sh` 刷入）：
+如需打包成整块 1 GiB FAT32 镜像并整理成与云端一致、可直接拷贝到平板用 `tools/flash-gaokun3.sh` 刷入的发布目录：
 
 ```bash
 PYTHONPATH=tools/_lib python3 -B -c '
@@ -261,6 +273,13 @@ import json, pathlib, esp_fat
 layout = json.loads(pathlib.Path(".build/26C91/layout.json").read_text())
 esp_fat.build_image(pathlib.Path(".build/esp-export"), pathlib.Path(".build/MAC27EFI.img"), layout, 2048)
 '
+mkdir -p .build/local-flash-pack
+zstd -T0 -9 -f .build/MAC27EFI.img -o .build/local-flash-pack/MAC27EFI.img.zst
+zstd -T0 -3 -f .build/26C91/Shared.raw -o .build/local-flash-pack/Shared.raw.zst
+cp .build/26C91/layout.json tools/flash-gaokun3.sh tools/identity.py tools/grow_apfs.py .build/local-flash-pack/
+chmod +x .build/local-flash-pack/{flash-gaokun3.sh,identity.py,grow_apfs.py}
+(cd .build/local-flash-pack && shasum -a 256 Shared.raw.zst > Shared.raw.zst.sha256)
+(cd .build/local-flash-pack && shasum -a 256 MAC27EFI.img.zst layout.json flash-gaokun3.sh identity.py grow_apfs.py > SHA256SUMS)
 ```
 
 导出目录包含 `EFI/BOOT/BOOTAA64.EFI`、`EFI/UniXNU/Drivers/{Gaokun3SlBounce,DarwinBoot}.efi`、`EFI/UniXNU/Payloads/{AdspTrial.efi,kernel-rw2.macho*}`、`EFI/UniXNU/unixnu.toml`、`loader/entries/gaokun3-unixnu.conf`、`WIFI_FW/`、`tcblaunch.exe`、`GK3LOG.BIN` 与 `SHA256SUMS`。

@@ -64,6 +64,33 @@ void gpt() {
     q.seal();
     assert(q.probe("gpt-ok") && q.r.systemMask==7 && q.r.writeSlot==1 && q.r.writeEnable);
     assert(!q.r.espWritable && q.r.writeStart==kVgptDataLba && q.r.writeBlocks==N::kSharedImageSectors);
+    // Grown shared APFS container (>= kSharedImageSectors, 4 KiB aligned) with matching NXSB block count.
+    {
+        Queue grown;
+        const uint64_t bigSectors = N::kSharedImageSectors + 2048ULL * 1024ULL; // +1 GiB
+        assert(buildVirtualGpt(bigSectors, GkImages::storeGuid, 2097152, &grown.g));
+        grown.super[6]=1;
+        memcpy(grown.super+8,"NXSB",4);
+        grown.super[9]=4096;
+        // First: GPT enlarged without growing APFS NXSB -> must reject!
+        writeLe64(reinterpret_cast<uint8_t *>(grown.super+10), N::kSharedImageSectors/8);
+        memcpy(grown.super+18,GkImages::storeId,16);
+        grown.seal();
+        assert(grown.probe("wrong-shared-store") && !grown.r.writeEnable);
+        // Second: APFS NXSB grown to match exact GPT size -> must accept!
+        writeLe64(reinterpret_cast<uint8_t *>(grown.super+10), bigSectors/8);
+        grown.seal();
+        assert(grown.probe("gpt-ok") && grown.r.systemMask==7 && grown.r.writeSlot==1 &&
+               grown.r.writeEnable && grown.r.writeBlocks==bigSectors);
+        // Third: Shrunk below kSharedImageSectors -> must reject ("store-size").
+        Queue small;
+        assert(buildVirtualGpt(N::kSharedImageSectors - 8, GkImages::storeGuid, 2097152, &small.g));
+        assert(small.probe("store-size") && !small.r.writeEnable);
+        // Fourth: Non-4KiB-aligned grown partition -> must reject ("store-size").
+        Queue unaligned;
+        assert(buildVirtualGpt(N::kSharedImageSectors + 1, GkImages::storeGuid, 2097152, &unaligned.g));
+        assert(unaligned.probe("store-size") && !unaligned.r.writeEnable);
+    }
     q.super[18]^=1;
     q.seal();
     assert(q.probe("wrong-shared-store") && !q.r.writeEnable);

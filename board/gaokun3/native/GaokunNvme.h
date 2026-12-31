@@ -112,9 +112,18 @@ inline bool mapRead(uint64_t base, uint64_t capacity, uint64_t block, uint64_t c
 }
 
 #if GK3_SHARED_APFS
-// Size belongs to the validated shared image, independent of GPT order and disk size.
+// Minimum size belongs to the validated shared image, independent of GPT order and disk size.
+// The container may be grown losslessly in place (up to the APFS single-page internal-pool
+// ceiling) without rebuilding the kernel, as long as NXSB.nx_block_count matches the exact
+// verified GPT partition size and storeId matches.
 constexpr uint64_t kSharedImageSectors = GkImages::storeBytes / 512;
+constexpr uint64_t kSharedMaxSectors = (1354ULL << 30) / 512;
 static_assert(GkImages::storeBytes && GkImages::storeBytes % 4096 == 0);
+constexpr bool sharedStoreSizeAllowed(uint64_t sectors) {
+    constexpr uint64_t kLimit =
+        kSharedImageSectors > kSharedMaxSectors ? kSharedImageSectors : kSharedMaxSectors;
+    return sectors >= kSharedImageSectors && sectors <= kLimit && (sectors % 8) == 0;
+}
 bool sharedMutable(uint64_t base,uint64_t lba,uint64_t count);
 inline bool espRange(const Report &r,uint64_t lba,uint64_t count) {
     using namespace Log;
@@ -185,7 +194,7 @@ constexpr bool dataSizeAllowed(uint64_t sectors) {
 inline bool writeAllowed(const Report &r,uint64_t lba,uint64_t count) {
     if (!r.writeEnable || !r.rwRequested || !count || !r.headerOk || !r.arrayOk ||
         !r.protective || r.sector!=512 || r.rwMatches!=1 || !r.writeSlot ||
-        !r.writeStart || r.writeStart>=r.blocks || r.writeBlocks!=kSharedImageSectors ||
+        !r.writeStart || r.writeStart>=r.blocks || !sharedStoreSizeAllowed(r.writeBlocks) ||
         r.writeBlocks>r.blocks-r.writeStart) return false;
     if (lba<r.writeStart || lba-r.writeStart>=r.writeBlocks) return espRange(r,lba,count);
     return count<=r.writeBlocks-(lba-r.writeStart)
