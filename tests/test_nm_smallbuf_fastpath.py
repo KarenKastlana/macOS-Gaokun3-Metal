@@ -194,10 +194,14 @@ class SmallBufFastPathTests(unittest.TestCase):
                 self.assertIn(marker, mm, marker)
 
             # 2. Verify Rust try_retire_for_reuse allows only non-GpuDirty linear Buffer views,
-            #    while redescribe_for_reuse STILL strictly rejects view tokens.
+            #    bounds pending_cpu_writes via O(1) tail dedup + threshold drain, and
+            #    redescribe_for_reuse STILL strictly rejects view tokens.
             self.assertIn("entry.descriptor.token.kind == ResourceKind::Buffer as u16", ffi)
             self.assertIn("entry.descriptor.layout == ImageLayout::Linear as u16", ffi)
             self.assertIn("g.cache.owner(tok) == metal_plan::CacheOwner::GpuDirty", ffi)
+            self.assertIn("if pw.last() != Some(&(tok, None))", ffi)
+            self.assertIn("d.pending_cpu_writes.lock().is_ok_and(|pw| pw.len() >= 64)", ffi)
+            self.assertIn("d.drain_pending_cpu_writes(&mut g);", ffi)
             redesc_idx = ffi.index("pub extern \"C\" fn nm_v2_resource_redescribe_for_reuse")
             self.assertIn("if g.is_view_token(token_id) {\n            return NM_V2_ERR_INVALID_ARG;\n        }",
                           ffi[redesc_idx:redesc_idx + 1200])
@@ -233,14 +237,148 @@ class SmallBufFastPathTests(unittest.TestCase):
             )
             self.assertEqual(res_mm.returncode, 0, res_mm.stderr[-2000:])
 
-            # 5. Real Rust compiler check of staged native-metal-v2-ffi crate.
+            # 5. Real Rust compiler check + 100k no-submit view-reuse host-mock regression test.
+            #    Verifies BOTH single-view tail dedup (len <= 1) AND 8-view ping-pong bounded
+            #    drain (len < 64, capacity <= 128) across 100,000 cycles without GPU submits.
+            rust_test = r'''
+#[cfg(test)]
+mod gk_smallbuf_reuse_regression {
+    use super::*;
+
+    #[test]
+    fn ffi_small_buf_view_100k_no_submit_pending_cpu_writes_bounded() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut root = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                256 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                256 * 1024,
+                1,
+                256 * 1024,
+                0,
+                &mut root,
+            ),
+            NM_V2_OK
+        );
+
+        let mut views = [NmV2ResourceInfo::default(); 8];
+        for (i, v) in views.iter_mut().enumerate() {
+            assert_eq!(
+                nm_v2_resource_create_view(
+                    dev,
+                    root.token_id,
+                    root.token_generation,
+                    root.token_kind,
+                    root.token_flags,
+                    ResourceKind::Buffer as u16,
+                    (i as u64) * 256,
+                    256,
+                    PixelFormat::None as u16,
+                    256,
+                    1,
+                    256,
+                    v,
+                ),
+                NM_V2_OK
+            );
+        }
+
+        // Case 1: 100,000 no-submit cycles on a single view -> O(1) tail dedup holds len <= 1.
+        let v0 = views[0];
+        let mut reusable_hits = 0usize;
+        for _ in 0..100_000usize {
+            assert_eq!(
+                nm_v2_resource_mark_cpu_written(
+                    dev, v0.token_id, v0.token_generation, v0.token_kind, v0.token_flags
+                ),
+                NM_V2_OK
+            );
+            let mut reusable = 0u32;
+            assert_eq!(
+                nm_v2_resource_try_retire_for_reuse(
+                    dev, v0.token_id, v0.token_generation, v0.token_kind, v0.token_flags,
+                    &mut reusable
+                ),
+                NM_V2_OK
+            );
+            if reusable != 0 {
+                reusable_hits += 1;
+            }
+        }
+        assert_eq!(reusable_hits, 100_000);
+        {
+            let d = unsafe { &*dev };
+            let pw = d.pending_cpu_writes.lock().unwrap();
+            assert!(pw.len() <= 1, "single-view pending_cpu_writes len={}", pw.len());
+            assert!(pw.capacity() <= 128, "single-view capacity={}", pw.capacity());
+        }
+
+        // Case 2: 100,000 no-submit cycles ping-ponging across 8 distinct views -> threshold drain
+        // keeps pending_cpu_writes strictly bounded (< 64 entries, capacity <= 128).
+        let mut pp_hits = 0usize;
+        for i in 0..100_000usize {
+            let v = views[i & 7];
+            assert_eq!(
+                nm_v2_resource_mark_cpu_written(
+                    dev, v.token_id, v.token_generation, v.token_kind, v.token_flags
+                ),
+                NM_V2_OK
+            );
+            let mut reusable = 0u32;
+            assert_eq!(
+                nm_v2_resource_try_retire_for_reuse(
+                    dev, v.token_id, v.token_generation, v.token_kind, v.token_flags,
+                    &mut reusable
+                ),
+                NM_V2_OK
+            );
+            if reusable != 0 {
+                pp_hits += 1;
+            }
+        }
+        assert_eq!(pp_hits, 100_000);
+        {
+            let d = unsafe { &*dev };
+            let pw = d.pending_cpu_writes.lock().unwrap();
+            assert!(pw.len() < 64, "ping-pong pending_cpu_writes len={}", pw.len());
+            assert!(pw.capacity() <= 128, "ping-pong capacity={}", pw.capacity());
+        }
+
+        for v in &views {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, v.token_id, v.token_generation, v.token_kind, v.token_flags),
+                NM_V2_OK
+            );
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev, root.token_id, root.token_generation, root.token_kind, root.token_flags
+            ),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+}
+'''
+            ffi_path.write_text(ffi + rust_test, encoding="utf-8")
+            env_rs = {**__import__("os").environ, "CARGO_TARGET_DIR": str(work / "cargo-target")}
             res_rs = subprocess.run(
-                ["cargo", "check", "--offline", "-p", "native-metal-v2-ffi", "--lib"],
+                [
+                    "cargo", "test", "--offline", "--release", "--features", "host-mock",
+                    "-p", "native-metal-v2-ffi", "--lib",
+                    "ffi_small_buf_view_100k_no_submit_pending_cpu_writes_bounded",
+                ],
                 cwd=src / "rust",
-                env={**__import__("os").environ, "CARGO_TARGET_DIR": str(work / "cargo-target")},
+                env=env_rs,
                 capture_output=True, text=True,
             )
-            self.assertEqual(res_rs.returncode, 0, res_rs.stderr[-2000:])
+            self.assertEqual(res_rs.returncode, 0, res_rs.stdout[-1500:] + res_rs.stderr[-2000:])
+            self.assertIn("1 passed; 0 failed", res_rs.stdout)
 
 
 if __name__ == "__main__":

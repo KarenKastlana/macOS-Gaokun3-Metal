@@ -57,7 +57,7 @@ def stage_ffi(ffi_txt: str) -> str:
                     if !root_live || g.cache.owner(tok) == metal_plan::CacheOwner::GpuDirty {
                         false
                     } else {
-                        match g.registry.get_live(tok) {
+                        let ok = match g.registry.get_live(tok) {
                             Ok(entry) => {
                                 entry.descriptor.token.kind == ResourceKind::Buffer as u16
                                     && entry.descriptor.layout == ImageLayout::Linear as u16
@@ -66,7 +66,11 @@ def stage_ffi(ffi_txt: str) -> str:
                                     && entry.state == metal_plan::ResourceLifecycleState::Live
                             }
                             Err(_) => false,
+                        };
+                        if ok && d.pending_cpu_writes.lock().is_ok_and(|pw| pw.len() >= 64) {
+                            d.drain_pending_cpu_writes(&mut g);
                         }
+                        ok
                     }
                 }
             } else if g.pending_bo_free_retries.iter().any(|t| *t == tok) {
@@ -82,7 +86,17 @@ def stage_ffi(ffi_txt: str) -> str:
                     Err(_) => false,
                 }
             }"""
-    return _must_replace(ffi_txt, old_retire, new_retire, "Rust try_retire_for_reuse buffer view reuse")
+    ffi_txt = _must_replace(ffi_txt, old_retire, new_retire, "Rust try_retire_for_reuse buffer view reuse")
+
+    old_mark = """        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        pw.push((tok, None));
+        NM_V2_OK"""
+    new_mark = """        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        if pw.last() != Some(&(tok, None)) {
+            pw.push((tok, None));
+        }
+        NM_V2_OK"""
+    return _must_replace(ffi_txt, old_mark, new_mark, "Rust mark_cpu_written O(1) tail dedup")
 
 
 def stage_mm(mm_txt: str, mm_dir: Path) -> str:
