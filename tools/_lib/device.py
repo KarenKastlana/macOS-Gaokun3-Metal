@@ -318,6 +318,7 @@ def xnu_base_patches(*, assertions=False):
             "thermal-stp-backoff.patch",
             "cpu-recount-usage.patch",
             "vm-bind-group-unbind.patch",
+            "pmap-batch-cache-writeback.patch",
             "desktop-metal.patch",
             "05-macos-lockdown-mode-state-public.patch",
             "native-isa.patch",
