@@ -46,7 +46,7 @@ def _mesa_ninja_env(build_path: Path, base_env=None):
     if ninja_file.is_file() and "-isysroot" in ninja_file.read_text(encoding="utf-8", errors="ignore"):
         return None if base_env is None else dict(base_env)
     env = dict(os.environ if base_env is None else base_env)
-    if not env.get("SDKROOT"):
+    if sys.platform == "darwin" and not env.get("SDKROOT"):
         sdk = subprocess.check_output(
             ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
         ).strip()

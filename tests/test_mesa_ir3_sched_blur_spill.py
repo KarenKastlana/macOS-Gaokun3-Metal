@@ -328,10 +328,15 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Host mesa-tu with SDKROOT unset injects real macOS SDK path.
-            host_env = air._mesa_ninja_env(host_dir, base_env={"PATH": "/usr/bin"})
-            self.assertIn("SDKROOT", host_env)
-            self.assertTrue(Path(host_env["SDKROOT"]).is_dir(), host_env["SDKROOT"])
+            # 1. Host mesa-tu injects the macOS SDK only on Darwin.
+            if sys.platform == "darwin":
+                host_env = air._mesa_ninja_env(host_dir, base_env={"PATH": "/usr/bin"})
+                self.assertIn("SDKROOT", host_env)
+                self.assertTrue(Path(host_env["SDKROOT"]).is_dir(), host_env["SDKROOT"])
+            else:
+                with patch.object(air.subprocess, "check_output", side_effect=AssertionError("unexpected xcrun")):
+                    host_env = air._mesa_ninja_env(host_dir, base_env={"PATH": "/usr/bin"})
+                self.assertNotIn("SDKROOT", host_env)
 
             # 2. Host mesa-tu preserves caller's explicit SDKROOT without calling xcrun.
             with patch.object(air.subprocess, "check_output", side_effect=AssertionError("unexpected xcrun")):
@@ -372,7 +377,10 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
             self.assertEqual(calls[0][0][1:3], ["-C", str(cross_dir)])
             self.assertIsNone(calls[0][1])
             self.assertEqual(calls[1][0][1:3], ["-C", str(host_dir)])
-            self.assertEqual(calls[1][1].get("SDKROOT"), "/fake/MacOSX.sdk")
+            if sys.platform == "darwin":
+                self.assertEqual(calls[1][1].get("SDKROOT"), "/fake/MacOSX.sdk")
+            else:
+                self.assertNotIn("SDKROOT", calls[1][1])
 
     @unittest.skipUnless(
         (MESA_SRC / "src/freedreno/ir3/ir3_sched.c").is_file()
