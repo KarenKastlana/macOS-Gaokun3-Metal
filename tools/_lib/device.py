@@ -307,6 +307,7 @@ def xnu_base_patches(*, assertions=False):
         patches.append("dev-no-assertions.patch")
     patches.extend(
         (
+            "arm64-desktop-kernel-resources.patch",
             "edge-scheduler.patch",
             "batched-refmod-tlbi.patch",
             "precise-user-kernel-time.patch",
