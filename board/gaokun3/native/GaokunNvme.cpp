@@ -1599,6 +1599,15 @@ extern "C" bool gaokun_data_provider(IOService *s) {
         report.writeEnable && report.writeSlot!=0 && report.systemMask==7;
 }
 
+extern "C" uint64_t gaokun_data_max_bytes(void);
+extern "C" uint64_t gaokun_data_max_bytes(void) {
+    if (!__atomic_load_n(&GkImages::provider, __ATOMIC_ACQUIRE) ||
+        !report.writeEnable || !report.writeSlot || report.systemMask != 7) {
+        return 0;
+    }
+    return report.writeBlocks * 512ULL;
+}
+
 extern "C" unsigned gaokun_nvme_esp_slot(void) {
     return __atomic_load_n(&publishedEspSlot, __ATOMIC_ACQUIRE);
 }

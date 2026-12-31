@@ -53,6 +53,7 @@ extern "C" const uint8_t *gaokun_osk_item(unsigned index,size_t *size) {
 
 extern "C" int gaokun_wait_boot_media(const char *,unsigned);
 extern "C" bool gaokun_data_provider(IOService *);
+extern "C" uint64_t gaokun_data_max_bytes(void);
 extern "C" int native_ram_block_volume_seed(const char *,dev_t *,char *,size_t,uint64_t *,uint64_t *,uint8_t *);
 extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t capacity,
                                              uint64_t *base,uint64_t *length,uint8_t *digest) {
@@ -88,7 +89,7 @@ extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char 
         auto *sz=OSDynamicCast(OSNumber,m->getProperty("Size"));
         const uint64_t maxBytes =
 #if GK3_SHARED_APFS
-            GkImages::storeSectors * 512ULL;
+            gaokun_data_max_bytes();
 #else
             (32ULL << 30);
 #endif
