@@ -28,7 +28,7 @@ def objects(tree: Path, out: Path, cc, includes: list[str], adsp_incs: list[str]
 
 def verify_symbols(syms: str) -> None:
     """Confirm CDSP attach-only transport, sysctls, and IOService classes linked cleanly."""
-    from d30 import require
+    from board import require
 
     for name in (
         "_gaokun_cdsp_start",
