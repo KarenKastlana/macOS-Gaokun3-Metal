@@ -330,6 +330,7 @@ def xnu_base_patches(*, assertions=False):
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
             "scanout.patch",
+            "arm64-inner-shareable-normal-memory.patch",
             "scoped-bindfs-launch-constraint.patch",
         )
     )
