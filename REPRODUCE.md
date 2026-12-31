@@ -14,7 +14,7 @@
 > - 若我要从零构建自定义镜像：根据我指定的容量/用户名修改 `build.env`（或本地 `build.local.env`），并按 REPRODUCE.md 的 GitHub Actions 云端流水线或本地 macOS 流程逐步执行与校验。
 > ```
 
-默认配置**开箱即用**，所有已验证功能直接内置启用，无需任何开关参数：默认即包含 **M9 GPU（GMEM + 私有 UBWC4 + 120 Hz 双 VIG 旋转）**、**Iris VideoToolbox 视频硬解**、**内置双扬声器 + 内置麦克风**、**8 核 Edge + EPSS 动态调频**、**合盖息屏**、**WCN6855 Wi-Fi**、**SPI6 触屏**、**磁吸键盘盖/触控板**、**USB-C C0 10 Gbps** 与 **内置便携式 GPT 识别**（无需手抄任何平板 `PARTUUID`）。
+默认配置**开箱即用**，所有已验证功能直接内置启用，无需任何开关参数：默认即包含 **M9 GPU（GMEM + 私有 UBWC4 + 120 Hz 双 VIG 旋转 + 原生无黑块扁平菜单栏 + Mesa IR3 调度/小缓冲复用）**、**Iris VideoToolbox 视频硬解（H.264 / HEVC Main / Main10 / VP9 Profile 0 & 2）**、**内置双扬声器 + 内置麦克风**、**8 核 Edge + EPSS + CPU/MMU LLCC + 桌面级 XNU 资源配额 + NVMe APST**、**合盖息屏**、**WCN6855 Wi-Fi（含已连网后台扫描抑制）**、**SPI6 触屏**、**磁吸键盘盖/触控板**、**USB-C C0 10 Gbps** 与 **内置便携式 GPT 识别**（无需手抄任何平板 `PARTUUID`）。
 
 ---
 
@@ -23,8 +23,9 @@
 本分支的 [`.github/workflows/build-tablet-image.yml`](.github/workflows/build-tablet-image.yml) 已将**全部编译任务迁至 ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3**：
 
 - **`efi-linux`（`ubuntu-24.04-arm`）**：编译 `UniXNU.efi`、`DarwinBoot.efi`、`Gaokun3SlBounce.efi`、`AdspTrial.efi`（读取仓库内置 `firmware/qcadsp8280.mbn`）。
-- **`darwin-userspace-idroid`（`ubuntu-24.04-arm` + iDroid）**：编译并签名 `GaokunAudio.driver`、`GaokunMic.driver`、`libAth11kCore.a`、M9 `NativeAdrenoMetal.bundle`，并在原生 Linux 上编译校验全部 5 份内核旋转 IR3 着色器。
-- **`apfs-macos`（`macos-15-intel`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作四卷共享 APFS 镜像 `Shared.raw`，自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
+- **`audio-hal-idroid`（`ubuntu-24.04-arm` + iDroid，独立缓存）**：编译并签名 `GaokunAudio.driver`、`GaokunMic.driver`，尽早解锁 `apfs-macos` 并行组装。
+- **`darwin-userspace-idroid`（`ubuntu-24.04-arm` + iDroid，独立缓存）**：编译 `libAth11kCore.a`、交叉编译 Mesa + M9 `NativeAdrenoMetal.bundle`，并在原生 Linux 上编译校验全部 5 份内核旋转 IR3 着色器。
+- **`apfs-macos`（`macos-15-intel`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作四卷共享 APFS 镜像 `Shared.raw`（完整保留 `Data` 卷服务目录 `com.apple.rootless` / `SF_RESTRICTED` 属性），自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
 - **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：先在 Linux 宿主机校验 `tcblaunch.exe` SHA-256，然后在 iDroid 内编译 `26C91` XNU 内核并直接运行 `esp_export.py`（保留完整 `codesign` 与 `xcrun dyld_info` 签名校验），退出 iDroid 后在 Linux 校验导出清单和内核 `GK3LAY01` 布局绑定并用 `mtools` 生成 1 GiB FAT32 `MAC27EFI.img.zst` 打包发布。
 
 ### 1. 配置 `build.env` 并触发云端构建
@@ -218,9 +219,9 @@ make audio
 
 # 3. 准备 26C91 DMG 并制作四卷共享 APFS 镜像（自动读取 build.env，并自动预装 qcvss8280.mbn 与刚编好的 Audio/Mic HAL）
 make images REMOTE=1
-make shared-apfs SHARED_APFS_ARGS="--from-cache"
+make shared-apfs
 # 也可以直接用环境变量覆盖默认容量：
-# IMAGE_SIZE_GIB=128 make shared-apfs SHARED_APFS_ARGS="--from-cache"
+# IMAGE_SIZE_GIB=128 make shared-apfs
 
 # 也可直接用一条命令从零构建整套产物（含 Shared.raw）：make image-all
 # 已有 .build/26C91/layout.json 时增量重编：make build
@@ -273,10 +274,17 @@ esp_fat.build_image(pathlib.Path(".build/esp-export"), pathlib.Path(".build/MAC2
 | 开关 | 作用 |
 | :--- | :--- |
 | `gaokun-osk=1 gaokun-osk-lock=1 gaokun-osk-login=1` | 无外接键盘时在登录/锁屏窗口启用屏幕辅助键盘 |
+| `gk-vp9=0` | 关闭 VP9 Profile 0/2 硬解（`daily.flags` 默认已开启 `gk-vp9=1`；H.264/HEVC 主解码不受影响） |
+| `gk-drr=1` | 启用保守自适应刷新率 120↔60 Hz（默认关闭，保持恒定 120 Hz） |
+| `gk-hw-cursor=1` | 启用 DPU DMA3 硬件光标叠层（默认关闭，使用软件光标） |
+| `gk-wifi-ps=1` | 启用 Wi-Fi WMI STA BMPS 省电（默认关闭，避免长空闲 ping 延迟升高） |
+| `gk-llcc=0` | 关闭 CPU/MMU LLCC 缓存片激活（默认 `gk-llcc=1`） |
 | `gk-ssmask=0` | 关闭左侧 USB-C C0 SuperSpeed（回退 USB 2.0 固件路径） |
 | `gaokun-lid=0` | 禁用合盖息屏（默认启用合盖息屏与背光淡入淡出） |
 | `gk8=0 cpus=7` | 回退 7 核兼容模式（默认 8 核 `gk8=2`） |
 | `gaokun-esp-rw=1` | 允许 macOS 内通过 FSKit 读写 `MAC27EFI` 分区 |
+
+如需启用实验性 **H.264 / HEVC Main 硬件编码**（录屏 / 高性能屏幕共享，默认关闭以保持 CB15 ARP 域原状），可在构建内核时显式传参：`python3 tools/build_kernel.py --iris-encode`（详见 [board/gaokun3/VIDEO.md](board/gaokun3/VIDEO.md#videotoolbox-编码实验)）。
 
 外置 USB-C 试启动请使用专用加载器 `python3 tools/build_efi.py --usb` 与 `gaokun-usb-store=2`，详见 [docs/USB-TRIAL-BOOT.md](docs/USB-TRIAL-BOOT.md)。
 
@@ -300,7 +308,7 @@ sysctl kern.gaokun_hz kern.gaokun_pace
 ioreg -r -c GaokunTouch -l -w0 | grep '"GaokunTouch'
 pmset -g batt
 
-# 5. Iris 视频硬解与双扬声器/麦克风
+# 5. Iris 视频硬解（期望 vt_boot=2，vt_info 含 up=1 mask=1f pv=2）与双扬声器/麦克风
 sysctl kern.gaokun_vt_boot kern.gaokun_vt_info kern.gaokun_adsp_info
 ioreg -r -c GaokunAudio -w0
 ```

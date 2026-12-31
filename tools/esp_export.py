@@ -392,7 +392,7 @@ def main() -> None:
     if trial:
         print("[esp_export] USB trial menu. Copy to MAC27EFI on the external disk only.")
         return
-    print("[esp_export] copy the directory contents to the FAT32 ESP root (p5), then select the Visor entry \"macOS 27.3 - UniXNU\"")
+    print("[esp_export] copy the directory contents to the FAT32 ESP root (p5), then select the Visor entry \"macOS 27.3.1 - UniXNU\"")
     if not args.esp_partuuid:
         print("[esp_export] note: GK3LOG.BIN not generated (pass --esp-partuuid <your p5 PARTUUID> to create the 4 MiB log header)")
 

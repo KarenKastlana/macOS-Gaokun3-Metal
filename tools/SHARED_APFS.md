@@ -11,7 +11,7 @@ make images REMOTE=1
 ## 一键生成四卷共享镜像（自动读取 `build.env`，无需手抄 PARTUUID）
 
 ```bash
-make shared-apfs SHARED_APFS_ARGS="--from-cache"
+make shared-apfs
 # 或直接指定容量：
 python3 tools/make_shared_apfs.py --from-cache --gib 64
 ```

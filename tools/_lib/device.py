@@ -238,7 +238,7 @@ def modules(tree, out, cc):
         cc(tree, SOURCE / "GaokunCover.cpp", cover_obj, [*includes, "-isystem", sdk_hdrs])
         host = out / "GaokunCover.late.o"
         run(
-            LLVM / "llvm-objcopy",
+            llvm_tool("llvm-objcopy"),
             "--remove-section=__DATA,__mod_init_func",
             "--globalize-symbol=__GLOBAL__sub_I_GaokunCover.cpp",
             cover_obj,
@@ -259,7 +259,7 @@ def modules(tree, out, cc):
     metal = desktop_gpu.accelerator(tree)
     make_transport(out)
     touch = compile_obj(SOURCE / "GaokunTouch.cpp", True)
-    gpu_client = out / "libGaokunA690Platform.a" if kind == "stable" else None
+    gpu_client = out / "libGaokunA690Platform.a"
     bindings(
         out,
         driver,

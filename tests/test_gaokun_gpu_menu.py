@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as work:
     layout = Path(work) / "layout.json"
     volumes = {key: str(uuid.uuid4()) for key in ("os", "data", "app", "systemos", "container")}
     layout.write_text(json.dumps(dict(volumes, bytes=4096)))
-    with mock.patch.dict(os.environ, GK3_OS="26C62", GK3_APFS_LAYOUT=str(layout)):
+    with mock.patch.dict(os.environ, GK3_OS="26C91", GK3_APFS_LAYOUT=str(layout)):
         import device_package as package
 
 M8 = ("gk3=1 gaokun-bl=1 gaokun-ec=1 gaokun-buttons=1 ca-triple-buffer=1 "

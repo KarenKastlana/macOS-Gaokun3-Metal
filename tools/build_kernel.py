@@ -67,7 +67,7 @@ def main() -> None:
             # package-only here would pick up the unrelated daily candidate.
             _run_lib("device.py", *dev_args)
             return
-        _run_lib("device.py")
+        _run_lib("device.py", *dev_args)
     _run_lib("device_package.py")
 
 

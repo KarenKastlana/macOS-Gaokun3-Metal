@@ -430,7 +430,7 @@ class TestNvmeEspTool(unittest.TestCase):
         self.assertEqual(entry["type"], "efi")
         self.assertEqual(entry["path"], "Payloads/AdspTrial.efi")
         tokens = entry["args"].split()
-        for expected in ("gk3=1", "gk-spk=1", "gk-mic=1", "gk-vfw=1", "gk-vt=1", "sched-daemon-ecore=1"):
+        for expected in ("gk3=1", "gk-spk=1", "gk-mic=1", "gk-vfw=1", "gk-vt=1", "gk-vp9=1", "sched-daemon-ecore=1"):
             self.assertIn(expected, tokens)
         # Keep headroom for AdspTrial.efi appending " gk-adsp-pre=0" (14 bytes) + NUL within 1024 B.
         self.assertLessEqual(len(entry["args"].encode()) + 15, 1024)

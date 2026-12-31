@@ -1,6 +1,6 @@
 # Gaokun3 视频硬解、H.264 与 HEVC 硬编
 
-SC8280XP 的 Iris VPU2 已在 macOS 27.3 通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。在 `dev` 分支上，`make kernel` / `tools/build_kernel.py` 默认内置 VideoToolbox 解码支持，`make shared-apfs` 会自动把 `qcvss8280.mbn` 预装进 `Shared.raw` 的 `/private/var/db/gaokun-video/`，`daily.flags` 默认包含 `gk-vfw=1 gk-vt=1`。默认关闭编码且 ARP 域保持原状；系统级 H.264 和 HEVC Main 编码需要另加 [`--iris-encode`](#videotoolbox-编码实验)。
+SC8280XP 的 Iris VPU2 已在 macOS 27.3 通过 H.264、HEVC Main、Main10 以及 VP9 Profile 0 / Profile 2 真机验收。在 `dev` 分支上，`make kernel` / `tools/build_kernel.py` 默认内置 VideoToolbox 解码支持，`make shared-apfs` 会自动把 `qcvss8280.mbn` 预装进 `Shared.raw` 的 `/private/var/db/gaokun-video/`，`daily.flags` 默认包含 `gk-vfw=1 gk-vt=1 gk-vp9=1`（对应 `mask=1f`；如需关闭 VP9 可显式覆写 `gk-vp9=0`）。默认关闭编码且 ARP 域保持原状；系统级 H.264 和 HEVC Main 编码需要另加 [`--iris-encode`](#videotoolbox-编码实验)。
 
 ## 真机结果
 
@@ -35,7 +35,7 @@ python3 tests/verify_iris_samples.py
 make kernel
 ```
 
-已有匹配的 Wi-Fi 产物可加 `--skip-wifi`。显卡插件、内核与信任缓存保持同一包。测试槽保留独立恢复入口。`tools/esp_export.py` 默认读取 `board/gaokun3/daily.flags`（已包含 `gkh=8 gk-dpu-rot=1 gk-vfw=1 gk-vt=1`）：
+已有匹配的 Wi-Fi 产物可加 `--skip-wifi`。显卡插件、内核与信任缓存保持同一包。测试槽保留独立恢复入口。`tools/esp_export.py` 默认读取 `board/gaokun3/daily.flags`（已包含 `gkh=8 gk-dpu-rot=1 gk-vfw=1 gk-vt=1 gk-vp9=1`）：
 
 ```sh
 python3 tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch /path/to/tcblaunch.exe \
@@ -154,7 +154,7 @@ sudo sh tools/iris_vt_start.sh all
 ```sh
 python3 -B tests/check_iris.py
 python3 -B tests/iris_vt_suite.py --avc --tsan
-python3 -B tools/build_kernel.py --iris-vt --iris-encode
+python3 -B tools/build_kernel.py --iris-encode
 ```
 
 硬件编码支持 H.264 和 HEVC Main（8 位）。IrisMedia 和 VtHost 沿用固定版本的 [QcomIris](https://github.com/UniXNU/QcomIris)，板级会话使用 [Linux Gen1](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c) 的报文和缓冲计算。通过应用自己的 IOSurface 客户端交接 NV12 到驱动的对齐缓冲区。固件编码采用 CB101，ARP 单独绑定 CB15 的 0x2a04 和 0x2e04。同一会话固定为 420v 或 420f，不使用 B 帧。关闭时必须确认固件 END。丢失确认后，只有在复位和总线排空成功时才由工作线程回收。有未完成的 DMA 则保留到重启。

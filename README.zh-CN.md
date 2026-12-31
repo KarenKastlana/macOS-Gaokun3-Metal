@@ -27,12 +27,12 @@
 
 所有已经过真机验证的硬件驱动和体验优化在 `dev` 分支均默认编译并启用，不再需要挑选历史变体，也不再需要手抄平板的 GPT `PARTUUID`：
 
-- **macOS 27.3.1（`26C91`）单容器四卷共享 APFS**（`System` / `Data` / `AppOS` / `SystemOS`），默认启用 **Portable GPT** 便携匹配模式（开机按容器 UUID、分区大小与主备 GPT CRC 安全识别目标分区）
-- **Adreno 690 M9 GPU**（GMEM 分块渲染 + 私有 UBWC4），默认包含进程独立 GPU 页表与别名隔离、分进程 CP 环背压、完整 DCVS 调频阶梯以及 120 Hz DPU8 双 VIG 硬件旋转
-- **Iris VPU2 VideoToolbox 视频硬解**（H.264 / HEVC Main / Main10）
+- **macOS 27.3.1（`26C91`）单容器四卷共享 APFS**（`System` / `Data` / `AppOS` / `SystemOS`），默认启用 **Portable GPT** 便携匹配模式（开机按容器 UUID、分区大小与主备 GPT CRC 安全识别目标分区），完整保留 `Data` 卷服务目录元数据（`com.apple.rootless` / `SF_RESTRICTED`），预建可直接 `sudo` 的管理员账号（默认 `gaokun` / `0000`）
+- **Adreno 690 M9 GPU**（GMEM 分块渲染 + 私有 UBWC4、512 MiB 缓冲上限、Mesa IR3 寄存器压力调度、小缓冲视图复用），默认包含进程独立 GPU 页表与别名隔离、分进程 CP 环背压、完整 DCVS 调频阶梯（含视频硬解防抖）、120 Hz DPU8 双 VIG 硬件旋转以及**原生无黑块扁平菜单栏**
+- **Iris VPU2 VideoToolbox 视频硬解**（默认开启 H.264 / HEVC Main / Main10 / **VP9 Profile 0 & 2**；另支持 `--iris-encode` 可选开启 H.264 / HEVC Main 硬件编码）
 - **内置双扬声器与内置麦克风**（仓库已直接内置 `firmware/qcadsp8280.mbn` 供 `AdspTrial.efi` 打包，配套输出 `GaokunAudio.driver` 与 `GaokunMic.driver`）
-- **8 核 Edge 调度**、EPSS 三档动态 CPU/L3 调频、后台守护进程小核绑定以及合盖息屏待机
-- **WCN6855 `ath11k` Wi-Fi**（自动重连、PHY 模式、BPF 抓包）、**HX83121A SPI6 触屏**、**华为磁吸键盘盖与触控板**、**USB-C 左侧 C0 10 Gbps 高速模式**、EC 电池电量、双路背光与实体按键
+- **8 核 Edge 调度**、EPSS 动态 CPU/L3 调频、RSC CPU 空闲与 GMU 四档带宽投票、CPU/MMU LLCC 缓存片、Inner Shareable 内存一致性、桌面级 XNU 资源配额、后台守护进程小核绑定、NVMe APST 节电以及合盖息屏待机
+- **WCN6855 `ath11k` Wi-Fi**（自动重连、PHY 模式、BPF 抓包、已连网后台扫描抑制）、**HX83121A SPI6 触屏**（空闲降频与跳频）、**华为磁吸键盘盖与触控板**、**USB-C 左侧 C0 10 Gbps 高速模式**、EC 电池电量、双路背光与实体按键
 
 ## 复现流程大纲
 

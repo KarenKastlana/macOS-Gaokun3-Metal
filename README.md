@@ -27,12 +27,12 @@ Please follow REPRODUCE.md and tools/flash-gaokun3.sh in this repository to help
 
 Every verified hardware and user-experience improvement is built and enabled by default—no extra feature flags or manual GPT `PARTUUID` binding required:
 
-- **macOS 27.3.1 (`26C91`)** in a single shared 4-volume APFS container (`System`, `Data`, `AppOS`, `SystemOS`) using **Portable GPT** matching (locates your `MAC27EFI` and `macOS` partitions safely by container UUID, exact size, and GPT CRCs)
-- **Adreno 690 M9 GPU** (GMEM binning + private UBWC4), per-process GPU page tables with alias isolation, per-process CP ring backpressure, full DCVS frequency ladder, and 120 Hz DPU8 dual-VIG hardware rotation
-- **Iris VPU2 VideoToolbox hardware decode** (H.264 / HEVC Main / Main10)
+- **macOS 27.3.1 (`26C91`)** in a single shared 4-volume APFS container (`System`, `Data`, `AppOS`, `SystemOS`) using **Portable GPT** matching (locates your `MAC27EFI` and `macOS` partitions safely by container UUID, exact size, and GPT CRCs), with preserved SIP/service metadata on `Data` and a `sudo`-ready admin account (`gaokun` / `0000` by default)
+- **Adreno 690 M9 GPU** (GMEM binning + private UBWC4, 512 MiB buffer limit, Mesa IR3 register-pressure scheduling, small-buffer view reuse), per-process GPU page tables with alias isolation, per-process CP ring backpressure, full DCVS frequency ladder with video-decode calm mode, 120 Hz DPU8 dual-VIG hardware rotation, and **native flat menu bar** (no notch/black block)
+- **Iris VPU2 VideoToolbox hardware decode** (H.264 / HEVC Main / Main10 / **VP9 Profile 0 & 2** enabled by default; opt-in H.264/HEVC Main hardware encode via `--iris-encode`)
 - **Built-in stereo speakers and microphone** (`AdspTrial.efi` with bundled `firmware/qcadsp8280.mbn`, plus `GaokunAudio.driver` and `GaokunMic.driver`)
-- **8-core Edge scheduler**, EPSS dynamic 3-tier CPU/L3 DVFS governor, daemon E-core pinning, and lid/clamshell display standby
-- **WCN6855 `ath11k` Wi-Fi** (auto-join, PHY mode, BPF tap), **HX83121A SPI6 touch**, **Huawei magnetic keyboard cover & trackpad**, **USB-C C0 10 Gbps SuperSpeed**, EC battery reporting, dual-DSI backlight, and hardware buttons
+- **8-core Edge scheduler**, EPSS dynamic CPU/L3 DVFS governor, RSC CPU idle + GMU 4-tier bandwidth voting, CPU/MMU LLCC slices, Inner Shareable normal memory, desktop XNU resource sizing, daemon E-core pinning, NVMe APST, and lid/clamshell display standby
+- **WCN6855 `ath11k` Wi-Fi** (auto-join, PHY mode, BPF tap, connected-scan suppression), **HX83121A SPI6 touch** (idle/freq-hop), **Huawei magnetic keyboard cover & trackpad**, **USB-C C0 10 Gbps SuperSpeed**, EC battery reporting, dual-DSI backlight, and hardware buttons
 
 ## How Reproduction Works (Overview)
 
