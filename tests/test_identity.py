@@ -138,6 +138,38 @@ class TestIdentity(unittest.TestCase):
             )
             self.assertEqual(id_file.read_bytes(), rec_file.read_bytes())
 
+    def test_stock_chrp_empty_nvram_is_generic_not_partial(self) -> None:
+        import zlib
+
+        def chrp_hdr(name: bytes, size: int) -> bytes:
+            raw = bytearray(struct.pack("<BBH12s", 0x70, 0, size // 16, name))
+            s = sum(raw)
+            while s > 255:
+                s = (s & 255) + (s >> 8)
+            raw[1] = s
+            return bytes(raw)
+
+        bank = bytearray(8192)
+        bank[:16] = chrp_hdr(b"nvram", 32)
+        bank[32:48] = chrp_hdr(b"common", 16 + 2048)
+        free_at = 32 + 16 + 2048
+        bank[free_at : free_at + 16] = chrp_hdr(b"free", len(bank) - free_at)
+        struct.pack_into("<I", bank, 16, zlib.adler32(bank[20:]) & 0xFFFFFFFF)
+
+        tree = identity.parse_adt(_make_minimal_adt())
+        chosen = next(c for c in tree.children if c.node_name() == "chosen")
+        chosen.set_prop("nvram-proxy-data", bytes(bank))
+        generic_adt = identity.serialize_adt(tree)
+        self.assertIsNone(identity.extract_from_adt(generic_adt))
+        self.assertFalse(identity.has_partial_identity(generic_adt))
+
+        # Any variable written into common partition makes it non-generic (partial).
+        bank[48:56] = b"MLB=TEST"
+        struct.pack_into("<I", bank, 16, zlib.adler32(bank[20:]) & 0xFFFFFFFF)
+        chosen.set_prop("nvram-proxy-data", bytes(bank))
+        non_empty_adt = identity.serialize_adt(tree)
+        self.assertTrue(identity.has_partial_identity(non_empty_adt))
+
 
 if __name__ == "__main__":
     unittest.main()

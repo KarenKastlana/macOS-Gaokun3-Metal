@@ -367,6 +367,48 @@ def extract_from_adt(adt_bytes: bytes) -> bytes | None:
     return pack(ecid, rom, serial, mlb)
 
 
+def _is_empty_chrp_nvram(data: bytes) -> bool:
+    """Return True if data is a valid empty CHRP NVRAM bank (stock UniXNU empty_nvram_proxy)."""
+    if len(data) < 48 or (len(data) & 15) != 0:
+        return False
+    pos = 0
+    seen_nvram = False
+    seen_common = False
+    while pos < len(data):
+        if pos + 16 > len(data):
+            return False
+        hdr = bytearray(data[pos : pos + 16])
+        sig, csum, blocks = hdr[0], hdr[1], struct.unpack_from("<H", hdr, 2)[0]
+        if sig not in (0x70, 0x7F) or blocks == 0:
+            return False
+        size = blocks * 16
+        if pos + size > len(data):
+            return False
+        hdr[1] = 0
+        s = sum(hdr)
+        while s > 255:
+            s = (s & 255) + (s >> 8)
+        if s != csum:
+            return False
+        name = bytes(hdr[4:16]).split(b"\0", 1)[0]
+        body = data[pos + 16 : pos + size]
+        if pos == 0:
+            if name != b"nvram" or size != 32:
+                return False
+            if struct.unpack_from("<I", data, 16)[0] != (zlib.adler32(data[20:]) & 0xFFFFFFFF):
+                return False
+            if any(data[20:32]):
+                return False
+            seen_nvram = True
+        else:
+            if name not in (b"common", b"system", b"free") or any(body):
+                return False
+            if name == b"common":
+                seen_common = True
+        pos += size
+    return seen_nvram and seen_common
+
+
 def has_partial_identity(adt_bytes: bytes) -> bool:
     """Return True if an ADT carries non-generic identity fields (e.g. real ECID, serial/MLB, or ROM/MLB NVRAM)
     that cannot be recovered as a complete 64-byte IDENTITY.BIN v2."""
@@ -379,7 +421,7 @@ def has_partial_identity(adt_bytes: bytes) -> bool:
     if (tree.get_prop("mlb-serial-number") or b"").rstrip(b"\0"):
         return True
     nvram = chosen.get_prop("nvram-proxy-data") or b""
-    if any(nvram):
+    if any(nvram) and not _is_empty_chrp_nvram(nvram):
         try:
             vars_map = parse_v3_nvram_vars(nvram)
             if "ROM" in vars_map or "MLB" in vars_map:
