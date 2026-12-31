@@ -1404,6 +1404,7 @@ disk_blocks = disk_bytes // 512
 
 gpt_needs_relabel = False
 discovered_macos_slot = None
+existing_macos_bytes = None
 auto_plan: dict | None = None
 
 try:
@@ -1780,6 +1781,7 @@ if esp_only:
         with macos_dev.open("rb") as f:
             check_nxsb(f.read(4096), got_size, norm_layout["container"], f"existing {macos_dev}")
         check_apfs_volumes(macos_dev, 0, norm_layout, f"existing {macos_dev}", container_bytes=got_size)
+        existing_macos_bytes = got_size
     elif discovered_macos_slot is None:
         fail(
             "--esp-only could not verify existing APFS container; pass --macos-dev <DEV>",
@@ -1922,6 +1924,7 @@ else:
 
 print(json.dumps({
     "need_bytes": need_bytes,
+    "existing_macos_bytes": existing_macos_bytes,
     "container": norm_layout["container"],
     "expected_binding": expected_binding,
     "esp_raw_sha": esp_raw_sha,
@@ -2153,6 +2156,7 @@ auto_partition = sys.argv[9] == "1"
 id_summary = sys.argv[10]
 
 need_bytes = info["need_bytes"]
+existing_macos_bytes = info.get("existing_macos_bytes") or need_bytes
 container = info["container"]
 shared_mode = info["shared_mode"]
 ap = info.get("auto_plan")
@@ -2204,7 +2208,7 @@ else:
         if not esp_only:
             print(f"  macOS     : {macos_dev} ({need_bytes} 字节, 容器 {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
         else:
-            print(f"  macOS     : 保持不变（已校验容器 {container}, {need_bytes} 字节）")
+            print(f"  macOS     : 保持不变（已校验容器 {container}, {existing_macos_bytes} 字节 / {gib(existing_macos_bytes)}）")
         print(f"  设备身份  : {id_summary}")
         if relabel_gpt:
             print("  GPT 修改  : 已授权（--relabel-gpt）")
@@ -2215,7 +2219,7 @@ else:
         if not esp_only:
             print(f"  macOS     : {macos_dev} ({need_bytes} bytes, container {container}) <- {img_dir}/Shared.raw.zst* ({shared_mode})")
         else:
-            print(f"  macOS     : preserved (verified container {container}, {need_bytes} bytes)")
+            print(f"  macOS     : preserved (verified container {container}, {existing_macos_bytes} bytes / {gib(existing_macos_bytes)})")
         print(f"  Identity  : {id_summary}")
         if relabel_gpt:
             print("  GPT edit  : authorized (--relabel-gpt)")

@@ -19,7 +19,9 @@ XNU_FEED_ROOT_CANDIDATES = (
     ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/feeds/xnu-3199e8bc",
 )
 XNU_PATCHLIST_CANDIDATES = (
+    ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/xnu-patches.list",
     ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/xnu-patches.list",
+    ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/xnu-patches.list",
     ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/xnu-patches.list",
 )
 
@@ -127,6 +129,8 @@ class TestScopedBindfsLaunchConstraint(unittest.TestCase):
             seen_scanout = False
             for pstr in plist_path.read_text().splitlines():
                 p = Path(pstr)
+                if p.name == PATCH.name:
+                    continue
                 if p.name == "scanout.patch":
                     seen_scanout = True
                 (post if seen_scanout else pre).append(p)
