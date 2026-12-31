@@ -331,7 +331,8 @@ void testMidDownshiftWakeBounceAndDisableRestore() {
         assert(p.lastWhy == Reason::DisableRestore);
     }
 
-    // Part C: disabling Auto-DRR mid-downshift (SwitchingTo60) restores 120 Hz upon landing.
+    // Part C: disabling Auto-DRR mid-downshift (SwitchingTo60) restores 120 Hz upon landing,
+    // even when setMode(Off) is written repeatedly before onSwitchDone arrives!
     {
         Policy p{};
         p.onRuntimeReady(1000u, sig120());
@@ -341,9 +342,37 @@ void testMidDownshiftWakeBounceAndDisableRestore() {
         assert(p.state == State::SwitchingTo60);
 
         assert(p.setMode(6010u, Mode::Off, sig120(), true, act));
-        assert(p.state == State::Disabled && act.requestHz == 0u);
+        assert(p.state == State::Disabled && p.restoreOnSwitch60 && act.requestHz == 0u);
+        // Repeated setMode(Off) MUST be an idempotent no-op preserving restoreOnSwitch60!
+        assert(p.setMode(6020u, Mode::Off, sig120(), true, act));
+        assert(p.state == State::Disabled && p.restoreOnSwitch60 && act.requestHz == 0u && !act.updateTimer);
+
         act = p.onSwitchDone(6035u, 60u, 60u, 0u, false, sig60());
-        assert(act.requestHz == 120u && p.lastWhy == Reason::DisableRestore);
+        assert(act.requestHz == 120u && p.pendingDisableRestore && p.lastWhy == Reason::DisableRestore);
+    }
+
+    // Part D: repeated setMode(Off) while DisableRestore busy-retry timer is armed MUST NOT
+    // clear pendingDisableRestore or cancel the 150 ms retry timer!
+    {
+        Policy p{};
+        p.onRuntimeReady(1000u, sig120());
+        Action act{};
+        assert(p.setMode(1000u, Mode::IdleOnly, sig120(), true, act));
+        assert(p.onTimerTick(6000u, sig120()).requestHz == 60u);
+        p.onSwitchDone(6040u, 60u, 60u, 0u, false, sig60());
+        assert(p.state == State::Quiet60);
+
+        assert(p.setMode(7000u, Mode::Off, sig60(), true, act));
+        assert(act.requestHz == 120u && p.pendingDisableRestore);
+        act = p.onRequestRejected(7000u, 120u, sig60());
+        assert(act.updateTimer && act.timerDelayMs == p.cfg.busyRetryMs && p.timerDeadlineMs == 7150u);
+
+        // Repeated setMode(Off) at 7050 ms MUST be a pure no-op!
+        assert(p.setMode(7050u, Mode::Off, sig60(), true, act));
+        assert(act.requestHz == 0u && !act.updateTimer && p.pendingDisableRestore && p.timerDeadlineMs == 7150u);
+
+        act = p.onTimerTick(7150u, sig60());
+        assert(act.requestHz == 120u && p.pendingDisableRestore && p.lastWhy == Reason::DisableRestore);
     }
 }
 

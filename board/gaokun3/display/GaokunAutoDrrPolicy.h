@@ -331,6 +331,9 @@ public:
         accountDwell(nowMs);
 
         if (nextMode == Mode::Off) {
+            if (mode == Mode::Off && state == State::Disabled) {
+                return true; // Idempotent: preserve any in-flight/retrying DisableRestore.
+            }
             const bool inFlightTo60 = (state == State::SwitchingTo60);
             const bool restore120 = demotedByDrr && runtimeReady &&
                                     panelHz == 60u && userCapHz == 120u &&

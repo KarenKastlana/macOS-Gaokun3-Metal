@@ -319,7 +319,10 @@ extern "C" void gaokun_drr_on_switch_done(unsigned targetHz, unsigned appliedHz,
     sig.touchRecoveries = recoveries;
     sig.offlineRecoveries = offlineRecoveries;
     const auto act = gPolicy.onSwitchDone(t, targetHz, appliedHz, code, loss, sig);
-    const auto ticket = commitActionLocked(act, true);
+    const bool preserveDisableRestore = (gPolicy.state == gaokun_drr::State::Disabled &&
+                                         gPolicy.pendingDisableRestore &&
+                                         act.requestHz == 0u);
+    const auto ticket = commitActionLocked(act, !preserveDisableRestore);
     IOLockUnlock(gDrrLock);
     dispatchTicket(ticket);
 }
@@ -344,12 +347,15 @@ extern "C" int gaokun_drr_set_mode(unsigned mode) {
     gaokun_drr::Action act{};
     DispatchTicket ticket{};
     IOLockLock(gDrrLock);
+    const bool wasAlreadyOff = (gPolicy.mode == gaokun_drr::Mode::Off &&
+                                gPolicy.state == gaokun_drr::State::Disabled);
     const uint64_t t = nowMs();
     const auto sig = sampleSignals();
     const bool ok = gPolicy.setMode(t, static_cast<gaokun_drr::Mode>(mode), sig, true, act);
     if (ok) {
         __atomic_store_n(&gDrrModeAtom, mode, __ATOMIC_RELEASE);
-        ticket = commitActionLocked(act, true);
+        const bool invalidatePending = !(mode == 0u && wasAlreadyOff);
+        ticket = commitActionLocked(act, invalidatePending);
     }
     IOLockUnlock(gDrrLock);
     if (!ok) return -16; // EBUSY

@@ -93,6 +93,7 @@ class TestAutoDrrIntegration(unittest.TestCase):
 #include <assert.h>
 #include <atomic>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -109,6 +110,9 @@ static std::atomic<unsigned> gReqCount{0};
 static std::atomic<unsigned> gLastReq{0};
 static std::atomic<unsigned> gFailNextReq{0};
 static std::atomic<bool> gSimulateNoOpState{false};
+static std::atomic<bool> gPauseNextReq{false};
+static std::atomic<bool> gInPausedReq{false};
+static std::atomic<bool> gReleasePausedReq{false};
 static std::atomic<unsigned> gTimerArms{0};
 static std::atomic<unsigned> gTimerCancels{0};
 static std::atomic<uint64_t> gLastTimerDeadlineNs{0};
@@ -158,6 +162,13 @@ int gaokun_request_hz(unsigned target) {
     }
     gLastReq.store(target, std::memory_order_release);
     gReqCount.fetch_add(1u, std::memory_order_relaxed);
+    if (gPauseNextReq.exchange(false, std::memory_order_acq_rel)) {
+        gInPausedReq.store(true, std::memory_order_release);
+        while (!gReleasePausedReq.load(std::memory_order_acquire)) {
+            sched_yield();
+        }
+        gInPausedReq.store(false, std::memory_order_release);
+    }
     if (gSimulateNoOpState.load(std::memory_order_acquire)) {
         gHz.store(target, std::memory_order_release);
         gRateState.store(target, std::memory_order_release); // from == target no-op!
@@ -248,11 +259,16 @@ int main() {
     gaokun_drr_on_switch_done(60u, 60u, 0u, false, 0u, 0u);
     assert(!gTimerArmed.load()); // 0 Hz wakeups in Quiet60!
 
-    // Regression #2C: busy DisableRestore from Quiet60 retries cleanly on timer tick!
+    // Regression #2C: busy DisableRestore from Quiet60 retries cleanly on timer tick,
+    // AND repeated gaokun_drr_set_mode(0) during busy retry MUST NOT cancel the 150 ms timer!
     gFailNextReq.store(1u, std::memory_order_release);
     assert(gaokun_drr_set_mode(0u) == 0);
     assert(gaokun_drr_get_mode() == 0u);
     assert(gTimerArmed.load()); // retry timer armed despite mode==0!
+    const unsigned cancelsBeforeRepeatOff = gTimerCancels.load(std::memory_order_relaxed);
+    assert(gaokun_drr_set_mode(0u) == 0); // repeated kern.gaokun_drr=0 -> idempotent no-op!
+    assert(gTimerArmed.load());
+    assert(gTimerCancels.load(std::memory_order_relaxed) == cancelsBeforeRepeatOff);
     gNowMs.store(6150u, std::memory_order_release);
     gCallSlot.fn(gCallSlot.p0, nullptr); // retries gaokun_request_hz(120) -> succeeds!
     assert(gLastReq.load() == 120u);
@@ -346,6 +362,61 @@ int main() {
     gHz.store(60u, std::memory_order_release);
     gRateState.store(60u, std::memory_order_release);
     gaokun_drr_on_switch_done(60u, 60u, 0u, false, 0u, 0u);
+    gHz.store(120u, std::memory_order_release);
+    gRateState.store(120u, std::memory_order_release);
+    gaokun_drr_on_switch_done(120u, 120u, 0u, false, 0u, 0u);
+
+    // Regression #7A: mid-downshift repeated gaokun_drr_set_mode(0) preserves restoreOnSwitch60!
+    assert(gaokun_drr_set_mode(1u) == 0);
+    gNowMs.store(40000u, std::memory_order_release);
+    gCallSlot.fn(gCallSlot.p0, nullptr); // enters SwitchingTo60
+    assert(gLastReq.load() == 60u);
+    assert(gaokun_drr_set_mode(0u) == 0); // first off while SwitchingTo60
+    assert(gaokun_drr_set_mode(0u) == 0); // repeated off MUST NOT clear restoreOnSwitch60!
+    gHz.store(60u, std::memory_order_release);
+    gRateState.store(60u, std::memory_order_release);
+    gNowMs.store(40035u, std::memory_order_release);
+    gaokun_drr_on_switch_done(60u, 60u, 0u, false, 0u, 0u); // MUST dispatch 120 Hz restore!
+    assert(gLastReq.load() == 120u);
+    gHz.store(120u, std::memory_order_release);
+    gRateState.store(120u, std::memory_order_release);
+    gaokun_drr_on_switch_done(120u, 120u, 0u, false, 0u, 0u);
+
+    // Regression #7B: concurrent repeated set_mode(0) + unrelated on_switch_done(60) while a
+    // DisableRestore(120) ticket is queued on gDrrDispatchLock MUST NOT wipe gPendingReqHz=120!
+    assert(gaokun_drr_set_mode(1u) == 0);
+    gNowMs.store(50000u, std::memory_order_release);
+    gPauseNextReq.store(true, std::memory_order_release);
+    gInPausedReq.store(false, std::memory_order_release);
+    gReleasePausedReq.store(false, std::memory_order_release);
+    pthread_t holderTh{};
+    assert(pthread_create(&holderTh, nullptr, [](void *) -> void * {
+        gCallSlot.fn(gCallSlot.p0, nullptr); // enters SwitchingTo60 & pauses holding gDrrDispatchLock!
+        return nullptr;
+    }, nullptr) == 0);
+    while (!gInPausedReq.load(std::memory_order_acquire)) sched_yield();
+    // Mark hardware already landed at 60 Hz (Quiet60) while holderTh still holds gDrrDispatchLock.
+    gHz.store(60u, std::memory_order_release);
+    gRateState.store(60u, std::memory_order_release);
+    gNowMs.store(50035u, std::memory_order_release);
+    gaokun_drr_on_switch_done(60u, 60u, 0u, false, 0u, 0u);
+    const unsigned reqCountBeforeRestore = gReqCount.load(std::memory_order_relaxed);
+    // Start Thread 2 calling set_mode(0) from Quiet60 -> emits pending {epoch, 120} and blocks on gDrrDispatchLock.
+    pthread_t restoreTh{};
+    assert(pthread_create(&restoreTh, nullptr, [](void *) -> void * {
+        assert(gaokun_drr_set_mode(0u) == 0);
+        return nullptr;
+    }, nullptr) == 0);
+    while (gaokun_drr_get_mode() != 0u) sched_yield();
+    // Now fire BOTH a repeated set_mode(0) AND a spurious on_switch_done(60, 60) BEFORE holderTh releases!
+    assert(gaokun_drr_set_mode(0u) == 0);
+    gaokun_drr_on_switch_done(60u, 60u, 0u, false, 0u, 0u);
+    // Release holderTh -> restoreTh MUST still dispatch gaokun_request_hz(120)!
+    gReleasePausedReq.store(true, std::memory_order_release);
+    assert(pthread_join(holderTh, nullptr) == 0);
+    assert(pthread_join(restoreTh, nullptr) == 0);
+    assert(gReqCount.load(std::memory_order_relaxed) == reqCountBeforeRestore + 1u);
+    assert(gLastReq.load(std::memory_order_acquire) == 120u);
     gHz.store(120u, std::memory_order_release);
     gRateState.store(120u, std::memory_order_release);
     gaokun_drr_on_switch_done(120u, 120u, 0u, false, 0u, 0u);
