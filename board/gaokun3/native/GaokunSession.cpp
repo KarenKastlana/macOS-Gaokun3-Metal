@@ -511,7 +511,7 @@ static bool surveyDpu(char (*rows)[96],bool switched,bool route=false) {
                         s.intf2.vtotal==s.intf1.vtotal;
         const bool match=!strcmp(result,"ready") &&
             s.mdssHwVer==0x80000000U && s.activeCtl==0 && s.splitValid &&
-            s.ctlIntfActive==6 && s.ctlDscActive==3 && s.ctlFetchPipe==0x30000 &&
+            s.ctlIntfActive==6 && s.ctlDscActive==3 && (s.ctlFetchPipe & ~0x8U)==0x30000U &&
             s.intf1.status!=UINT32_MAX && s.intf2.status!=UINT32_MAX &&
             (s.intf1.status&s.intf2.status&1) && vtOk;
         const auto reason=match ? snapshot.capture(gr,report) : "panel";
