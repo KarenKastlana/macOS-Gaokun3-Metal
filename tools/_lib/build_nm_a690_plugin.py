@@ -572,6 +572,8 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     )
     # A690 supports CP_INDIRECT_BUFFER (IB2) per-tile GMEM replay; keep upstream
     # NM_V2_DISABLE_GMEM_IB2=1 kill switch without disabling IB2 on A690.
+    import nm_smallbuf_a690
+    ffi_txt = nm_smallbuf_a690.stage_ffi(ffi_txt)
 
     # Append `constant_fill_width` and `nm_v2_a690_ensure_event_scratch_va` C ABI helper.
     width_rs = (gen6_dir / "fill_width.rs").read_text(encoding="utf-8").removeprefix("#![no_std]\n")
@@ -600,6 +602,7 @@ pub extern "C" fn nm_v2_a690_ensure_event_scratch_va(dev: *mut NmV2Device) -> u6
     mm_txt = mm_path.read_text(encoding="utf-8")
     shutil.copyfile(ROOT / "gpu/native/GaokunAirCache.h", mm_path.parent / "GaokunAirCache.h")
     mm_txt = stage_air_cache(mm_txt)
+    mm_txt = nm_smallbuf_a690.stage_mm(mm_txt, mm_path.parent)
     import nm_archive_a690
     mm_txt = nm_archive_a690.stage(mm_txt, air_cpp)
     mm_txt = stage_memoryless(mm_txt)
