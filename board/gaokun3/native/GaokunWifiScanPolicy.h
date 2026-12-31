@@ -31,6 +31,18 @@
 #endif
 
 #ifdef __cplusplus
+extern "C" {
+#endif
+
+// Implemented by libAth11kCore.a (nw_mainline.c via adapt_mainline_scan).
+// Sets *out_queued = 1 iff a scan request was actually queued into ui.operation
+// (0 on coalesced scan_waiting, ACK-only scan_ack_pending, or error).
+int nw_wifi_scan_frequencies_queued(const uint8_t *ssid, size_t length,
+                                    const uint32_t *mhz, size_t count,
+                                    int *out_queued);
+
+#ifdef __cplusplus
+}
 
 #ifdef KERNEL
 #include <sys/errno.h>

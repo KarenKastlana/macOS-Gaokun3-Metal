@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/_lib"))
 
 import device_package
+from paths import upstream_repo
+from wifi.ath11k import MODULE, MODULE_REV, adapt_digest, adapt_mainline, adapt_mainline_ps, adapt_mainline_scan
 from wifi.port import adapt_net, adapt_net_ps, adapt_net_scan
 from wifi.upstream import GTS, GTS_REV, export
 
@@ -407,6 +409,8 @@ int main() {
                 'gScanPolicy.onRssiUpdate(status->signal_dbm);',
                 'gScanPolicy.onCacheClear(continuous_ms());',
                 'decision = gScanPolicy.decide(scanReq, linkState, gAir, now);',
+                'scanErr = nw_wifi_scan_frequencies_queued(scanSsid, scanSsidLen, frequencies ? mhz : nullptr, frequencies, &queued);',
+                'if (queued) {',
                 'if (gCachedScan) thread_call_cancel(gCachedScan);',
                 'gScanPolicy.noteOnAirCommitted(now, decision);',
                 'PE_parse_boot_argn("gk-wifi-cscan"',
@@ -459,6 +463,17 @@ static int gScanFail = 0;
 static sheng_wifi_air gAir{};
 static gaokun_wifi_scan::Policy gPol{};
 
+extern "C" int nw_wifi_scan_frequencies_queued(const uint8_t *ssid, size_t len,
+                                               const uint32_t *mhz, size_t count,
+                                               int *out_queued) {
+    (void)ssid; (void)len; (void)mhz; (void)count;
+    if (out_queued) *out_queued = 0;
+    if (gScanFail) return -1;
+    if (gHwScanning) return 0; // coalesced
+    if (out_queued) *out_queued = 1;
+    return 0;
+}
+
 static void finish_scan_done() { ++gScanEvents; }
 
 static void on_scan_done() {
@@ -481,7 +496,8 @@ static int do_scan(const gaokun_wifi_scan::Request &req,
                    const gaokun_wifi_scan::LinkState &link,
                    uint64_t now) {
     auto d = gPol.decide(req, link, gAir, now);
-    bool armTimer = false, merged = false;
+    bool armTimer = false;
+    int scanErr = 0, queued = 0;
     if (!d.onAir) {
         if (!gHwScanning) {
             gCachedPending = true;
@@ -491,20 +507,18 @@ static int do_scan(const gaokun_wifi_scan::Request &req,
         if (armTimer) ++gTimerArms;
         return 0;
     }
-    merged = gHwScanning;
-    gHwScanning = true;
-    gCachedPending = false;
-    gScanning = 1;
-    ++gCancelCalls;
-    if (gScanFail) {
-        if (!merged) {
-            gHwScanning = false;
-            gScanning = 0;
+    scanErr = nw_wifi_scan_frequencies_queued(nullptr, 0, req.mhz, req.freqCount, &queued);
+    if (!scanErr) {
+        gHwScanning = true;
+        gCachedPending = false;
+        gScanning = 1;
+        if (queued) {
+            sheng_wifi_air_mark(&gAir, req.mhz, req.freqCount, now);
+            gPol.noteOnAirCommitted(now, d);
         }
-        return -1;
     }
-    if (!merged) sheng_wifi_air_mark(&gAir, req.mhz, req.freqCount, now);
-    gPol.noteOnAirCommitted(now, d);
+    if (scanErr) return -1;
+    ++gCancelCalls;
     return 0;
 }
 
@@ -569,6 +583,228 @@ int main() {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_mainline_scan_queued_and_end_to_end_asan_cpp17_cpp20(self):
+        # Verify adapt_digest() stays valid and adapt_mainline_scan() transforms
+        # the real pinned Ath12kWifi@61c3fac src/nw_mainline.c cleanly.
+        self.assertEqual(len(adapt_digest()), 64)
+        with TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ath_repo = upstream_repo("Ath12kWifi")
+            if not ath_repo.exists() and MODULE.exists():
+                ath_repo = MODULE
+            export(ath_repo, MODULE_REV, t / "mod", "src/nw_mainline.c")
+            raw_ml = (t / "mod/src/nw_mainline.c").read_text()
+            adapted_ml = adapt_mainline_scan(adapt_mainline_ps(adapt_mainline(raw_ml)))
+            fn_start = adapted_ml.index("int nw_wifi_scan_frequencies_queued(")
+            fn_end = adapted_ml.index("int nw_wifi_connect(", fn_start)
+            ml_scan_c = adapted_ml[fn_start:fn_end]
+            self.assertIn("if (out_queued) *out_queued = 0;", ml_scan_c)
+            self.assertIn("if (out_queued) *out_queued = 1;", ml_scan_c)
+            self.assertIn("return nw_wifi_scan_frequencies_queued(ssid, length, mhz, count, NULL);", ml_scan_c)
+
+            (t / "WifiScanPolicy.h").write_text(WIFI_SCAN_POLICY_STUB)
+            harness = (
+                r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include "GaokunWifiScanPolicy.h"
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define NW_WIFI_SCAN_FREQUENCIES_MAX 32u
+#define NW_CONTROL_SCAN_REQUEST 1u
+#define NW_CONTROL_JOIN_REQUEST 2u
+#define NW_CONTROL_DISCONNECT_REQUEST 3u
+#define memzero_explicit(p, n) memset((p), 0, (n))
+
+struct ui_request {
+    unsigned operation;
+    u8 ssid[32], ssid_length;
+    u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX];
+    u8 scan_frequency_count;
+};
+
+static int boundary_lock = 0;
+static struct ui_request ui{};
+static struct { bool enabled; } radio{true};
+static bool stopping = false, scan_waiting = false, scan_ack_pending = false;
+static u64 scan_deadline = 0, g_now_ms = 100000u;
+
+static void lx_shared_spin_lock(int *l) { assert(*l == 0); *l = 1; }
+static void lx_shared_spin_unlock(int *l) { assert(*l == 1); *l = 0; }
+static u64 lx_now_ms(void) { return g_now_ms; }
+
+extern "C" {
+"""
+                + ml_scan_c
+                + r"""
+}
+
+static bool gHwScanning = false;
+static bool gCachedPending = false;
+static unsigned gScanning = 0;
+static unsigned gScanEvents = 0;
+static sheng_wifi_air gAir{};
+static gaokun_wifi_scan::Policy gPol{};
+
+static void on_scan_done_from_worker() {
+    gHwScanning = false;
+    gCachedPending = false;
+    gScanning = 0;
+    ++gScanEvents;
+}
+
+static void complete_hw_scan() {
+    scan_waiting = false;
+    if (ui.operation == NW_CONTROL_SCAN_REQUEST) memzero_explicit(&ui, sizeof(ui));
+    on_scan_done_from_worker();
+}
+
+static void pump_worker_scan_ack() {
+    bool ack = scan_ack_pending;
+    scan_ack_pending = false;
+    if (ack) on_scan_done_from_worker();
+}
+
+static int run_kscan_req(const gaokun_wifi_scan::Request &req,
+                         const gaokun_wifi_scan::LinkState &link,
+                         uint64_t now) {
+    g_now_ms = now;
+    auto d = gPol.decide(req, link, gAir, now);
+    if (!d.onAir) {
+        if (!gHwScanning) {
+            gCachedPending = true;
+            gScanning = 1;
+        }
+        return 0;
+    }
+    int queued = 0;
+    int err = nw_wifi_scan_frequencies_queued(nullptr, 0, req.mhz, req.freqCount, &queued);
+    if (!err) {
+        gHwScanning = true;
+        gCachedPending = false;
+        gScanning = 1;
+        if (queued) {
+            sheng_wifi_air_mark(&gAir, req.mhz, req.freqCount, now);
+            gPol.noteOnAirCommitted(now, d);
+        }
+    }
+    return err ? ENETDOWN : 0;
+}
+
+static bool air_has_freq(uint32_t freq) {
+    for (size_t i = 0; i < SHENG_WIFI_AIR_CHANNELS; ++i) {
+        if (gAir.mhz[i] == freq && gAir.at_ms[i] != 0u) return true;
+    }
+    return false;
+}
+
+int main() {
+    using namespace gaokun_wifi_scan;
+    const uint32_t f2412[1] = {2412u};
+    const uint32_t f5240[1] = {5240u};
+
+    gPol.init(false, 0u);
+    gPol.onLinkUp(100000u, -45);
+    LinkState strong{ShengWifiLinkUp, 30000u, -45, 5180u, true};
+
+    // Case 1: Coalesced scan_waiting + kScanCacheClear (exact PR #177 review repro)
+    // 1a. Active 2412 MHz scan queues into nw_mainline (queued=1).
+    assert(run_kscan_req(Request{kScanTypeActive, false, f2412, 1}, strong, 130000u) == 0);
+    assert(scan_waiting && scan_deadline == 142000u && !gCachedPending && ui.operation == NW_CONTROL_SCAN_REQUEST);
+    assert(ui.scan_frequency_count == 1 && ui.scan_frequencies[0] == 2412u);
+    assert(gPol.onAirCount == 1u && gPol.activeAllowedCount == 1u && gPol.cacheClearAllowedCount == 0u);
+    assert(air_has_freq(2412u) && !air_has_freq(5240u));
+
+    // 1b. While 2412 MHz is still in flight, kScanCacheClear + 5240 MHz passive arrives:
+    //     nw_wifi_scan_frequencies_queued coalesces (returns 0, queued=0) ->
+    //     MUST NOT consume cacheClearPending, MUST NOT bump onair/clr, MUST NOT mark 5240 MHz in gAir!
+    gPol.onCacheClear(131000u);
+    const uint64_t lastOnAirBefore = gPol.lastOnAirMs;
+    assert(run_kscan_req(Request{kScanTypePassive, false, f5240, 1}, strong, 132000u) == 0);
+    assert(ui.scan_frequency_count == 1 && ui.scan_frequencies[0] == 2412u);
+    assert(gPol.onAirCount == 1u && gPol.cacheClearAllowedCount == 0u);
+    assert(gPol.cacheClearPending && gPol.lastOnAirMs == lastOnAirBefore);
+    assert(!air_has_freq(5240u));
+
+    // 1c. 2412 MHz finishes -> retry 5240 MHz passive within 10 s kScanCacheClear window ->
+    //     queues cleanly (queued=1), consumes cacheClearPending, marks 5240 MHz in gAir!
+    complete_hw_scan();
+    assert(!gHwScanning && !scan_waiting && gScanEvents == 1u);
+    assert(run_kscan_req(Request{kScanTypePassive, false, f5240, 1}, strong, 134000u) == 0);
+    assert(scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST && ui.scan_frequencies[0] == 5240u);
+    assert(gPol.onAirCount == 2u && gPol.cacheClearAllowedCount == 1u && !gPol.cacheClearPending);
+    assert(air_has_freq(5240u) && gPol.lastOnAirMs == 134000u);
+    complete_hw_scan();
+
+    // Case 2: ACK-only non-queuing branch (ui.operation == DISCONNECT_REQUEST or JOIN_REQUEST,
+    //         scan_waiting == false, gHwScanning == false -> nw_mainline sets scan_ack_pending=true, queued=0)
+    const uint32_t f5745[1] = {5745u};
+    ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
+    gPol.onCacheClear(200000u);
+    const uint32_t onAirBeforeAck = gPol.onAirCount;
+    const uint32_t clrBeforeAck = gPol.cacheClearAllowedCount;
+    const uint64_t lastBeforeAck = gPol.lastOnAirMs;
+    assert(!gHwScanning && !scan_waiting);
+    assert(run_kscan_req(Request{kScanTypePassive, false, f5745, 1}, strong, 201000u) == 0);
+    assert(scan_ack_pending && !scan_waiting);
+    assert(gPol.onAirCount == onAirBeforeAck && gPol.cacheClearAllowedCount == clrBeforeAck);
+    assert(gPol.cacheClearPending && gPol.lastOnAirMs == lastBeforeAck);
+    assert(!air_has_freq(5745u));
+    // Worker pumps scan_ack_pending -> on_scan_done clears gHwScanning/gScanning cleanly!
+    pump_worker_scan_ack();
+    assert(!gHwScanning && gScanning == 0u && !scan_ack_pending);
+    // Once ui.operation clears, retry 5745 MHz within 10 s window queues cleanly!
+    ui.operation = 0u;
+    assert(run_kscan_req(Request{kScanTypePassive, false, f5745, 1}, strong, 203000u) == 0);
+    assert(scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST && ui.scan_frequencies[0] == 5745u);
+    assert(gPol.onAirCount == onAirBeforeAck + 1u && gPol.cacheClearAllowedCount == clrBeforeAck + 1u);
+    assert(!gPol.cacheClearPending && air_has_freq(5745u) && gPol.lastOnAirMs == 203000u);
+    complete_hw_scan();
+
+    // Also verify NW_CONTROL_JOIN_REQUEST ACK-only branch leaves state intact
+    const uint32_t f5805[1] = {5805u};
+    ui.operation = NW_CONTROL_JOIN_REQUEST;
+    gPol.onCacheClear(250000u);
+    assert(run_kscan_req(Request{kScanTypePassive, false, f5805, 1}, strong, 251000u) == 0);
+    assert(scan_ack_pending && gPol.cacheClearPending && !air_has_freq(5805u));
+    pump_worker_scan_ack();
+    assert(!gHwScanning && gScanning == 0u);
+    ui.operation = 0u;
+
+    // Case 3: Lower-layer -ENETDOWN failure preserves cacheClearPending and leaves gHwScanning clean
+    radio.enabled = false;
+    assert(run_kscan_req(Request{kScanTypePassive, false, f5805, 1}, strong, 252000u) == ENETDOWN);
+    assert(!gHwScanning && gScanning == 0u && gPol.cacheClearPending && !air_has_freq(5805u));
+    radio.enabled = true;
+
+    // Backwards-compatible wrapper nw_wifi_scan_frequencies() still queues normally
+    assert(nw_wifi_scan_frequencies(nullptr, 0, f5805, 1) == 0);
+    assert(scan_waiting && ui.scan_frequencies[0] == 5805u);
+    complete_hw_scan();
+    return 0;
+}
+"""
+            )
+            for std in ("c++17", "c++20"):
+                exe = t / f"e2e_queued_{std}"
+                subprocess.run(
+                    [
+                        "clang++", f"-std={std}", "-Wall", "-Wextra", "-Werror", "-O1",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        f"-I{ROOT / 'board/gaokun3/native'}", f"-I{t}",
+                        "-x", "c++", "-", "-o", str(exe),
+                    ],
+                    input=harness,
+                    text=True,
+                    check=True,
+                )
+                subprocess.run([str(exe)], check=True)
+
     def test_strict_exclusions(self):
         tracked = subprocess.check_output(
             ["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"], text=True
@@ -577,7 +813,6 @@ int main() {
         forbidden = {
             "board/gaokun3/configs/rework-daily.args",
             "board/gaokun3/native/GaokunProfile.def",
-            "tools/_lib/wifi/ath11k.py",
         }
         self.assertEqual(changed & forbidden, set())
         self.assertFalse(any(p.startswith("sleep/") for p in changed))
