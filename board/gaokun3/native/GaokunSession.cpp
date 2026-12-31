@@ -860,6 +860,9 @@ void run(void *,wait_result_t) {
             // Publish the panel identity and IRQ guard before accepting any request.
             if(!gRuntimeRate.load() && get(gTouch.ready) && get(gTouch.bound) &&
                get(gTouch.bus)==3 && get(gTouch.rawOk)>=2 && (!gAdoptPanel || gShortenLock)) {
+                unsigned warmRateOpt=1u;
+                PE_parse_boot_argn("gk-warm-rate",&warmRateOpt,sizeof(warmRateOpt));
+                gRuntimeRate.setWarmAllowed(warmRateOpt!=0u);
                 gRuntimeRate.enable();
                 gaokun_display_rate_changed();
             }
@@ -870,8 +873,11 @@ void run(void *,wait_result_t) {
             (void)gaokun_scan_gate(false,false); // retire an idle final post
             const auto epoch=gRuntimeRate.changes();
             if(epoch!=rateEpoch) {cadence={}; rateEpoch=epoch;}
-            snprintf(rows[count++],96,"DRATE hz=%u state=%u epoch=%u rc=%u",
-                gRuntimeRate.hz(),gRuntimeRate.load(),epoch,get(gRuntimeRate.last));
+            snprintf(rows[count++],96,"DRATE hz=%u state=%u epoch=%u rc=%u warm=%u/%u/%u",
+                gRuntimeRate.hz(),gRuntimeRate.load(),epoch,get(gRuntimeRate.last),
+                unsigned(gRuntimeRate.isWarmProven()),
+                __atomic_load_n(&gRuntimeRate.warmUps,__ATOMIC_RELAXED),
+                __atomic_load_n(&gRuntimeRate.coldUps,__ATOMIC_RELAXED));
             if(__atomic_load_n(&gSurveyDone,__ATOMIC_ACQUIRE)) {
                 // Stay within the journal record budget. Rotate immutable
                 // boot snapshots only, always retain live DPU/touch rows.
@@ -1027,6 +1033,7 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
         if(next==120) {
             const int rscRc = gaokun_rsc_notify_panel_hz(120u);
             if(rscRc != 0) {
+                gRuntimeRate.invalidateWarm();
                 gRuntimeRate.complete(60u,7u);
                 gaokun_display_rate_changed();
                 IOLog("GK3Rate: target=120 hz=60 result=rsc-floor-err rc=%d\n",rscRc);
@@ -1037,6 +1044,7 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
         // bonded modeset. This is a sleeping lock, separate from CTL0.
         if(gAdoptPanel && (!gShortenLock || !gaokun_panel_lease(true))) {
             // Separate a missing DSI lease from DPU geometry rejection.
+            gRuntimeRate.invalidateWarm();
             gRuntimeRate.complete(180-next,6);
             gaokun_display_rate_changed();
             if(next==120)(void)gaokun_rsc_notify_panel_hz(60u);
@@ -1070,6 +1078,7 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
                 if(enter)old=IOSimpleLockLockDisableInterrupt(gShortenLock);
                 else IOSimpleLockUnlockEnableInterrupt(gShortenLock,old);
             }};
+        bool usedWarm = false;
         if(next==120 && postScan && !gPanelTiming.armed && !loss) {
             GaokunDpuProbe::Survey s{};
             // Measure both counters *inside* postScan, even if the touch
@@ -1098,8 +1107,13 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
                 }
                 return ok;
             };
+            usedWarm = gAdoptPanel && gRuntimeRate.canWarmUpshift(
+                loss, GaokunTouchStats::get(gTouch.rateAttempts), GaokunTouchStats::get(gTouch.rateArm));
+            ops.warm = usedWarm;
             result=GaokunDpuRefresh::switchTo120Hz(mdss,dpu,dsi0,dsi1,s,rep,
-                                                   measure,&window,&gPanelTiming,
+                                                   usedWarm ? nullptr : measure,
+                                                   usedWarm ? nullptr : &window,
+                                                   &gPanelTiming,
                                                    timingGate,nullptr,gAdoptPanel?&ops:nullptr);
             if(gAdoptPanel) {
                 GaokunTouchStats::set(gE2Line,rep.activeLine);
@@ -1112,12 +1126,18 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
                 code=5;
             } else if(gPanelTiming.armed){applied=120;code=0;}
             else if(rep.rolledBack){applied=rep.rollbackVerified?60:0;code=applied?2:3;}
+            gRuntimeRate.noteUpshift(gAdoptPanel, usedWarm, applied, code,
+                                     GaokunTouchStats::get(gTouch.rateAttempts),
+                                     GaokunTouchStats::get(gTouch.rateArm));
         } else if(next==60 && gPanelTiming.armed) {
             result=GaokunDpuRefresh::restoreOnTouchLoss(mdss,dpu,dsi0,dsi1,gPanelTiming,rep,
                                                         timingGate,nullptr,gAdoptPanel?&ops:nullptr);
             restored=rep.rollbackVerified;
             if(restored){applied=60;code=loss?4:0;}
             else if(rep.rolledBack){applied=0;code=3;}
+            if(loss || !restored || applied!=60 || code!=0) gRuntimeRate.invalidateWarm();
+        } else {
+            gRuntimeRate.invalidateWarm();
         }
         if(gAdoptPanel)(void)gaokun_panel_lease(false);
         char fetchLog[96]{};
@@ -1130,9 +1150,9 @@ static bool applyRuntimeRate(bool loss,bool (*postScan)(void *),void *context) {
         // Lower MC0 display scanout floor strictly AFTER DPU/DSI clocks are confirmed at 60 Hz
         // (covers both 120->60 downscale and failed 60->120 rollback; retains 120 floor if unknown).
         if(applied==60)(void)gaokun_rsc_notify_panel_hz(60u);
-        IOLog("GK3Rate: target=%u hz=%u result=%s rc=%u w=%x line=%u fb=%u %s\n",
+        IOLog("GK3Rate: target=%u hz=%u result=%s rc=%u w=%x line=%u fb=%u warm=%u %s\n",
               next,applied,result?result:"no-receipt",code,unsigned(rep.writesMask),
-              rep.activeLine,unsigned(rep.lengthenFallback),fetchLog);
+              rep.activeLine,unsigned(rep.lengthenFallback),unsigned(usedWarm),fetchLog);
     }
     return restored;
 }
@@ -1164,6 +1184,7 @@ void gaokun_refresh_idle(bool (*postScan)(void *),void *context) {
 }
 // Same SPI worker, after the Linux frame error threshold, never in an IRQ.
 bool gaokun_refresh_lost_touch() {
+    gRuntimeRate.invalidateWarm();
     if(gRuntimeRate.hz()==120)return applyRuntimeRate(true,nullptr,nullptr);
     if(!gPanelTiming.armed)return false;
     gaokun::ReadBus mdss;
