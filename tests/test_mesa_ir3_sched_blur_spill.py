@@ -42,10 +42,15 @@ BLUR_KERNELS_ZERO_SPILL = (
     "variable_blur_downsample_compute",
     "variable_blur_downsample_compute_agx2",
 )
+# Borderline barrier-capped compute blur whose pre-merge ir3_calc_pressure (67) exceeds
+# limit_pressure.full (64) and triggers Pass 2 while staying zero-spill and smaller.
+PASS2_BORDERLINE_COMPUTE_BLURS = ("narrow_blur_23_compute_final",)
+PASS2_EXPECTED_QUARTZCORE_CHANGED = frozenset(BLUR_KERNELS_ZERO_SPILL) | frozenset(PASS2_BORDERLINE_COMPUTE_BLURS)
 
 PROBE_CPP = r'''
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/mtlb_parser.hpp"
+#include <CommonCrypto/CommonDigest.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,6 +63,18 @@ struct DisasmStats {
     int sy = 0;
     int ss = 0;
 };
+
+static std::string sha256_hex(const uint8_t *data, size_t len) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH]{};
+    CC_SHA256(data, static_cast<CC_LONG>(len), digest);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(CC_SHA256_DIGEST_LENGTH * 2, '0');
+    for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        out[i * 2] = kHex[(digest[i] >> 4) & 0xFu];
+        out[i * 2 + 1] = kHex[digest[i] & 0xFu];
+    }
+    return out;
+}
 
 static DisasmStats parse_disasm(const char *disasm) {
     DisasmStats st{};
@@ -136,15 +153,17 @@ int main(int argc, char **argv) {
         if (st == NM_AIR_OK) {
             ++ok;
             const DisasmStats ds = parse_disasm(sh.disasm_utf8);
+            const std::string code_sha = sha256_hex(sh.ir3_bytes, sh.ir3_byte_count);
             if (ds.spills > 0) ++spill_shaders;
             total_spills += ds.spills;
             total_dw += static_cast<long long>(sh.reflection.sizedwords);
             if (!first_detail) std::printf(",");
             first_detail = false;
-            std::printf("\"%s\":{\"t\":%u,\"dw\":%u,\"r\":%d,\"w\":%u,\"pvt\":%u,\"spills\":%d,\"sy\":%d,\"ss\":%d}",
+            std::printf("\"%s\":{\"t\":%u,\"dw\":%u,\"r\":%d,\"w\":%u,\"pvt\":%u,\"spills\":%d,\"sy\":%d,\"ss\":%d,\"sha\":\"%s\"}",
                         fn.name.c_str(), fn.type, sh.reflection.sizedwords,
                         sh.reflection.max_full_reg, sh.reflection.max_waves,
-                        sh.reflection.pvtmem_size_bytes, ds.spills, ds.sy, ds.ss);
+                        sh.reflection.pvtmem_size_bytes, ds.spills, ds.sy, ds.ss,
+                        code_sha.c_str());
         }
         nm_air_shader_free(&sh);
     }
@@ -229,6 +248,41 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
                 ["git", "-C", str(repo), "apply", "--reverse", str(PATCH_SCHED)],
                 check=True,
             )
+
+            # 1. Exact v1 (2a8a830) patched tree migrates cleanly to v2 without errors.
+            subprocess.run(
+                ["git", "-C", str(repo), "apply", str(PATCH_SCHED)],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "apply", "--reverse", "-"],
+                input=air._LEGACY_IR3_SCHED_V1_TO_V2_DIFF.encode("utf-8"),
+                check=True,
+            )
+            for rel, expected_sha in air._LEGACY_IR3_SCHED_V1_SHA256.items():
+                self.assertEqual(hashlib.sha256((repo / rel).read_bytes()).hexdigest(), expected_sha)
+            self.assertTrue(air.ensure_mesa_ir3_patches(repo))
+            self.assertFalse(air.ensure_mesa_ir3_patches(repo))
+            subprocess.run(
+                ["git", "-C", str(repo), "apply", "--reverse", "--check", str(PATCH_SCHED)],
+                check=True,
+            )
+
+            # 2. Unknown local edit on top of v1 (or any dirty conflicting tree) MUST NOT be
+            #    overwritten; must raise RuntimeError with recovery instructions.
+            subprocess.run(
+                ["git", "-C", str(repo), "apply", "--reverse", "-"],
+                input=air._LEGACY_IR3_SCHED_V1_TO_V2_DIFF.encode("utf-8"),
+                check=True,
+            )
+            sched_c = dst_dir / "ir3_sched.c"
+            dirty_text = sched_c.read_text(encoding="utf-8") + "\n/* unrelated local edit */\n"
+            sched_c.write_text(dirty_text, encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                air.ensure_mesa_ir3_patches(repo)
+            self.assertIn("make mesa", str(ctx.exception))
+            self.assertIn("refusing to overwrite", str(ctx.exception))
+            self.assertEqual(sched_c.read_text(encoding="utf-8"), dirty_text)
 
     def test_builder_wiring_revision_bump_and_zero_bootargs_delta(self):
         self.assertEqual(
@@ -507,21 +561,36 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
                 self.assertLessEqual(qc_pat["details"][fn]["r"], 7, fn)
                 self.assertGreaterEqual(qc_pat["details"][fn]["w"], 8, fn)
 
-            # Every QuartzCore fragment shader and non-spilling APL/blur shader must
-            # remain bit-identical to stock Mesa (zero extra (sy)/(ss)/wave stalls).
+            # Exact ir3_bytes SHA-256 verification across ALL 225 QuartzCore shaders:
+            # only the 8 spilling compute blurs + borderline narrow_blur_23_compute_final
+            # (pre-merge pressure 67 > 64) may change; ALL fragment shaders and the other
+            # 216/225 shaders must remain byte-for-byte identical to stock Mesa.
+            changed_qc = {
+                fn for fn, bv in qc_base["details"].items()
+                if qc_pat["details"][fn]["sha"] != bv["sha"]
+            }
+            self.assertEqual(changed_qc, PASS2_EXPECTED_QUARTZCORE_CHANGED)
             for fn, bv in qc_base["details"].items():
-                if bv["t"] == 1 or fn in ("compute_apl_fast", "narrow_blur_15_compute", "narrow_blur_19_compute"):
-                    self.assertEqual(qc_pat["details"][fn], bv, f"unexpected diff on {fn}")
+                if fn not in PASS2_EXPECTED_QUARTZCORE_CHANGED:
+                    self.assertEqual(qc_pat["details"][fn], bv, f"unexpected byte diff on {fn}")
+                else:
+                    self.assertEqual(bv["t"], 2, f"Pass 2 must not alter fragment shader {fn}")
+            for fn in PASS2_BORDERLINE_COMPUTE_BLURS:
+                bv, pv = qc_base["details"][fn], qc_pat["details"][fn]
+                self.assertEqual(pv["spills"], 0, fn)
+                self.assertEqual(pv["pvt"], 0, fn)
+                self.assertLess(pv["dw"], bv["dw"], fn)
 
             # Extreme fixed_frag_lph (fc=1) must not regress in (sy) waits or spills.
             ff_base = run_probe(probe_base, QUARTZCORE_MTLB, "fixed_frag_lph", 10, 1)
             ff_pat = run_probe(probe_patched, QUARTZCORE_MTLB, "fixed_frag_lph", 10, 1)
             for fn, bv in ff_base["details"].items():
                 pv = ff_pat["details"][fn]
+                self.assertEqual(pv["sha"], bv["sha"], fn)
                 self.assertLessEqual(pv["sy"], bv["sy"], fn)
                 self.assertLessEqual(pv["spills"], bv["spills"], fn)
 
-            # 4. Verify zero compile, spill, or schedule diffs across SkyLight, RenderBox, CoreImage.
+            # 4. Verify 100% ir3_bytes SHA-256 identity across SkyLight, RenderBox, CoreImage.
             for mtlb in (SKYLIGHT_MTLB, RENDERBOX_MTLB, COREIMAGE_MTLB):
                 b = run_probe(probe_base, mtlb)
                 p = run_probe(probe_patched, mtlb)
@@ -531,7 +600,7 @@ class MesaIr3SchedBlurSpillTests(unittest.TestCase):
                 self.assertEqual(p["details"], b["details"], mtlb.name)
 
             # 5. Verify MPSImage kUpsample kernels drop to 0 spills (10->0, 170->0)
-            #    with zero changes on non-spilling kernels.
+            #    with exact ir3_bytes SHA-256 identity on all 90 non-spilling kernels.
             if MPSIMAGE_MTLB.is_file():
                 mps_base = run_probe(probe_base, MPSIMAGE_MTLB, "Upsample", 100)
                 mps_pat = run_probe(probe_patched, MPSIMAGE_MTLB, "Upsample", 100)
