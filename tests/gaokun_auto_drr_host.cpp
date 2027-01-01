@@ -705,6 +705,13 @@ void testConfigParserAndInfoFormatterBounds() {
     assert(strstr(info, "dwell60s=10") != nullptr);
     assert(strstr(info, "dwell120s=5") != nullptr);
 
+    assert(strstr(info, "target=60 rc=0") != nullptr);
+    Policy fixed{};
+    fixed.onRuntimeReady(1u, sig60());
+    fixed.onSwitchDone(2u, 120u, 60u, 6u, false, sig60());
+    fixed.formatInfo(3u, sig60(), info, sizeof(info));
+    assert(strstr(info, "hz=60") && strstr(info, "target=120 rc=6"));
+
     // Small-buffer truncation safety under ASan.
     char tiny[16]{};
     const int tn = p.formatInfo(16040u, sig60(), tiny, sizeof(tiny));

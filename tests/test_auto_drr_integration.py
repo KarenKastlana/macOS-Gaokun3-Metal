@@ -493,6 +493,12 @@ int main() {
         self.assertIn("gaokun_drr_start();", sess)
         self.assertIn("gaokun_runtime_rate_state(void)", sess)
         self.assertIn("gaokun_drr_on_runtime_ready();", sess)
+        # The first desktop pass must publish the backlight provider before
+        # the SPI worker can accept a saved timing on an adopted panel.
+        gate = sess.index("(!gAdoptPanel || (launched && gShortenLock))")
+        self.assertLess(gate, sess.index("gRuntimeRate.enable();"))
+        self.assertLess(sess.index("gRuntimeRate.enable();"), sess.index("launched=true;"))
+        self.assertLess(sess.index("launched=true;"), sess.index("gaokun_backlight_probe();"))
         self.assertIn("gaokun_drr_on_switch_done(", sess)
         self.assertIn("gaokun_drr_on_touch_loss();", sess)
         # gaokun_drr_start() must initialize early in gaokun_session_start().

@@ -1,4 +1,4 @@
-"""Build the physical D31 tree. No guest disks, test devices, installation or reboot."""
+"""Build the 26C91 device kernel. No guest disks, test devices, installation or reboot."""
 
 from paths import kernel_src_pins
 import argparse
@@ -411,12 +411,12 @@ def configure(*, assertions=False):
     )
 
 
-def build(*, iris_arp_check=False, iris_avc=False, system_keychain=False, assertions=False):
+def build(*, iris_arp_check=False, system_keychain=False, assertions=False):
     os.environ["GK3_BUILD_KIND"] = "stable"
     os.environ.pop("GK3_SYSTEM_KEYCHAIN", None)
     os.environ.pop("GK3_IRIS_ARP_TRIAL", None)
     os.environ.pop("GK3_IRIS_AVC", None)
-    require(not (iris_avc and iris_arp_check), "AVC excludes ARP diagnostics")
+    iris_avc = not (iris_arp_check or assertions or system_keychain)
     os.umask(0o077)
     configure(assertions=assertions)
     if system_keychain:
@@ -555,7 +555,9 @@ def build(*, iris_arp_check=False, iris_avc=False, system_keychain=False, assert
     marker = OUT / ("candidate-system-keychain" if system_keychain else "candidate")
     if assertions:
         marker = OUT / (marker.name + "-assertions")
-    if system_keychain or assertions:
+    if iris_arp_check:
+        marker = OUT / (marker.name + "-iris-arp")
+    if system_keychain or assertions or iris_arp_check:
         print("Development package", root)
     tmp = marker.with_suffix(".new")
     tmp.write_text(dest.name + "\n")
@@ -564,14 +566,12 @@ def build(*, iris_arp_check=False, iris_avc=False, system_keychain=False, assert
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iris-avc", action="store_true")
     parser.add_argument("--iris-arp-check", action="store_true")
     parser.add_argument("--system-keychain", action="store_true")
     parser.add_argument("--assertions", action="store_true")
     args = parser.parse_args()
     build(
         iris_arp_check=args.iris_arp_check,
-        iris_avc=args.iris_avc,
         system_keychain=args.system_keychain,
         assertions=args.assertions,
     )

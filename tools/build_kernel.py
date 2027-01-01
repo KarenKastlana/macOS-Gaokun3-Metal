@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the Gaokun3 macOS 27.3.1 (26C91) kernel, Wi-Fi core, and bootable p5 package.
+"""Build the Gaokun3 macOS 27.3.1 (26C91) kernel, Wi-Fi core, and bootable EFI package.
 
 Usage:
     python3 tools/build_kernel.py              # build ath11k core + XNU kernel + boot package
@@ -39,36 +39,21 @@ def main() -> None:
     ap.add_argument("--assertions", action="store_true",
                     help="keep XNU MACH_ASSERT, proc_ref_debug, and IOASSERT enabled (diagnostic DEVELOPMENT build)")
     ap.add_argument("--iris-arp-check",action="store_true",help="add a root-only one-shot memory ownership test")
-    ap.add_argument("--iris-encode","--iris-avc",dest="iris_avc", action="store_true", help="enable the Gen1 H.264 and HEVC VideoToolbox encoders")
     args = ap.parse_args()
-    if args.iris_avc and args.iris_arp_check:
-        ap.error("--iris-avc excludes --iris-arp-check")
-    if args.assertions and args.package_only:
-        ap.error("--assertions requires building the kernel")
-    if args.system_keychain and (args.package_only or os.environ.get("GK3_OS", "26C91") != "26C91"):
+    if args.package_only:
+        if args.assertions or args.system_keychain or args.iris_arp_check:
+            ap.error("--package-only cannot build a diagnostic kernel")
+        _run_lib("device_package.py")
+        return
+    if args.system_keychain and os.environ.get("GK3_OS", "26C91") != "26C91":
         ap.error("--system-keychain requires a full 26C91 build")
-
-    if not args.package_only:
-        if not args.skip_wifi:
-            if not (_ROOT / ".build/wifi/Ath12kWifi").is_dir():
-                _run_lib("wifi/ath11k.py", "--fetch")
-            _run_lib("wifi/ath11k.py")
-        dev_args = []
-        if args.iris_avc:
-            dev_args.append("--iris-avc")
-        if args.iris_arp_check:
-            dev_args.append("--iris-arp-check")
-        if args.assertions:
-            dev_args.append("--assertions")
-        if args.system_keychain:
-            dev_args.append("--system-keychain")
-        if args.system_keychain or args.assertions:
-            # device.build already validates and packages by digest. Running
-            # package-only here would pick up the unrelated daily candidate.
-            _run_lib("device.py", *dev_args)
-            return
-        _run_lib("device.py", *dev_args)
-    _run_lib("device_package.py")
+    if not args.skip_wifi:
+        if not (_ROOT / ".build/wifi/Ath12kWifi").is_dir():
+            _run_lib("wifi/ath11k.py", "--fetch")
+        _run_lib("wifi/ath11k.py")
+    # device.build verifies the package by digest before updating its marker.
+    options = ("iris_arp_check", "assertions", "system_keychain")
+    _run_lib("device.py", *("--" + key.replace("_", "-") for key in options if getattr(args, key)))
 
 
 if __name__ == "__main__":

@@ -24,12 +24,17 @@ class KeychainBuild(unittest.TestCase):
 
     @patch.dict(os.environ, GK3_OS="26C91")
     def test_separate_candidate(self):
-        self.assertEqual(self.build(), [call("device.py"), call("device_package.py")])
+        self.assertEqual(self.build(), [call("device.py")])
+        self.assertEqual(self.build("--package-only"), [call("device_package.py")])
+        self.assertEqual(self.build("--iris-arp-check"), [call("device.py", "--iris-arp-check")])
+        self.assertEqual(self.build("--assertions"), [call("device.py", "--assertions")])
         self.assertEqual(self.build("--system-keychain"),
                          [call("device.py", "--system-keychain")])
 
     def test_reject_incompatible_profiles(self):
         with redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                self.build("--package-only", "--iris-arp-check")
             for args in (("--package-only",), ("--variant", "spi")):
                 with self.assertRaises(SystemExit):
                     self.build("--system-keychain", *args)

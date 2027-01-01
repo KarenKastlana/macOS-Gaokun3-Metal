@@ -273,6 +273,8 @@ public:
     uint32_t downs                 = 0u;
     uint32_t videoDowns            = 0u;
     uint32_t faultCount            = 0u;
+    uint32_t lastTargetHz = 0u;
+    uint32_t lastResult = 0u;
     uint32_t busyRetries           = 0u;
 
     bool isActive() const {
@@ -571,7 +573,8 @@ public:
 
     Action onSwitchDone(uint64_t nowMs, uint32_t targetHz, uint32_t appliedHz,
                         uint32_t code, bool loss, const LiveSignals &sig) {
-        (void)targetHz;
+        lastTargetHz = targetHz;
+        lastResult = code;
         accountDwell(nowMs);
         if (mode != Mode::Off) observeIris(nowMs, sig.irisActive);
         panelHz = (appliedHz == 60u || appliedHz == 120u) ? appliedHz : 0u;
@@ -718,14 +721,14 @@ public:
         const int n = snprintf(
             buf, cap,
             "mode=%u state=%s hz=%u cap=%u lock=%u disarm=%u up=%u down=%u videoDown=%u "
-            "idleMs=%u curWake=%u pen=%u iris=%u l0Fps=%u lastWhy=%s dwell60s=%llu dwell120s=%llu",
+            "idleMs=%u curWake=%u pen=%u iris=%u l0Fps=%u lastWhy=%s dwell60s=%llu dwell120s=%llu target=%u rc=%u",
             unsigned(mode), stateName(state), shownHz, userCapHz, manualLockHz,
             unsigned(state == State::FaultDisarmed ? 1u : 0u),
             ups, downs, videoDowns, cfg.idleDemoteMs,
             unsigned(cfg.cursorWake ? 1u : 0u),
             unsigned(penNow ? 1u : 0u),
             unsigned(sig.irisActive ? 1u : 0u),
-            l0Fps, reasonName(lastWhy), d60s, d120s);
+            l0Fps, reasonName(lastWhy), d60s, d120s, lastTargetHz, lastResult);
         if (n <= 0) return 0;
         return size_t(n) >= cap ? int(cap - 1u) : n;
     }

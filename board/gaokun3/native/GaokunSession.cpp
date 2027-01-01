@@ -864,9 +864,11 @@ void run(void *,wait_result_t) {
                 GaokunDsiProbe::formatCarveoutRow(carve,gRateSurvey[3],96);
                 __atomic_store_n(&gSurveyDone,1U,__ATOMIC_RELEASE);
             }
-            // Publish the panel identity and IRQ guard before accepting any request.
+            // The first desktop pass publishes the backlight service below.
+            // Do not let the SPI worker consume WindowServer's saved mode
+            // until the DSI lease can be acquired (otherwise rc=6).
             if(!gRuntimeRate.load() && get(gTouch.ready) && get(gTouch.bound) &&
-               get(gTouch.bus)==3 && get(gTouch.rawOk)>=2 && (!gAdoptPanel || gShortenLock)) {
+               get(gTouch.bus)==3 && get(gTouch.rawOk)>=2 && (!gAdoptPanel || (launched && gShortenLock))) {
                 unsigned warmRateOpt=1u;
                 PE_parse_boot_argn("gk-warm-rate",&warmRateOpt,sizeof(warmRateOpt));
                 gRuntimeRate.setWarmAllowed(warmRateOpt!=0u);
