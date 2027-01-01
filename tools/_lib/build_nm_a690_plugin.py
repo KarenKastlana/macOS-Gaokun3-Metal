@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """
-M2 offline builder & two-tier verifier for the complete arm64e NativeMetal A690 plugin.
+M9 offline builder & two-tier verifier for the complete arm64e NativeMetal A690 plugin.
 
 Integrates:
   1. M1 `pm4-a690` (A6XX_GEN4, 0x06090000, SYSMEM-first, HLSQ bindless mirrors,
@@ -10,7 +10,7 @@ Integrates:
   3. Rust `native-metal-schema` / `metal-plan` / `backend-xnu-adreno` / `native-metal-v2-ffi`
      with `ADRENO690_CHIP_ID = 0x0609_0000` enabled and a lazily allocated wired 4 KiB
      `a690_event_scratch_bo` bound via `nm_pm4_a690_set_event_scratch_va`
-  4. ObjC `NativeAdrenoMetalV2` reporting Adreno 690 and keeping UBWC disabled by default
+  4. ObjC `NativeAdrenoMetalV2` reporting Adreno 690 with private GMEM/UBWC4 targets
 
 Produces:
   - Tier A: Host E2E Rust (`host-mock` with MockXnuTransport chip_id=0x06090000) ->
@@ -24,7 +24,6 @@ or `.local/backups/`. Never sets BootNext or touches the tablet.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
@@ -43,7 +42,6 @@ import nm_air_a690 as air_a690
 BUILD = ROOT / ".build"
 REFS = upstream_root()
 UPSTREAM_XNU = REFS / "UniXNU-latest"
-OUT_ROOT = BUILD / "nm_a690_plugin"
 E2E_TEST_SRC = ROOT / "tests/nm_a690_e2e_host.cpp"
 
 PINS = {
@@ -1184,29 +1182,6 @@ def run_tier_b_live_dlopen_probe(work_root: Path, src: Path, bundle: Path) -> No
     print("[m2-tierB] PASS: live signed arm64e bundle dlopen + Gen6 AIR + pm4-a690 Mesa XML validation", flush=True)
 
 
-def stage_ws_scanout(src: Path) -> None:
-    """TB710FU 0042 in the isolated A690 tree, only for our full-size display target."""
-    rev = "70ff559de2c9111504cebe9fb01552f7ebe53dc3"
-    patch = "patches/native-metal/0042-objc-skip-ws-capture-sync-during-scanout.patch"
-    raw = subprocess.check_output(["git", "-C", REFS / "UniXNU-tb710fu", "show", f"{rev}:{patch}"])
-    if hashlib.sha256(raw).hexdigest() != "48324ee245bf9130615b662033b4009e97a5f38a63dbaa118f8293118ff549e2":
-        raise RuntimeError("unreviewed TB710FU capture patch")
-    # Reuse the actual condition and kill switch. Apply *after* the M5 base
-    # texture checks, retaining its ARC qualifiers and the replayd path.
-    block = "".join(line[1:] for line in raw.decode().splitlines(True)
-                    if line.startswith("+") and not line.startswith("+++"))
-    block = must_replace(block, "if (!sForceWsScanoutSync &&",
-                         """if (!sForceWsScanoutSync && fourcc == 0x52476841u &&
-        IOSurfaceGetWidth(base->_iosurface) == 2560 &&
-        IOSurfaceGetHeight(base->_iosurface) == 1600 &&
-        IOSurfaceGetBytesPerRow(base->_iosurface) == 20480 &&""", "restrict 0042 to RGhA")
-    target = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-    anchor = "    if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;\n"
-    text = must_replace(target.read_text(), anchor, anchor + block, "TB710FU 0042 scanout")
-    target.write_text(text)
-    print(f"Staged TB710FU {rev[:10]} 0042, 2560x1600 RGhA only", flush=True)
-
-
 def stage_ws_post_submit(src: Path) -> None:
     """Keep the M5 inline submission; only the consumer may accept its wait."""
     root = ROOT / "gpu/native"
@@ -1284,59 +1259,6 @@ def stage_ws_adaptive(src: Path, work_root: Path) -> None:
     if 'lto = "fat"' not in cargo:
         raise RuntimeError("expected upstream release LTO = fat in Cargo.toml")
     print("Verified upstream #95 live panel pacing and release LTO", flush=True)
-
-
-def stage_ws_tiles(src: Path) -> None:
-    """Reuse 24d15979's standalone 2D TILE6_3 allocator, with the M7 SYSMEM emitter.
-
-    Do not enable the A750 chip-wide switch, shared tiling, GMEM or UBWC.
-    Pixel storage owned by another process always keeps the owner's layout.
-    """
-    objc = src / "objc/NativeAdrenoMetalV2"
-    target = objc / "NativeAdrenoMetalV2.mm"
-    text = target.read_text()
-    shutil.copyfile(ROOT / "gpu/native/GaokunPrivateTile.h", objc / "GaokunPrivateTile.h")
-    anchor = "static inline BOOL nm_v2_is_window_server_proc(void) {"
-    text = must_replace(text, anchor, """#include "GaokunPrivateTile.h"
-// Allocation counts only. The trigger-gated CPU report contains no buffer IDs.
-static std::atomic<unsigned> gkTiles[6]{};
-""" + anchor, "M8 tile counters")
-    anchor = '        fprintf(fp, "  GK_POST:'
-    text = must_replace(text, anchor, r'''        fprintf(fp, "  GK_TEX: private=%u shared=%u selected=%u tiled=%u iosurface=%u heap=%u\n",
-                gkTiles[0].load(), gkTiles[1].load(), gkTiles[2].load(),
-                gkTiles[3].load(), gkTiles[4].load(), gkTiles[5].load());
-''' + anchor, "full-size texture summary")
-    anchor = "    const BOOL sDisableUbwc = sDisableUbwcEnv || (chipId == 0x06090000u && !sForceUbwcEnv);"
-    text = must_replace(text, anchor, anchor + r'''
-    static const bool gkAllowTile = [] {
-        const char *disabled = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
-        return (!disabled || !disabled[0]) && nm_v2_bootarg_set("gkh=7") &&
-               nm_v2_bootarg_set("gkl=1") && nm_v2_is_window_server_proc();
-    }();
-    const bool gkScreen = desc.width == 2560 && desc.height == 1600 &&
-                          desc.pixelFormat == MTLPixelFormatRGBA16Float;
-    if (gkScreen) ++gkTiles[desc.storageMode == MTLStorageModePrivate ? 0 : 1];''',
-                        "M8 opt-in, before standalone allocation")
-    anchor = "    if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&"
-    text = must_replace(text, anchor, """    const bool gkTile = gkScreen && gk_private_target(desc, fmt, chipId, gkAllowTile,
-                                                           nm_v2_is_window_server_proc());
-    if (gkTile) ++gkTiles[2];
-    if ((gkTile || nm_v2_tiled63_mips_enabled(chipId)) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&""",
-                        "use upstream single-level tiled color path")
-    anchor = '                nm_v2_log_tex_layout("st_t63", desc, fmt, NM_LAYOUT_TILED_6_3, tiled.total_bo_bytes);'
-    before, tile = text.split("    const bool gkTile =")
-    tile = must_replace(tile, anchor, "                if (gkTile) ++gkTiles[3];\n" + anchor, "tiled allocation")
-    text = before + "    const bool gkTile =" + tile
-    anchor = "    const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);"
-    text = must_replace(text, anchor, anchor + """
-    if (desc.width == 2560 && desc.height == 1600 && desc.pixelFormat == MTLPixelFormatRGBA16Float)
-        ++gkTiles[4];""", "count imports without changing them")
-    anchor = "- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {"
-    text = must_replace(text, anchor, anchor + """
-    if (desc && desc.width == 2560 && desc.height == 1600 && desc.pixelFormat == MTLPixelFormatRGBA16Float)
-        ++gkTiles[5];""", "heap counter")
-    target.write_text(text)
-    print("Staged A690 M8 standalone private WindowServer tiles", flush=True)
 
 
 def stage_ws_capture_fix(src: Path) -> None:
@@ -1508,37 +1430,10 @@ def stage_ws_gmem(src: Path) -> None:
     print('Staged A690 M9 (gkh=8): 4 MiB on-chip GMEM binning + standalone private 2D color UBWC 4.0', flush=True)
 
 
-def report_ws_compute_blur(src: Path) -> None:
-    """Count imageblock setup attempts and successful pipeline binds, not completed frames."""
-    path = src / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-    text = path.read_text()
-    marks = (
-        ("static std::atomic<uint32_t> gGkM9Flags{0u};", "static std::atomic<uint32_t> gGkCvBlur[4]{};"),
-        ("        const NSUInteger w = _imageblockWidth ?: threadsPerThreadgroup.width;",
-         "        gGkCvBlur[1].fetch_add(1u, std::memory_order_relaxed);"),
-        ("    if (![self _flushComputePipeline]) return;",
-         "    if (_pipeline->_imageblockSampleBytes) gGkCvBlur[2].fetch_add(1u, std::memory_order_relaxed);"),
-        ("    const BOOL pipelineJustChanged = _computePipelineDirty;",
-         "    if (!_pipeline->_imageblockSampleBytes) gGkCvBlur[3].fetch_add(1u, std::memory_order_relaxed);"),
-    )
-    for anchor, extra in marks:
-        text = must_replace(text, anchor, anchor + "\n" + extra, "WindowServer compute blur counters")
-    ret = "            return sWsApple4;"
-    text = must_replace(text, ret,
-                        "            if (sWsApple4) gGkCvBlur[0].store(1u, std::memory_order_relaxed);\n" + ret,
-                        "WindowServer Apple4 policy counter")
-    marker = '        fprintf(fp, "  GK_M9:'
-    report = ('        fprintf(fp, "  GK_BLUR: enabled=%u img=%u ok=%u other=%u\\n", '
-              'gGkCvBlur[0].load(), gGkCvBlur[1].load(), gGkCvBlur[2].load(), gGkCvBlur[3].load());\n')
-    # Standalone 0x10005u and ShaderWrite UBWC exclusions are enforced in common M6/M9 staging.
-    path.write_text(must_replace(text, marker, report + marker, "WindowServer compute blur report"))
-
-
-def stage_m9(work: Path, *, compute_blur: bool = False, sync_video_planes: bool = False) -> Path:
+def stage_m9(work: Path) -> Path:
     """The Linux cross build and the signed macOS plugin use the same M9 source tree."""
-    src, _ = stage_full_a690_tree(work, ws_compute_blur=compute_blur)
-    if sync_video_planes:
-        stage_recycled_video_planes(src)
+    src, _ = stage_full_a690_tree(work)
+    stage_recycled_video_planes(src)
     stage_ws_post_submit(src)
     stage_ws_adaptive(src, work)
     stage_iosurface_views(src)
@@ -1546,79 +1441,18 @@ def stage_m9(work: Path, *, compute_blur: bool = False, sync_video_planes: bool 
     stage_ws_gmem(src)
     patch = ROOT / "gpu/native/nm-filter-waves.patch"
     subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=src, check=True)
-    if compute_blur:
-        report_ws_compute_blur(src)
     return src
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--work-dir", type=Path, default=OUT_ROOT)
-    ap.add_argument("--skip-tier-a", action="store_true")
-    ap.add_argument("--skip-tier-b", action="store_true")
-    profile = ap.add_mutually_exclusive_group()
-    profile.add_argument("--ws-scanout", action="store_true", help="Build separate A690 TB710FU 0042 candidate")
-    profile.add_argument("--ws-post-submit", action="store_true", help="Build separate A690 M6 guarded wait candidate")
-    profile.add_argument("--ws-adaptive", action="store_true", help="A690 M7 live panel clock on top of M6")
-    profile.add_argument("--ws-tiles", action="store_true", help="M8 private compositor color targets with gkh=7")
-    profile.add_argument("--ws-gmem", action="store_true", help="M9 A690 4 MiB GMEM binning + private color UBWC4 with gkh=8")
-    ap.add_argument("--sync-video-planes", action="store_true",
-                    help="M9: refresh reused non-coherent NV12/P010 IOSurface imports")
-    ap.add_argument("--ws-compute-blur", action="store_true",
-                    help="use NativeMetal's WindowServer-only Apple4 compute blur on the M9 build")
-    ap.add_argument("--ws-capture-fix", action="store_true",
-                    help="add NativeMetal 7b8620c compositor capture-sync exemption (with --ws-tiles or --ws-gmem)")
-    args = ap.parse_args()
-    if args.sync_video_planes and not args.ws_gmem:
-        ap.error("--sync-video-planes applies to the separate M9 candidate")
-    if args.ws_compute_blur and not (args.ws_gmem and args.ws_capture_fix):
-        ap.error("--ws-compute-blur requires --ws-gmem and --ws-capture-fix")
-    if args.ws_capture_fix and not (args.ws_tiles or args.ws_gmem):
-        ap.error("--ws-capture-fix extends the M8 --ws-tiles or M9 --ws-gmem release")
-    if (args.ws_tiles or args.ws_gmem) and (args.skip_tier_a or args.skip_tier_b):
-        ap.error("tile/gmem qualification requires both tiers")
-
-    os.umask(0o077)
+def build_m9(work: Path) -> None:
     check_pins()
-    work_root = args.work_dir.resolve()
-    if (args.ws_scanout or args.ws_post_submit or args.ws_adaptive or args.ws_tiles or args.ws_gmem) and (work_root == OUT_ROOT.resolve() or work_root.exists()):
-        ap.error("WS trials require a new, separate --work-dir")
-    work_root.mkdir(parents=True, exist_ok=True)
-    src, _ = stage_full_a690_tree(work_root, ws_compute_blur=args.ws_compute_blur)
-    if args.sync_video_planes:
-        stage_recycled_video_planes(src)
-    if args.ws_scanout:
-        stage_ws_scanout(src)
-    if args.ws_post_submit or args.ws_adaptive or args.ws_tiles or args.ws_gmem:
-        stage_ws_post_submit(src)
-    if args.ws_adaptive or args.ws_tiles or args.ws_gmem:
-        stage_ws_adaptive(src, work_root)
-    if args.ws_tiles or args.ws_gmem:
-        stage_iosurface_views(src)
-    if args.ws_tiles:
-        stage_ws_tiles(src)
-    if args.ws_capture_fix:
-        stage_ws_capture_fix(src)
-    if args.ws_gmem:
-        stage_ws_gmem(src)
-        patch = ROOT / "gpu/native/nm-filter-waves.patch"
-        subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=src, check=True)
-    if args.ws_compute_blur:
-        report_ws_compute_blur(src)
-
-    if not args.skip_tier_a:
-        if args.sync_video_planes:
-            test_recycled_planes(work_root, src)
-        test_private_memory(work_root, src)
-        test_air_cache(work_root, src)
-        run_tier_a_host_e2e(work_root, src)
-        test_heap_ubwc(work_root, src)
-        if args.ws_tiles or args.ws_gmem:
-            test_ws_tiles(work_root, src)
-    if not args.skip_tier_b:
-        bundle = build_signed_arm64e_bundle(work_root, src)
-        run_tier_b_live_dlopen_probe(work_root, src, bundle)
-
-
-if __name__ == "__main__":
-    main()
+    work.mkdir(parents=True, exist_ok=False)
+    src = stage_m9(work)
+    test_recycled_planes(work, src)
+    test_private_memory(work, src)
+    test_air_cache(work, src)
+    run_tier_a_host_e2e(work, src)
+    test_heap_ubwc(work, src)
+    test_ws_tiles(work, src)
+    bundle = build_signed_arm64e_bundle(work, src)
+    run_tier_b_live_dlopen_probe(work, src, bundle)

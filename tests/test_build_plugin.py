@@ -15,54 +15,40 @@ import build_plugin
 
 
 class BuildPluginWrapperTests(unittest.TestCase):
-    def _fake_impl(self, seen: list[list[str]]) -> None:
-        seen.append(list(sys.argv[1:]))
-        if "--work-dir" in sys.argv:
-            work = Path(sys.argv[sys.argv.index("--work-dir") + 1])
-            (work / "NativeAdrenoMetal.bundle/Contents/MacOS").mkdir(parents=True, exist_ok=True)
-            (work / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").write_bytes(b"bin")
-            (work / "bundle-receipt.json").write_text('{"backend":"native_adreno690"}\n')
+    @staticmethod
+    def fake_m9(work: Path) -> None:
+        exe = work / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"bin")
+        (work / "bundle-receipt.json").write_text('{"backend":"native_adreno690"}')
 
-    def test_default_uses_m9_and_publishes_latest(self) -> None:
-        seen: list[list[str]] = []
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with mock.patch.object(build_plugin, "_ROOT", root), \
-                 mock.patch.object(build_plugin._impl, "main", side_effect=lambda: self._fake_impl(seen)):
-                build_plugin.main([])
-            self.assertEqual(len(seen), 1)
-            self.assertEqual(seen[0][:3], list(build_plugin.DEFAULT_M9_ARGS))
-            self.assertIn("--work-dir", seen[0])
-            pub = root / ".build/nm_a690_plugin"
+    def test_default_uses_m9_and_cleans_intermediates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_plugin, "_ROOT", Path(tmp)), \
+                mock.patch.object(build_plugin._impl, "build_m9", side_effect=self.fake_m9) as build:
+            build_plugin.main([])
+            pub = Path(tmp) / ".build/nm_a690_plugin"
+            build.assert_called_once()
+            self.assertFalse(build.call_args.args[0].exists())
             self.assertTrue((pub / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").is_file())
             self.assertTrue((pub / "bundle-receipt.json").is_file())
 
-    def test_explicit_flags_without_workdir_still_publish(self) -> None:
-        seen: list[list[str]] = []
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with mock.patch.object(build_plugin, "_ROOT", root), \
-                 mock.patch.object(build_plugin._impl, "main", side_effect=lambda: self._fake_impl(seen)):
-                build_plugin.main(["--ws-gmem", "--ws-capture-fix", "--sync-video-planes"])
-            pub = root / ".build/nm_a690_plugin"
-            self.assertTrue((pub / "bundle-receipt.json").is_file())
+    def test_custom_workdir_uses_same_m9_without_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_plugin, "_ROOT", Path(tmp)), \
+                mock.patch.object(build_plugin._impl, "build_m9", side_effect=self.fake_m9) as build:
+            work = Path(tmp) / "separate"
+            build_plugin.main(["--work-dir", str(work)])
+            build.assert_called_once_with(work.resolve())
+            self.assertTrue((work / "bundle-receipt.json").is_file())
+            self.assertFalse((Path(tmp) / ".build/nm_a690_plugin").exists())
 
-    def test_explicit_workdir_keeps_isolated_without_overwriting_latest(self) -> None:
-        seen: list[list[str]] = []
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            custom = root / "isolated"
-            with mock.patch.object(build_plugin, "_ROOT", root), \
-                 mock.patch.object(build_plugin._impl, "main", side_effect=lambda: self._fake_impl(seen)):
-                build_plugin.main(["--ws-gmem", "--work-dir", str(custom)])
-            self.assertTrue((custom / "bundle-receipt.json").is_file())
-            self.assertFalse((root / ".build/nm_a690_plugin/bundle-receipt.json").exists())
-
-    def test_help_passes_through_without_adding_workdir(self) -> None:
-        seen: list[list[str]] = []
-        with mock.patch.object(build_plugin._impl, "main", side_effect=lambda: seen.append(list(sys.argv[1:]))):
-            build_plugin.main(["--help"])
-        self.assertEqual(seen, [["--help"]])
+    def test_unverified_plugin_never_replaces_previous_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_plugin, "_ROOT", Path(tmp)), \
+                mock.patch.object(build_plugin._impl, "build_m9"):
+            pub = Path(tmp) / ".build/nm_a690_plugin"
+            self.fake_m9(pub)
+            with self.assertRaises(RuntimeError):
+                build_plugin.main([])
+            self.assertEqual((pub / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").read_bytes(), b"bin")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import plistlib
 import shutil
 import subprocess
 import sys
@@ -19,7 +18,6 @@ AIR = NM / "cpp/air-to-nir"
 M2V = upstream_repo("metal2vulkan-latest")
 SIMD = M2V / "crates/metal2vulkan/src/lower/simd/group.rs"
 CHIP = "0x06090000"
-BASELINE = ROOT / "evidence/26c62-nm-air.json"
 IR3_POLICY = {
     "NM_AIR_W128_MAX_REG": "0",
     "NM_AIR_NO_W8_OCC_RETRY": "1",
@@ -194,8 +192,6 @@ def a690_compiler_flags():
         link = ["-Wl,--start-group", *lib_paths, "-Wl,--end-group",
                 "-L" + str(zstd_dir), "-lz", "-lzstd", "-lpthread", "-lm"]
     return cmd, link
-SYSTEM_LIBS = ("Frameworks/CoreImage", "PrivateFrameworks/RenderBox",
-               "Frameworks/QuartzCore", "PrivateFrameworks/SkyLight")
 
 
 def stage_compiler_policy(cabi, pipeline, *, direct_constants=False):
@@ -465,46 +461,20 @@ def probe(compiler, libraries):
     return reports
 
 
-def check_26c62(reports):
-    if not BASELINE.is_file():
-        return
-    expected = json.loads(BASELINE.read_text())
-    if reports.keys() != expected.keys():
-        raise ValueError("input metallib digests differ from 26C62 baseline")
-    for key, row in reports.items():
-        old = expected[key]
-        if (any(row[k] != old[k] for k in ("entries", "skipped_vis", "skipped_nobc"))
-                or any(row[k] < old[k] for k in ("pass", "pass_fc0"))
-                or any(n > old["errs"].get(err, 0) for err, n in row["errs"].items())):
-            raise ValueError(f"A690 offline regression: {row['library']}")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("libraries", nargs="*", type=Path)
     parser.add_argument("--rotate", action="store_true",
                         help="verify GaokunRotate AIR -> IR3 -> PM4 after make local-rotate")
-    parser.add_argument("--check-26c62", type=Path, metavar="ROOT",
-                        help="check four system libraries against the offline 26C62 baseline")
     parser.add_argument("--queue", action="store_true", help="also validate and build the arm64e rotation queue")
     parser.add_argument("--emit-inc", action="store_true", help="write .build/native/rotate/GaokunRotateIR3.inc without Darwin queue link")
     args = parser.parse_args()
     if (args.queue or args.emit_inc) and not args.rotate:
         parser.error("--queue/--emit-inc requires --rotate")
-    if args.libraries and args.check_26c62:
-        parser.error("choose explicit metallibs or --check-26c62 ROOT")
-    if not (args.libraries or args.check_26c62 or args.rotate):
-        parser.error("supply metallibs, --check-26c62 ROOT or --rotate")
+    if not (args.libraries or args.rotate):
+        parser.error("supply metallibs or --rotate")
     if args.rotate and not (ROOT / ".build/native/rotate/GaokunRotateAir.inc").is_file():
         parser.error("missing GaokunRotate AIR, run make local-rotate first")
-    if args.check_26c62:
-        system = args.check_26c62 / "System/Library"
-        version = plistlib.loads((system / "CoreServices/SystemVersion.plist").read_bytes())
-        if version["ProductBuildVersion"] != "26C62":
-            parser.error("expected a 26C62 system image")
-        for name in SYSTEM_LIBS:
-            filename = "SkyLightShaders.air64.metallib" if name.endswith("SkyLight") else "default.metallib"
-            args.libraries.append(system / f"{name}.framework/Versions/A/Resources" / filename)
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         if args.rotate:
@@ -516,5 +486,3 @@ if __name__ == "__main__":
             compiler = build(Path(tmp))
             reports = probe(compiler, args.libraries)
             print(json.dumps(reports, indent=2, sort_keys=True))
-            if args.check_26c62:
-                check_26c62(reports)

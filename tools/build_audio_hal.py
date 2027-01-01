@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build and test the 26C62 speaker or microphone HAL. Never install or restart CoreAudio."""
+"""Build and test the 26C91 speaker or microphone HAL. Never install or restart CoreAudio."""
 from __future__ import annotations
 
 import argparse

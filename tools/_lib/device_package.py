@@ -340,11 +340,11 @@ def options(raw):
         del values[WIFI_EARLY]
     if WIFI_EARLY in values:
         require(release_os.ACTIVE and values.get(WIFI_PROBE) == "5",
-                "early Wi-Fi requires the 26C62 ath11k desktop")
+                "early Wi-Fi requires the 26C91 ath11k desktop")
     if values.get(CPU8) == "0":
         del values[CPU8]  # regenerate the exact baseline, even at 1023 B
     if CPU8 in values:
-        require(release_os.ACTIVE, "CPU8 requires 26C62")
+        require(release_os.ACTIVE, "CPU8 requires 26C91")
     if values.get(VIDEO_VP9) == "1":
         require(values.get(VIDEO_VT) == "1", "gk-vp9=1 requires gk-vt=1")
     if values.get(VIDEO_VT) == "1":
@@ -359,9 +359,9 @@ def options(raw):
             implied.remove(ESP_RW)
             values[ESP_RW] = "0"
         require(release_os.ACTIVE and values.get(ESP_RW) != "1",
-                "USB trial boot requires shared 26C62 and a read-only ESP")
+                "USB trial boot requires shared 26C91 and a read-only ESP")
     if ESP_RW in values:
-        require(release_os.ACTIVE, "p5 writes require shared 26C62 layout")
+        require(release_os.ACTIVE, "ESP writes require shared 26C91 layout")
     if values.get(LIVE_BO) == "5":
         require(values.get(SWAP_DISPATCH) == "1", "parallel imports require the M5 work-loop baseline")
     if SWAP_DISPATCH in values:
@@ -379,7 +379,7 @@ def options(raw):
                 "bounded retries require the original half-float M6/M7 desktop")
     if values.get(GPU_TTBR, "0") != "0":
         require(release_os.ACTIVE and values.get(NM_PROBE) == "6" and values.get(GK_PT) != "1",
-                "per-process GPU tables require the 26C62 NativeMetal desktop without the table probe")
+                "per-process GPU tables require the 26C91 NativeMetal desktop without the table probe")
     if values.get(UBWC_SCAN) == "1":
         require(values.get(DPU_PAIR) == "9" and values.get(HANDOFF_RETRY) in ("7", "8")
                 and values.get(LIVE_WAKE) == "1" and values.get(CA_8BIT, "0") == "0",
@@ -411,15 +411,15 @@ def options(raw):
         require(release_os.ACTIVE and values.get(NM_PROBE)=="6" and
                 values.get(DISPLAY_IRQ)==values.get(LIVE_DCVS)=="1" and values.get(LIVE_BO) in SCOPED_MODES and
                 not any(values.get(k, "0")!="0" for k in (DPU_HZ, MDSS_ROUTE, LIVE_COH, NM_SANDBOX)),
-                "dual GPU outputs require the 26C62 60 Hz mode 6 IRQ baseline")
+                "dual GPU outputs require the 26C91 60 Hz mode 6 IRQ baseline")
     if values.get(LIVE_COH) == "1":
         require(release_os.ACTIVE and values.get(NM_PROBE)=="6" and
                 values.get(DISPLAY_IRQ)==values.get(LIVE_BO)==values.get(LIVE_DCVS)=="1" and
                 values.get(DPU_HZ) != "120",
-                "coherence requires the 26C62 60 Hz mode 6 IRQ baseline")
+                "coherence requires the 26C91 60 Hz mode 6 IRQ baseline")
     if values.get(NM_SANDBOX) == "1":
         require(release_os.ACTIVE and values.get(LIVE_COH, "0") == "0",
-                "NM sandbox requires 26C62 without gk-coh")
+                "NM sandbox requires 26C91 without gk-coh")
     if values.get(DISPLAY_IRQ) == "1":
         if values.get(DPU_HZ) == "120":
             require(release_os.ACTIVE and values.get(NM_PROBE) == "6" and

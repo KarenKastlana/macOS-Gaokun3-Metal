@@ -168,7 +168,7 @@ def _sanitize_sdk_tbds(sdk: Path) -> None:
         print(f"[plugin-cross] Sanitized arm64e.x* TAPI tags in {patched} staged .tbd files for lld", flush=True)
 
 
-def stage_and_cross(work: Path, sdk: Path, *, sync_video_planes: bool = True) -> None:
+def stage_and_cross(work: Path, sdk: Path) -> None:
     """Phase 1 (ARM64 Linux host): stage M9 tree, cross-compile Mesa, Rust (+PAC), pm4, shim, air-to-nir."""
     import build_nm_a690_plugin as plugin
     from toolchain import llvm_tool, rust_env, verify_arm64e
@@ -185,7 +185,7 @@ def stage_and_cross(work: Path, sdk: Path, *, sync_video_planes: bool = True) ->
     # 1. Stage pinned M9 NativeMetal + A690 PM4 + Gen6 AIR + Weather + video-planes tree
     #    in /tmp so `git apply --no-index` never sees the parent repository's .git directory.
     with tempfile.TemporaryDirectory(prefix="gk3-m9-stage-") as td:
-        staged_src = plugin.stage_m9(Path(td), sync_video_planes=sync_video_planes)
+        staged_src = plugin.stage_m9(Path(td))
         src = work / "src"
         if src.exists():
             shutil.rmtree(src)
@@ -547,12 +547,11 @@ def main() -> None:
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--sdk", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=BUILD / "nm_a690_plugin")
-    ap.add_argument("--no-video-planes", action="store_true")
     args = ap.parse_args()
     if args.stage_and_cross:
         if not args.sdk:
             ap.error("--stage-and-cross requires --sdk")
-        stage_and_cross(args.work_dir, args.sdk, sync_video_planes=not args.no_video_planes)
+        stage_and_cross(args.work_dir, args.sdk)
     elif args.build_kernel_shaders:
         build_kernel_shaders(args.work_dir)
     else:
