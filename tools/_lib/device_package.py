@@ -727,6 +727,24 @@ def usb_memory_adt(original, node):
 full_memory_adt = usb_memory_adt
 
 
+def group_boot_adt(dt, layout):
+    """Select System media by its own UUID, report the paired group to macOS."""
+    nodes = props(dt)
+    chosen = nodes["/device-tree/chosen"]
+    os_id, group_id = ((layout[k] + "\0").encode("ascii") for k in ("os", "data"))
+    require(len(os_id) == len(group_id) == 37 and os_id != group_id, "invalid boot group")
+    require(os_id[:-1] in chosen.get("root-matching", b""), "wrong System root match")
+    for key in ("boot-uuid", "apfs-preboot-uuid"):
+        prior = chosen.get(key)
+        require(prior in (os_id, group_id), "unexpected ADT " + key)
+        head = struct.pack("<32sI", key.encode("ascii"), len(prior))
+        require(dt.count(head + prior) == 1, "ambiguous ADT " + key)
+        dt = dt.replace(head + prior, head + group_id, 1)
+        chosen[key] = group_id
+    require(props(dt) == nodes, "boot group changed unrelated ADT properties")
+    return dt
+
+
 def flat_panel_default(folder):
     """Follow the validated candidate build even when exporting a saved package."""
     return json.loads((folder / "device.json").read_text())["build"] == release_os.BUILD
@@ -981,7 +999,7 @@ def menu(release=STABLE, *, single=False, flags=""):
         _MENU_HEADER
         + f'''[[entry]]
 id = "{ENTRY}"
-title = "macOS 27.3 - {release} Gaokun3"
+title = "macOS 27.3.1 - {release} Gaokun3"
 type = "xnu"
 path = "Payloads/kernel-d31.macho"
 args = "{" ".join(args)}"
@@ -1036,6 +1054,9 @@ def adt(path, desktop=True, *, build=release_os.BUILD, legacy=False):
         if name is not None:
             require(new["/device-tree/product"].get("product-soc-name")
                     == name.encode("ascii") + b"\0", "generated board SoC name")
+    layout = release_os.layout()
+    if "preboot" in layout:
+        return group_boot_adt(dt, layout)
     return dt
 
 

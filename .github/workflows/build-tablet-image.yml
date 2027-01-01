@@ -524,7 +524,7 @@ jobs:
           retention-days: 1
 
   # ============================================================================
-  # Stage A.3 — Portable 4-volume APFS Shared.raw assembly (macos-15-intel, ZERO compile)
+  # Stage A.3 — Portable 5-volume APFS Shared.raw assembly (macos-15-intel, ZERO compile)
   # ============================================================================
   apfs-macos:
     name: Assemble 26C91 APFS Shared.raw & policy (macos-15-intel, no compilation)
@@ -955,6 +955,7 @@ jobs:
                flash-gaokun3.sh, identity.py, grow_apfs.py,
                Shared.raw.zst.sha256 + Shared.raw.zst.part-* (for full install).
 
+               Upgrading from the older four-volume layout requires a backup and full reflash.
                Match BUILD-INFO.txt to the intended commit and run. Verify with sha256sum -c SHA256SUMS.
                Keep the ESP and all APFS parts from the same run. No manual concatenation is needed.
 

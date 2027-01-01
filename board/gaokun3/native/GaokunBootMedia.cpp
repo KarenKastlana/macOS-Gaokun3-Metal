@@ -25,11 +25,11 @@ extern volatile dev_t native_owner_cache_selected_device, native_owner_cache_mou
 
 namespace {
 enum State : unsigned { NotRequested, Waiting, Published, NoMatch, Invalid, NoMemory };
-unsigned states[3]; // p7 SystemOS, p8 AppOS, p9 Data
+unsigned states[4]; // SystemOS, AppOS, Data, Preboot
 }
 
 extern "C" int gaokun_wait_boot_media(const char *uuid, unsigned part) {
-    if (part < 7 || part > 9 || !uuid || strlen(uuid) != 36) return EINVAL;
+    if (part < 7 || part > 10 || !uuid || strlen(uuid) != 36) return EINVAL;
     auto &state = states[part-7];
     auto *query = IOService::serviceMatching("IOMedia");
     auto *properties = OSDictionary::withCapacity(1);

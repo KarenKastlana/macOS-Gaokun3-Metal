@@ -224,6 +224,18 @@ class MakeSharedApfsTests(unittest.TestCase):
 
         with mock.patch.object(shared_apfs, "runs", side_effect=walk):
             self.assertEqual(len(shared_apfs.inventory(None, lib, layout)), 4)
+            lib.ROLES["B"] = 16
+            pb = bytearray(4096)
+            pb[240:256] = uuid.uuid4().bytes
+            volumes.append((4, 0, 5, pb))
+            full = dict(layout, preboot=str(uuid.UUID(bytes=bytes(pb[240:256]))))
+            with self.assertRaisesRegex(ValueError, "wrong Preboot role"):
+                shared_apfs.inventory(None, lib, full)
+            struct.pack_into("<H", pb, 964, 16)
+            self.assertEqual(shared_apfs.inventory(None, lib, full)["preboot"], [(5, 1)])
+            with self.assertRaisesRegex(ValueError, "slots"):
+                shared_apfs.inventory(None, lib, layout)
+            volumes.pop()
             with self.assertRaisesRegex(ValueError, "wrong physical store"):
                 shared_apfs.inventory(None, lib, dict(layout, bytes=36 << 30))
             volumes[0][-1][1008:1024] = uuid.uuid4().bytes
@@ -350,6 +362,16 @@ class MakeSharedApfsTests(unittest.TestCase):
         # directories without a service storage class stay unrestricted.
         self.assertEqual(msa.compute_preserved_data_flags("System", msa.SF_RESTRICTED, b""), 0)
         self.assertEqual(msa.compute_preserved_data_flags("Users/gaokun", msa.SF_RESTRICTED, None), 0)
+
+    def test_apple_install_sandbox_is_on_data_and_retains_template_protection(self):
+        self.assertTrue(msa.INSTALLER_SANDBOX.startswith(msa.KEEP_PREFIXES))
+        for name, marker in ((msa.APPLE_INSTALL_ROOT, b""), (msa.INSTALLER_SANDBOX, None)):
+            flags = msa.compute_preserved_data_flags(name, msa.SF_RESTRICTED | msa.UF_COMPRESSED, marker)
+            self.assertEqual(flags, msa.SF_RESTRICTED)
+            msa.verify_restricted_rootless_invariant(name, flags, marker, marker)
+        with self.assertRaises(RuntimeError):
+            msa.verify_restricted_rootless_invariant(msa.APPLE_INSTALL_ROOT, msa.SF_RESTRICTED, b"", None)
+        self.assertEqual(msa.build_arg_parser().parse_args([]).real_name, "gaokun")
 
     def test_parse_fsroot_rootless_xattrs_and_restricted_guard(self) -> None:
         """Verify APFS_TYPE_XATTR parsing and fail-closed SF_RESTRICTED invariant."""

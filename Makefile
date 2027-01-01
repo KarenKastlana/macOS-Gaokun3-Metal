@@ -16,7 +16,7 @@ help:
 	@echo "  make fetch             Clone/checkout pinned upstreams into .build/{upstream,src}/"
 	@echo "  make image-tools       Fetch IPSW and shared APFS helper pins only"
 	@echo "  make images            Verify local 26C91 IPSW (REMOTE=1 for Apple HTTP range fetch)"
-	@echo "  make shared-apfs       Build rootless 4-volume Shared.raw + layout.json (macOS)"
+	@echo "  make shared-apfs       Build rootless 5-volume Shared.raw + layout.json (macOS)"
 	@echo "  make shared            Assemble Shared.raw from Data.dbr + three DMGs (macOS)"
 	@echo "  make layout            Bind an existing Shared.raw to target.json offline"
 	@echo "  make check-images      Disposable macOS 4-volume APFS smoke test"

@@ -25,7 +25,7 @@
 - **`efi-linux`（`ubuntu-24.04-arm`）**：编译 `UniXNU.efi`、`DarwinBoot.efi`、`Gaokun3SlBounce.efi`、`AdspTrial.efi`（读取仓库内置 `firmware/qcadsp8280.mbn`）。
 - **`audio-hal-idroid`（`ubuntu-24.04-arm` + iDroid，独立缓存）**：编译并签名 `GaokunAudio.driver`、`GaokunMic.driver`，尽早解锁 `apfs-macos` 并行组装。
 - **`darwin-userspace-idroid`（`ubuntu-24.04-arm` + iDroid，独立缓存）**：编译 `libAth11kCore.a`、交叉编译 Mesa + M9 `NativeAdrenoMetal.bundle`，并在原生 Linux 上编译校验全部 5 份内核旋转 IR3 着色器。
-- **`apfs-macos`（`macos-15-intel`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作四卷共享 APFS 镜像 `Shared.raw`（完整保留 `Data` 卷服务目录 `com.apple.rootless` / `SF_RESTRICTED` 属性），自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
+- **`apfs-macos`（`macos-15-intel`，零编译）**：通过 HTTP Range 按需拉取 Apple 26C91 DMG，制作五卷共享 APFS 镜像 `Shared.raw`（完整保留 `Data` 卷服务目录 `com.apple.rootless` / `SF_RESTRICTED` 属性），自动将 `GaokunAudio.driver`、`GaokunMic.driver` 与 `firmware/qcvss8280.mbn` 预装进 `Data` 卷，仅向 Stage B 传递纯哈希策略（`layout.json`、`System.vroot`、`GaokunImages.h`）。
 - **`kernel-idroid`（`ubuntu-24.04-arm` + iDroid）**：先在 Linux 宿主机校验 `tcblaunch.exe` SHA-256，然后在 iDroid 内编译 `26C91` XNU 内核并直接运行 `esp_export.py`（保留完整 `codesign` 与 `xcrun dyld_info` 签名校验），退出 iDroid 后在 Linux 校验导出清单和内核 `GK3LAY01` 布局绑定并用 `mtools` 生成 1 GiB FAT32 `MAC27EFI.img.zst` 打包发布。
 
 ### 1. 配置 `build.env` 并触发云端构建
@@ -82,7 +82,7 @@ sudo dnf install -y gdisk zstd mtools parted
    选择 1 GiB 的 `MAC27EFI` 和不小于基础镜像的 `macOS` 分区。更大目标必须已是名为 `macOS` 的 Apple_APFS，容量须为 4 KiB 整数倍。脚本保持分区边界，写入后把容器扩回原分区大小。设备身份可以继承，个人文件需要另行备份。
 
 3. **仅更新内核 / EFI（保留现有 `Data` 与 APFS 容器）**：
-   - 使用 `--esp-only`（脚本会先严格核对现有 APFS 容器与全部四卷 UUID，并自动备份旧 `MAC27EFI`）：
+   - 使用 `--esp-only`（脚本会先严格核对现有 APFS 容器与全部五卷 UUID，并自动备份旧 `MAC27EFI`）：
      ```bash
      sudo bash ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p7 --esp-only --dir .
      ```
@@ -147,9 +147,18 @@ MAC27EFI/
             └── kernel-rw2.macho.gpuaddon        # 打包的 M9 NativeAdrenoMetal.bundle + apfs_boot_util
 ```
 
-### 2. APFS 容器（`Shared.raw`，单容器四卷共享）
+### 2. APFS 容器（`Shared.raw`，五卷共享）
 
-- **`System`、`SystemOS`、`AppOS`（只读封签卷）**：直接来自 Apple 官方 `26C91` 明文 DMG，**零修改**，运行时由 `kernel-rw2.macho.vroot` 做只读哈希校验。
+| 角色或卷 | 挂载点 | 用途 |
+|---|---|---|
+| System / Macintosh HD | `/` | 只读根卷。与 Data 同组，安装器按卷组解析可写路径 |
+| Data | `/System/Volumes/Data` | 应用、用户目录、可写系统数据、安装沙箱 |
+| Preboot | `/System/Volumes/Preboot` | 独立的 APFS 启动卷，提供两个组件挂载点 |
+| SystemOS | `/System/Volumes/Preboot/Cryptexes/OS` | 密封的系统组件和动态链接共享缓存 |
+| AppOS | `/System/Volumes/Preboot/Cryptexes/App` | 密封的应用组件 |
+
+旧四卷安装缺少 Preboot，无法只换 EFI 升级为五卷。请先把需要的文件备份到其他磁盘，再完整重装。日后只换内核时仍需使用匹配这组卷 UUID 的启动包。
+
 - **`Data` 卷（可读写卷）**附加内容：
 
 ```text
@@ -249,6 +258,10 @@ ioreg -r -c GaokunAudio -w0
 ```
 
 视频工具见 [VideoToolbox 验收](board/gaokun3/VIDEO.md)。`up=1` 表示服务已经注册。播放或编码时还要查看硬件属性和实际输入、输出计数增量。
+
+### 命令行开发工具
+
+在桌面终端运行 `xcode-select --install`，用系统窗口确认。安装完成后用 `xcode-select -p` 和 `xcrun clang --version` 核对。若安装末尾报错，请检查 `/var/log/install.log`、`diskutil apfs listVolumeGroups`、`ls -ldO /Library/Apple` 和 `df -h /Library/Apple/System/Library/InstallerSandboxes`。最后一条应显示 Data 卷。不要通过降低系统防护来处理安装目录问题。
 
 ### 多系统引导提示（MateBook E Go 固件特性）
 

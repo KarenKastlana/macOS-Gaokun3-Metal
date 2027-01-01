@@ -13,7 +13,7 @@ Executes the full shared-APFS workflow automatically on macOS without sudo:
   3. Clones OS into Shared.raw, grows container to target size (--gib or exact --bytes),
      merges Data (role D, grouped with System role S) via apfs-add-volumes.py, adds and
      inverts AppOS and SystemOS via diskutil + apfs_invert, drains the APFS reaper, and
-     verifies the 4-volume container with /sbin/fsck_apfs -n, apfs_checkseal, and
+     verifies the five-volume container with /sbin/fsck_apfs -n, apfs_checkseal, and
      tools/_lib/shared_apfs.py inventory().
   4. Writes layout.json with exact build, container/volume UUIDs, bytes, and store_guid.
 """
@@ -79,13 +79,11 @@ TRUST_PINS = {
 }
 
 TEMPLATE_REL = "System/Library/Templates/Data"
-KEEP_PREFIXES = ("private/", "Users/", "Library/Preferences/", "Library/Keychains/")
-READONLY_DIRS = (
-    "Library/Apple",
-    "Library/Application Support/Apple",
-    "Library/Documentation",
-    "Library/WebServer",
-)
+# /Library is on Data. In particular, Apple's installer creates its
+# sandbox below /Library/Apple/System/Library before placing packages.
+KEEP_PREFIXES = ("private/", "Users/", "Library/")
+APPLE_INSTALL_ROOT = "Library/Apple"
+INSTALLER_SANDBOX = "Library/Apple/System/Library/InstallerSandboxes"
 DSLOCAL_REL = "private/var/db/dslocal/nodes/Default"
 SETUP_SKIP_REL = "Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
 KEYBOARD_TYPE_REL = "Library/Preferences/com.apple.keyboardtype.plist"
@@ -436,7 +434,7 @@ def compute_preserved_data_flags(rel: str, bflags: int, rootless_val: bytes | No
     """
     keep_restricted = bool(
         (bflags & SF_RESTRICTED)
-        and rootless_val
+        and (rootless_val or rel == APPLE_INSTALL_ROOT or rel.startswith(APPLE_INSTALL_ROOT + "/"))
         and rel not in UNRESTRICTED_BOOTSTRAP_DIRS
     )
     return (bflags & ~(SF_RESTRICTED | UF_COMPRESSED)) | (SF_RESTRICTED if keep_restricted else 0)
@@ -543,7 +541,11 @@ def verify_restricted_rootless_invariant(
     """Refuse to persist SF_RESTRICTED unless the matching com.apple.rootless xattr is on disk."""
     if not (want_flags & SF_RESTRICTED):
         return
-    if not want_rootless or got_rootless != want_rootless:
+    # Apple's installer tree has an empty marker on its root. Protected
+    # descendants may inherit that marker rather than carrying their own.
+    installer_child = rel_path.startswith(APPLE_INSTALL_ROOT + "/")
+    installer_root = rel_path == APPLE_INSTALL_ROOT and want_rootless is not None
+    if got_rootless != want_rootless or (not want_rootless and not (installer_root or installer_child)):
         raise RuntimeError(
             f"refusing to set SF_RESTRICTED without verified {ROOTLESS_XATTR} on {rel_path}: "
             f"want={want_rootless!r} got={got_rootless!r}"
@@ -610,7 +612,7 @@ def prepare_readable_os_clone(
         n, vo = inodes[ino]
         bflags, uid, gid, cm = struct.unpack_from("<IIIH", n.data, vo + 68)
         rval = rootless_by_ino.get(ino)
-        if rval:
+        if rval or (rval is not None and (rel == APPLE_INSTALL_ROOT or rel.startswith(APPLE_INSTALL_ROOT + "/"))):
             orig_rootless[rel] = rval
         orig_meta[rel] = (
             uid,
@@ -850,7 +852,7 @@ def build_rootless_data_cdr(
             )
             data_dev = att_data["system-entities"][0]["dev-entry"]
             try:
-                # Walk template directly: symlink READONLY_DIRS and non-KEEP files, copy kept files & dirs,
+                # Keep source symlinks. Materialize writable Data trees and preserve metadata,
                 # while applying exact Apple (uid, gid, mode, flags) captured from raw fsroot!
                 for cur, dirs, files in os.walk(template, followlinks=False):
                     cur_path = Path(cur)
@@ -866,10 +868,7 @@ def build_rootless_data_cdr(
                             rel_d, (0, 0, stat.S_IMODE(st.st_mode), 0)
                         )
                         dst_d = data_mnt / rel_d
-                        if rel_d in READONLY_DIRS:
-                            os.symlink(f"/{TEMPLATE_REL}/{rel_d}", dst_d)
-                            desired_meta[rel_d] = (o_uid, o_gid, 0o755, 0)
-                        elif stat.S_ISLNK(st.st_mode):
+                        if stat.S_ISLNK(st.st_mode):
                             os.symlink(os.readlink(src_d), dst_d)
                             desired_meta[rel_d] = (o_uid, o_gid, o_mode, 0)
                         else:
@@ -904,6 +903,12 @@ def build_rootless_data_cdr(
                             else:
                                 os.symlink(f"/{TEMPLATE_REL}/{rel_f}", dst_f)
                                 desired_meta[rel_f] = (o_uid, o_gid, 0o755, 0)
+
+                for required in (APPLE_INSTALL_ROOT, INSTALLER_SANDBOX):
+                    directory = data_mnt / required
+                    if (not directory.is_dir() or directory.resolve() != data_mnt.resolve() / required
+                            or directory.stat().st_dev != data_mnt.stat().st_dev):
+                        raise RuntimeError(f"Installer needs a real Data directory at {required}")
 
                 def ensure_root_dir(rel_p: str, mode: int = 0o755) -> Path:
                     parts = rel_p.split("/")
@@ -1105,6 +1110,8 @@ def build_rootless_data_cdr(
         for rel_path, (want_uid, want_gid, want_imode, want_flags) in desired_meta.items():
             ino = path_to_ino.get(rel_path)
             if ino is None or ino not in inodes:
+                if rel_path in (APPLE_INSTALL_ROOT, INSTALLER_SANDBOX):
+                    raise RuntimeError(f"missing installer directory {rel_path}")
                 continue
             verify_restricted_rootless_invariant(
                 rel_path,
@@ -1166,7 +1173,8 @@ def build_rootless_data_cdr(
 
 
 def validate_layout_dict(layout: dict, *, expected_bytes: int, expected_store_guid: str) -> None:
-    required_uuids = ("os", "data", "app", "systemos", "container", "store_guid")
+    volume_keys = ("os", "data", "app", "systemos", "container") + (("preboot",) if "preboot" in layout else ())
+    required_uuids = volume_keys + ("store_guid",)
     for key in required_uuids:
         val = layout.get(key)
         if not isinstance(val, str):
@@ -1174,7 +1182,7 @@ def validate_layout_dict(layout: dict, *, expected_bytes: int, expected_store_gu
         canon = str(uuid.UUID(val)).upper()
         if val != canon:
             raise ValueError(f"layout '{key}' is not canonical uppercase UUID: {val}")
-    if len({layout[k] for k in ("os", "data", "app", "systemos", "container")}) != 5:
+    if len({layout[k] for k in volume_keys}) != len(volume_keys):
         raise ValueError("layout APFS volume/container UUIDs must be distinct")
     if layout.get("bytes") != expected_bytes:
         raise ValueError(f"layout bytes {layout.get('bytes')} != expected {expected_bytes}")
@@ -1197,7 +1205,8 @@ def validate_layout_dict(layout: dict, *, expected_bytes: int, expected_store_gu
 
 def build_manifest_dict(shared_out: Path, layout: dict, areas: dict) -> dict:
     extents = {k: sum(int(n) for _, n in v) for k, v in areas.items()}
-    for role in ("os", "data", "app", "systemos"):
+    roles = ("os", "data", "app", "systemos") + (("preboot",) if "preboot" in layout else ())
+    for role in roles:
         if extents.get(role, 0) <= 0:
             raise ValueError(f"manifest missing positive block count for '{role}'")
     return {
@@ -1206,7 +1215,7 @@ def build_manifest_dict(shared_out: Path, layout: dict, areas: dict) -> dict:
         "sectors": layout["bytes"] // 512,
         "store_guid": layout["store_guid"],
         "container": layout["container"],
-        "volumes": {k: layout[k] for k in ("os", "data", "app", "systemos")},
+        "volumes": {k: layout[k] for k in roles},
         "blocks_4k": extents,
     }
 
@@ -1362,6 +1371,31 @@ def staging_mount(ref: str, device: str, folder: Path):
         subprocess.run(["diskutil", "unmount", device], check=True)
 
 
+def create_preboot(image: Path) -> None:
+    """Mount only the new Preboot volume in our disposable image."""
+    att = plistlib.loads(subprocess.check_output([
+        "hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nomount", "-plist", str(image)
+    ]))
+    try:
+        ref, before = attached_container(att, image)
+        existing = {v["DeviceIdentifier"] for v in before["Volumes"]}
+        if len(existing) != 4:
+            raise RuntimeError("unexpected volume count before adding Preboot")
+        subprocess.run(["diskutil", "apfs", "addVolume", ref, "APFS", "Preboot", "-role", "B", "-nomount"], check=True)
+        _, after = attached_container(att, image)
+        new, = [v for v in after["Volumes"] if v["DeviceIdentifier"] not in existing]
+        if new.get("Roles") != ["Preboot"] or new["DeviceIdentifier"] != ref + "s5":
+            raise RuntimeError("unexpected Preboot role or slice")
+        with staging_mount(ref, new["DeviceIdentifier"], image.parent / "Preboot") as mp:
+            # These directories must be searchable by non-login services too.
+            for child in ("Cryptexes", "Cryptexes/OS", "Cryptexes/App"):
+                (mp / child).mkdir()
+                (mp / child).chmod(0o755)
+            remove_volume_logs(mp)
+    finally:
+        subprocess.run(["hdiutil", "detach", att["system-entities"][0]["dev-entry"]], check=True)
+
+
 def check_staged_container(image: Path) -> None:
     """Allow fsck to clean only an orphaned staging OMAP on a disposable clone."""
     if (not image.parent.name.startswith(".gk3-build-") or image.is_symlink() or
@@ -1386,7 +1420,7 @@ def check_staged_container(image: Path) -> None:
         warnings, text = inspect()
     if warnings or text.count("appears to be OK") < 5 or "minor issues" in text:
         raise RuntimeError("staged APFS is not clean: " + ("; ".join(warnings) or text[-512:]))
-    log("fsck_apfs: container and four volumes clean")
+    log("fsck_apfs: container and volumes clean")
 
 
 def settle_inversions(image: Path, data_uuid: str) -> None:
@@ -1486,10 +1520,9 @@ def build_shared_raw(
             cont_ref, _ = attached_container(att, tmp_shared)
             cont_dev = "/dev/" + cont_ref
             ready = []
-            for stage_name, src_dmg in (("AppOS", plain_paths["app"]), ("Macintosh HD", plain_paths["systemos"])):
+            for stage_name, src_dmg in (("AppOS", plain_paths["app"]), ("SystemOS", plain_paths["systemos"])):
                 log(f"staging {src_dmg.name} into {stage_name}...")
-                # SystemOS is the visible root and can share its label with
-                # the System volume. Mount only the device we just created.
+                # Identify by newly allocated device, never by the label alone.
                 _, before = attached_container(att, tmp_shared)
                 existing = {v["DeviceIdentifier"] for v in before["Volumes"]}
                 subprocess.run(["diskutil", "apfs", "addVolume", cont_ref, "APFS", stage_name, "-nomount"], check=True)
@@ -1521,6 +1554,7 @@ def build_shared_raw(
             subprocess.run(["hdiutil", "detach", phys_dev], check=True, stdout=subprocess.DEVNULL)
 
         settle_inversions(tmp_shared, data_uuid)
+        create_preboot(tmp_shared)
         check_staged_container(tmp_shared)
 
         # Read the final checkpoint only after cleanup. Leave all volume
@@ -1532,7 +1566,7 @@ def build_shared_raw(
             cont_uuid = str(uuid.UUID(bytes=bytes(txn.sb[72:88]))).upper()
             vol_uuids = {
                 role: str(uuid.UUID(bytes=bytes(sb[240:256]))).upper()
-                for (_, _, _, sb), role in zip(txn.volumes(), ("os", "data", "app", "systemos"), strict=True)
+                for (_, _, _, sb), role in zip(txn.volumes(), ("os", "data", "app", "systemos", "preboot"), strict=True)
             }
         if vol_uuids["data"] != data_uuid:
             raise RuntimeError("the Data UUID changed during staging")
@@ -1571,6 +1605,7 @@ def build_shared_raw(
             "data": vol_uuids["data"],
             "app": vol_uuids["app"],
             "systemos": vol_uuids["systemos"],
+            "preboot": vol_uuids["preboot"],
             "container": cont_uuid,
             "bytes": size_bytes,
             "store_guid": str(uuid.UUID(store_guid)).upper(),
@@ -1665,7 +1700,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip pre-creating a local admin account (boot into Setup Assistant instead)",
     )
-    ap.add_argument("--real-name", default="Gaokun3", help="display name for admin user")
+    ap.add_argument("--real-name", default="gaokun", help="display name for admin user")
     ap.add_argument("--data-uuid", default=DEFAULT_DATA_UUID)
     ap.add_argument("--store-guid", default=DEFAULT_STORE_GUID)
     ap.add_argument("--esp-guid", default=None, help="optional p5 MAC27EFI GPT PARTUUID to record in layout.json")

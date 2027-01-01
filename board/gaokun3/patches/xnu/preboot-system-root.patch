@@ -1,0 +1,291 @@
+Gaokun3, 26C91: keep System at / and the Data firmlinks intact.
+Mount the bound Preboot role below it. The two original, separately sealed
+cryptexes stay on verified devices and use macOS's standard lookup paths.
+Preserve UniXNU's native owner startup and boot manifest checks. Do not put
+a union over / or /System/Library. The latter broke WebKit launch policy.
+Reference: yzddmr6/onepluspad-2pro-macos Preboot layout and UniXNU owner mounts.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8151,23 +8151,13 @@
+ }
+
+ static int
+-native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
++native_owner_cache_prepare(proc_t p, user_addr_t scratch)
+ {
+ #ifndef XNU_OWNER_CACHE_VOLUME_UUID
+ #define XNU_OWNER_CACHE_VOLUME_UUID "7A23BAC7-E86D-4DF4-B181-E6D80F212AE5"
+ #endif
+ 	const char *volume = XNU_OWNER_CACHE_VOLUME_UUID;
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-#if !CONFIG_UNION_MOUNTS
+-#error The owner composition requires the original native union-mount implementation
+-#endif
+-	const char *mountpoint = "/";
+-#else
+-	const char *mountpoint = "/private/preboot";
+-#endif
+-#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+-	const char *environment = "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld";
+-#endif
++	const char *mountpoint = "/System/Volumes/Preboot/Cryptexes/OS";
+ 	vnode_t original_os_root = rootvnode;
+ 	native_owner_cache_original_root = (uintptr_t)original_os_root;
+ 	mount_t root_mount = vnode_mount(original_os_root);
+@@ -8183,20 +8173,9 @@
+ 	uint64_t mount_flags = MNT_RDONLY;
+ 	uint16_t mount_mode = 1;
+ 	uint32_t anonymous_owner = 99;
+-#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+-#if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
+-	const char *fallback = "DYLD_FALLBACK_LIBRARY_PATH=/private/preboot/usr/lib";
+-	user64_addr_t environment_vector[3] = {scratch + 0x400, scratch + 0x600, USER_ADDR_NULL};
+-#else
+-	user64_addr_t environment_vector[2] = {scratch + 0x400, USER_ADDR_NULL};
+-#endif
+-#endif
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+ 	    .flags = MNT_RDONLY, .data = scratch + 0x200};
+ 	request.flags = (int)mount_flags;
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-	request.flags |= MNT_UNION;
+-#endif
+ 	if (device_vnode) vnode_put(device_vnode);
+ 	root_authorized = (vfs_flags(root_mount) & MNT_RDONLY) && root_device != NODEV &&
+ 	    native_verified_block_root_authorized(root_device);
+@@ -8237,26 +8216,19 @@
+ 	native_owner_cache_actual_mount_flags = vfs_flags(cache_mount);
+ 	native_owner_cache_current_root = (uintptr_t)rootvnode;
+ 	/* mnt_flag, not vfs_flags: the macOS root union hides MNT_UNION from kexts (kpi_vfs.c). */
+-	int native_union = (cache_mount->mnt_flag & MNT_UNION) &&
+-	    vnode_mountedhere(original_os_root) == cache_mount && rootvnode == mounted_root;
+-	native_owner_cache_native_union = native_union;
+ 	cache_authorized = readonly && actual == selected &&
+ 	    !strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs") && native_verified_block_root_authorized(actual);
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-	cache_authorized = cache_authorized && native_union;
+-#endif
+-	if (!cache_authorized) { error = EAUTH; goto done; }
++	/* Keep the authenticated System volume and its Data group visible at /. */
++	if (!cache_authorized || rootvnode != original_os_root || cache_mount == root_mount ||
++	    (vfs_flags(cache_mount) & MNT_UNION) ||
++	    strcmp(vfs_statfs(cache_mount)->f_mntonname, mountpoint)) {
++		cache_authorized = 0;
++		error = EAUTH;
++		goto done;
++	}
+ 	native_owner_cache_stage = 5;
+-#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+-	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+-	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
+-#if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
+-	if ((error = copyout(fallback, scratch + 0x600, strlen(fallback) + 1)) != 0) goto done;
+-#endif
+-	*envp = scratch + 0x500;
+-#else
+-	*envp = USER_ADDR_NULL;
+-#endif
++	/* launchd needs its cache pages until the last shutdown pass. */
++	vfs_setmntsystem(cache_mount);
+ 	native_owner_cache_stage = 6;
+ done:
+ 	if (mounted_root) vnode_put(mounted_root);
+@@ -9358,45 +9330,90 @@
+ 	return error;
+ }
+
+-/*
+- * The OS cryptex where macOS looks for it: /System/Cryptexes/OS links to /System/Volumes/Preboot/Cryptexes/OS, and system volume
+- * entries such as /System/Library/Frameworks/WebKit.framework link into it. As native_cryptex_os_view does for iPadOS's
+- * /private/preboot, two owner Data directories are shown over the empty /System/Volumes/Preboot as a read-only union, and the SystemOS
+- * volume's /System and /usr (the upper layer of the root union) are bound over them. Never fatal. Stage: 1 mount points made,
+- * 2 Preboot shown, 3 System bound, 4 usr bound, 5 a cryptex framework visible through /System/Cryptexes/OS.
+- */
+-static void
++/* Preserve the original System mount and use the real Preboot volume
++ * as the read-only parent of the two authenticated cryptex mounts. */
++static int
++gaokun_mount_preboot(proc_t p, user_addr_t scratch)
++{
++    extern int gaokun_preboot_media(dev_t *, char *, size_t);
++    const char point[] = "/System/Volumes/Preboot";
++    char path[64] = {0};
++    dev_t selected = NODEV;
++    if (!gaokun_preboot_media(&selected, path, sizeof(path))) return ENODEV;
++    uint8_t payload[0x150] = {0};
++    user64_addr_t spec = scratch + 0x160;
++    uint64_t flags = MNT_RDONLY;
++    uint16_t mode = 1;
++    uint32_t anon = 99;
++    struct mount_args args = {.type = scratch + 0x100, .path = scratch + 0x120,
++        .flags = MNT_RDONLY | MNT_DONTBROWSE, .data = scratch + 0x200};
++    int32_t result = 0;
++    memcpy(payload, &spec, sizeof(spec));
++    memcpy(payload + 8, &flags, sizeof(flags));
++    memcpy(payload + 16, &mode, sizeof(mode));
++    memcpy(payload + 0x144, &anon, sizeof(anon));
++    memcpy(payload + 0x148, &anon, sizeof(anon));
++    int error;
++    if ((error = copyout("apfs", args.type, 5)) ||
++        (error = copyout(point, args.path, sizeof(point))) ||
++        (error = copyout(path, spec, strlen(path) + 1)) ||
++        (error = copyout(payload, args.data, sizeof(payload))) ||
++        (error = mount(p, &args, &result))) return error;
++
++    vnode_t vp = NULLVP;
++    if ((error = vnode_lookup(point, 0, &vp, vfs_context_current()))) return error;
++    mount_t mp = vnode_mount(vp);
++    vnode_t dev = vfs_devvp(mp);
++    if (!dev || vnode_specrdev(dev) != selected || !(vfs_flags(mp) & MNT_RDONLY) ||
++        (vfs_flags(mp) & MNT_UNION) || strcmp(vfs_statfs(mp)->f_fstypename, "apfs") ||
++        strcmp(vfs_statfs(mp)->f_mntonname, point)) error = EAUTH;
++    if (!error) vfs_setmntsystem(mp);
++    if (dev) vnode_put(dev);
++    vnode_put(vp);
++    printf("GK3Preboot: mounted %s rc=%d\n", path, error);
++    return error;
++}
++
++static int
+ native_owner_macos_cryptex_view(proc_t p, user_addr_t scratch)
+ {
+-	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
+-	vnode_t probe = NULLVP;
+-	int error = 0;
+-	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+-		error = native_gpu_addon_parents(p, scratch, points[i]);
+-	}
+-	if (!error) {
+-		native_cryptex_os_stage = 1;
+-		error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/System/Volumes/Preboot", MNT_UNION);
+-	}
++    native_cryptex_os_stage = 1;
++    int error = gaokun_mount_preboot(p, scratch);
+ 	if (!error) {
+ 		native_cryptex_os_stage = 2;
+-		error = native_cryptex_os_bind(p, scratch, "/System", "/System/Volumes/Preboot/Cryptexes/OS/System", 0);
++		error = native_owner_cache_prepare(p, scratch);
+ 	}
+ 	if (!error) {
+-		native_cryptex_os_stage = 3;
+-		error = native_cryptex_os_bind(p, scratch, "/usr", "/System/Volumes/Preboot/Cryptexes/OS/usr", 0);
++		vnode_t cache = NULLVP;
++		native_cryptex_os_stage = 4;
++		error = vnode_lookup("/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e",
++		    0, &cache, vfs_context_current());
++		if (!error) {
++			vnode_t dev = vfs_devvp(vnode_mount(cache));
++			if (!dev || vnode_vtype(cache) != VREG ||
++			    vnode_specrdev(dev) != native_owner_cache_mounted_device) error = EAUTH;
++			if (dev) vnode_put(dev);
++			vnode_put(cache);
++		}
+ 	}
+ 	if (!error) {
+-		native_cryptex_os_stage = 4;
+-		error = vnode_lookup("/System/Cryptexes/OS/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Resources/Info.plist",
+-		    0, &probe, vfs_context_current());
+-		if (!error) {
+-			vnode_put(probe);
+-			native_cryptex_os_stage = 5;
+-		}
+-	}
++		/* Expose the verified cryptex libraries that have no System symlink.
++		 * Never cover the APFS root or its Data firmlinks. */
++		error = native_cryptex_os_bind(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS/usr/lib",
++		    "/usr/lib", MNT_UNION);
++	}
++	if (!error) {
++		/* The base volume contains the framework directory but only
++		 * the signed OS cryptex has the PlugInKitDaemon executable. */
++#define GK_PK_DIR "/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/Versions/A"
++		error = native_cryptex_os_bind(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS" GK_PK_DIR,
++		    GK_PK_DIR, MNT_UNION);
++#undef GK_PK_DIR
++	}
++	if (!error) native_cryptex_os_stage = 5;
+ 	native_cryptex_os_status = error;
+-	printf("owner Data: cryptex view stage %d, status %d\n", native_cryptex_os_stage, error);
++	printf("GK3Preboot: OS stage=%d cache=%d rc=%d\n", native_cryptex_os_stage, native_owner_cache_stage, error);
++	return error;
+ }
+
+ /*
+@@ -9461,7 +9478,6 @@
+ 	int32_t result = 0;
+ 	int error = native_cryptex_os_stage >= 2 ? 0 : ENOENT;
+ 	_Static_assert(sizeof(NATIVE_OWNER_APP_CRYPTEX_POINT) <= 0x40, "mount point overlaps the device path");
+-	if (!error) error = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/preboot/Cryptexes/App/");
+ 	if (error) goto done;
+ 	native_owner_app_cryptex_stage = 1;
+ 	extern int gaokun_wait_boot_media(const char *, unsigned);
+@@ -9500,6 +9516,7 @@
+ 		error = EAUTH;
+ 		goto done;
+ 	}
++	vfs_setmntsystem(app_mount);
+ 	native_owner_app_cryptex_stage = 4;
+ 	error = vnode_lookup("/Applications/Safari.app/Contents/Info.plist", 0, &probe, ctx);
+ 	if (!error) {
+@@ -10084,15 +10101,17 @@
+ 	if (!error) error = native_owner_data_firmlinks(vfs_context_current(), data_mount);
+ 	if (!error) native_owner_data_stage = 5;
+ 	if (!error) {
++		vfs_setmntsystem(data_mount);
+ 		/* The root is the read-only system volume and its Data volume is mounted (kern_newsysctl.c). */
+ 		extern volatile int native_owner_rosv_state;
+ 		native_owner_rosv_state = 2;
+ 	}
+ 	if (!error) native_owner_macos_hardware_volume(p, scratch);
+ 	if (!error) native_owner_macos_vm_volume(p, scratch);
+-	if (!error) native_owner_macos_cryptex_view(p, scratch);
++	if (!error) error = native_owner_macos_cryptex_view(p, scratch);
+ #ifdef XNU_OWNER_APP_VOLUME_UUID
+ 	if (!error) native_owner_macos_app_cryptex(p, scratch);
++	if (!error && native_owner_app_cryptex_status) error = native_owner_app_cryptex_status;
+ #endif
+ 	unsigned osk_mode = 0;
+ 	if (!error && PE_parse_boot_argn("gaokun-osk", &osk_mode, sizeof(osk_mode)) &&
+@@ -10444,12 +10463,6 @@
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
+ 	user_addr_t init_envp = USER_ADDR_NULL;
+-#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+-	boot_progress_stage("SystemOS mount enter");
+-	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+-	boot_progress_stage("SystemOS mount returned");
+-	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
+-#endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ 	boot_progress_stage("Data mount enter");
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+@@ -10459,7 +10472,16 @@
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ #endif
+ 	boot_progress_stage("Data mount returned");
+-	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	if (data_error) panic("GK3 Data/Preboot stage %d/%d rc=%d", native_owner_data_stage,
++	    native_cryptex_os_stage, data_error);
++	/* Set the first dyld cache directory after all mount calls using scratch. */
++	const char cache_env[] = "DYLD_SHARED_CACHE_DIR=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld";
++	user64_addr_t cache_vec[] = {scratch_addr + 0x400, USER_ADDR_NULL};
++	if (copyout(cache_env, cache_vec[0], sizeof(cache_env)) ||
++	    copyout(cache_vec, scratch_addr + 0x500, sizeof(cache_vec))) {
++		panic("GK3 Preboot cache environment copy failed");
++	}
++	init_envp = scratch_addr + 0x500;
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+ 	boot_progress_stage("temporary watchdog launch policy enter");
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1791,7 +1791,7 @@
+ #endif
+ 			vnode_t preboot_vp = NULL;
+ #if XNU_TARGET_OS_OSX
+-#define PREBOOT_CRYPTEX_PATH "/System/Volumes/Preboot/Cryptexes"
++#define PREBOOT_CRYPTEX_PATH "/System/Volumes/Preboot/Cryptexes/OS"
+ #else
+ #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
+ #endif

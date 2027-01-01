@@ -23,6 +23,7 @@ class TestBuildConfig(unittest.TestCase):
         cfg = build_config.load_config(root=ROOT, env={})
         self.assertEqual(cfg["IMAGE_SIZE_GIB"], "64")
         self.assertEqual(cfg["IMAGE_USERNAME"], "gaokun")
+        self.assertEqual(cfg["IMAGE_REAL_NAME"], "gaokun")
         self.assertEqual(cfg["IMAGE_NO_USER"], "false")
         self.assertEqual(cfg["IMAGE_DEFAULT_PASSWORD"], "0000")
         self.assertEqual(cfg["IMAGE_OUTPUT_MODE"], "rclone-remote")

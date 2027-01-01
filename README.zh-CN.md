@@ -8,6 +8,8 @@
 
 日常开发基于 `dev`，实测稳定后合入 `main` 制作共享镜像。按 `BUILD-INFO.txt` 中的提交和运行编号核对版本，使用同一目录的完整文件。内屏在背光和触控驱动就绪后默认请求 120 Hz，保留手动选择的 60 Hz。可用 `sysctl -n hw.unixnu_panel_hz` 查看实际刷新率。夜览默认启用硬件调色。
 
+**从旧四卷版升级**需要先备份个人文件并完整重装，不能只刷 EFI。默认管理员的短名和显示名均为 `gaokun`。
+
 ## 直接下载（开箱即用成品镜像）
 
 - **完整开箱即用镜像包（OneDrive 网盘）**：**[gaokun3-macos](https://1drv.ms/f/c/ff4d884b3727a25f/IgAhRIXHimFdSImZo9s0NRxPAXo-RRgZsYwvMbfz1JMewUs?e=gWlAYa)** —— 包含 `MAC27EFI.img.zst`、2 GiB 分片 `Shared.raw.zst.part-*`、`flash-gaokun3.sh`、`identity.py`、`grow_apfs.py`、`SHA256SUMS` 与 `README-FLASH.txt`。无需 Fork、无需 Mac，进入最新 `gaokun3-26C91-*` 目录将全部文件下载到平板 Linux 同一文件夹后即可直接刷入。
@@ -29,7 +31,7 @@
 
 所有已经过真机验证的硬件驱动和体验优化在 `dev` 分支均默认编译并启用，不再需要挑选历史变体，也不再需要手抄平板的 GPT `PARTUUID`：
 
-- **macOS 27.3.1（`26C91`）单容器四卷共享 APFS**（`System` / `Data` / `AppOS` / `SystemOS`），默认启用 **Portable GPT** 便携匹配模式（开机按容器 UUID、分区大小与主备 GPT CRC 安全识别目标分区），完整保留 `Data` 卷服务目录元数据（`com.apple.rootless` / `SF_RESTRICTED`），预建可直接 `sudo` 的管理员账号（默认 `gaokun` / `0000`）
+- **macOS 27.3.1（`26C91`）单容器五卷共享 APFS**（`System` / `Data` / `AppOS` / `SystemOS` / `Preboot`），默认启用 **Portable GPT** 便携匹配模式（开机按容器 UUID、分区大小与主备 GPT CRC 安全识别目标分区），完整保留 `Data` 卷服务目录元数据（`com.apple.rootless` / `SF_RESTRICTED`），预建可直接 `sudo` 的管理员账号（默认 `gaokun` / `0000`）
 - **Adreno 690 M9 GPU**（GMEM 分块渲染 + 私有 UBWC4、512 MiB 缓冲上限、Mesa IR3 寄存器压力调度、小缓冲视图复用），默认包含进程独立 GPU 页表与别名隔离、分进程 CP 环背压、完整 DCVS 调频阶梯（含视频硬解防抖）、120 Hz DPU8 双 VIG 硬件旋转以及**原生无黑块扁平菜单栏**
 - **Iris VPU2** 默认启用 H.264、HEVC Main/Main10、VP9 Profile 0/2 硬解，以及 H.264、HEVC Main 8 位硬编。
 - **内置双扬声器与内置麦克风**（仓库已直接内置 `firmware/qcadsp8280.mbn` 供 `AdspTrial.efi` 打包，配套输出 `GaokunAudio.driver` 与 `GaokunMic.driver`）
@@ -49,7 +51,7 @@
 相对于原版 Apple macOS 27.3.1（`26C91`），本仓库附加的所有引导、内核、驱动与固件均清晰隔离在两处（完整文件树与权限清单见 **[REPRODUCE.md](REPRODUCE.md#镜像附加内容总清单efi-与-apfs-文件树)**）：
 
 - **EFI 分区（`MAC27EFI`，1 GiB FAT32）**：UniXNU 引导链（`BOOTAA64.EFI`、`Gaokun3SlBounce.efi`、`DarwinBoot.efi`、`tcblaunch.exe`、`AdspTrial.efi`）、XNU 内核及配套 `.adt` / `.vroot` / `.trustcache` / `.gpuaddon`（含 M9 `NativeAdrenoMetal.bundle` 与 `apfs_boot_util`）、`WIFI_FW/`（WCN6855 固件）、Visor 菜单项、`GK3LOG.BIN` 持久日志，以及刷机时按机自动生成并持久继承的 `EFI/UniXNU/IDENTITY.BIN`（本机三码）。
-- **APFS 容器（`Shared.raw`，四卷共享）**：Apple 原版 `System`、`SystemOS`、`AppOS` 保持封签不改；`Data` 卷预装 `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` 与 `/private/var/db/gaokun-video/qcvss8280.mbn`；M9 显卡包、Wi-Fi 后台服务（`unixnu-wpa_supplicant` / `unixnu-absentd`）和可选屏幕键盘由内核在启动时自动校验并挂载到位。
+- **APFS 容器（`Shared.raw`，五卷共享）**：`System` 作为只读根卷，与可写的 `Data` 配对。两个密封的系统组件卷挂载在 `Preboot` 下。`Data` 卷预装 `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` 与 `/private/var/db/gaokun-video/qcvss8280.mbn`；M9 显卡包、Wi-Fi 后台服务（`unixnu-wpa_supplicant` / `unixnu-absentd`）和可选屏幕键盘由内核在启动时自动校验并挂载到位。
 
 每一步的完整命令、完整附加文件树、分区参数、外置 USB-C 试启动与排障方式，请直接查阅 **[REPRODUCE.md](REPRODUCE.md)**。
 

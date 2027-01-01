@@ -52,6 +52,21 @@ def _sample_adt(*, panel=False, extra=()):
 
 
 class TestPlatformSerialAndFullMem(unittest.TestCase):
+    def test_group_identity_keeps_system_selector(self):
+        layout = {"os": "12345678-1111-2222-3333-AABBCCDDEEFF", "data": "12345678-1111-2222-3333-AABBCCDDEE00"}
+        value = layout["os"].encode()
+        props = [("root-matching", b"<string>" + value + b"</string>"),
+                 ("boot-uuid", value + b"\0"), ("apfs-preboot-uuid", value + b"\0")]
+        source = _adt_node("device-tree", [], [_adt_node("chosen", props)])
+        result = package.group_boot_adt(source, layout)
+        chosen = package.props(result)["/device-tree/chosen"]
+        self.assertEqual(chosen["root-matching"], props[0][1])
+        self.assertEqual(chosen["boot-uuid"], layout["data"].encode() + b"\0")
+        self.assertEqual(chosen["apfs-preboot-uuid"], chosen["boot-uuid"])
+        self.assertEqual(package.group_boot_adt(result, layout), result)
+        with self.assertRaises(ValueError):
+            package.group_boot_adt(source, dict(layout, os=layout["data"]))
+
     def test_platform_serial_patch_asan(self):
         patch_path = ROOT / "board/gaokun3/patches/xnu/platform-serial-string.patch"
         patch = patch_path.read_text()

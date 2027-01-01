@@ -113,6 +113,8 @@ def _verify_prestaged(dir_path=None, layout=None):
 
 
 def build():
+    require("preboot" in release.layout(),
+            "The current kernel needs a Preboot volume. Build a new base with make image-all, keeping older images separate.")
     if os.environ.get("GK3_PRESTAGED_VOLUMES") == "1":
         return _verify_prestaged()
     profile = U / f"profiles/os/macos-27.3-{release.BUILD}/profile.toml"

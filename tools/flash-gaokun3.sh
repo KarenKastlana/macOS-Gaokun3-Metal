@@ -2003,11 +2003,12 @@ def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, labe
                 f"{label}: 缺少或无效的 APFS 容器 OMAP 块 (oid={omap_oid})",
             )
         tree_oid = struct.unpack_from("<Q", omap_blk, 48)[0]
-        fs_oids = [struct.unpack_from("<Q", best_sb, 184 + i * 8)[0] for i in range(4)]
+        roles = ("os", "data", "app", "systemos") + (("preboot",) if "preboot" in layout_obj else ())
+        fs_oids = [struct.unpack_from("<Q", best_sb, 184 + i * 8)[0] for i in range(len(roles))]
         if not all(fs_oids):
             fail(
-                f"{label}: APFS container does not contain all 4 expected volumes (fs_oids={fs_oids})",
-                f"{label}: APFS 容器未包含全部 4 个预期卷 (fs_oids={fs_oids})",
+                f"{label}: APFS container does not contain all expected volumes (fs_oids={fs_oids})",
+                f"{label}: APFS 容器未包含全部预期卷 (fs_oids={fs_oids})",
             )
 
         def omap_lookup(node_paddr: int, target_oid: int, depth: int = 0) -> int | None:
@@ -2042,7 +2043,6 @@ def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, labe
                 return best_paddr
             return omap_lookup(child_paddr, target_oid, depth + 1) if child_paddr is not None else None
 
-        roles = ("os", "data", "app", "systemos")
         for role, foid in zip(roles, fs_oids):
             vpaddr = omap_lookup(tree_oid, foid)
             if vpaddr is None:
@@ -2056,6 +2056,8 @@ def check_apfs_volumes(dev_path: Path, offset_bytes: int, layout_obj: dict, labe
                     f"{label}: invalid APSB superblock for volume '{role}'",
                     f"{label}: 卷 '{role}' 的 APSB 超级块无效",
                 )
+            if role == "preboot" and struct.unpack_from("<H", apsb, 964)[0] != 0x10:
+                fail(f"{label}: invalid Preboot role", f"{label}: Preboot 卷角色不符")
             got_vuuid = str(uuid.UUID(bytes=apsb[240:256])).upper()
             want_vuuid = layout_obj[role].upper()
             if got_vuuid != want_vuuid:
@@ -2119,7 +2121,8 @@ if layout.get("build", "26C91") != "26C91":
 
 norm_layout: dict = {"build": "26C91"}
 seen_uuids: set[str] = set()
-for key in ("os", "data", "app", "systemos", "container", "esp_guid", "store_guid"):
+keys = ("os", "data", "app", "systemos", "container", "esp_guid", "store_guid")
+for key in keys + (("preboot",) if "preboot" in layout else ()):
     val = layout.get(key)
     if not isinstance(val, str):
         fail(f"layout.json missing string field '{key}'", f"layout.json 缺少字符串字段 '{key}'")

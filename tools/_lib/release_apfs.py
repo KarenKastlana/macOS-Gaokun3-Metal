@@ -42,7 +42,10 @@ PARTITIONS = ("store_guid", "esp_guid")
 def normalize(layout, *, target=False, volumes=True):
     """Normalize only the fields consumed by the driver. Do not copy disk dumps."""
     require(isinstance(layout, dict), "APFS layout must be a JSON object")
-    keys = (VOLUMES if volumes else ()) + tuple(k for k in PARTITIONS if target or k in layout)
+    keys = VOLUMES if volumes else ()
+    if volumes and "preboot" in layout:
+        keys += ("preboot",)
+    keys += tuple(k for k in PARTITIONS if target or k in layout)
     result = {}
     for key in keys:
         require(isinstance(layout.get(key), str), "APFS layout missing " + key)

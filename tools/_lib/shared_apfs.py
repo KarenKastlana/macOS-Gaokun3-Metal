@@ -124,10 +124,11 @@ def inventory(image, lib, layout):
         "wrong physical store",
     )
     volumes = txn.volumes()
-    require(len(volumes) == 4, "expected System/Data/App/SystemOS")
+    names = ("os", "data", "app", "systemos") + (("preboot",) if "preboot" in layout else ())
+    require([v[0] for v in volumes] == list(range(len(names))), "APFS volume slots do not match layout")
     areas = {}
     for (idx, _, block, sb), name in zip(
-        volumes, ("os", "data", "app", "systemos"), strict=True
+        volumes, names, strict=True
     ):
         require(sb[240:256] == uuid.UUID(layout[name]).bytes, "wrong volume " + name)
         require(not lib.u64(sb, 72) and not lib.u64(sb, 80), "reserve or quota")
@@ -138,7 +139,9 @@ def inventory(image, lib, layout):
                 and sb[1008:1024] == uuid.UUID(layout["data"]).bytes,
                 "volume group mismatch",
             )
-        areas[name] = runs(lib, bs, block, sb, idx >= 2, layout["bytes"] // PAGE)
+        if name == "preboot":
+            require(struct.unpack_from("<H", sb, lib.APSB_ROLE)[0] == lib.ROLES["B"], "wrong Preboot role")
+        areas[name] = runs(lib, bs, block, sb, name in ("app", "systemos"), layout["bytes"] // PAGE)
     spans = sorted(pair for part in areas.values() for pair in part)
     require(
         all(p + n <= t for (p, n), (t, _) in zip(spans, spans[1:])),
@@ -173,8 +176,9 @@ def _discover(lib, blob):
             "APFS checkpoint disagrees with Shared.raw header")
     result = dict(bytes=len(blob), container=_uuid(sb, 72))
     volumes = txn.volumes()
-    require([v[0] for v in volumes] == [0, 1, 2, 3], "expected System/Data/AppOS/SystemOS in slots 0–3")
-    for (index, oid, _, volume), key in zip(volumes, ("os", "data", "app", "systemos"), strict=True):
+    names = ("os", "data", "app", "systemos") + (("preboot",) if len(volumes) == 5 else ())
+    require([v[0] for v in volumes] == list(range(len(names))), "unexpected APFS volume slots")
+    for (index, oid, _, volume), key in zip(volumes, names, strict=True):
         require(volume[32:36] == b"APSB" and lib.u64(volume, 8) == oid
                 and struct.unpack_from("<I", volume, lib.APSB_FS_INDEX)[0] == index,
                 f"invalid APFS {key} superblock")
@@ -244,6 +248,7 @@ def target_header(layout):
         f'constexpr uint64_t storeBytes = {cfg["bytes"]}ULL;',
         f'constexpr uint64_t storeSectors = {cfg["bytes"] // 512}ULL;',
         f'constexpr char dataUuid[] = "{cfg["data"]}";',
+        f'constexpr char prebootUuid[] = "{cfg.get("preboot", "")}";',
         f'constexpr uint32_t espSerial = 0x{cfg["esp_serial"]}U;',
         "constexpr uint8_t espGuid[]=" + fields(uuid.UUID(cfg["esp_guid"]).bytes_le) + ";",
         "constexpr uint8_t storeGuid[]=" + fields(uuid.UUID(cfg["store_guid"]).bytes_le) + ";",

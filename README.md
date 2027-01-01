@@ -8,6 +8,8 @@ See [STATUS.md](STATUS.md) for measured hardware status and remaining limits, an
 
 Develop against `dev`. Promote tested changes to `main` for shared images. Match the commit and run in `BUILD-INFO.txt` and use all files from that run together. The primary display requests 120 Hz once the backlight and touch drivers are ready and respects a saved 60 Hz selection. Check `sysctl -n hw.unixnu_panel_hz` for the applied rate. Night Shift uses the display hardware by default.
 
+**Upgrading from a four-volume installation requires a backup and a full reinstall.** The default short name and display name are both `gaokun`.
+
 ## Direct Download (Ready-to-Flash Images)
 
 - **Full Ready-to-Flash Image Pack (OneDrive)**: **[gaokun3-macos](https://1drv.ms/f/c/ff4d884b3727a25f/IgAhRIXHimFdSImZo9s0NRxPAXo-RRgZsYwvMbfz1JMewUs?e=gWlAYa)** — contains `MAC27EFI.img.zst`, 2 GiB split `Shared.raw.zst.part-*`, `flash-gaokun3.sh`, `identity.py`, `grow_apfs.py`, `SHA256SUMS`, and `README-FLASH.txt` (no fork or Mac required; download all files in the latest `gaokun3-26C91-*` folder into one directory on Linux and flash with `flash-gaokun3.sh`).
@@ -29,7 +31,7 @@ Please follow REPRODUCE.md and tools/flash-gaokun3.sh in this repository to help
 
 Every verified hardware and user-experience improvement is built and enabled by default—no extra feature flags or manual GPT `PARTUUID` binding required:
 
-- **macOS 27.3.1 (`26C91`)** in a single shared 4-volume APFS container (`System`, `Data`, `AppOS`, `SystemOS`) using **Portable GPT** matching (locates your `MAC27EFI` and `macOS` partitions safely by container UUID, exact size, and GPT CRCs), with preserved SIP/service metadata on `Data` and a `sudo`-ready admin account (`gaokun` / `0000` by default)
+- **macOS 27.3.1 (`26C91`)** in a single shared 5-volume APFS container (`System`, `Data`, `AppOS`, `SystemOS`, `Preboot`) using **Portable GPT** matching (locates your `MAC27EFI` and `macOS` partitions safely by container UUID, exact size, and GPT CRCs), with preserved SIP/service metadata on `Data` and a `sudo`-ready admin account (`gaokun` / `0000` by default)
 - **Adreno 690 M9 GPU** (GMEM binning + private UBWC4, 512 MiB buffer limit, Mesa IR3 register-pressure scheduling, small-buffer view reuse), per-process GPU page tables with alias isolation, per-process CP ring backpressure, full DCVS frequency ladder with video-decode calm mode, 120 Hz DPU8 dual-VIG hardware rotation, and **native flat menu bar** (no notch/black block)
 - **Iris VPU2** enables H.264, HEVC Main/Main10 and VP9 Profile 0/2 hardware decoding, plus H.264 and HEVC Main 8-bit hardware encoding via VideoToolbox.
 - **Built-in stereo speakers and microphone** (`AdspTrial.efi` with bundled `firmware/qcadsp8280.mbn`, plus `GaokunAudio.driver` and `GaokunMic.driver`)
@@ -49,7 +51,7 @@ Every verified hardware and user-experience improvement is built and enabled by 
 Everything beyond stock Apple macOS 27.3.1 (`26C91`) lives in two clean layers (see the full file tree and permissions in **[REPRODUCE.md](REPRODUCE.md#镜像附加内容总清单efi-与-apfs-文件树)**):
 
 - **EFI partition (`MAC27EFI`, 1 GiB FAT32)**: UniXNU boot chain (`BOOTAA64.EFI`, `Gaokun3SlBounce.efi`, `DarwinBoot.efi`, `tcblaunch.exe`, `AdspTrial.efi`), XNU kernel + ADT + verified root + trustcache + `gpuaddon` (M9 `NativeAdrenoMetal.bundle` + `apfs_boot_util`), `WIFI_FW/` (WCN6855 firmware), Visor entry, `GK3LOG.BIN`, and per-device `EFI/UniXNU/IDENTITY.BIN` (Serial/MLB/ROM/ECID, auto-generated on first flash and inherited across updates).
-- **APFS container (`Shared.raw`, 4 shared volumes)**: Stock Apple `System`, `SystemOS`, and `AppOS` remain sealed and unmodified; `Data` pre-installs `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` and `/private/var/db/gaokun-video/qcvss8280.mbn`, while the kernel mounts M9 GPU (`Desktop.gpuaddon`), Wi-Fi services (`unixnu-wpa_supplicant`, `unixnu-absentd`), and optional OSK automatically at boot.
+- **APFS container (`Shared.raw`, 5 shared volumes)**: The read-only `System` volume mounts at / and is paired with writable `Data`. Both sealed cryptexes mount below `Preboot`. `Data` contains `/Library/Audio/Plug-Ins/HAL/{GaokunAudio,GaokunMic}.driver` and `/private/var/db/gaokun-video/qcvss8280.mbn`, while the kernel mounts M9 GPU (`Desktop.gpuaddon`), Wi-Fi services (`unixnu-wpa_supplicant`, `unixnu-absentd`), and optional OSK automatically at boot.
 
 For the exact commands, full file tree, partition setup, USB-C external trial boot, and troubleshooting, see **[REPRODUCE.md](REPRODUCE.md)**.
 

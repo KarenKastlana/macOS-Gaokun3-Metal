@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Preserve the upstream Data mount ABI, bind only the installed D30 volume.
+// Resolve only the bound APFS volumes below the validated storage provider.
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -54,22 +54,12 @@ extern "C" const uint8_t *gaokun_osk_item(unsigned index,size_t *size) {
 extern "C" int gaokun_wait_boot_media(const char *,unsigned);
 extern "C" bool gaokun_data_provider(IOService *);
 extern "C" uint64_t gaokun_data_max_bytes(void);
-extern "C" int native_ram_block_volume_seed(const char *,dev_t *,char *,size_t,uint64_t *,uint64_t *,uint8_t *);
-extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t capacity,
-                                             uint64_t *base,uint64_t *length,uint8_t *digest) {
-    const char *expectedUuid =
-#if GK3_SHARED_APFS
-        GkImages::dataUuid;
-#else
-        "E7B1C4A2-8280-4A01-9D3E-6A0C00160001";
-#endif
-    if (!uuid || strcmp(uuid, expectedUuid) ||
-        !device || !path || capacity<7 || !base || !length || !digest) return 0;
+static int findMedia(const char *uuid, unsigned slot, dev_t *device, char *path, size_t capacity, uint64_t *length) {
     *device=NODEV;
-    *base=*length=0;
+    *length=0;
     path[0]=0;
-    bzero(digest,32);
-    if (gaokun_wait_boot_media(uuid,9)) return 0;
+
+    if (gaokun_wait_boot_media(uuid,slot)) return 0;
     auto *matching=IOService::serviceMatching("IOMedia");
     if (!matching) return 0;
     auto *it=IOService::getMatchingServices(matching);
@@ -110,9 +100,36 @@ extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char 
     it->release();
     if (!bound || found!=1) {
         *device=NODEV; path[0]=0; *length=0;
-        IOLog("D31: Data not unique or outside the registered NVMe provider, count=%u\n",found);
+        IOLog("GK3: boot media not unique or outside the registered NVMe provider, count=%u\n",found);
         return 0;
     }
+    return 1;
+}
+extern "C" int gaokun_preboot_media(dev_t *, char *, size_t);
+extern "C" int gaokun_preboot_media(dev_t *device, char *path, size_t capacity) {
+    if (!device || !path || capacity < 7) return 0;
+#if GK3_SHARED_APFS
+    uint64_t bytes = 0;
+    return findMedia(GkImages::prebootUuid,10,device,path,capacity,&bytes);
+#else
+    return 0;
+#endif
+}
+
+extern "C" int native_ram_block_volume_seed(const char *,dev_t *,char *,size_t,uint64_t *,uint64_t *,uint8_t *);
+extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t capacity,
+                                             uint64_t *base,uint64_t *length,uint8_t *digest) {
+    const char *expectedUuid =
+#if GK3_SHARED_APFS
+        GkImages::dataUuid;
+#else
+        "E7B1C4A2-8280-4A01-9D3E-6A0C00160001";
+#endif
+    if (!uuid || strcmp(uuid, expectedUuid) ||
+        !device || !path || capacity<7 || !base || !length || !digest) return 0;
+    *base=0;
+    bzero(digest,32);
+    if (!findMedia(uuid,9,device,path,capacity,length)) return 0;
     SHA256_CTX sha;
     SHA256_Init(&sha);
     SHA256_Update(&sha,uuid,36);

@@ -385,7 +385,7 @@ def configure(*, assertions=False):
         f.write("cpu8.patch\n")
         f.write("pmap-slice.patch\n")
         f.write("login-osk.patch\nwifi-service.patch\nwifi-association-event.patch\n")
-        f.write("shared-apfs-firmlinks.patch\n")
+        f.write("shared-apfs-firmlinks.patch\npreboot-system-root.patch\n")
         # The Darwin 26 libsystem_kernel stub stores x0/x1 back into
         # fildes even after a successful copyout (UniXNU f7ea553).
         f.write("upstream-darwin26-pipe2-retval.patch\n")
@@ -403,7 +403,7 @@ def configure(*, assertions=False):
         XNU_OWNER_CACHE_MOUNT="1",
         XNU_OWNER_CACHE_STARTUP="1",
         XNU_OWNER_DATA_MOUNT="1",
-        XNU_OWNER_UNION_SYSTEMOS="1",
+        XNU_OWNER_UNION_SYSTEMOS="0",
         XNU_OWNER_ROOT_VOLUME_UUID=root["os_volume_uuid"],
         XNU_OWNER_CACHE_VOLUME_UUID=root["systemos_volume_uuid"],
         XNU_OWNER_APP_VOLUME_UUID=root["app_volume_uuid"],
