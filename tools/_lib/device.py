@@ -319,6 +319,7 @@ def xnu_base_patches(*, assertions=False):
             "native-journal.patch",
             "gaokun3-iokit-pm.patch",
             "platform-serial-string.patch",
+            "nvram-options.patch",
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
             "scanout.patch",
@@ -383,6 +384,9 @@ def configure(*, assertions=False):
                              f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n")
                 output.writelines("+" + line + "\n" for line in lines)
         f.write("cpu8.patch\n")
+        from boot_profile import kernel_patch
+        (patches / "gaokun-defaults.patch").write_text(kernel_patch())
+        f.write("gaokun-defaults.patch\n")
         f.write("pmap-slice.patch\n")
         f.write("login-osk.patch\nwifi-service.patch\nwifi-association-event.patch\n")
         f.write("shared-apfs-firmlinks.patch\npreboot-system-root.patch\n")

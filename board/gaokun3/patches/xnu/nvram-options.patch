@@ -1,0 +1,19 @@
+SPDX-License-Identifier: APSL-2.0
+Adapted from olivezane/UniXNU-caihong, patches/xnu/opd2404-nvram-options.patch.
+IOPlatformExpertDevice already published IODTNVRAM at /options. Creating
+a generic IOPlatformDevice for that entry hides the parsed NVRAM bank.
+Leave the original service, its access controls and the device identity intact.
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1686,6 +1686,10 @@ IODTPlatformExpert::createNubs( IOService * parent, OSIterator * iter )
+ 		while ((next = (IORegistryEntry *) iter->getNextObject())) {
+ 			OSSafeReleaseNULL(nub);
+
++			if (next == dtNVRAM || OSDynamicCast(IODTNVRAM, next) != NULL) {
++				continue;
++			}
++
+ 			if (NULL == (nub = createNub( next ))) {
+ 				continue;
+ 			}

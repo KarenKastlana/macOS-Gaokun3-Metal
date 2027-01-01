@@ -256,6 +256,9 @@ def main() -> None:
     preload_app = None
     preload_name = None
     kernel_bytes = (root / device_package.D31).read_bytes()
+    if boot_args and not trial:
+        from boot_profile import compact_entry
+        body = compact_entry(body, kernel_bytes)
     speaker_path = args.speaker_efi
     if speaker_path is None and not args.slpi_efi and not args.nsp0_efi and not args.no_audio and not trial and boot_args:
         require(

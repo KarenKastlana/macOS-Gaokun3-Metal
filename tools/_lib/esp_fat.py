@@ -67,6 +67,8 @@ def boot_entry(menu: bytes) -> dict:
     args = entry.get("args")
     if not isinstance(args, str) or not args or len(args.encode()) >= 1024 or "\0" in args:
         raise ValueError("invalid boot arguments")
+    if valid_audio and (not args.isascii() or len(args) + len(" gk-adsp-pre=0") > 935):
+        raise ValueError("ADSP handoff would exceed the 935-character boot limit")
     drivers = cfg.get("driver")
     if (not isinstance(drivers, list) or not all(isinstance(d, dict) for d in drivers) or
             [d.get("path") for d in drivers] != ["Drivers/Gaokun3SlBounce.efi", "Drivers/DarwinBoot.efi"]):

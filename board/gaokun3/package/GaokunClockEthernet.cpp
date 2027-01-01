@@ -98,6 +98,9 @@ public:
         __atomic_store_n(&bound,1U,__ATOMIC_RELEASE);
         setProperty("IOMACAddress",radio,6);
         port->setProperty("IOMACAddress",radio,6);
+        // setUnitNumber() overwrites this property during registration.
+        // The station above is now attached and confirmed to be en0.
+        if(gAth)port->setProperty("IOPrimaryInterface",true);
         return true;
     }
     void stationLink(bool up) {
