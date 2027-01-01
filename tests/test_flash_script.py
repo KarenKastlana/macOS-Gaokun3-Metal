@@ -926,12 +926,14 @@ PY
         self.assertEqual(r_start.returncode, 0, r_start.stderr + r_start.stdout)
         self.assertIn("start (before p1 'WinC')", r_start.stdout)
         self.assertIn("LBA 2048..", r_start.stdout)
+        self.assertIn("auto-grow APFS in place", r_start.stdout)
         self.assertFalse(self.log_file.exists(), "dry-run must never invoke sgdisk or dd")
 
         # 2. Middle gap (between p1 Win and p2 Linux) + actual --yes write
         self._install_auto_partition_sgdisk()
         mid_lo = 2048 + part_secs
-        p2_lo = mid_lo + gap_secs
+        # Exact fit exercises the non-growing write on our synthetic NXSB.
+        p2_lo = mid_lo + esp_secs + apfs_secs
         self._build_custom_gpt_disk(
             self.disk,
             p2_lo + part_secs + 2048,
@@ -943,6 +945,7 @@ PY
         r_mid = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity", "--yes")
         self.assertEqual(r_mid.returncode, 0, r_mid.stderr + r_mid.stdout)
         self.assertIn("middle (between p1 and p2)", r_mid.stdout)
+        self.assertNotIn("auto-grow APFS in place", r_mid.stdout)
         self.assertIn("Flashing and read-back verification succeeded", r_mid.stdout)
         self.assertTrue((self.root / "nvme0n1p3").is_file())
         self.assertTrue((self.root / "nvme0n1p4").is_file())
@@ -960,6 +963,22 @@ PY
         r_tail = self._run("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity")
         self.assertEqual(r_tail.returncode, 0, r_tail.stderr + r_tail.stdout)
         self.assertIn("tail (after p2 'Linux')", r_tail.stdout)
+
+    def test_default_uses_selected_gap_and_respects_max_gib(self) -> None:
+        gib = 1 << 30
+        sectors = gib // 512
+        win = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").bytes_le
+        linux = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
+        self._build_custom_gpt_disk(self.disk, sectors * 104, [
+            (1, win, 2048, sectors * 2 - 1, "Windows"),
+            (2, linux, sectors * 102, sectors * 104 - 2049, "Linux"),
+        ])
+        args = ("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity")
+        for options, size in (((), 99), (("--expand-tail",), 99), (("--max-gib", "64"), 64)):
+            result = self._run(*args, *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"auto-grow APFS in place to {size}.00 GiB", result.stdout)
+        self.assertFalse(self.log_file.exists())
 
     def test_auto_partition_multi_gap_selection_and_guards(self) -> None:
         win_type = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").bytes_le
