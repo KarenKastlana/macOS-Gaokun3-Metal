@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -465,6 +466,41 @@ def verify_xnu_assertion_artifacts(obj_dir, *, assertions):
     }
 
 
+def run_xnu_kernel(*args):
+    """Surface the first bootstrap error hidden by UniXNU's 30-line tail."""
+    log = S / "logs/kernel-bootstrap.log"
+    def stamp():
+        try:
+            stat = log.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    for jobs in ("10", "4"):
+        previous = stamp()
+        try:
+            run(U / "unixnu", "kernel", *args, "-j", jobs, cwd=U, env=xnu_build_env())
+            return
+        except subprocess.CalledProcessError as exc:
+            # A cached build may skip bootstrap and leave a stale log. Bootstrap
+            # itself also normally ends in a link error before the archives exist.
+            if exc.returncode != 1 or stamp() in (None, previous):
+                raise
+            lines = log.read_text(errors="replace").splitlines()
+            if not any(re.match(r"^make(?:\[\d+\])?: \*\*\* \[installhdrs\] Error \d+", line)
+                       for line in lines):
+                raise
+            first = next(i for i, line in enumerate(lines) if re.search(
+                r"\*\*\* |(?:fatal )?error:|^install: |No such file|Permission denied|No space left", line
+            ))
+            print("[rebuild] XNU header installation failed:", file=sys.stderr)
+            print("\n".join(lines[max(0, first - 4):first + 8]), file=sys.stderr, flush=True)
+            if jobs != "10":
+                raise
+            shutil.copyfile(log, log.with_suffix(".first.log"))
+            print("[rebuild] Retrying XNU once with 4 jobs after installhdrs failure", flush=True)
+
+
 def kernel(*, prepared=False, assertions=None):
     if not prepared:
         configure()
@@ -496,15 +532,11 @@ def kernel(*, prepared=False, assertions=None):
             flush=True,
         )
     purge_non_posix_xnu_version(ios_obj)
-    run(
-        U / "unixnu",
-        "kernel",
+    run_xnu_kernel(
         "-D",
         Z,
         "--out",
         C,
-        "-j",
-        "10",
         "--kernelcache",
         CACHE,
         "--local-module",
@@ -513,8 +545,6 @@ def kernel(*, prepared=False, assertions=None):
         f"kit:XnuPrelink={release.prelink()}",
         "--local-module",
         f"driver:GopFramebuffer={gop}",
-        cwd=U,
-        env=xnu_build_env(),
     )
     require(
         (T / "drivers/GopFramebuffer").resolve() == gop.resolve(),
