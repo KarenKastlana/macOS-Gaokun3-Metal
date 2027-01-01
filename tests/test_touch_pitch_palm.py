@@ -23,8 +23,7 @@ def _find_touchref():
     for c in candidates:
         if (c / "TouchNative.h").is_file() and (c / "TouchScreenHid.h").is_file():
             return c
-    # Also check staged build dir in main repo read-only cache
-    staged = Path("/Users/lordcasser/workspace/projects/gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/tree/build/gaokun3")
+    staged = ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/tree/build/gaokun3"
     if (staged / "TouchNative.h").is_file() and (staged / "TouchScreenHid.h").is_file():
         return staged
     return None

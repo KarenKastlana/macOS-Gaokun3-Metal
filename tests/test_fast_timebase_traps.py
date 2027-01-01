@@ -13,14 +13,7 @@ import release_apfs  # noqa: E402
 
 PATCH = ROOT / "board/gaokun3/patches/xnu/fast-timebase-traps.patch"
 DEVICE = ROOT / "tools/_lib/device.py"
-XNU_WORK = next(
-    (
-        ROOT / f".build/gaokun3/gaokun3/macos-27.3-{b}/gaokun3_macos/tree/.cache/xnu-work"
-        for b in (release_apfs.BUILD, "26C62")
-        if (ROOT / f".build/gaokun3/gaokun3/macos-27.3-{b}/gaokun3_macos/tree/.cache/xnu-work").is_dir()
-    ),
-    ROOT / f".build/gaokun3/gaokun3/macos-27.3-{release_apfs.BUILD}/gaokun3_macos/tree/.cache/xnu-work",
-)
+XNU_WORK = ROOT / f".build/gaokun3/gaokun3/macos-27.3-{release_apfs.BUILD}/gaokun3_macos/tree/.cache/xnu-work"
 
 
 class TestFastTimebaseTraps(unittest.TestCase):

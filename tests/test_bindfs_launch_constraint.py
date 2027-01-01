@@ -20,9 +20,7 @@ XNU_FEED_ROOT_CANDIDATES = (
 )
 XNU_PATCHLIST_CANDIDATES = (
     ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/xnu-patches.list",
-    ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/xnu-patches.list",
     ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/xnu-patches.list",
-    ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/xnu-patches.list",
 )
 
 
@@ -100,7 +98,7 @@ class TestScopedBindfsLaunchConstraint(unittest.TestCase):
         feed_root = next((p for p in XNU_FEED_ROOT_CANDIDATES if (p / "bsd/kern/kern_exec.c").is_file()), None)
         plist_path = next((p for p in XNU_PATCHLIST_CANDIDATES if p.is_file()), None)
         if feed_root is None or plist_path is None:
-            self.skipTest("26C62 XNU feed not staged locally")
+            self.skipTest("26C91 XNU feed not staged locally")
 
         targets = ("bsd/kern/kern_exec.c", "security/mac_process.c")
 

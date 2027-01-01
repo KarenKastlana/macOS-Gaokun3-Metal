@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline ASan+UBSan+TSan full-stack Layers 1-4 E2E verification for gaokun_ane_npu_bridge."""
 import json
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -54,7 +55,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
                 c_src.write_text(body, encoding="utf-8")
                 cpp_src.write_text(body, encoding="utf-8")
                 subprocess.run(
-                    ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                    ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
                      *INCLUDES, str(c_src)],
                     check=True,
                 )
@@ -68,7 +69,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             bin_path = Path(td) / "npu_m2_e2e_bridge_asan"
             subprocess.run(
-                ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                  "-DGK_CDSPRPC_NO_IOKIT=1", *INCLUDES, *SOURCES,
                  "-pthread", "-lm", "-o", str(bin_path)],
@@ -107,7 +108,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
             )
             bin_syn = tp / "npu_m2_e2e_bridge_syn_abi"
             subprocess.run(
-                ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                  "-DGK_CDSPRPC_NO_IOKIT=1", "-I", str(syn_dir), *INCLUDES, *SOURCES,
                  "-pthread", "-lm", "-o", str(bin_syn)],
@@ -120,7 +121,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
             if abi_hdr.is_file():
                 bin_real = tp / "npu_m2_e2e_bridge_real_abi"
                 subprocess.run(
-                    ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                      "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                      "-DGK_CDSPRPC_NO_IOKIT=1", "-I", str(abi_hdr.parent), *INCLUDES, *SOURCES,
                      "-pthread", "-lm", "-o", str(bin_real)],
@@ -133,7 +134,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             bin_path = Path(td) / "npu_m2_e2e_bridge_tsan"
             subprocess.run(
-                ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=thread", "-fno-omit-frame-pointer",
                  "-DGK_CDSPRPC_NO_IOKIT=1", *INCLUDES, *SOURCES,
                  "-pthread", "-lm", "-o", str(bin_path)],
@@ -142,6 +143,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
             res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
             self.assertIn("PASS npu_m2_e2e_bridge_host", res.stdout)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires IOKit and IOSurface")
     def test_macos_live_bench_build_and_selftest(self):
         with tempfile.TemporaryDirectory() as td:
             rel_bin = Path(td) / "gaokun-npu-live-bench"
@@ -154,7 +156,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
             ]
             # 1. Production -O2 build with live macOS IOKit + CoreFoundation + IOSurface frameworks
             subprocess.run(
-                ["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O2", "-Wall", "-Wextra", "-Werror",
                  *INCLUDES, *LIVE_BENCH_SOURCES, *fw_flags, "-o", str(rel_bin)],
                 check=True,
             )
@@ -163,7 +165,7 @@ class TestNpuM2E2eBridgeOffline(unittest.TestCase):
 
             # 2. ASan+UBSan build executing real macOS IOSurfaceCreate/Lock/ID + MIL FFN -> PROMOTED_NPU
             subprocess.run(
-                ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                  *INCLUDES, *LIVE_BENCH_SOURCES, *fw_flags, "-o", str(asan_bin)],
                 check=True,

@@ -710,13 +710,11 @@ int main() {
         r.blocks = 2048ULL;
         r.sector = 512U;
         r.writeEnable = true;
-        GaokunNvmeBlock dev;
-        assert(dev.configure(r, true));
-        // Enable real std::mutex/std::condition_variable on dev's IOLock!
         struct LockAccess : GaokunNvmeBlock {
             void enableCv() { lock->useRealCv = true; }
-        };
-        static_cast<LockAccess *>(&dev)->enableCv();
+        } dev;
+        assert(dev.configure(r, true));
+        dev.enableCv();
 
         RealWakeQueue rq{r};
         ThreadedSmartPoller tp{};

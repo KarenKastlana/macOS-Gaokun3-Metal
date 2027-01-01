@@ -15,7 +15,7 @@ class TestNpuL2RuntimeOffline(unittest.TestCase):
             exe = Path(tmp) / "npu_l2_runtime_host"
             subprocess.run(
                 [
-                    "clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    "clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     "-I", str(DSP_DIR), "-I", str(HOST_DIR),
                     str(ROOT / "tests/npu_l2_runtime_host.c"),

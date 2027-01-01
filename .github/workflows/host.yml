@@ -73,7 +73,9 @@ jobs:
           make check-cross
       - name: Check Apple SDK, linker, signing and dyld
         if: runner.os == 'macOS'
-        run: make check-apple
+        run: |
+          make check-apple
+          python3 -B -m unittest discover -s tests -p test_npu_m2_e2e_bridge.py -k macos_live_bench
       - name: Assemble four disposable APFS volumes and reject unsealed inputs
         if: runner.os == 'macOS'
         run: |

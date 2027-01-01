@@ -17,10 +17,8 @@ PATCH = ROOT / "board/gaokun3/patches/xnu/arm64-desktop-kernel-resources.patch"
 DEV_NO_ASSERT = ROOT / "board/gaokun3/patches/xnu/dev-no-assertions.patch"
 DAILY_ARGS = ROOT / "board/gaokun3/configs/rework-daily.args"
 PROFILE_DEF = ROOT / "board/gaokun3/native/GaokunProfile.def"
-XNU_WORK = (
-    ROOT
-    / ".build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/tree/.cache/xnu-work"
-)
+XNU_WORK = pathlib.Path(os.environ.get("GK3_XNU_WORK") or
+    ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/tree/.cache/xnu-work")
 
 
 def _reconstruct_stock_master_bcm(text: str) -> str:
@@ -133,6 +131,7 @@ class TestDesktopKernelResources(unittest.TestCase):
         self.assertTrue(PROFILE_DEF.exists())
         self.assertNotIn("maxvnodes", DAILY_ARGS.read_text())
 
+    @unittest.skipUnless(XNU_WORK.is_dir(), "requires prepared 26C91 XNU sources")
     def test_zero_fuzz_apply_both_modes_and_doconf_exact_diff(self):
         self.assertTrue(
             (XNU_WORK / "config/MASTER").is_file(),
@@ -244,6 +243,7 @@ class TestDesktopKernelResources(unittest.TestCase):
                 else:
                     self.assertNotIn("MACH_ASSERT", after_dev)
 
+    @unittest.skipUnless(XNU_WORK.is_dir(), "requires prepared 26C91 XNU sources")
     def test_vnodes_dynamic_scaling_8gb_and_16gb_skus(self):
         # Verify unix_startup.c keeps dynamic sane_size scaling capped at CONFIG_VNODES=263168.
         startup = (XNU_WORK / "bsd/dev/unix_startup.c").read_text()

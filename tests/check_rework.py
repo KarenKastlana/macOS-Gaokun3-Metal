@@ -43,6 +43,9 @@ def hosts(work):
     )
     flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
              "-fno-sanitize-recover=all", "-I", ROOT / "board/gaokun3/native"]
+    if sys.platform.startswith("linux"):
+        # Strict C11 hides openat, O_NOFOLLOW and friends on glibc.
+        flags.append("-D_DEFAULT_SOURCE")
     sp.run(["clang", "-std=c11", *flags, "-I", ROOT / "efi/usb",
             ROOT / "tests/gaokun_usb_efi_host.c", "-o", work / "usb_efi"], check=True)
     sp.run([work / "usb_efi"], check=True)

@@ -34,7 +34,7 @@ class TestNpuM2AneShimOffline(unittest.TestCase):
             # 1. Pure C11 compile + run
             exe_c = t / "gaokun_ane_abi_host_c"
             subprocess.run(
-                ["clang", "-std=c11", *common, str(CORE_C), str(HOST_TEST_C), "-o", str(exe_c)],
+                ["clang", "-std=c11", "-D_DEFAULT_SOURCE", *common, str(CORE_C), str(HOST_TEST_C), "-o", str(exe_c)],
                 check=True,
             )
             res = subprocess.run([str(exe_c)], check=True, capture_output=True, text=True)
@@ -76,7 +76,7 @@ class TestNpuM2AneShimOffline(unittest.TestCase):
                 f"-I{ANE_DIR}",
             ]
             subprocess.run(
-                ["clang", "-std=c11", "-c", *flags, str(CORE_C), "-o", str(core_o)],
+                ["clang", "-std=c11", "-D_DEFAULT_SOURCE", "-c", *flags, str(CORE_C), "-o", str(core_o)],
                 check=True,
             )
             subprocess.run(

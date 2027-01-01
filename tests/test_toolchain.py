@@ -28,6 +28,16 @@ class ToolchainSelection(unittest.TestCase):
         path.chmod(0o755)
         return path
 
+    def test_cdsp_uses_staged_objcopy(self):
+        import cdsp
+        staged = self.executable(self.root / "darwin-tools/llvm/bin/llvm-objcopy")
+        os.environ["GK3_LLVM_BIN"] = str(staged.parent)
+        with patch.object(cdsp, "run") as run:
+            cdsp.objects(self.root, self.root, lambda *a: None, [], [], self.root)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], staged)
+        self.assertIn("--remove-section=__DATA,__mod_init_func", run.call_args.args)
+
     def test_llvm_priority(self):
         path = self.executable(self.bin / "llvm-nm")
         generic = self.executable(self.root / "llvm" / "llvm-nm")

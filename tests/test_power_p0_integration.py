@@ -145,7 +145,7 @@ class TestPowerP0PackagingAndSafety(unittest.TestCase):
                 "};\n"
             )
             (work / "IOKit/IOPlatformExpert.h").write_text(
-                "#pragma once\n#include <libkern/c++/OSString.h>\n#include <string>\n"
+                "#pragma once\n#include <libkern/c++/OSString.h>\n#include <string>\n#include <string.h>\n"
                 "constexpr unsigned kPEHaltCPU = 0, kPEUPSDelayHaltCPU = 1, kPERestartCPU = 2;\n"
                 "extern int (*PE_halt_restart)(unsigned);\n"
                 "struct IOService { std::string lastProp;\n"
@@ -312,7 +312,7 @@ void thread_terminate(thread_t) { throw StopWorker{}; }
 void thread_deallocate(thread_t) {}
 uint64_t mach_absolute_time(void) { return gNowNs; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
-host_t host_self(void) { return (host_t)1; }
+extern "C" host_t host_self(void) { return (host_t)1; }
 
 IOMemoryMap *IODeviceMemory::map(unsigned opts) {
     if (pa == 0x18590000ULL) return new IOMemoryMap{pa, len, opts, gEpssRegs};

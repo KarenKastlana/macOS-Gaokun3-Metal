@@ -916,16 +916,6 @@ class TestRscVoterIntegration(unittest.TestCase):
         lib_dir = str(ROOT / "tools/_lib")
         if lib_dir not in sys.path:
             sys.path.insert(0, lib_dir)
-        # device_package imports release_apfs which reads .build/26C62/layout.json;
-        # skip only when running outside a checkout that has .build/26C62.
-        layout = ROOT / ".build/26C62/layout.json"
-        if not layout.is_file():
-            alt = Path(os.environ.get("GK3_BUILD_DIR", "")) / "26C62/layout.json"
-            if not alt.is_file():
-                self.skipTest("no .build/26C62/layout.json in worktree")
-            import paths, stack
-            paths.BUILD = alt.parents[1]
-            stack.X = paths.BUILD
         import device_package as dp
 
         for ok_tok in ("gkpw=0", "gkpw=0x0", "gkpw=0x10", "gkpw=0x30", "gkpw=0x70", "gkpw=0xf0"):

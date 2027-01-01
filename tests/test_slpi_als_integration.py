@@ -824,7 +824,14 @@ int main(int argc, char **argv) {
                 p.write_text(text)
             src = work / "slpi_als_integration_host.cpp"
             exe = work / "slpi_als_integration_host"
-            src.write_text(harness)
+            # ELF runs C++ initializers before main. The Mach-O late-init
+            # entry point is a kernel linker convention, absent on Linux.
+            src.write_text(harness + r'''
+#if defined(__ELF__)
+extern "C" void host_late_init(void) __asm__("__GLOBAL__sub_I_GaokunSlpiAls.cpp");
+extern "C" void host_late_init(void) {}
+#endif
+''')
             subprocess.run(
                 [
                     "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",

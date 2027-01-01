@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / "board/gaokun3/patches/xnu/precise-user-kernel-time.patch"
 DEVICE = ROOT / "tools/_lib/device.py"
 XNU_WORK_CANDIDATES = (
-    ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/tree/.cache/xnu-work",
-    ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/tree/.cache/xnu-work",
+    ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/tree/.cache/xnu-work",
+    ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/tree/.cache/xnu-work",
 )
 
 

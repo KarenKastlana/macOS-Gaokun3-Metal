@@ -29,7 +29,7 @@ class CdsprpcUserlandTest(unittest.TestCase):
             exe = Path(tmp) / "gaokun_cdsprpc_host"
             sp.run(
                 [
-                    "clang", "-std=c11", "-O1", "-g",
+                    "clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g",
                     "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     "-pthread",
@@ -140,7 +140,7 @@ class CdsprpcUserlandTest(unittest.TestCase):
             exe_syn = tp / "gaokun_cdsprpc_host_syn"
             sp.run(
                 [
-                    "clang", "-std=c11", "-O1", "-g",
+                    "clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g",
                     "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     "-pthread",
@@ -158,7 +158,7 @@ class CdsprpcUserlandTest(unittest.TestCase):
                 exe_real = tp / "gaokun_cdsprpc_host_real_abi"
                 sp.run(
                     [
-                        "clang", "-std=c11", "-O1", "-g",
+                        "clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g",
                         "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-pthread",
@@ -178,7 +178,7 @@ class CdsprpcUserlandTest(unittest.TestCase):
             exe = Path(tmp) / "cdsp-probe"
             sp.run(
                 [
-                    "xcrun", "clang", "-std=c11", "-O2",
+                    "xcrun", "clang", "-std=c11", "-D_DEFAULT_SOURCE", "-O2",
                     "-Wall", "-Wextra", "-Werror",
                     "-I", str(RPC_DIR),
                     str(RPC_DIR / "gaokun_apps_std_vfs.c"),

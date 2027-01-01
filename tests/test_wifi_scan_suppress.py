@@ -394,6 +394,7 @@ int main() {
                 )
                 subprocess.run([str(exe)], check=True)
 
+    @unittest.skipUnless(GTS.is_dir(), "requires pinned UniXNU-gts8wifi sources")
     def test_adapt_net_scan_on_real_pinned_gts8wifinet(self):
         with TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -586,6 +587,8 @@ int main() {
             )
             subprocess.run([str(exe)], check=True)
 
+    @unittest.skipUnless(GTS.is_dir() and (MODULE.is_dir() or upstream_repo("Ath12kWifi").is_dir()),
+                         "requires pinned GTS and Ath12kWifi sources")
     def test_mainline_scan_queued_and_end_to_end_asan_cpp17_cpp20(self):
         # Verify adapt_digest() stays valid and adapt_mainline_scan() transforms
         # the real pinned Ath12kWifi@61c3fac src/nw_mainline.c cleanly.

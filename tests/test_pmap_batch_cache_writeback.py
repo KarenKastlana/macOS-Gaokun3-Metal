@@ -23,8 +23,8 @@ def _find_xnu_work():
     if env_dir:
         candidates.append(Path(env_dir))
     candidates.extend([
-        ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/tree/.cache/xnu-work",
-        ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/tree/.cache/xnu-work",
+        ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/tree/.cache/xnu-work",
+        ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C91/gaokun3_macos/tree/.cache/xnu-work",
     ])
     for cand in candidates:
         if (cand / "osfmk/arm/pmap/pmap.c").is_file():
