@@ -38,6 +38,8 @@ Every verified hardware and user-experience improvement is built and enabled by 
 - **8-core Edge scheduler**, EPSS dynamic CPU/L3 DVFS governor, RSC CPU idle + GMU 4-tier bandwidth voting, CPU/MMU LLCC slices, Inner Shareable normal memory, desktop XNU resource sizing, daemon E-core pinning, NVMe APST, and lid/clamshell display standby
 - **WCN6855 `ath11k` Wi-Fi** (auto-join, PHY mode, BPF tap, connected-scan suppression), **HX83121A SPI6 touch** (idle/freq-hop), **Huawei magnetic keyboard cover & trackpad**, **USB-C C0 10 Gbps SuperSpeed**, EC battery reporting, dual-DSI backlight, and hardware buttons
 
+**Browsers and accounts** — The preconfigured user skips a failing passkey service so Chrome and Edge can start. System passkey prompts are unavailable for that user. See [existing installations and rollback](REPRODUCE.md#浏览器兼容设置). Apple Account sign-in remains unresolved.
+
 ## Build and install
 
 1. On macOS, run `make image-all && make flash-pack` for a 64 GiB base image. The pack is in `.build/local-flash-pack/`. Use `make build` with an existing layout or `make kernel` for a kernel change.

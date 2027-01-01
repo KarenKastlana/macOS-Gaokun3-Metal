@@ -10,6 +10,7 @@ import os
 import struct
 import subprocess
 import sys
+import plistlib
 import tempfile
 import unittest
 import uuid
@@ -23,6 +24,24 @@ import make_shared_apfs as msa  # noqa: E402
 
 
 class MakeSharedApfsTests(unittest.TestCase):
+    def test_first_user_passkey_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "disabled.501.plist"
+            only = {msa.PASSKEY_SERVICE: True}
+            self.assertEqual(plistlib.loads(msa.first_user_services(target)), only)
+            existing = {"other": False, "another": True}
+            target.write_bytes(plistlib.dumps(existing))
+            self.assertEqual(plistlib.loads(msa.first_user_services(target)), {**existing, **only})
+            self.assertEqual(plistlib.loads(target.read_bytes()), existing)
+            target.write_bytes(plistlib.dumps([]))
+            with self.assertRaises(ValueError):
+                msa.first_user_services(target)
+            link = root / "link"
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                msa.first_user_services(link)
+
     def test_cli_flags_match_docs(self) -> None:
         ap = msa.build_arg_parser()
         args = ap.parse_args(

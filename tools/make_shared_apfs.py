@@ -86,6 +86,8 @@ APPLE_INSTALL_ROOT = "Library/Apple"
 INSTALLER_SANDBOX = "Library/Apple/System/Library/InstallerSandboxes"
 DSLOCAL_REL = "private/var/db/dslocal/nodes/Default"
 SETUP_SKIP_REL = "Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
+FIRST_USER_DISABLED = "private/var/db/com.apple.xpc.launchd/disabled.501.plist"
+PASSKEY_SERVICE = "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent"
 KEYBOARD_TYPE_REL = "Library/Preferences/com.apple.keyboardtype.plist"
 USER_TEMPLATE_REL = "Library/User Template"
 SETUP_SKIP_ITEMS = [
@@ -96,6 +98,22 @@ SETUP_SKIP_ITEMS = [
     "TermsOfAddress", "TextSize", "TOS", "TouchIDPrompt", "UnlockWithWatch",
     "Wallpaper", "Welcome",
 ]
+
+
+def first_user_services(path: Path) -> bytes:
+    """Seed the first admin only. Do not change existing users or system services.
+
+    The 26C91 App cryptex lacks native system-service classification. A failed
+    passkey query blocks Chromium startup. Scope the OnePlus Pad Pro workaround
+    (xin1104/oneplus-pad-pro-macos, installer/macos_seed.py) to this agent.
+    """
+    if path.is_symlink():
+        raise ValueError("unexpected launchd override symlink")
+    overrides = plistlib.loads(path.read_bytes()) if path.exists() else {}
+    if not isinstance(overrides, dict):
+        raise ValueError("invalid launchd overrides")
+    overrides[PASSKEY_SERVICE] = True
+    return plistlib.dumps(overrides, fmt=plistlib.FMT_BINARY)
 
 
 def log(msg: str) -> None:
@@ -947,6 +965,8 @@ def build_rootless_data_cdr(
 
                 if username is not None:
                     assert password is not None
+                    write_owned_file(FIRST_USER_DISABLED, first_user_services(data_mnt / FIRST_USER_DISABLED),
+                                     0, 0, 0o644)
                     # Mark Setup Assistant done + managed SkipSetupItems when provisioning a local admin
                     write_owned_file("private/var/db/.AppleSetupDone", b"", 0, 0, 0o644)
                     write_owned_file(

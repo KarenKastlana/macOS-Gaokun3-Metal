@@ -38,6 +38,8 @@
 - **8 核 Edge 调度**、EPSS 动态 CPU/L3 调频、RSC CPU 空闲与 GMU 四档带宽投票、CPU/MMU LLCC 缓存片、Inner Shareable 内存一致性、桌面级 XNU 资源配额、后台守护进程小核绑定、NVMe APST 节电以及合盖息屏待机
 - **WCN6855 `ath11k` Wi-Fi**（自动重连、PHY 模式、BPF 抓包、已连网后台扫描抑制）、**HX83121A SPI6 触屏**（空闲降频与跳频）、**华为磁吸键盘盖与触控板**、**USB-C 左侧 C0 10 Gbps 高速模式**、EC 电池电量、双路背光与实体按键
 
+**浏览器与账户**  首次装机的预建账户默认停用启动失败的通行密钥代理，避免 Chrome 和 Edge 启动时一直等待。该账户不能使用系统通行密钥弹窗。已有系统可按[升级和恢复步骤](REPRODUCE.md#浏览器兼容设置)处理。Apple 账户登录仍有问题。
+
 ## 从构建到刷机
 
 1. 在 macOS 上执行 `make image-all && make flash-pack`。默认生成 64 GiB 系统镜像，刷机包在 `.build/local-flash-pack/`。已有同版本基础镜像时用 `make build`，只改内核用 `make kernel`。

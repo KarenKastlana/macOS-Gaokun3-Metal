@@ -110,6 +110,32 @@ sudo install -o root -g wheel -m 0444 firmware/qcvss8280.mbn /private/var/db/gao
 
 ---
 
+### 浏览器兼容设置
+
+新镜像在 Data 卷的 `/private/var/db/com.apple.xpc.launchd/disabled.501.plist` 中为预建账户停用一个无法启动的通行密钥代理。这样能避免 Chrome 和 Edge 在打开时等待服务响应，代价是该用户无法使用系统通行密钥弹窗。没有关闭全局签名检查。Apple 账户登录仍待修复。
+
+仅升级 EFI 或自行创建账户时，如浏览器卡在通行密钥查询，请先正常退出浏览器，再用受影响的桌面用户执行以下命令，无需 sudo。
+
+```sh
+agent=com.apple.AuthenticationServicesCore.AuthenticationServicesAgent
+domain="gui/$(id -u)"
+launchctl disable "$domain/$agent"
+if launchctl print "$domain/$agent" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$agent"
+fi
+launchctl print-disabled "$domain" | grep -F "$agent"
+```
+
+如需恢复，执行以下命令并注销后重新登录。
+
+```sh
+launchctl enable "gui/$(id -u)/com.apple.AuthenticationServicesCore.AuthenticationServicesAgent"
+```
+
+### 日用启动参数
+
+`gk3=1` 启用板级默认值。生成 EFI 时先确认内核包含同一套默认值，再精简菜单。显式参数优先，用户态和固件需要直接读取的参数继续保留。导出校验包含音频引导器附加的 14 个字符，总长最多 935 个字符。查看刷新率用 `sysctl kern.gaokun_hz`。升级时务必保留原设备身份和 Data 卷。
+
 ## 镜像附加内容总清单（EFI 与 APFS 文件树）
 
 以下列出本构建产物相较于原版 Apple macOS 27.3.1（`26C91`）所附加的**全部文件与来源**，方便审计与排障。
