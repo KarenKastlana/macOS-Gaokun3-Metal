@@ -1,10 +1,12 @@
-# macos-gaokun3 (`dev` · macOS 27.3.1 / `26C91`)
+# macos-gaokun3 · macOS 27.3.1 / 26C91
 
 **English** · [简体中文](README.zh-CN.md)
 
 Clean, batteries-included port of **macOS 27.3.1 (`26C91`)** for the **Huawei MateBook E Go (`gaokun3`, Qualcomm SC8280XP / Adreno 690 / WCN6855)**, built on top of [UniXNU](https://github.com/UniXNU/UniXNU) and [NativeMetal](https://github.com/UniXNU/NativeMetal).
 
 See [STATUS.md](STATUS.md) for measured hardware status and remaining limits, and [REPRODUCE.md](REPRODUCE.md) for exact commands, recovery steps, and first-boot checks.
+
+Develop against `dev`. Promote tested changes to `main` for shared images. Match the commit and run in `BUILD-INFO.txt` and use all files from that run together. The primary display requests 120 Hz once the backlight and touch drivers are ready and respects a saved 60 Hz selection. Check `sysctl -n hw.unixnu_panel_hz` for the applied rate. Night Shift uses the display hardware by default.
 
 ## Direct Download (Ready-to-Flash Images)
 
@@ -29,29 +31,18 @@ Every verified hardware and user-experience improvement is built and enabled by 
 
 - **macOS 27.3.1 (`26C91`)** in a single shared 4-volume APFS container (`System`, `Data`, `AppOS`, `SystemOS`) using **Portable GPT** matching (locates your `MAC27EFI` and `macOS` partitions safely by container UUID, exact size, and GPT CRCs), with preserved SIP/service metadata on `Data` and a `sudo`-ready admin account (`gaokun` / `0000` by default)
 - **Adreno 690 M9 GPU** (GMEM binning + private UBWC4, 512 MiB buffer limit, Mesa IR3 register-pressure scheduling, small-buffer view reuse), per-process GPU page tables with alias isolation, per-process CP ring backpressure, full DCVS frequency ladder with video-decode calm mode, 120 Hz DPU8 dual-VIG hardware rotation, and **native flat menu bar** (no notch/black block)
-- **Iris VPU2 VideoToolbox hardware decode** (H.264 / HEVC Main / Main10 / **VP9 Profile 0 & 2** enabled by default; opt-in H.264/HEVC Main hardware encode via `--iris-encode`)
+- **Iris VPU2** enables H.264, HEVC Main/Main10 and VP9 Profile 0/2 hardware decoding, plus H.264 and HEVC Main 8-bit hardware encoding via VideoToolbox.
 - **Built-in stereo speakers and microphone** (`AdspTrial.efi` with bundled `firmware/qcadsp8280.mbn`, plus `GaokunAudio.driver` and `GaokunMic.driver`)
 - **8-core Edge scheduler**, EPSS dynamic CPU/L3 DVFS governor, RSC CPU idle + GMU 4-tier bandwidth voting, CPU/MMU LLCC slices, Inner Shareable normal memory, desktop XNU resource sizing, daemon E-core pinning, NVMe APST, and lid/clamshell display standby
 - **WCN6855 `ath11k` Wi-Fi** (auto-join, PHY mode, BPF tap, connected-scan suppression), **HX83121A SPI6 touch** (idle/freq-hop), **Huawei magnetic keyboard cover & trackpad**, **USB-C C0 10 Gbps SuperSpeed**, EC battery reporting, dual-DSI backlight, and hardware buttons
 
-## How Reproduction Works (Overview)
+## Build and install
 
-You do not need a local Mac to compile the kernel, GPU plugin, Wi-Fi core, or EFI loaders. The repository supports both **cloud builds via GitHub Actions** and **local builds**, sharing the same configuration file ([`build.env`](build.env)) and build scripts (`tools/`).
+1. On macOS, run `make image-all && make flash-pack` for a 64 GiB base image. The pack is in `.build/local-flash-pack/`. Use `make build` with an existing layout or `make kernel` for a kernel change.
+2. For a cloud build, download all files from one run. Keep the names of the 2 GiB parts. The installer reads them in sequence.
+3. From the pack directory on Linux, run `sudo bash ./flash-gaokun3.sh`. Review the read-only plan before typing `yes`. Automatic partitioning fills one selected gap. A 100 GiB gap gives about 1 GiB to EFI and 99 GiB to macOS. Use the EFI-only option to keep an existing installation. A full reflash erases macOS data.
 
-### Path 1: Cloud Build with GitHub Actions + Linux Flashing (Recommended)
-
-1. **Adjust defaults in [`build.env`](build.env) (optional)**: Fork the repository (use a **private** fork if you want GitHub Actions to attach `Shared.raw.zst` as an artifact; public repositories only publish the open-source EFI/driver bundle or upload `Shared.raw.zst` via `rclone`). In `build.env`, set your desired APFS container size (`IMAGE_SIZE_GIB`, default `64` GiB), initial macOS username, and output mode. The initial admin password defaults to `0000` and is automatically overridden if you set the `MACOS_ADMIN_PASSWORD` repository secret (or set `IMAGE_NO_USER=true` to run Setup Assistant on first boot).
-2. **Trigger the workflow manually**: Run **Build ready-to-flash tablet image** via `workflow_dispatch` whenever you want to publish a new image (pushes never auto-trigger image builds). Non-empty manual inputs take higher priority, while blank/`inherit` fields fall back to `build.env`.
-3. **What the cloud pipeline builds**: All heavy compilation—EFI drivers, `AdspTrial.efi`, Audio/Mic HALs, `ath11k`, Mesa + NativeMetal M9 GPU bundle, all 5 kernel rotation shaders, the `26C91` XNU kernel, and the 1 GiB FAT32 `MAC27EFI.img.zst`—runs on **ARM64 Linux (`ubuntu-24.04-arm`) + iDroid Xcode 27.3**. A lightweight `macos-15-intel` job assembles `Shared.raw` with zero compilation and **pre-installs `GaokunAudio.driver`, `GaokunMic.driver`, and `qcvss8280.mbn` directly onto the `Data` volume**.
-4. **Flash from Linux on the tablet**: Boot the MateBook E Go into Linux ARM64 (Ubuntu or Fedora; install `gdisk zstd mtools parted`), ensure at least `1 GiB + IMAGE_SIZE_GIB` (default 65 GiB) of **unallocated free space** anywhere on the internal NVMe (start, middle, or tail—existing Windows/Linux partitions stay untouched), and run `sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir .` (read-only preview with automatic English/Chinese UI by locale; add `--yes` once the plan looks right—`--expand-tail` grows APFS in place to fill the chosen free gap up to 1354 GiB, or omit it and expand losslessly anytime later via `--grow-macos`). Manual pre-created partitions (`--esp-dev` / `--macos-dev`) and `--esp-only` upgrades are also supported. Not sure which flags to use? Run `sudo ./flash-gaokun3.sh` with no arguments (or `-i`) for the interactive wizard: it lists detected disks, partitions, free gaps and images, always runs the read-only preflight first, prints the equivalent CLI command, and only writes after you type `yes`.
-5. **First boot**: Boot macOS directly—speakers, microphone, Iris video decode, M9 GPU, 120 Hz rotation, Wi-Fi, touch, and keyboard cover all work immediately with zero post-install driver copying. Change the default `0000` password if you kept it.
-
-### Path 2: Local Build (macOS Host + Optional Linux Helper)
-
-1. **Fetch & prepare inputs**: Pull the pinned upstream repositories and fetch the 26C91 Apple DMGs on demand via HTTP range (no need to download the full 24 GiB IPSW). If you want personal local defaults without modifying `build.env`, put them in a gitignored `build.local.env`.
-2. **Build boot, audio, GPU, and kernel**: Build the matched EFI trio and `AdspTrial.efi` (using bundled `firmware/qcadsp8280.mbn`), the Audio/Mic CoreAudio HALs, Mesa + rotation shaders + M9 GPU plugin, and the `26C91` XNU kernel.
-3. **Assemble `Shared.raw` with pre-installed drivers**: Generate `Shared.raw` and `layout.json` on macOS using your `build.env` settings—Portable GPT matching is always built in, and the builder automatically pre-installs `qcvss8280.mbn` and any locally built `GaokunAudio.driver` / `GaokunMic.driver` into the `Data` volume.
-4. **Export and flash**: Export the ESP directory (automatically uses `daily.flags`, `AdspTrial.efi`, and microphone) or pack a 1 GiB `MAC27EFI.img`, then flash from Linux.
+[Build, install and troubleshoot](REPRODUCE.md) · [Hardware status](STATUS.md)
 
 ## What Is Added to EFI & macOS APFS
 

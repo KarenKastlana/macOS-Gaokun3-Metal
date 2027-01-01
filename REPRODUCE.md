@@ -38,7 +38,7 @@
    - `MACOS_ADMIN_PASSWORD`（**可选**）：设置后将覆盖默认初始密码 `0000`（未设置时自动使用 `build.env` 里的默认密码 `0000`，首次进入桌面后请尽快修改；如需开机首启再建账号可把 `IMAGE_NO_USER=true`）。
    - 若选用 `rclone-remote`：额外配置 `RCLONE_CONFIG_B64`（`base64` 编码的 `rclone.conf`）与 `RCLONE_DEST`。
 3. **手动触发构建**（仅 `workflow_dispatch`，不会随 `push` 自动触发）：
-   - 打开 **Actions → Build ready-to-flash tablet image (EFI + APFS) → Run workflow**（留空或保持 `inherit` 的字段自动继承 `build.env`，填写的字段优先级更高、直接覆盖 `build.env`；注：若默认分支尚未切到 `dev`，需确保默认分支也有同名 `workflow_dispatch` 入口后才能在网页/CLI 选择 `dev` 分支手动触发）。
+   - 从 `dev` 开发并在本地验收。经验证的提交合入 `main` 后，在 **Actions → Build ready-to-flash tablet image (EFI + APFS) → Run workflow** 选择 `main`。默认从 `build.env` 读取配置，使用 `rclone-remote` 发布到已配置的存储。
    - **全程无需填写任何 `PARTUUID`、`esp_serial` 或 LBA 偏移**。
 
 ### 2. 下载产物并在 Linux 下刷入平板
@@ -59,39 +59,32 @@ sudo apt update && sudo apt install -y gdisk zstd mtools parted
 sudo dnf install -y gdisk zstd mtools parted
 ```
 
-把下载好的压缩包、分片（如有）、`layout.json`、`SHA256SUMS`、`Shared.raw.zst.sha256`、`identity.py`、`grow_apfs.py` 与 `flash-gaokun3.sh` 放到同一目录。脚本**默认是只读预检**（不传 `--yes` 不会改表或写盘），会自动校验全部文件与分片 SHA-256、流式解压完整性、解压后精确容量、APFS `NXSB` 容器 UUID 与主/备 GPT CRC：
+把同一个运行目录的文件下载到同一文件夹。保留原文件名。云端的 `Shared.raw.zst.part-aa`、`part-ab` 等每片最多 2 GiB，最后一片可能更小。脚本逐片核对 SHA-256、整条压缩流及解压后的容器，无需合并。本地打包默认提供单个 `Shared.raw.zst`。两种形式不要混放。
 
-1. **方式 A（推荐）：从未分配空闲空间自动分区并刷写（盘首 / 盘中 / 盘尾均可）**
-   - 只要内置 NVMe 的**任意位置**留出至少 `1 GiB + layout.json 容量`（默认 `65 GiB`）的**未分配空间**（例如在 Windows 磁盘管理中压缩卷，或在 Linux 救援盘用 GParted 收缩分区），**不需要手算扇区或手动建分区**；即使当前 Linux 根分区挂载在同一块 NVMe 上也可安全新增分区且**绝不触碰现有 Windows/Linux 分区**：
-     ```bash
-     chmod +x flash-gaokun3.sh
-     # 1) 只读预检（默认，不改 GPT、不写盘；如希望一步把选中空闲区全部划给 macOS 并原地扩容 APFS，加上 --expand-tail）
-     sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir .
-     # 2) 确认方案无误后显式加 --yes 执行自动分区、个性化三码、写入、原地扩容与回读校验
-     sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir . --yes
-     ```
-   - 若磁盘同时存在多段满足容量的未分配空间，脚本会列出所有可选区间并拒绝猜测，按提示加传 `--gap <编号>`（如 `--gap 2`）即可；如只想先按原始 `64 GiB` 刷入、以后再扩，去掉 `--expand-tail` 即可（也可传 `--max-gib <N>` 限制最大扩容上限，最高支持 `1354 GiB`）。
-   - **后续随时无损扩容（不重刷、不丢数据、无需重编内核）**：如果你先刷了 `64 GiB`（或日后收缩了紧邻其后的分区腾出了未分配空间），在 Linux 下随时运行下面两行即可把 `macOS` 分区与 APFS 容器原地无损延伸到尾部未分配空间（同样默认先只读预检，确认后再加 `--yes`）：
-     ```bash
-     sudo ./flash-gaokun3.sh --grow-macos --disk /dev/nvme0n1
-     sudo ./flash-gaokun3.sh --grow-macos --disk /dev/nvme0n1 --yes
-     ```
-     > 注意：由于 `GaokunNvme` 驱动为保护 Windows/Linux 分区只向 macOS 暴露单个 `macOS` 分区、不暴露整盘 GPT，因此扩容必须在 Linux 下通过 `--grow-macos`（或 `--expand-tail`）执行，不能在 macOS 磁盘工具里直接拉大分区。
+在 Linux 刷机包目录运行 `sudo bash ./flash-gaokun3.sh` 进入向导。先核对分区列表、预期容量和备份方案，输入 `yes` 才写入。以下命令行示例只做预检，确认无误后再在同一条命令末尾加 `--yes`。盘符仅为示例，先用 `lsblk -o NAME,SIZE,PARTLABEL,FSTYPE,MOUNTPOINTS` 查实。开始前备份用户数据，保持供电，卸载要写入的目标分区。
 
-2. **方式 B：使用已手动建好的分区（或重刷已有 macOS 分区）**
-   - 目标分区需满足：`MAC27EFI` 恰好 `1 GiB`（`1,073,741,824` 字节，`EF00`），`macOS` 恰好等于 `layout.json` 的 `bytes`（默认 `64 GiB`，`AF0A` / `7C3457EF-0000-11AA-AA11-00306543ECAC`）：
-     ```bash
-     # 1) 只读预检（默认，不写盘、不改 GPT）
-     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir .
-     # 2) 全部预检通过后显式确认写入（如分区尚未设置 EF00/MAC27EFI 与 AF0A/macOS 标签可加 --relabel-gpt）
-     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --macos-dev /dev/nvme0n1p6 --dir . --yes
-     ```
+1. **首次安装到未分配空间**
+
+   ```bash
+   sudo bash ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
+   ```
+
+   默认基础镜像 64 GiB，另需 1 GiB EFI。请预留至少 65 GiB 连续、对齐后的未分配空间。脚本先写入基础镜像，再将 APFS 原地扩到所选空闲区的上限。100 GiB 可分约 1 GiB EFI 和 99 GiB macOS。系统只占其中一部分，剩余容量由同一容器的各卷共享。已有 Windows、Linux 分区内的可用空间不会被划走。
+
+   多段空间满足时，用 `--gap 2` 等指定一段。要留出空间可用 `--max-gib 80` 限制 macOS 容量。当前上限为 1354 GiB。若后来出现紧接分区尾部的空闲空间，可先运行 `sudo bash ./flash-gaokun3.sh --grow-macos --disk /dev/nvme0n1` 预检。
+
+2. **已有分区完整重刷，会清空 macOS 数据**
+
+   ```bash
+   sudo bash ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p7 --macos-dev /dev/nvme0n1p8 --dir .
+   ```
+
+   选择 1 GiB 的 `MAC27EFI` 和不小于基础镜像的 `macOS` 分区。更大目标必须已是名为 `macOS` 的 Apple_APFS，容量须为 4 KiB 整数倍。脚本保持分区边界，写入后把容器扩回原分区大小。设备身份可以继承，个人文件需要另行备份。
 
 3. **仅更新内核 / EFI（保留现有 `Data` 与 APFS 容器）**：
    - 使用 `--esp-only`（脚本会先严格核对现有 APFS 容器与全部四卷 UUID，并自动备份旧 `MAC27EFI`）：
      ```bash
-     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir .
-     sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p5 --esp-only --dir . --yes
+     sudo bash ./flash-gaokun3.sh --esp-dev /dev/nvme0n1p7 --esp-only --dir .
      ```
    - **一机一码与升级继承（三码 / `IDENTITY.BIN`）**：云端 `MAC27EFI.img.zst` 保持通用占位（避免多人撞码）；首次刷入时，`flash-gaokun3.sh` 会自动调用同目录的 `identity.py` 为当前平板生成一套符合 Apple 2021+ 规范的 64 字节 `IDENTITY.BIN`（10 位大写序列号 + 17 位 MLB + 本地单播 ROM + 8 字节 ECID，兼容一加 `DRID` v2 格式），注入 `kernel-rw2.macho.adt`（含 V3 NVRAM `MLB`/`ROM`）并持久保存在 `MAC27EFI/EFI/UniXNU/IDENTITY.BIN`。后续 `--esp-only` 升级时会自动从旧 `MAC27EFI`（优先 `IDENTITY.BIN`，兼容读取旧版已个性化的 `.adt`）无损继承原有三码，不丢 Keychain / 登录状态；如需指定已有三码可加 `--identity <profile.bin>`。
    - 刷写完成后重启平板，按 **F12** 选择 **MAC27EFI** 启动项进入 UniXNU macOS 27.3.1。
@@ -207,109 +200,32 @@ MAC27EFI/
 - **旧版 `tcblaunch.exe`**：从 `https://github.com/gaokun3/packages/blob/main/platform/el2/tcblaunch.exe` 下载（新版 Windows 11 自带的可能无法进入 EL2）。
 - **ADSP 固件 `qcadsp8280.mbn`**：已内置在仓库 `firmware/qcadsp8280.mbn`，`make adsp-efi` 自动读取并校验 SHA-256，无需额外下载或传参。
 
-### 3. 一键本地构建流程
-
-如需在本机长期修改容量、用户名等默认参数且不污染 Git 状态，可新建被 `.gitignore` 忽略的 `build.local.env`，并用 `make config` 随时查看最终生效值：
+### 3. 本地构建和打包
 
 ```bash
-cat > build.local.env <<'EOF'
-IMAGE_SIZE_GIB=96
-IMAGE_USERNAME="gaokun"
-EOF
-make config
+git clone --branch dev https://github.com/gaokun3/macos.git
+cd macos
+make image-all
+make flash-pack
 ```
 
-```bash
-# 1. 环境体检 & 拉取锁定上游仓库
-make doctor
-make fetch
+首次构建自动拉取锁定源码和所需 Apple 载荷，构建固件加载器、音频、M9、内核及系统镜像。打包按 `build.env` 校验 `tcblaunch.exe`，核对内核绑定、EFI 功能、FAT 文件回读并压缩。把 `.build/local-flash-pack/` 整个目录复制到平板 Linux。再次打包前先移走已有输出，脚本不会覆盖它。若需改变基础镜像容量，用 `IMAGE_SIZE_GIB=96 make image-all` 或在 `build.local.env` 配置。仅扩容目标盘无须重编。
 
-# 2. 构建 EFI 引导组、ADSP 加载器（内置 firmware/qcadsp8280.mbn）与 Audio/Mic HAL
-make efi
-make adsp-efi
-make audio
+| 修改内容 | 执行命令 |
+| --- | --- |
+| 复用现有 `.build/26C91/layout.json` | `make build` |
+| 只改内核，复用已构建的 Wi-Fi | `make kernel SKIP_WIFI=1` |
+| 只校验当前候选包 | `make package` |
+| 提交前运行主机测试 | `make check && make check-apple` |
 
-# 3. 准备 26C91 DMG 并制作四卷共享 APFS 镜像（自动读取 build.env，并自动预装 qcvss8280.mbn 与刚编好的 Audio/Mic HAL）
-make images REMOTE=1
-make shared-apfs
-# 也可以直接用环境变量覆盖默认容量：
-# IMAGE_SIZE_GIB=128 make shared-apfs
+日用参数由 [daily.flags](board/gaokun3/daily.flags) 和内核默认配置提供。不要手工复制旧版的启动行。外置盘试启动见 [USB-C 说明](docs/USB-TRIAL-BOOT.md)。
 
-# 也可直接用一条命令从零构建整套产物（含 Shared.raw）：make image-all
-# 已有 .build/26C91/layout.json 时增量重编：make build
-# 4. 构建 Mesa、旋转着色器、M9 GPU 插件与 26C91 内核启动包
-make mesa
-make rotate
-make plugin
-make kernel
-```
+## 首启验收与故障排查
 
-增量开发常用命令：
-```bash
-python3 tools/build_kernel.py --skip-wifi   # 复用已编好的 ath11k，只重编内核
-make package                                 # 只重新校验并打包当前候选内核
-make check && make check-apple               # 运行全部离线单测 + OSK 校验
-```
+协作时先核对下载目录里的 `BUILD-INFO.txt`，记录提交、运行编号和目标构建号。完整安装应在同一运行目录内同时看到 `MAC27EFI.img.zst`、`Shared.raw.zst.sha256`、全部分片、`layout.json`、`manifest.json`、`SHA256SUMS` 和刷机脚本。只看到系统分片时，请等内核和 EFI 阶段完成。下载后在 Linux 运行 `sha256sum -c SHA256SUMS`，再按上面的刷机预检检查分片。不同运行的内核与系统卷绑定可能不同，不能混用。
 
-### 4. 导出 ESP 目录或生成 1 GiB `MAC27EFI.img`
+在“系统设置 → 显示器”选 120 Hz 后，用 `sysctl kern.gaokun_hz hw.unixnu_panel_hz` 核实两个数值。驱动等待背光和触控就绪后才接受切频，只有硬件确认后才上报成功。若停在 60 Hz，请记录 `kern.gaokun_drr_info`、`kern.gaokun_pace` 和 `GK3Rate` 日志。再切到 60 Hz、切回 120 Hz 并复核。主动选择 60 Hz 时面板应保持 60 Hz。夜览和辅助功能调色由 `gk-pcc=1` 开启。
 
-`tools/esp_export.py` 默认自动读取 `board/gaokun3/daily.flags`、自动带入 `.build/efi/adsp/AdspTrial.efi` 并启用双扬声器与内置麦克风：
-
-```bash
-esp_guid="$(python3 -c 'import json; print(json.load(open(".build/26C91/layout.json"))["esp_guid"])')"
-
-python3 tools/esp_export.py \
-  --efi-dir .build/efi/pair \
-  --tcblaunch /path/to/legacy/tcblaunch.exe \
-  --esp-partuuid "$esp_guid" \
-  --output .build/esp-export
-```
-
-如需打包成整块 1 GiB FAT32 镜像并整理成与云端一致、可直接拷贝到平板用 `tools/flash-gaokun3.sh` 刷入的发布目录：
-
-```bash
-PYTHONPATH=tools/_lib python3 -B -c '
-import json, pathlib, esp_fat
-layout = json.loads(pathlib.Path(".build/26C91/layout.json").read_text())
-esp_fat.build_image(pathlib.Path(".build/esp-export"), pathlib.Path(".build/MAC27EFI.img"), layout, 2048)
-'
-mkdir -p .build/local-flash-pack
-zstd -T0 -9 -f .build/MAC27EFI.img -o .build/local-flash-pack/MAC27EFI.img.zst
-zstd -T0 -3 -f .build/26C91/Shared.raw -o .build/local-flash-pack/Shared.raw.zst
-cp .build/26C91/layout.json tools/flash-gaokun3.sh tools/identity.py tools/grow_apfs.py .build/local-flash-pack/
-chmod +x .build/local-flash-pack/{flash-gaokun3.sh,identity.py,grow_apfs.py}
-(cd .build/local-flash-pack && shasum -a 256 Shared.raw.zst > Shared.raw.zst.sha256)
-(cd .build/local-flash-pack && shasum -a 256 MAC27EFI.img.zst layout.json flash-gaokun3.sh identity.py grow_apfs.py > SHA256SUMS)
-```
-
-导出目录包含 `EFI/BOOT/BOOTAA64.EFI`、`EFI/UniXNU/Drivers/{Gaokun3SlBounce,DarwinBoot}.efi`、`EFI/UniXNU/Payloads/{AdspTrial.efi,kernel-rw2.macho*}`、`EFI/UniXNU/unixnu.toml`、`loader/entries/gaokun3-unixnu.conf`、`WIFI_FW/`、`tcblaunch.exe`、`GK3LOG.BIN` 与 `SHA256SUMS`。
-
----
-
-## 4. 常用启动参数与外置盘试启动
-
-日用全功能参数统一维护在 [board/gaokun3/daily.flags](board/gaokun3/daily.flags)，常见覆盖开关如下：
-
-| 开关 | 作用 |
-| :--- | :--- |
-| `gaokun-osk=1 gaokun-osk-lock=1 gaokun-osk-login=1` | 无外接键盘时在登录/锁屏窗口启用屏幕辅助键盘 |
-| `gk-vp9=0` | 关闭 VP9 Profile 0/2 硬解（`daily.flags` 默认已开启 `gk-vp9=1`；H.264/HEVC 主解码不受影响） |
-| `gk-drr=1` | 启用保守自适应刷新率 120↔60 Hz（默认关闭，保持恒定 120 Hz） |
-| `gk-hw-cursor=1` | 启用 DPU DMA3 硬件光标叠层（默认关闭，使用软件光标） |
-| `gk-wifi-ps=1` | 启用 Wi-Fi WMI STA BMPS 省电（默认关闭，避免长空闲 ping 延迟升高） |
-| `gk-llcc=0` | 关闭 CPU/MMU LLCC 缓存片激活（默认 `gk-llcc=1`） |
-| `gk-ssmask=0` | 关闭左侧 USB-C C0 SuperSpeed（回退 USB 2.0 固件路径） |
-| `gaokun-lid=0` | 禁用合盖息屏（默认启用合盖息屏与背光淡入淡出） |
-| `gk8=0 cpus=7` | 回退 7 核兼容模式（默认 8 核 `gk8=2`） |
-| `gaokun-esp-rw=1` | 允许 macOS 内通过 FSKit 读写 `MAC27EFI` 分区 |
-
-如需启用实验性 **H.264 / HEVC Main 硬件编码**（录屏 / 高性能屏幕共享，默认关闭以保持 CB15 ARP 域原状），可在构建内核时显式传参：`python3 tools/build_kernel.py --iris-encode`（详见 [board/gaokun3/VIDEO.md](board/gaokun3/VIDEO.md#videotoolbox-编码实验)）。
-
-外置 USB-C 试启动请使用专用加载器 `python3 tools/build_efi.py --usb` 与 `gaokun-usb-store=2`，详见 [docs/USB-TRIAL-BOOT.md](docs/USB-TRIAL-BOOT.md)。
-
----
-
-## 5. 首启验收与故障排查
 
 进入桌面后可通过终端逐项核对：
 
@@ -321,16 +237,18 @@ sysctl machdep.cpu.brand_string hw.physicalcpu hw.logicalcpu kern.sched
 /usr/bin/curl -q -fsS --max-time 10 -o /dev/null -w "%{http_code}\n" https://www.apple.com/library/test/success.html
 
 # 3. 120 Hz M9 GPU + 双 VIG UBWC4 旋转（期望 ubwc=1 drot=1 uerr=0）
-sysctl kern.gaokun_hz kern.gaokun_pace
+sysctl kern.gaokun_hz hw.unixnu_panel_hz kern.gaokun_drr_info kern.gaokun_pace
 
 # 4. 触屏、EC 电量与背光
 ioreg -r -c GaokunTouch -l -w0 | grep '"GaokunTouch'
 pmset -g batt
 
 # 5. Iris 视频硬解（期望 vt_boot=2，vt_info 含 up=1 mask=1f pv=2）与双扬声器/麦克风
-sysctl kern.gaokun_vt_boot kern.gaokun_vt_info kern.gaokun_adsp_info
+sysctl kern.gaokun_vt_boot kern.gaokun_vt_info kern.gaokun_avc_info kern.gaokun_adsp_info
 ioreg -r -c GaokunAudio -w0
 ```
+
+视频工具见 [VideoToolbox 验收](board/gaokun3/VIDEO.md)。`up=1` 表示服务已经注册。播放或编码时还要查看硬件属性和实际输入、输出计数增量。
 
 ### 多系统引导提示（MateBook E Go 固件特性）
 

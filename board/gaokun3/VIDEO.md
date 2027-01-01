@@ -1,8 +1,14 @@
 # Gaokun3 视频硬解、H.264 与 HEVC 硬编
 
-SC8280XP 的 Iris VPU2 已在 macOS 27.3 通过 H.264、HEVC Main、Main10 以及 VP9 Profile 0 / Profile 2 真机验收。在 `dev` 分支上，`make kernel` / `tools/build_kernel.py` 默认内置 VideoToolbox 解码支持，`make shared-apfs` 会自动把 `qcvss8280.mbn` 预装进 `Shared.raw` 的 `/private/var/db/gaokun-video/`，`daily.flags` 默认包含 `gk-vfw=1 gk-vt=1 gk-vp9=1`（对应 `mask=1f`；如需关闭 VP9 可显式覆写 `gk-vp9=0`）。默认关闭编码且 ARP 域保持原状；系统级 H.264 和 HEVC Main 编码需要另加 [`--iris-encode`](#videotoolbox-编码实验)。
+当前目标为 macOS 27.3.1（`26C91`）。本地 `make kernel` 和 CI 使用同一日用入口，内置 H.264、HEVC Main/Main10、VP9 Profile 0/2 解码和 H.264、HEVC Main 8 位编码。
 
-## 真机结果
+`make shared-apfs` 把 `qcvss8280.mbn` 预装到 Data 卷的 `/private/var/db/gaokun-video/`。启动参数 `gk-vfw=1 gk-vt=1 gk-vp9=1` 来自 `board/gaokun3/daily.flags`。先核对 `kern.gaokun_vt_info` 的 `up=1 mask=1f`，再用下文工具验证每个会话的硬件属性、帧数和可见平面校验值。后文标注 26C62 的数据为历史记录。
+
+## 26C91 实机验收
+
+在现有 26C91 系统测试日用内核 `a03a27a9`，桌面启动后面板自动达到 120 Hz。1280×720 短片覆盖 H.264、HEVC Main/Main10、VP9 Profile 0/2，各 48 帧。五次会话均为 `hardware=1`，240 帧时间戳与可见平面摘要均匹配 FFmpeg，回收后 `maps=0 fault=0`。H.264 和 HEVC Main 各硬编 60 帧，均为 60 帧输出，强制关键帧通过，回收后 `arp=0 errors=0`。每个播放器仍可自行选用软解。
+
+## 早期系统实机记录
 
 `82ca9e6f` 的 3840×2160 VP9 8 位和 10 位各跑 10 次，每次 30 帧。600 帧的 VT 硬件属性、VPU 计数、时间戳与可见像素校验全部通过。第一版 8 位同片 7 次里有 5 次像素不一致，错误计数仍为零。XNU 在此机对至少 8 MiB 的整块请求会换用整核缓存操作，Iris 改用最多 1 MiB 一段的 IOKit 范围同步。短片结果不代表持续 4K60。同步失败时立即结束受影响的会话，归还尚未交付的表面并解除映射，避免将失效缓冲重新入队。
 
@@ -58,11 +64,11 @@ sysctl -n kern.gaokun_vt_info
 
 - `kern.gaokun_vt_boot` 为 0 表示尚未启动或未开启，1 表示初始化中，2 表示注册成功，负数为失败码。此节点只存在于支持自动初始化的 VT 内核。失败后不会反复上电，先读 `sysctl -n kern.gaokun_video_info`。
 - `up=1 mask=7 pv=2` 表示三种格式已开放。这里的 `mask` 是公开的格式集合，自动初始化不生成帧验证记录。播放前 `runs=0` 是正常状态。有些进程会缓存首次查询结果，必要时重新启动播放器。
-- 要关闭自动注册，移除 `gk-vt=1` 后重启。要跑完整回归，保留 `gk-vfw=1`，按下文准备样本，在手动模式执行[启用脚本](../../tools/iris_vt_start.sh)。服务注册后独占设备到下次重启。
+- 诊断时要关闭自动注册，移除 `gk-vt=1` 和 `gk-vp9=1` 后重启。要跑完整回归，保留 `gk-vfw=1`，按下文准备样本，在手动模式执行[启用脚本](../../tools/iris_vt_start.sh)。服务注册后独占设备到下次重启。
 
 ### VP9 硬解
 
-在现有 `gk-vfw=1 gk-vt=1` 后追加 `gk-vp9=1`，重启后应看到 `up=1 mask=1f pv=2`。去掉 `gk-vp9=1` 重启即可恢复三种原有格式。开机自检与手动诊断的范围不变。核对结果时单独排除其他播放器或系统预览同时开启会话的测试。
+日用版已包含 `gk-vp9=1`，开机后应看到 `up=1 mask=1f pv=2`。去掉 `gk-vp9=1` 重启即可恢复三种原有格式。开机自检与手动诊断的范围不变。核对结果时单独排除其他播放器或系统预览同时开启会话的测试。
 
 复用 QcomIris 的 VP9 原始帧和超帧传递、[一加平板采用的 vpcC 校验](https://github.com/lenzhang/UniXNU-xiaomipad8pro/tree/3365412ecd7bfe63fd7a7c83e309a25c8bec6119)和同机 Linux 的 Gen1 缓冲计算。测试范围为 MP4 中带 `vpcC` 的 4:2:0 Profile 0（8 位 NV12）与 Profile 2（10 位 P010）。应用需在查询能力前调用 `VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)`。实测跳过注册会返回 `-12906`。注册可能额外产生一帧探测，检查工具在注册完成后才取计数基线。
 
@@ -147,14 +153,14 @@ sudo sh tools/iris_vt_start.sh all
 
 阶段 13–15 按 H.264、Main、Main10 顺序，检查 `sessions=3 verified=12 exact=1 matches=f rebind=2 hwmode=f`。资格位依次为 1、2、4，同一格式后续失败会被撤销。每种格式重复三次通过后才手动执行 `sudo sysctl -w kern.gaokun_video_power=16`。H.264 是必选项。HEVC 要求两个位深都通过。
 
-## VideoToolbox 编码实验
+## VideoToolbox 硬件编码
 
-仅面向 SC8280XP、26C62 和仓库锁定的 Iris 固件。保留一个可用的日用内核和独立恢复项。实验构建沿用 `gk-vfw=1 gk-vt=1`。`--iris-encode`（兼容旧名称 `--iris-avc`，两种拼写均注册两种编码器）与合成样本专用的 `--iris-arp-check` 互斥。后者不向应用提供编码接口。构建方法如下。
+日用构建直接注册两个编码器。内存诊断 `--iris-arp-check` 生成独立候选包，不替换日用候选，不注册编码器。
 
 ```sh
 python3 -B tests/check_iris.py
 python3 -B tests/iris_vt_suite.py --avc --tsan
-python3 -B tools/build_kernel.py --iris-encode
+make kernel
 ```
 
 硬件编码支持 H.264 和 HEVC Main（8 位）。IrisMedia 和 VtHost 沿用固定版本的 [QcomIris](https://github.com/UniXNU/QcomIris)，板级会话使用 [Linux Gen1](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c) 的报文和缓冲计算。通过应用自己的 IOSurface 客户端交接 NV12 到驱动的对齐缓冲区。固件编码采用 CB101，ARP 单独绑定 CB15 的 0x2a04 和 0x2e04。同一会话固定为 420v 或 420f，不使用 B 帧。关闭时必须确认固件 END。丢失确认后，只有在复位和总线排空成功时才由工作线程回收。有未完成的 DMA 则保留到重启。
@@ -320,7 +326,7 @@ AVPlayer 播放刚写入的 1080p H.264 和 HEVC MP4 以及独立的 Main10 样�
 
 `8fe99a10` 在平板上做了一次独立测试。新分配 16 KiB 的空白页模拟页表，另一块 208 KiB 空白内存模拟按 16 KiB 页粒度向上对齐的 ARP 工作区。`grant=6 back=6 hold=0 bridge=1/1` 表示两种权限申请与归还都成功，共享桥已删除，没有隔离残留。前后 `fsr=0`，CB15 与两路视频流路由不变。本次没有启动编码、建立 CB15 映射或开启全局共享桥。
 
-仅在专门的临时内核上，构建时同时传 `--iris-vt --iris-arp-check`，启动参数仅保留视频项 `gk-vfw=1`，移除 `gk-vt` 和 `gk-vp9`。进入桌面应为 `kern.gaokun_vt_boot=0`。先将下次启动恢复为已验证的日用内核。下列命令限 root 和独立实验内核。每次命令后立即读取 `sysctl -n kern.gaokun_video_info`，其他视频探测会覆盖上一行。
+仅在专门的临时内核上，构建时传 `--iris-arp-check`，启动参数仅保留视频项 `gk-vfw=1`，移除 `gk-vt` 和 `gk-vp9`。进入桌面应为 `kern.gaokun_vt_boot=0`。先将下次启动恢复为已验证的日用内核。下列命令限 root 和独立实验内核。每次命令后立即读取 `sysctl -n kern.gaokun_video_info`，其他视频探测会覆盖上一行。
 
 - 只查权限时用 `sysctl -w kern.gaokun_video_arp=1`。同次启动不再执行映射试验。
 - 做完整映射试验时先用 `sysctl -w kern.gaokun_video_arp=2` 只读检查 CB15，再用 `sysctl -w kern.gaokun_video_arp=3` 做一次挂接和撤销。两次检查之间原寄存器、翻译状态或路由发生变化时停止。原 TTBR 可能非零，只作为不透明值保存和回读，不能用来访问内存。没有获得两路 SID 的独占权时拒绝写入。

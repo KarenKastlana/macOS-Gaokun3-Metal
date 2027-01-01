@@ -1,10 +1,12 @@
-# macos-gaokun3（`dev` 分支 · macOS 27.3.1 / `26C91`）
+# macos-gaokun3 · macOS 27.3.1 / 26C91
 
 [English](README.md) · **简体中文**
 
 为 **华为 MateBook E Go（`gaokun3`，高通 SC8280XP / Adreno 690 / WCN6855）** 打造的简洁、开箱即用、可复现的 **macOS 27.3.1（`26C91`）** 移植仓库，基于 [UniXNU](https://github.com/UniXNU/UniXNU) 与 [NativeMetal](https://github.com/UniXNU/NativeMetal) 构建。
 
 硬件实测状态与已知边界见 [STATUS.md](STATUS.md)，完整命令清单、分区细节与首启排查见 [REPRODUCE.md](REPRODUCE.md)。
+
+日常开发基于 `dev`，实测稳定后合入 `main` 制作共享镜像。按 `BUILD-INFO.txt` 中的提交和运行编号核对版本，使用同一目录的完整文件。内屏在背光和触控驱动就绪后默认请求 120 Hz，保留手动选择的 60 Hz。可用 `sysctl -n hw.unixnu_panel_hz` 查看实际刷新率。夜览默认启用硬件调色。
 
 ## 直接下载（开箱即用成品镜像）
 
@@ -29,29 +31,18 @@
 
 - **macOS 27.3.1（`26C91`）单容器四卷共享 APFS**（`System` / `Data` / `AppOS` / `SystemOS`），默认启用 **Portable GPT** 便携匹配模式（开机按容器 UUID、分区大小与主备 GPT CRC 安全识别目标分区），完整保留 `Data` 卷服务目录元数据（`com.apple.rootless` / `SF_RESTRICTED`），预建可直接 `sudo` 的管理员账号（默认 `gaokun` / `0000`）
 - **Adreno 690 M9 GPU**（GMEM 分块渲染 + 私有 UBWC4、512 MiB 缓冲上限、Mesa IR3 寄存器压力调度、小缓冲视图复用），默认包含进程独立 GPU 页表与别名隔离、分进程 CP 环背压、完整 DCVS 调频阶梯（含视频硬解防抖）、120 Hz DPU8 双 VIG 硬件旋转以及**原生无黑块扁平菜单栏**
-- **Iris VPU2 VideoToolbox 视频硬解**（默认开启 H.264 / HEVC Main / Main10 / **VP9 Profile 0 & 2**；另支持 `--iris-encode` 可选开启 H.264 / HEVC Main 硬件编码）
+- **Iris VPU2** 默认启用 H.264、HEVC Main/Main10、VP9 Profile 0/2 硬解，以及 H.264、HEVC Main 8 位硬编。
 - **内置双扬声器与内置麦克风**（仓库已直接内置 `firmware/qcadsp8280.mbn` 供 `AdspTrial.efi` 打包，配套输出 `GaokunAudio.driver` 与 `GaokunMic.driver`）
 - **8 核 Edge 调度**、EPSS 动态 CPU/L3 调频、RSC CPU 空闲与 GMU 四档带宽投票、CPU/MMU LLCC 缓存片、Inner Shareable 内存一致性、桌面级 XNU 资源配额、后台守护进程小核绑定、NVMe APST 节电以及合盖息屏待机
 - **WCN6855 `ath11k` Wi-Fi**（自动重连、PHY 模式、BPF 抓包、已连网后台扫描抑制）、**HX83121A SPI6 触屏**（空闲降频与跳频）、**华为磁吸键盘盖与触控板**、**USB-C 左侧 C0 10 Gbps 高速模式**、EC 电池电量、双路背光与实体按键
 
-## 复现流程大纲
+## 从构建到刷机
 
-你并不需要手头有一台 Mac 才能编译内核、GPU 插件、Wi-Fi 或 EFI 引导。本仓库同时支持 **GitHub Actions 云端出包** 与 **本地构建**，两者共用根目录的 [`build.env`](build.env) 配置文件和 `tools/` 下的同一套脚本。
+1. 在 macOS 上执行 `make image-all && make flash-pack`。默认生成 64 GiB 系统镜像，刷机包在 `.build/local-flash-pack/`。已有同版本基础镜像时用 `make build`，只改内核用 `make kernel`。
+2. 使用云端成品时，下载同一目录的所有文件。系统镜像按 2 GiB 分片，不用手动合并。保留原文件名。
+3. 在平板 Linux 上进入刷机包目录，运行 `sudo bash ./flash-gaokun3.sh`。先查看只读预检，确认目标盘和最终容量后再输入 `yes`。首次自动分区使用所选的整段连续未分配空间。100 GiB 空间会分成约 1 GiB EFI 和 99 GiB macOS。已有系统仅换内核选“仅更新 MAC27EFI”，完整重刷会清空原 macOS 数据。
 
-### 方式一：GitHub Actions 云端构建 + Linux 下直接刷入（推荐）
-
-1. **按需修改 [`build.env`](build.env)**：先 Fork 本仓库（如果想直接通过 Actions Artifact 下载完整 `Shared.raw.zst`，请将 Fork 设为 **Private** 私有仓库；公开仓库只会产出开源的 EFI 与驱动包，或可通过 `rclone` 把系统镜像传到你自己的网盘）。打开根目录的 `build.env`，填好想要的 APFS 容器容量（默认 `64` GiB）、初始用户名和输出方式即可。管理员初始密码默认为 `0000`，只要在仓库 Secrets 里配置了 `MACOS_ADMIN_PASSWORD` 就会自动覆盖默认值；如果希望首次开机自己走设置助理建账号，把 `IMAGE_NO_USER` 改成 `true` 即可。
-2. **手动触发云端出包**：镜像构建**不会在 `push` 时自动触发**，需要出新包时手动通过 `workflow_dispatch`（Run workflow）触发即可；手动填写的非空参数优先级更高，留空或保持 `inherit` 的项自动继承 `build.env`。
-3. **云端流水线如何工作**：所有重编译任务——包括 AArch64 EFI 三件套、`AdspTrial.efi`、扬声器/麦克风 HAL、`ath11k` Wi-Fi 核心、Mesa 与 M9 GPU 插件、5 份内核旋转着色器、完整的 `26C91` XNU 内核以及最终的 1 GiB `MAC27EFI.img.zst`——全部跑在 **ARM64 Linux（`ubuntu-24.04-arm`）+ iDroid 无头 Xcode 27.3** 上；`macos-15-intel` 节点仅做零编译的 `Shared.raw` APFS 组装，并**自动把 `GaokunAudio.driver`、`GaokunMic.driver` 和视频硬解固件 `qcvss8280.mbn` 预装进 `Data` 卷**。
-4. **在平板的 Linux 环境下自动分区并刷入**：平板进入 Linux ARM64 系统（Ubuntu / Fedora 均可，先安装 `gdisk zstd mtools parted`），只要内置 NVMe 任意位置（盘首、盘中或盘尾均可）留有至少 `1 GiB + IMAGE_SIZE_GIB`（默认 65 GiB）的**未分配空闲空间**，运行 `sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir .` 即可只读预检并自动规划分区（随系统语言自动显示中英文提示），确认不动 Windows/Linux 分区后加 `--yes` 一步完成分区、个性化三码、刷写与原地扩容（也可先按 64 GiB 刷入，日后随时用 `--grow-macos` 无损扩满尾部空闲区，无需重刷或重编内核）；也继续支持手动建好分区（`--esp-dev`/`--macos-dev`）及兼容已扩容分区的 `--esp-only` 升级。不确定该传哪些参数时，直接运行 `sudo ./flash-gaokun3.sh`（或加 `-i`）进入交互向导：自动列出磁盘、分区、空闲区与镜像目录，先做只读预检并打印等效命令行，输入 `yes` 后才会写入。
-5. **首次进入 macOS 即开箱即用**：开机进桌面后，扬声器、麦克风、Iris 视频硬解、M9 GPU、120 Hz 旋转、Wi-Fi、触屏与键盘盖全部自动生效，无需再手工拷贝任何驱动或固件；若沿用了默认密码 `0000`，进系统后记得及时修改。
-
-### 方式二：本地构建（macOS 宿主机 / Linux 辅助）
-
-1. **拉取依赖并准备配置**：先拉取锁定的公开上游仓库，再通过 HTTP Range 按需拉取 `26C91` 所需的 Apple DMG（不必完整下载 24 GiB 的 IPSW）。如果你想在本地长期覆盖 `build.env` 里的容量或用户名而不弄脏 Git 工作区，建一份被忽略的 `build.local.env` 即可。
-2. **编译引导、音视频、GPU 与内核**：编译 EFI 引导组和 `AdspTrial.efi`（自动读取仓库内置的 `firmware/qcadsp8280.mbn`）、扬声器与麦克风 HAL、Mesa 与旋转着色器、M9 GPU 插件，以及 `26C91` XNU 内核启动包。
-3. **组装预装驱动的 `Shared.raw`**：在 macOS 上读取 `build.env` 一键生成四卷共享的 `Shared.raw` 与 `layout.json`——便携式 GPT 已作为内置默认行为无需额外开关，同时工具会自动把 `qcvss8280.mbn` 以及本地刚编好的 `GaokunAudio.driver` / `GaokunMic.driver` 预装进 `Data` 卷。
-4. **导出 ESP 并写入平板**：直接导出 ESP 目录（默认自动应用 `daily.flags`、带上 `AdspTrial.efi` 并启用扬声器/麦克风）或打包成 1 GiB `MAC27EFI.img`，随后切到平板的 Linux 环境刷入即可。
+[构建、预检、安装与排错](REPRODUCE.md) · [硬件状态](STATUS.md)
 
 ## 镜像附加内容总览（EFI 与 APFS）
 
