@@ -435,6 +435,39 @@ class TestNvmeEspTool(unittest.TestCase):
         # Keep headroom for AdspTrial.efi appending " gk-adsp-pre=0" (14 bytes) + NUL within 1024 B.
         self.assertLessEqual(len(entry["args"].encode()) + 15, 1024)
 
+    def test_daily_pack_rejects_partial_features_and_wrong_layout(self):
+        import device_package
+        import esp_fat
+        import release_apfs
+
+        daily = " ".join(esp_export.DAILY_FLAGS_FILE.read_text().split())
+        body = esp_export.speaker_menu(device_package.menu(device_package.STABLE, single=True, flags=daily))
+        layout = {k: str(uuid.uuid4()).upper() for k in release_apfs.VOLUMES + release_apfs.PARTITIONS}
+        layout.update(build="26C91", bytes=64 << 30, esp_serial="9865FA98")
+        raw = release_apfs.binding(layout).encode() + b" gaokun_hz gaokun_vt_info gaokun_avc_info"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(esp_fat, "build_image") as emit:
+            tree = pathlib.Path(tmp)
+            efi = tree / "EFI/UniXNU"
+            (efi / "Payloads").mkdir(parents=True)
+            menu = efi / "unixnu.toml"
+            kernel = efi / "Payloads/kernel-rw2.macho"
+            image = tree.parent / "probe.img"
+            menu.write_bytes(body)
+            kernel.write_bytes(raw)
+            esp_fat.build_daily(tree, image, layout)
+            emit.assert_called_once_with(tree, image, layout, 2048)
+            for flag in (b"gk-vp9=1", b"gk-pcc=1", b"gk-dpu-rot=1"):
+                menu.write_bytes(body.replace(flag, b""))
+                with self.assertRaisesRegex(ValueError, "daily boot option"):
+                    esp_fat.build_daily(tree, image, layout)
+            menu.write_bytes(body)
+            with self.assertRaisesRegex(ValueError, "layout"):
+                esp_fat.build_daily(tree, image, dict(layout, bytes=96 << 30))
+            kernel.write_bytes(raw.replace(b"gaokun_avc_info", b""))
+            with self.assertRaisesRegex(ValueError, "gaokun_avc_info"):
+                esp_fat.build_daily(tree, image, layout)
+            self.assertEqual(emit.call_count, 1)
+
     def test_esp_export_fails_fast_when_default_adsp_missing(self):
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)

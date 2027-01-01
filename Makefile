@@ -3,7 +3,7 @@ PYTHON ?= python3
 PY = "$(PYTHON)" -B
 
 .PHONY: help config check check-candidates check-apple check-cross check-images check-adsp check-iris
-.PHONY: doctor rust fetch image-tools images shared shared-apfs layout ath11k-fetch image-all
+.PHONY: doctor rust fetch image-tools images shared shared-apfs layout ath11k-fetch image-all flash-pack
 .PHONY: slbounce efi efi-pair adsp-efi audio audio-hal mic-hal mesa local-rotate local-nm-rotate rotate plugin kernel package build clean
 
 help:
@@ -27,44 +27,53 @@ help:
 	@echo "  make mesa              Build pinned Mesa compiler archives"
 	@echo "  make rotate            Generate A690 rotation shaders and queue inputs"
 	@echo "  make plugin            Build signed arm64e NativeAdrenoMetal M9 plugin"
-	@echo "  make kernel            Build ath11k, XNU 26C91 (Iris VT built-in), and boot package"
+	@echo "  make kernel            Build ath11k, XNU 26C91 (Iris VT decode + encode), and boot package"
 	@echo "  make package           Re-validate and package the current candidate kernel only"
 	@echo "  make build             Incremental/full build against an existing .build/26C91/layout.json"
 	@echo "  make image-all         From-scratch macOS build: fetch, EFI, audio, Shared.raw, Mesa, M9, kernel"
+	@echo "  make flash-pack        Package a completed local image for Linux flashing (no device access)"
 	@echo "  make clean             Remove selected intermediates (preserve caches and receipts)"
 
-build:
-	@test -f .build/26C91/layout.json || { \
-		echo "Error: missing .build/26C91/layout.json."; \
-		echo "  From scratch: run 'make image-all' (or 'make images REMOTE=1 && make audio && make shared-apfs')."; \
-		echo "  Existing SSD: run 'make layout' to bind an existing Shared.raw first."; \
+# Same build graph for a new image and for an existing APFS layout.
+build image-all:
+	@test "$@" = image-all || test -f .build/26C91/layout.json || { \
+		echo "Missing .build/26C91/layout.json. Run 'make image-all' for a new image or 'make layout' to bind an existing one."; \
 		exit 1; \
 	}
-	$(PY) tools/doctor.py --bootstrap-rust
+	$(PY) tools/doctor.py $(if $(filter image-all,$@),--tools-only) --bootstrap-rust
 	$(MAKE) check
 	$(MAKE) fetch
 	$(MAKE) efi
 	$(MAKE) adsp-efi
 	$(MAKE) audio
+	$(if $(filter image-all,$@),$(MAKE) images REMOTE=1)
+	$(if $(filter image-all,$@),$(MAKE) shared-apfs)
+	$(if $(filter image-all,$@),$(PY) tools/doctor.py)
 	$(MAKE) mesa
 	$(MAKE) rotate
 	$(MAKE) plugin
 	$(MAKE) kernel
 
-image-all:
-	$(PY) tools/doctor.py --tools-only --bootstrap-rust
-	$(MAKE) check
-	$(MAKE) fetch
-	$(MAKE) efi
-	$(MAKE) adsp-efi
-	$(MAKE) audio
-	$(MAKE) images REMOTE=1
-	$(MAKE) shared-apfs
-	$(PY) tools/doctor.py
-	$(MAKE) mesa
-	$(MAKE) rotate
-	$(MAKE) plugin
-	$(MAKE) kernel
+# Build in a new directory. Never overwrite a previous pack or write a device.
+flash-pack:
+	@set -eu; umask 077; \
+	dest=.build/local-flash-pack; test ! -e "$$dest" && test ! -L "$$dest" || { echo "Move $$dest first."; exit 1; }; \
+	stage=$$(mktemp -d .build/pack.XXXXXXXX); trap 'rm -rf "$$stage"' EXIT; \
+	url=$$($(PY) tools/_lib/build_config.py --get TCBLAUNCH_URL); \
+	sha=$$($(PY) tools/_lib/build_config.py --get TCBLAUNCH_SHA256); \
+	curl -fLsS --retry 3 "$$url" -o "$$stage/tcblaunch.exe"; \
+	printf '%s  %s\n' "$$sha" "$$stage/tcblaunch.exe" | shasum -a 256 -c -; \
+	guid=$$($(PY) -c 'import json; print(json.load(open(".build/26C91/layout.json"))["esp_guid"])'); \
+	$(PY) tools/esp_export.py --efi-dir .build/efi/pair --tcblaunch "$$stage/tcblaunch.exe" --esp-partuuid "$$guid" --output "$$stage/esp"; \
+	$(PY) tools/_lib/esp_fat.py "$$stage/esp" "$$stage/MAC27EFI.img"; \
+	out="$$stage/out"; mkdir "$$out"; \
+	cp .build/26C91/layout.json .build/26C91/manifest.json tools/flash-gaokun3.sh tools/identity.py tools/grow_apfs.py "$$out/"; \
+	chmod +x "$$out"/*.py "$$out"/flash-gaokun3.sh; \
+	zstd -q -T0 -9 "$$stage/MAC27EFI.img" -o "$$out/MAC27EFI.img.zst"; \
+	(cd "$$out" && shasum -a 256 * > SHA256SUMS); \
+	zstd -q -T0 -3 .build/26C91/Shared.raw -o "$$out/Shared.raw.zst"; \
+	(cd "$$out" && shasum -a 256 Shared.raw.zst > Shared.raw.zst.sha256); \
+	mv "$$out" "$$dest"; echo "Local flash pack: $$dest"
 
 config:
 	$(PY) tools/_lib/build_config.py --json

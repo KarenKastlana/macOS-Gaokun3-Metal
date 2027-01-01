@@ -168,7 +168,7 @@ def main() -> None:
     ap.add_argument("--nsp0-efi", type=Path, default=None,
                     help="Nsp0Trial.efi from build_adsp_efi.py --nsp0-only for an internal RW2 NSP0-only boot")
     ap.add_argument("--flat-panel", action=argparse.BooleanOptionalAction,
-                    help="use the full menu bar on Gaokun3 (default for 26C62/26C91). "
+                    help="use the full menu bar on Gaokun3 (default for 26C91). "
                          "--no-flat-panel keeps the original package artwork.")
     ap.add_argument("--no-audio", action="store_true",
                     help="disable built-in speaker/microphone AdspTrial.efi entry (diagnostics/USB only)")
@@ -176,9 +176,10 @@ def main() -> None:
                     help="optional 64-byte IDENTITY.BIN v2 to personalize the exported ADT")
     args = ap.parse_args()
     boot_args = args.boot_args
-    if boot_args is None and DAILY_FLAGS_FILE.is_file():
+    if boot_args is None:
+        require(DAILY_FLAGS_FILE.is_file(), "missing daily boot profile")
         boot_args = " ".join(DAILY_FLAGS_FILE.read_text(encoding="utf-8").split())
-    boot_args = boot_args or ""
+        require(boot_args, "empty daily boot profile")
     if sum(bool(x) for x in (args.speaker_efi, args.slpi_efi, args.nsp0_efi)) > 1:
         ap.error("--speaker-efi, --slpi-efi, and --nsp0-efi are mutually exclusive (combine in AdspTrial.efi)")
     if args.no_audio and args.speaker_efi:
@@ -392,9 +393,9 @@ def main() -> None:
     if trial:
         print("[esp_export] USB trial menu. Copy to MAC27EFI on the external disk only.")
         return
-    print("[esp_export] copy the directory contents to the FAT32 ESP root (p5), then select the Visor entry \"macOS 27.3.1 - UniXNU\"")
+    print("[esp_export] copy the directory contents to the MAC27EFI root, then select the Visor entry \"macOS 27.3.1 - UniXNU\"")
     if not args.esp_partuuid:
-        print("[esp_export] note: GK3LOG.BIN not generated (pass --esp-partuuid <your p5 PARTUUID> to create the 4 MiB log header)")
+        print("[esp_export] note: GK3LOG.BIN not generated (pass --esp-partuuid <MAC27EFI PARTUUID> to create the 4 MiB log header)")
 
 
 if __name__ == "__main__":

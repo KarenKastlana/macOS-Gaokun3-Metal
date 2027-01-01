@@ -1486,11 +1486,16 @@ def build_shared_raw(
             cont_ref, _ = attached_container(att, tmp_shared)
             cont_dev = "/dev/" + cont_ref
             ready = []
-            for stage_name, src_dmg in (("GK3StageApp", plain_paths["app"]), ("GK3StageSysOS", plain_paths["systemos"])):
+            for stage_name, src_dmg in (("AppOS", plain_paths["app"]), ("Macintosh HD", plain_paths["systemos"])):
                 log(f"staging {src_dmg.name} into {stage_name}...")
+                # SystemOS is the visible root and can share its label with
+                # the System volume. Mount only the device we just created.
+                _, before = attached_container(att, tmp_shared)
+                existing = {v["DeviceIdentifier"] for v in before["Volumes"]}
                 subprocess.run(["diskutil", "apfs", "addVolume", cont_ref, "APFS", stage_name, "-nomount"], check=True)
                 _, container = attached_container(att, tmp_shared)
-                vol_dev, = [v["DeviceIdentifier"] for v in container["Volumes"] if v["Name"] == stage_name]
+                vol_dev, = [v["DeviceIdentifier"] for v in container["Volumes"]
+                            if v["DeviceIdentifier"] not in existing and v["Name"] == stage_name]
                 inner_leaf = src_dmg.name
                 with staging_mount(cont_ref, vol_dev, tmp_shared.parent / stage_name) as mp:
                     shutil.copyfile(src_dmg, mp / inner_leaf)

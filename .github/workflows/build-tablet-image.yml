@@ -624,12 +624,13 @@ jobs:
             install -m 0755 "$tmp_rc"/rclone-*/rclone "$HOME/.local/bin/rclone"
             rm -rf "$tmp_rc"
             rclone --version
+            umask 077
             mkdir -p ~/.config/rclone
+            trap 'rm -f ~/.config/rclone/rclone.conf' EXIT
             printf '%s' "$RCLONE_CONFIG_B64" | tr -d ' \t\r\n' | base64 --decode > ~/.config/rclone/rclone.conf
             chmod 600 ~/.config/rclone/rclone.conf
             dest="${RCLONE_DEST%/}"
             rclone mkdir "$dest" --retries 3 --low-level-retries 5 --contimeout 15s --timeout 30s </dev/null
-            rm -f ~/.config/rclone/rclone.conf
             echo "Verified rclone destination access before APFS build."
           fi
           python3 -m pip install --quiet cryptography
@@ -718,13 +719,17 @@ jobs:
             fi
           fi
           if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
+            umask 077
             mkdir -p ~/.config/rclone
+            trap 'rm -f ~/.config/rclone/rclone.conf' EXIT
             printf '%s' "$RCLONE_CONFIG_B64" | tr -d ' \t\r\n' | base64 --decode > ~/.config/rclone/rclone.conf
             chmod 600 ~/.config/rclone/rclone.conf
             dest="${RCLONE_DEST%/}"
-            rclone copy .build/image-out "$dest/gaokun3-26C91-${{ github.run_id }}" \
+            remote="$dest/gaokun3-26C91-${{ github.run_id }}"
+            rclone copy .build/image-out "$remote" \
               --retries 5 --low-level-retries 10 --transfers 2 --stats 30s --stats-one-line
-            rm -f ~/.config/rclone/rclone.conf
+            rclone check .build/image-out "$remote" --one-way --retries 4 --low-level-retries 10
+            rclone cat "$remote/Shared.raw.zst.sha256" | cmp - .build/image-out/Shared.raw.zst.sha256
           fi
 
       - name: Upload Shared.raw.zst checksum manifest (private repo only)
@@ -930,24 +935,7 @@ jobs:
           mkdir -p .build/release-out
           cp .build/26C91/layout.json .build/26C91/manifest.json .build/release-out/
           tar -C .build -cf - esp-export | zstd -T0 -9 -o .build/release-out/gaokun3-esp.tar.zst
-          python3 -B - <<'PY'
-          import json, pathlib, sys
-          sys.path.insert(0, "tools/_lib")
-          import esp_fat, release_apfs
-          tree = pathlib.Path(".build/esp-export")
-          layout = json.loads(pathlib.Path(".build/26C91/layout.json").read_text())
-          entry = esp_fat.boot_entry((tree / "EFI/UniXNU/unixnu.toml").read_bytes())
-          assert entry["type"] == "efi" and entry["path"] == "Payloads/AdspTrial.efi", entry
-          kernel = tree / "EFI/UniXNU/Payloads/kernel-rw2.macho"
-          binding = release_apfs.binding(layout).encode("ascii")
-          assert binding in kernel.read_bytes(), f"missing layout binding {binding!r} in {kernel}"
-          esp_fat.build_image(
-              tree,
-              pathlib.Path(".build/MAC27EFI.img"),
-              layout,
-              2048,
-          )
-          PY
+          python3 -B tools/_lib/esp_fat.py .build/esp-export .build/MAC27EFI.img
           zstd -T0 -9 .build/MAC27EFI.img -o .build/release-out/MAC27EFI.img.zst
           rm -f .build/MAC27EFI.img
           cp .build/idroid-audio-out/GaokunAudio.driver.tar.zst .build/release-out/
@@ -956,22 +944,26 @@ jobs:
           cp tools/identity.py .build/release-out/identity.py
           cp tools/grow_apfs.py .build/release-out/grow_apfs.py
           chmod +x .build/release-out/flash-gaokun3.sh .build/release-out/identity.py .build/release-out/grow_apfs.py
+          printf 'commit=%s\nrun=%s\nbuild=26C91\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > .build/release-out/BUILD-INFO.txt
           cat > .build/release-out/README-FLASH.txt <<'EOF'
           Gaokun3 macOS 27.3.1 (26C91) Ready-to-Flash Image Pack
           ======================================================
           (flash-gaokun3.sh auto-selects Chinese/English output from LC_ALL/LANG; override with --lang zh|en)
 
           1. Put ALL downloaded files from this folder into one directory on Linux:
-               MAC27EFI.img.zst, layout.json, manifest.json, SHA256SUMS,
+               MAC27EFI.img.zst, layout.json, manifest.json, SHA256SUMS, BUILD-INFO.txt,
                flash-gaokun3.sh, identity.py, grow_apfs.py,
                Shared.raw.zst.sha256 + Shared.raw.zst.part-* (for full install).
 
+               Match BUILD-INFO.txt to the intended commit and run. Verify with sha256sum -c SHA256SUMS.
+               Keep the ESP and all APFS parts from the same run. No manual concatenation is needed.
+
           2A. Recommended first-time install from unallocated free space anywhere on disk
               (start, middle, or tail; existing Windows/Linux partitions are untouched):
-               # Read-only preview first (add --expand-tail to fill the whole free gap, up to 1354 GiB):
-               sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir .
+               # Read-only preview first (fills one chosen gap by default, up to 1354 GiB for macOS):
+               sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir .
                # Confirm and execute (add --gap N if multiple free gaps are reported):
-               sudo ./flash-gaokun3.sh --auto-partition --expand-tail --disk /dev/nvme0n1 --dir . --yes
+               sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir . --yes
 
           2B. Manual pre-created partitions (1 GiB MAC27EFI + exact layout.json macOS):
                sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY --dir .
@@ -990,13 +982,17 @@ jobs:
           ls -lh .build/release-out
 
           if [ "$CFG_OUTPUT_MODE" = "rclone-remote" ]; then
+            umask 077
             mkdir -p ~/.config/rclone
+            trap 'rm -f ~/.config/rclone/rclone.conf' EXIT
             printf '%s' "$RCLONE_CONFIG_B64" | tr -d ' \t\r\n' | base64 --decode > ~/.config/rclone/rclone.conf
             chmod 600 ~/.config/rclone/rclone.conf
             dest="${RCLONE_DEST%/}"
-            rclone copy .build/release-out "$dest/gaokun3-26C91-${{ github.run_id }}" \
+            remote="$dest/gaokun3-26C91-${{ github.run_id }}"
+            rclone copy .build/release-out "$remote" \
               --retries 5 --low-level-retries 10 --transfers 2 --stats 30s --stats-one-line
-            rm -f ~/.config/rclone/rclone.conf
+            rclone check .build/release-out "$remote" --one-way --retries 4 --low-level-retries 10
+            rclone cat "$remote/SHA256SUMS" | cmp - .build/release-out/SHA256SUMS
           fi
 
       - name: Upload ESP + Audio/Mic HAL + flash-gaokun3.sh (safe for all repos)

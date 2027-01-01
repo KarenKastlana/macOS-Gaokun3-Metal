@@ -106,6 +106,30 @@ def _verify_fat(image: Path, serial: int, first_lba: int) -> None:
         raise ValueError("unsafe root or non-contiguous GK3LOG.BIN chain")
 
 
+def build_daily(tree: Path, output: Path, layout: dict) -> None:
+    """Check the boot entry and its actual kernel before making a daily image."""
+    import release_apfs
+
+    base = tree / "EFI/UniXNU"
+    entry = boot_entry((base / "unixnu.toml").read_bytes())
+    if entry["type"] != "efi" or entry["path"] != "Payloads/AdspTrial.efi":
+        raise ValueError("missing daily ADSP loader")
+    tokens = entry["args"].split()
+    for token in ("gk3=1", "cpus=8", "gk8=2", "gkh=8", "gk-pair=9", "gk-ubwc-scan=1",
+                  "gk-dpu-rot=1", "gk-pcc=1", "gk-spk=1", "gk-mic=1", "gk-vfw=1",
+                  "gk-vt=1", "gk-vp9=1", "gaokun-wifi=5"):
+        key = token.partition("=")[0]
+        if [t for t in tokens if t.partition("=")[0] == key] != [token]:
+            raise ValueError(f"missing or conflicting daily boot option {key}")
+    kernel = (base / "Payloads/kernel-rw2.macho").read_bytes()
+    if release_apfs.binding(layout).encode("ascii") not in kernel:
+        raise ValueError("kernel and APFS layout do not match")
+    for interface in (b"gaokun_hz", b"gaokun_vt_info", b"gaokun_avc_info"):
+        if interface not in kernel:
+            raise ValueError(f"missing daily kernel interface {interface!r}")
+    build_image(tree, output, layout, 2048)
+
+
 def build_image(tree: Path, output: Path, layout: dict, first_lba: int) -> None:
     """Adapt onepluspad-2pro-macos/tools/esp-image to Gaokun3's 512-byte sectors."""
     if tree.is_symlink() or not tree.is_dir():
@@ -155,3 +179,14 @@ def build_image(tree: Path, output: Path, layout: dict, first_lba: int) -> None:
                     raise ValueError(f"FAT readback mismatch: {rel}")
         image.chmod(0o600)
         os.link(image, output)  # Atomic publish without replacing a concurrent creator.
+
+
+if __name__ == "__main__":
+    import argparse
+    import release_apfs
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tree", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    build_daily(args.tree, args.output, release_apfs.load_layout(target=True))
