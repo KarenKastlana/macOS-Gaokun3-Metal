@@ -17,8 +17,8 @@ On the `main` branch, the default build (`make image-all` / `make build` / [`.gi
 | USB-C Data & Boot | C0 10 Gbps SuperSpeed enabled by default in internal `gk3=1` profile (PR #38); C1 stays on firmware USB 2.0 path. External USB-C trial boot supported on both ports. | Pass `gk-ssmask=0` to revert C0 to USB 2.0. External boot uses `tools/build_efi.py --usb` + `gaokun-usb-store=2`. |
 | Video Decode & Encode | Daily and CI builds register Iris VideoToolbox for H.264, HEVC Main/Main10 and VP9 Profile 0/2 decoding and H.264/HEVC Main 8-bit encoding. The Data image contains `qcvss8280.mbn`. | Check [frame and driver counters](board/gaokun3/VIDEO.md). Applications can still select software codecs. |
 | Speakers & Mic | Built-in stereo 48 kHz WSA8835 speakers (`AdspTrial.efi` + `GaokunAudio.driver`) and 48 kHz mono WCD9380 DMIC1 microphone (`GaokunMic.driver`) built by default (`firmware/qcadsp8280.mbn` bundled) and pre-installed into `Shared.raw` (`Data`). | Headset jack and mic array processing remain untested. |
-| System Keychain | Development candidate only. See [limitations](board/gaokun3/SYSTEM_KEYCHAIN.md). | Apple Account sign-in is unresolved on 26C91. |
-| Chrome and Edge | The initial admin skips the failing passkey agent. | System passkey prompts are unavailable. Existing users can [apply or undo the setting](REPRODUCE.md#浏览器兼容设置). |
+| Local accounts | Tested creating a standard user, switching and signing in after reboot. Both users retained software SecureToken. | [Software protection only](board/gaokun3/SYSTEM_KEYCHAIN.md). FileVault is unsupported. Apple Account sign-in remains unresolved. |
+| Chrome and Edge | Initial admin and new local users skip the failing passkey agent. Chrome rendered the test page under the new user. | Edge was tested only on the previous desktop. System passkey prompts are unavailable. [Apply or undo the setting](REPRODUCE.md#浏览器兼容设置). |
 | Bluetooth | Work in progress upstream (PR #43 draft). | Not enabled in daily builds yet. |
 
 ## Cloud CI Verification (`ubuntu-24.04-arm` + iDroid Xcode 27.3)

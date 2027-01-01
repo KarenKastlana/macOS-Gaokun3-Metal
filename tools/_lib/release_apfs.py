@@ -226,8 +226,24 @@ def trustcache():
     ) + b"".join(parts)
 
 
+# The opt-in account service binds these imports to the original, verified
+# collection. A same-named export from a different module is not a match.
+PIANO_CC = frozenset("""
+    _ccec_compact_generate_key _ccec_compact_import_pub _ccec_cp_256 _ccec_cp_384
+    _ccec_sign _ccec_x963_export _ccec_x963_import_priv _ccec_x963_import_pub
+    _ccecdh_compute_shared_secret _cckem_decapsulate _cckem_encapsulate
+    _cckem_encapsulated_key_nbytes_info _cckem_export_privkey _cckem_export_pubkey
+    _cckem_full_ctx_init _cckem_generate_key _cckem_import_privkey _cckem_import_pubkey
+    _cckem_kyber1024 _cckem_kyber768 _cckem_mlkem1024 _cckem_mlkem768
+    _cckem_privkey_nbytes_info _cckem_pub_ctx_init _cckem_pubkey_nbytes_info
+    _cckem_public_ctx _cckem_shared_key_nbytes_info _cckem_sizeof_full_ctx
+    _cckem_sizeof_pub_ctx _ccrng
+""".split())
+PIANO_CC_ALIASES = {"_gk_core" + name: name for name in PIANO_CC}
+
+
 @lru_cache
-def symbols():
+def symbols(*, keychain=False):
     """Use the original collection's unique imports, including its actual slide."""
     from collections import defaultdict
 
@@ -239,9 +255,12 @@ def symbols():
     raw = cache.read_bytes()
     slide = int(json.loads(fixture("usb-xhci"))["collection_slide"], 16)
     values = defaultdict(set)
-    for _, off in Image(raw).entries.values():
+    for module, (_, off) in Image(raw).entries.items():
         for addr, labels in Image(raw, off).symbols().items():
             for label in labels if isinstance(labels, list) else [labels]:
+                if keychain and module == "com.apple.kec.corecrypto" and label in PIANO_CC:
+                    values[label].add(addr + slide)
+                    continue
                 if any(
                     t in label
                     for t in (

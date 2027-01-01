@@ -206,7 +206,7 @@ commit = "13ed0feb5ba402dc44a7750718da509a72aecbbe"
 url = "https://github.com/UniXNU/UniXNU-sheng.git"
 commit = "82b9ecf61bb4509fd69581cc8e160cc4a2e81272"
 
-# Optional macOS system Keychain build. Leave the UniXNU submodule untouched.
-[system_keychain]
-url = "https://github.com/UniXNU/AppleKeyStoreState.git"
-commit = "22556aeea65a4f20655526dffe139d5b40dfb667"
+# Board-specific software account service, independent of the core UniXNU submodule.
+[kernel_src."lenzhang/UniXNU-xiaomipad8pro"]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro.git"
+commit = "413466e9bf64c5d982bb1553d427788f4288d7a5"

@@ -2,6 +2,7 @@
 
 import release_apfs as release_os
 import json
+import os
 import re
 import struct
 from pathlib import Path
@@ -26,7 +27,8 @@ def bindings(
     slpi_als=None,
 ):
     nm = llvm_tool("llvm-nm")
-    symbols = release_os.symbols()
+    keychain = os.environ.get("GK3_SYSTEM_KEYCHAIN") == "1"
+    symbols = release_os.symbols(keychain=keychain)
     stubs = []
     addresses = []
     imports = {
@@ -114,6 +116,14 @@ def bindings(
             "unexpected IOHIDEvent ABI",
         )
         imports.update(hid_event)
+    if keychain:
+        # Link against the same checked CoreCrypto component shipped in this fileset.
+        keyevents = out.parent / "native-legacy-display" / "piano-compat" / "AppleKeyStoreState" / "NativeKeyStoreEvents.o"
+        alias = release_os.PIANO_CC_ALIASES
+        actual = {x for x in read(nm, "-u", "-j", keyevents).split() if x.startswith(("_cc", "_gk_core_cc"))}
+        require(actual == alias.keys() and release_os.PIANO_CC <= symbols.keys(), "corecrypto interface drift")
+        imports.update(actual)
+        symbols = symbols | {local: symbols[original] for local, original in alias.items()}
     for name in sorted(imports):
         data = (
             name.endswith("10gMetaClassE")

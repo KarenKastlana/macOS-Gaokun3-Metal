@@ -1,71 +1,27 @@
-# System Keychain development build
+# Local accounts on macOS 27.3.1 (26C91)
 
-This opt-in D39 profile tests the Gaokun3 AppleKeyStore service on macOS
-27.3 (26C62). It is independent of the Bluetooth transport and leaves
-the daily kernel candidate and boot configuration alone.
+The five-volume build uses a software key store so accounts created in System Settings can save their local password and sign in after a restart. The original administrator and a new standard user both retained SecureToken on the test tablet. This test covers local login. Apple Account sign-in remains unresolved.
 
-## Build
+## Security and updates
 
-Prepare a working stable build as described in [REPRODUCE.md](../../REPRODUCE.md).
-Use a separate build workspace for this experiment. Run from the repository root.
+- The tablet has no Apple Secure Enclave. Software SecureToken does not provide hardware-backed protection. FileVault is unsupported. Do not use this image to store sensitive credentials.
+- Keep the original device identity, Data and Preboot together. Other installations must generate their own identity. Never distribute a personalized EFI backup.
+- Back up data before updating. Use a matching EFI package for an existing installation. An older kernel may be unable to read items created by the newer key store. An EFI rollback does not undo account changes.
+- An account created without a usable password record on an older build may still need recovery. Keep a working administrator. Do not delete the account, reset its keychain or remove APFS records as part of an upgrade.
+
+## Build and verification
+
+`make kernel` selects the service when the layout includes Preboot. The existing
+`python3 tools/build_kernel.py --system-keychain` command uses the same implementation and writes a separate `candidate-system-keychain` marker for testing. Pass that marker's digest to `tools/esp_export.py --package` when exporting a test candidate. The normal image workflow uses the daily marker.
+
+The driver comes from [Piano's account service](https://github.com/lenzhang/UniXNU-xiaomipad8pro/tree/413466e9bf64c5d982bb1553d427788f4288d7a5/package/AppleKeyStoreState), which credits [OnePlus #294](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/294) and UniXNU in its upstream notes. The build pins the source, binds the driver to the verified 26C91 provider and checks the resulting symbols. The EFI image check verifies the paired boot arguments, kernel and APFS storage declaration. See [Y700 #13](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/13) for the relevant board configuration.
+
+Run `python3 -B tests/test_system_keychain.py` for host checks. On a disposable installation, create a standard user from Users & Groups. Enter the password only in the system UI. Sign in, restart, then sign in directly as that user. Confirm the service is active and both users are registered. Never include passwords, key material or full user records in a test report.
 
 ```sh
-python3 -B tests/test_system_keychain.py
-python3 tools/build_kernel.py --system-keychain
+ioreg -r -c AppleKeyStore -d 1 | head -1
+sysadminctl -secureTokenStatus "$(id -un)"
+diskutil apfs listUsers /System/Volumes/Data | head -1
 ```
 
-The build fetches the revision in `[system_keychain]` from
-`pins/sources.lock.toml` on demand. The default UniXNU submodule stays at
-its original revision. The development package is validated by digest
-before the build writes `.build/native/candidate-system-keychain`.
-The package directory is `.build/native/packages/<digest>/`.
-The normal `candidate` marker and deploy command still select the daily build.
-
-[AppleKeyStoreState #4](https://github.com/UniXNU/AppleKeyStoreState/pull/4)
-includes the macOS system Keychain handle distinction, the configuration
-query and descriptor handling. The static arm64e link needs definitions
-for three optional callbacks. Board hooks delegate policy decisions to
-the driver's platform defaults and discard call details. The build checks
-the object target, retains the late initializer and requires all three
-symbols in the resulting kernel.
-
-## Validation boundaries
-
-Use a disposable development Data volume with synthetic test items only.
-The software implementation lacks hardware-backed protection. A second
-boot entry sharing the daily Data volume would still share its keychains.
-Keep the original boot entry and daily Data volume out of this test.
-
-The build leaves service activation to the development environment.
-Packaging does not enable the service, install a boot entry, or change
-an account. On an isolated system configured for the
-[Sheng probe](https://github.com/UniXNU/UniXNU-sheng/blob/d2e65cc112bf0b4d3e9637c8610b33b0e306f77d/package/KeyStoreProbe.cpp),
-verify registration with `ioreg -r -c AppleKeyStore -d 1`.
-Record the presence of the service separately from Keychain write, read,
-restart and cleanup results. Test Bluetooth pairing persistence separately
-on a transport-enabled build. This profile makes no claim about password
-changes, FileVault, or hardware-backed storage.
-
-## Downstream validation on 26C62
-
-A Gaokun3 test image used the two replacement objects on an existing
-Bluetooth kernel. Incremental linking and prelinking completed with 90
-extensions, zero unresolved references and zero stubs. The full build
-command above still needs independent validation.
-
-With the software service enabled in that development image, the
-registry reported one AppleKeyStore instance. A synthetic item in
-`System.keychain` passed creation, readback and deletion. A separate
-data protection Keychain probe lacked the required entitlement (-34018).
-Pairing was retained across a reboot after a change to the Bluetooth
-service configuration. These observations do not establish that this build alone
-fixes pairing or data protection Keychain access.
-
-Local account provisioning is separate. On this image, an administrator
-password reset for a test user initially failed during creation of the
-first unlock record. After applying the upstream local-account policy
-to that user, password setting, directory authentication and desktop
-login succeeded without a new kernel. No existing token was removed.
-See the [UniXNU migration](https://github.com/UniXNU/UniXNU/commit/68ce043acc774480778e968da1fb05d04cf8dd6b)
-and [Apple deployment guidance](https://support.apple.com/guide/deployment/use-secure-and-bootstrap-tokens-dep24dbdcf9e/web).
-This build does not change account policy.
+The [Chromium compatibility setting](../../REPRODUCE.md#浏览器兼容设置) has a separate purpose. A working local login does not ensure that the passkey agent can launch.

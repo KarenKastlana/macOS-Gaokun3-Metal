@@ -88,6 +88,18 @@ def trial_menu(body: bytes, mode: str) -> bytes:
     return text.encode()
 
 
+def account_menu(body: bytes) -> bytes:
+    """Activate the paired service once, before the final DSP length check."""
+    text = body.decode()
+    entry, = tomllib.loads(text)["entry"]
+    args = entry["args"]
+    field = f'args = "{args}"'
+    require(text.count(field) == 1 and not any(
+        word.partition("=")[0] in ("piano-aks", "offline-key-events", "offline-keystore")
+        for word in args.split()), "conflicting account service arguments")
+    return text.replace(field, f'args = "{args} offline-key-events=1 piano-aks=1"').encode()
+
+
 def speaker_menu(body: bytes, *, microphone: bool = True, slpi: bool = False, nsp0: bool = False) -> bytes:
     """AdspTrial chains to the RW2 kernel on the same volume."""
     text = body.decode()
@@ -259,6 +271,10 @@ def main() -> None:
     if boot_args and not trial:
         from boot_profile import compact_entry
         body = compact_entry(body, kernel_bytes)
+        # package() verified the linked provider against its build report.
+        # Select the menu from the validated payload, even for an archived slot.
+        if b"_native_aks_installation_secret\0" in kernel_bytes:
+            body = account_menu(body)
     speaker_path = args.speaker_efi
     if speaker_path is None and not args.slpi_efi and not args.nsp0_efi and not args.no_audio and not trial and boot_args:
         require(

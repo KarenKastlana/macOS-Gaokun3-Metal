@@ -35,7 +35,7 @@ def main() -> None:
     ap.add_argument("--skip-wifi", action="store_true", help="skip rebuilding the ath11k Wi-Fi core")
     ap.add_argument("--package-only", action="store_true", help="skip compiling and only validate/package the current candidate")
     ap.add_argument("--system-keychain", action="store_true",
-                    help="build a separate AKS development candidate without deploying it")
+                    help="validate the account profile under a separate candidate marker")
     ap.add_argument("--assertions", action="store_true",
                     help="keep XNU MACH_ASSERT, proc_ref_debug, and IOASSERT enabled (diagnostic DEVELOPMENT build)")
     ap.add_argument("--iris-arp-check",action="store_true",help="add a root-only one-shot memory ownership test")

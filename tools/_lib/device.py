@@ -420,10 +420,14 @@ def build(*, iris_arp_check=False, system_keychain=False, assertions=False):
     os.environ.pop("GK3_SYSTEM_KEYCHAIN", None)
     os.environ.pop("GK3_IRIS_ARP_TRIAL", None)
     os.environ.pop("GK3_IRIS_AVC", None)
-    iris_avc = not (iris_arp_check or assertions or system_keychain)
+    iris_avc = not (iris_arp_check or assertions)
     os.umask(0o077)
     configure(assertions=assertions)
-    if system_keychain:
+    # The five-volume image persists account state in Preboot. Preserve the
+    # older four-volume build and its package contract.
+    accounts = "preboot" in rebuild.release.layout()
+    require(accounts or not system_keychain, "account profile needs Preboot")
+    if accounts:
         os.environ["GK3_SYSTEM_KEYCHAIN"] = "1"
     if iris_avc:
         os.environ["GK3_IRIS_AVC"] = "1"
@@ -444,9 +448,9 @@ def build(*, iris_arp_check=False, system_keychain=False, assertions=False):
         rebuild.kernel(prepared=True, assertions=assertions)
         report = rebuild.inspect_kernel(assertions=assertions)
         syms = read(llvm_tool("llvm-nm"), "-C", "--defined-only", rebuild.KERNEL)
-        if system_keychain:
-            for hook in ("_native_aks_call_detail", "_native_aks_per_user_not_found",
-                         "_native_aks_soft_screen_lock"):
+        if accounts:
+            for hook in ("_native_aks_installation_secret", "_native_aks_password_record",
+                         "_native_aks_session_user"):
                 require(any(line.endswith(" " + hook) for line in syms.splitlines()),
                         "missing AKS board hook " + hook)
         import cdsp as cdsp_build
@@ -543,6 +547,8 @@ def build(*, iris_arp_check=False, system_keychain=False, assertions=False):
         if baseline.exists():
             baseline.rename(active)
     require(ref is None or digest(rebuild.KERNEL) == ref, "old kernel changed")
+    if accounts:
+        report["software_keystore"] = True
     report["previous_sha256"] = ref
     # Exact p9 geometry accepted by the linked GaokunNvmeGpt.h driver.
     report["data_sectors"] = [rebuild.release.SECTORS]

@@ -24,6 +24,33 @@ import make_shared_apfs as msa  # noqa: E402
 
 
 class MakeSharedApfsTests(unittest.TestCase):
+    def test_new_user_browser_compatibility(self):
+        agent = plistlib.loads(msa.browser_compat_agent())
+        self.assertEqual(agent["LimitLoadToSessionType"], "Aqua")
+        self.assertTrue(agent["RunAtLoad"])
+        self.assertNotIn("KeepAlive", agent)
+        shell, flag, command, label, service = agent["ProgramArguments"]
+        self.assertEqual((label, service), (msa.PASSKEY_COMPAT_LABEL, msa.PASSKEY_SERVICE))
+        with tempfile.TemporaryDirectory() as td:
+            shim = Path(td) / "launchctl"
+            shim.write_text('#!/bin/sh\ncase "$1" in\n'
+                            'print-disabled) echo "$OVERRIDES";;\n'
+                            'print) exit 0;;\n'
+                            '*) echo "$@";;\nesac\n')
+            shim.chmod(0o700)
+            for uid, override, expected in (
+                (0, "", []), (500, "", []), (65534, "", []),
+                (501, f'"{service}" => disabled', []),
+                (502, f'"{service}" => enabled', []),
+                (502, '"unrelated" => disabled', [f"disable gui/502/{service}", f"bootout gui/502/{service}"]),
+            ):
+                with self.subTest(uid=uid, override=override):
+                    cmd = command.replace('/usr/bin/id -u', f'echo {uid}').replace('/bin/launchctl', '"$SHIM"')
+                    result = subprocess.run([shell, flag, cmd, label, service],
+                                            env={"SHIM": str(shim), "OVERRIDES": override},
+                                            check=True, capture_output=True, text=True)
+                    self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_first_user_passkey_override(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

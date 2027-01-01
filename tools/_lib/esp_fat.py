@@ -108,6 +108,22 @@ def _verify_fat(image: Path, serial: int, first_lba: int) -> None:
         raise ValueError("unsafe root or non-contiguous GK3LOG.BIN chain")
 
 
+def check_account_service(tokens, kernel, adt):
+    """A valid kernel alone does not establish first-login account persistence."""
+    from rebuild import props
+    for key in ("offline-key-events", "piano-aks"):
+        if [t for t in tokens if t.partition("=")[0] == key] != [key + "=1"]:
+            raise ValueError("missing or conflicting daily boot option " + key)
+    if any(t.partition("=")[0] == "offline-keystore" for t in tokens):
+        raise ValueError("conflicting key store provider")
+    for marker in (b"SoftwareSecureToken", b"KeyOperationsAvailable", b"piano-aks"):
+        if marker not in kernel:
+            raise ValueError("missing account provider " + marker.decode())
+    defaults = props(adt).get("/device-tree/defaults", {})
+    if defaults.get("no-effaceable-storage") != struct.pack("<I", 1):
+        raise ValueError("missing APFS software storage declaration")
+
+
 def build_daily(tree: Path, output: Path, layout: dict) -> None:
     """Check the boot entry and its actual kernel before making a daily image."""
     import release_apfs
@@ -124,6 +140,8 @@ def build_daily(tree: Path, output: Path, layout: dict) -> None:
         if [t for t in tokens if t.partition("=")[0] == key] != [token]:
             raise ValueError(f"missing or conflicting daily boot option {key}")
     kernel = (base / "Payloads/kernel-rw2.macho").read_bytes()
+    if "preboot" in layout:
+        check_account_service(tokens, kernel, (base / "Payloads/kernel-rw2.macho.adt").read_bytes())
     if release_apfs.binding(layout).encode("ascii") not in kernel:
         raise ValueError("kernel and APFS layout do not match")
     for interface in (b"gaokun_hz", b"gaokun_vt_info", b"gaokun_avc_info"):

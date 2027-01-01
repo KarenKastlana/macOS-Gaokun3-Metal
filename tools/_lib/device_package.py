@@ -1014,13 +1014,17 @@ args = "{" ".join(args)}"
     return new
 
 
-def adt(path, desktop=True, *, build=release_os.BUILD, legacy=False):
+def adt(path, desktop=True, *, build=release_os.BUILD, legacy=False, software_keystore=False):
     sys.path.insert(0, str(U / "scripts"))
     from unixnu.devicetree import generate
     from unixnu.profiles import merge
 
     profile = tomllib.loads((U / "profiles/os" / ("macos-27.3-" + build) / "profile.toml").read_text())
     board = adt_board(build, legacy=legacy)
+    if software_keystore:
+        require(build == release_os.BUILD and not legacy and path is None and "preboot" in release_os.layout(),
+                "account profile needs the 26C91 Preboot layout")
+        board["adt"]["defaults"]["u32"]["no-effaceable-storage"] = 1
     chosen = "/device-tree/chosen"
     if path is not None:
         old = props(path.read_bytes().replace(release_os.BASE_UUID, release_os.SYSTEM) if build == release_os.BUILD else path.read_bytes())
@@ -1076,7 +1080,8 @@ def abi(folder):
         r"^([a-f0-9]+) ([AST]) (\S+)$", nm, re.MULTILINE
     ):
         if (
-            "IOBlockStorageDevice" in name
+            name.removesuffix(".original") in release_os.PIANO_CC_ALIASES or name in release_os.PIANO_CC
+            or "IOBlockStorageDevice" in name
             or "IOAccelerator" in name
             or "IOGPUDeviceUserClient" in name
             or "IOHIDDevice" in name
@@ -1158,6 +1163,18 @@ def abi(folder):
                 "__ZN15GaokunCoverHost" + method[0] in nm for method in MMIO32.values()
             )
         )
+    require(("_native_aks_installation_secret" in nm) == (report.get("software_keystore") is True),
+            "software key store profile mismatch")
+    if "_native_aks_installation_secret" in nm:
+        expected = release_os.PIANO_CC_ALIASES
+        present = {k.removesuffix(".original") for k, _ in defs if k.startswith(("_cc", "_gk_core_cc"))}
+        require(present == expected.keys(), "unexpected provider linkage")
+        checked = release_os.symbols(keychain=True)
+        for local, original in expected.items():
+            require(exports.get((original, "T")) == {checked[original]} == exports.get((local + ".original", "A")),
+                    "wrong original provider export for " + local)
+            require(len(exports.get((local, "S"), set())) == 1, "missing driver import " + local)
+        count += len(expected)
     require(
         len(defs) == len(dict(defs)) == count,
         "native ABI list",
@@ -1187,7 +1204,7 @@ def abi(folder):
                 "wrong USB alias " + name,
             )
             continue
-        original = exports.get((orig, "T" if name != orig else "S"), set())
+        original = exports.get((release_os.PIANO_CC_ALIASES.get(orig, orig), "T" if name != orig else "S"), set())
         require(
             original == {int(address, 16)} == exports.get((name, "A")),
             "wrong final ABI " + name,
@@ -1444,6 +1461,7 @@ def package(*, installed=False, reference=None):
     targets = TARGETS
     report = json.loads((folder / "device.json").read_text())
     build = report["build"]
+    software_keystore = report.get("software_keystore") is True
     # Revalidate an old slot against its original contract, even during rollback.
     legacy = "product_soc_name" not in report["board_adt"]
     expected_soc = adt_board(build, legacy=legacy)["adt"]["product"]["string"].get("product-soc-name")
@@ -1478,7 +1496,7 @@ def package(*, installed=False, reference=None):
             shutil.copyfile(trust, tree / (D31 + ".trustcache"))
             shutil.copyfile(addon, tree / (D31 + ".gpuaddon"))
             (tree / (D31 + ".adt")).write_bytes(
-                adt(orig_adt, True, build=build, legacy=legacy)
+                adt(orig_adt, True, build=build, legacy=legacy, software_keystore=software_keystore)
             )
             (tree / MENU).write_bytes(menu(release))
             hashes = {path: digest(tree / path) for path in targets}
@@ -1494,7 +1512,7 @@ def package(*, installed=False, reference=None):
         and (dest / MENU).read_bytes() == menu(release),
         "package drift",
     )
-    expected = props(adt(orig_adt, True, build=build, legacy=legacy))
+    expected = props(adt(orig_adt, True, build=build, legacy=legacy, software_keystore=software_keystore))
     got = props((dest / (D31 + ".adt")).read_bytes())
     for d in (expected, got):
         require(len(d["/device-tree/chosen"].pop("random-seed")) == 256, "random seed")

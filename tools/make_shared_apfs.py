@@ -100,6 +100,36 @@ SETUP_SKIP_ITEMS = [
 ]
 
 
+PASSKEY_COMPAT_LABEL = "org.gaokun3.browser-compat"
+PASSKEY_COMPAT_PATH = f"Library/LaunchAgents/{PASSKEY_COMPAT_LABEL}.plist"
+
+
+def browser_compat_agent() -> bytes:
+    """Set the per-user override on first Aqua login, including later accounts."""
+    # Respect a user's explicit launchctl enable/disable, including the seed.
+    # Use the login user's own GUI domain. No daemon or privileged helper.
+    command = r"""set -eu
+uid=$(/usr/bin/id -u)
+[ "$uid" -ge 501 ] && [ "$uid" -lt 65000 ] || exit 0
+domain=gui/$uid
+service=$1
+overrides=$(/bin/launchctl print-disabled "$domain")
+case "$overrides" in
+    *\"$service\"*) exit 0 ;;
+esac
+/bin/launchctl disable "$domain/$service"
+if /bin/launchctl print "$domain/$service" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$domain/$service"
+fi
+"""
+    return plistlib.dumps({
+        "Label": PASSKEY_COMPAT_LABEL,
+        "LimitLoadToSessionType": "Aqua",
+        "RunAtLoad": True,
+        "ProgramArguments": ["/bin/sh", "-c", command, PASSKEY_COMPAT_LABEL, PASSKEY_SERVICE],
+    }, fmt=plistlib.FMT_XML)
+
+
 def first_user_services(path: Path) -> bytes:
     """Seed the first admin only. Do not change existing users or system services.
 
@@ -950,6 +980,8 @@ def build_rootless_data_cdr(
                         target.unlink()
                     target.write_bytes(content)
                     desired_meta[rel_p] = (uid, gid, mode, 0)
+
+                write_owned_file(PASSKEY_COMPAT_PATH, browser_compat_agent(), 0, 0, 0o644)
 
                 # Pre-register Huawei 12d1:10b8 cover (PID=4280, VID=4817) as ANSI (40)
                 write_owned_file(

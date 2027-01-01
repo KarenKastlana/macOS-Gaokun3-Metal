@@ -116,9 +116,11 @@ sudo install -o root -g wheel -m 0444 firmware/qcvss8280.mbn /private/var/db/gao
 
 ### 浏览器兼容设置
 
-新镜像在 Data 卷的 `/private/var/db/com.apple.xpc.launchd/disabled.501.plist` 中为预建账户停用一个无法启动的通行密钥代理。这样能避免 Chrome 和 Edge 在打开时等待服务响应，代价是该用户无法使用系统通行密钥弹窗。没有关闭全局签名检查。Apple 账户登录仍待修复。
+新镜像为预建账户写入 `disabled.501.plist`，并在 Data 卷的 `/Library/LaunchAgents` 中安装 `org.gaokun3.browser-compat.plist`。本地用户进入图形桌面时，它在该用户的会话中停用启动失败的通行密钥代理，随后退出。已有明确启用或停用设置的用户保持原选择。Chrome 和 Edge 仍需从官方安装。此兼容设置会使系统通行密钥弹窗不可用，系统签名检查保持原样。
 
-仅升级 EFI 或自行创建账户时，如浏览器卡在通行密钥查询，请先正常退出浏览器，再用受影响的桌面用户执行以下命令，无需 sudo。
+五卷镜像通过[软件密钥服务](board/gaokun3/SYSTEM_KEYCHAIN.md)支持创建本地账户和重启后登录。没有硬件安全隔区，不支持 FileVault。升级时请保留原设备身份、Data 和 Preboot。旧内核可能无法使用新版保存的项目。Apple 账户登录仍未解决。
+
+仅升级 EFI 不会把上述登录任务写入旧 Data。如果旧系统上的浏览器卡在通行密钥查询，请先正常退出浏览器，再由受影响的桌面用户执行以下命令，无需 sudo。
 
 ```sh
 agent=com.apple.AuthenticationServicesCore.AuthenticationServicesAgent
