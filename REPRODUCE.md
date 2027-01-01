@@ -71,6 +71,10 @@ sudo dnf install -y gdisk zstd mtools parted
 
    默认基础镜像 64 GiB，另需 1 GiB EFI。请预留至少 65 GiB 连续、对齐后的未分配空间。脚本先写入基础镜像，再将 APFS 原地扩到所选空闲区的上限。100 GiB 可分约 1 GiB EFI 和 99 GiB macOS。系统只占其中一部分，剩余容量由同一容器的各卷共享。已有 Windows、Linux 分区内的可用空间不会被划走。
 
+   可以从 USB 移动硬盘启动临时 Linux，镜像和分片也可放在 USB 盘上。先运行 `lsblk -o NAME,MODEL,TRAN,SIZE,PARTLABEL,FSTYPE,MOUNTPOINTS`，按型号、容量、接口和已有分区核实内置盘。向导用“第 1 步”等标明阶段，方括号内的数字是可选项。选择 `[1]` 后要明确选盘，识别为 USB 的整盘不列入编号候选。手动输入路径或指定 `--disk` 时请自行核对，勿选启动盘。
+
+   仅支持 512 字节逻辑扇区的 GPT 目标盘。盘首、盘中和盘尾都能安装。按物理位置寻找一整段未分配空间，不跨越相邻分区，也不拼接多段空间。自动安装会修改主备 GPT，先备份重要数据。已有同名同类型的 macOS 分区时自动安装会拒绝继续。选 `[4]` 会覆盖所选分区，请勿把 Windows 或 Linux 的 EFI 分区当成 MAC27EFI。
+
    多段空间满足时，用 `--gap 2` 等指定一段。要留出空间可用 `--max-gib 80` 限制 macOS 容量。当前上限为 1354 GiB。若后来出现紧接分区尾部的空闲空间，可先运行 `sudo bash ./flash-gaokun3.sh --grow-macos --disk /dev/nvme0n1` 预检。
 
 2. **已有分区完整重刷，会清空 macOS 数据**

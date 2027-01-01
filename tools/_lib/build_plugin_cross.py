@@ -60,6 +60,64 @@ OBJC_SYNC_SYMBOLS = frozenset(("_objc_sync_enter", "_objc_sync_exit"))
 CXX_OBJC_PERSONALITY_SYMBOLS = frozenset(("___gxx_personality_v0", "___objc_personality_v0"))
 
 
+# LLVM 20 on Linux accepts the arm64e triple but otherwise passes raw
+# callbacks to Darwin (including Mesa call_once -> pthread_once).
+ARM64E_ABI_FLAGS = (
+    "-fptrauth-calls", "-fptrauth-returns", "-fptrauth-intrinsics",
+    "-fptrauth-indirect-gotos", "-fptrauth-auth-traps",
+    "-fptrauth-vtable-pointer-address-discrimination",
+    "-fptrauth-vtable-pointer-type-discrimination",
+)
+
+
+def check_callback_abi(compiler: str, flags: list[str], language: str) -> None:
+    """Check actual codegen before building or reusing any Mesa archives."""
+    source = "extern void once(void (*)(void)); static void cb(void) {} void run(void) { once(cb); }"
+    asm = subprocess.run(
+        [compiler, *flags, "-O2", "-S", "-x", language, "-", "-o", "-"],
+        input=source, check=True, capture_output=True, text=True,
+    ).stdout
+    if not re.search(r"\b(?:paciza|pacia\s+x\d+,\s*xzr)\b", asm):
+        raise RuntimeError(f"{compiler} did not sign the arm64e {language} callback")
+
+
+def probe_signed_bundle(work_root: Path, src: Path, bundle: Path) -> Path:
+    """Tier B (part 2): Live arm64e dlopen of the signed bundle + Gen6 AIR + pm4-a690 IB check."""
+    exe = bundle / "Contents/MacOS/NativeAdrenoMetal"
+    probe_bin = work_root / "nm_a690_dlopen_probe"
+    subprocess.run(
+        [
+            "xcrun",
+            "clang++",
+            "-std=c++20",
+            "-arch",
+            "arm64e",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{src / 'schema/include'}",
+            f"-I{src / 'cpp/pm4-a740/include'}",
+            f"-I{src / 'cpp/air-to-nir/include'}",
+            f"-I{src / 'objc/NativeAdrenoMetalV2'}",
+            "-DNM_DLOPEN_PROBE=1",
+            str(ROOT / "tests/nm_a690_e2e_host.cpp"),
+            "-framework",
+            "Foundation",
+            "-lobjc",
+            "-o",
+            str(probe_bin),
+        ],
+        check=True,
+    )
+    ib_dir = work_root / "dlopen_ibs"
+    if ib_dir.exists():
+        shutil.rmtree(ib_dir)
+    ib_dir.mkdir(parents=True)
+    subprocess.run([str(probe_bin), "--dlopen", str(exe), str(ib_dir)], check=True)
+    return ib_dir
+
+
 def _objcxx_release_flags(sdk: str) -> list[str]:
     return [
         "-target", "arm64e-apple-macos27.0", "-isysroot", sdk,
@@ -220,12 +278,19 @@ def stage_and_cross(work: Path, sdk: Path) -> None:
     # 3. Cross-compile the 14 Mesa arm64e compiler archives natively on Linux.
     import nm_air_a690 as air_a690
     mesa_src = (up / ".cache/mesa-work").resolve()
-    mesa_out = work / "mesa-arm64e"
+    mesa_out = work / "mesa-arm64e-pac"
     clang = str(llvm_tool("clang"))
     clangxx = str(llvm_tool("clang++"))
     ar = str(llvm_tool("llvm-ar"))
     strip = str(llvm_tool("llvm-strip"))
     meson_bin = os.environ.get("GK3_MESON") or shutil.which("meson") or "meson"
+    flags = ["-target", "arm64e-apple-macos27.0", "-isysroot", str(sdk), *ARM64E_ABI_FLAGS, "-fstack-protector-strong"]
+    c_flags, cxx_flags, _ = bnmp.compiler_flag_sets(str(sdk), debug=False, target="macos27")
+    c_flags = [*c_flags, *ARM64E_ABI_FLAGS]
+    cxx_flags = [*cxx_flags, *ARM64E_ABI_FLAGS]
+    check_callback_abi(clang, flags, "c")
+    check_callback_abi(clang, c_flags, "c")
+    check_callback_abi(clangxx, cxx_flags, "c++")
     mesa_archives = [mesa_out / rel for rel in bnmp.MESA_COMPILER_ARCHIVES]
     if os.environ.get("GK3_PRESTAGED_MESA") == "1" and all(a.is_file() for a in mesa_archives):
         print(f"[plugin-cross] Reusing prestaged Mesa {len(mesa_archives)} arm64e archives", flush=True)
@@ -233,7 +298,6 @@ def stage_and_cross(work: Path, sdk: Path) -> None:
         air_a690.ensure_mesa_ir3_patches(mesa_src)
         if not (mesa_out / "build.ninja").is_file():
             cross_file = work / "mesa-macos27.cross"
-            flags = ["-target", "arm64e-apple-macos27.0", "-isysroot", str(sdk), "-fstack-protector-strong"]
             link_flags = [*flags, "-fuse-ld=lld"]
             cross_file.write_text(
                 f"[binaries]\nc = {clang!r}\ncpp = {clangxx!r}\nobjc = {clang!r}\n"
@@ -263,7 +327,6 @@ def stage_and_cross(work: Path, sdk: Path) -> None:
     print(f"[plugin-cross] PASS Mesa {len(mesa_archives)} arm64e archives", flush=True)
 
     # 4. Cross-compile RustPacBoundary.c, pm4-a740, compiler-shim, and air-to-nir.
-    c_flags, cxx_flags, _ = bnmp.compiler_flag_sets(str(sdk), debug=False, target="macos27")
     obj_dir = work / "objs"
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
@@ -474,6 +537,8 @@ def link_darwin(work: Path, out_dir: Path) -> None:
     _run(["xcrun", "lipo", exe, "-verify_arch", "arm64e"])
     _run(["xcrun", "dyld_info", "-validate_only", exe])
 
+    # Test the exact signed bits before issuing the receipt or publishing.
+    probe_signed_bundle(work, src, out_bundle)
     receipt = {
         **gpu_build,
         "cdhash": cdhash,

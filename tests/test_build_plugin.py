@@ -22,6 +22,18 @@ class BuildPluginWrapperTests(unittest.TestCase):
         exe.write_bytes(b"bin")
         (work / "bundle-receipt.json").write_text('{"backend":"native_adreno690"}')
 
+    def test_arm64e_requires_signed_callback_codegen(self) -> None:
+        import build_plugin_cross as cross
+
+        self.assertIn("-fptrauth-calls", cross.ARM64E_ABI_FLAGS)
+        self.assertIn("-fptrauth-returns", cross.ARM64E_ABI_FLAGS)
+        with mock.patch.object(cross.subprocess, "run") as run:
+            run.return_value.stdout = "adrp x1, _cb@PAGE\nadd x1, x1, _cb@PAGEOFF\nb _once"
+            with self.assertRaisesRegex(RuntimeError, "did not sign"):
+                cross.check_callback_abi("clang", [], "c")
+            run.return_value.stdout = "paciza x16\nmov x0, x16\nb _once"
+            cross.check_callback_abi("clang++", list(cross.ARM64E_ABI_FLAGS), "c++")
+
     def test_default_uses_m9_and_cleans_intermediates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_plugin, "_ROOT", Path(tmp)), \
                 mock.patch.object(build_plugin._impl, "build_m9", side_effect=self.fake_m9) as build:

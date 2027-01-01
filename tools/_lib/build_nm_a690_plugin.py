@@ -1146,38 +1146,9 @@ def build_signed_arm64e_bundle(work_root: Path, src: Path) -> Path:
 
 def run_tier_b_live_dlopen_probe(work_root: Path, src: Path, bundle: Path) -> None:
     """Tier B (part 2): Live arm64e dlopen of the signed bundle + Gen6 AIR + pm4-a690 IB check."""
-    exe = bundle / "Contents/MacOS/NativeAdrenoMetal"
-    probe_bin = work_root / "nm_a690_dlopen_probe"
-    subprocess.run(
-        [
-            "xcrun",
-            "clang++",
-            "-std=c++20",
-            "-arch",
-            "arm64e",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            f"-I{src / 'schema/include'}",
-            f"-I{src / 'cpp/pm4-a740/include'}",
-            f"-I{src / 'cpp/air-to-nir/include'}",
-            f"-I{src / 'objc/NativeAdrenoMetalV2'}",
-            "-DNM_DLOPEN_PROBE=1",
-            str(E2E_TEST_SRC),
-            "-framework",
-            "Foundation",
-            "-lobjc",
-            "-o",
-            str(probe_bin),
-        ],
-        check=True,
-    )
-    ib_dir = work_root / "dlopen_ibs"
-    if ib_dir.exists():
-        shutil.rmtree(ib_dir)
-    ib_dir.mkdir(parents=True)
-    subprocess.run([str(probe_bin), "--dlopen", str(exe), str(ib_dir)], check=True)
+    from build_plugin_cross import probe_signed_bundle
+
+    ib_dir = probe_signed_bundle(work_root, src, bundle)
     pm4_a690.validate_ibs(ib_dir)
     print("[m2-tierB] PASS: live signed arm64e bundle dlopen + Gen6 AIR + pm4-a690 Mesa XML validation", flush=True)
 

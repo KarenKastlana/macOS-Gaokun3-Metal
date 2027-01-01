@@ -381,6 +381,7 @@ def scan_gpt_disk(dev_path: str, model: str, size_bytes: int, need_bytes: int) -
     info = {
         "dev": dev_path,
         "model": model,
+        "usb": False,
         "bytes": size_bytes,
         "gpt_ok": False,
         "gpt_err": "",
@@ -406,7 +407,7 @@ def scan_gpt_disk(dev_path: str, model: str, size_bytes: int, need_bytes: int) -
             pe_lba = struct.unpack_from("<Q", hdr, 72)[0]
             pe_cnt = struct.unpack_from("<I", hdr, 80)[0]
             pe_sz = struct.unpack_from("<I", hdr, 84)[0]
-            if pe_sz < 128 or pe_cnt == 0 or pe_cnt > 1024:
+            if pe_sz != 128 or pe_cnt == 0 or pe_cnt > 1024:
                 info["gpt_err"] = t("invalid GPT entry table", "GPT 表项无效")
                 return info
             f.seek(pe_lba * 512)
@@ -559,7 +560,10 @@ def discover_disks(need_bytes: int) -> list[dict]:
                     model = mp.read_text(errors="ignore").strip()
                     if model:
                         break
-            disks.append(scan_gpt_disk(dev, model, sz, need_bytes))
+            info = scan_gpt_disk(dev, model, sz, need_bytes)
+            info["usb"] = any(re.fullmatch(r"usb[0-9]+", part)
+                              for part in (sys_block / n).resolve().parts)
+            disks.append(info)
     return disks
 
 def _read_line_unbuffered() -> str | None:
@@ -579,7 +583,8 @@ def ask(prompt: str, default: str = "") -> str:
     sys.stdout.flush()
     raw = _read_line_unbuffered()
     if raw is None:
-        return default
+        print(t("Cancelled. No changes made.", "已退出，未对磁盘做任何修改。"))
+        sys.exit(10)
     raw = raw.strip()
     return raw if raw != "" else default
 
@@ -652,20 +657,21 @@ if os.geteuid() != 0 and os.environ.get("GK3_FLASH_ALLOW_NONROOT") != "1":
 
 # 1. Show image directory probe
 print()
-print(t("[1] Detected Image Directory:", "[1] 当前镜像目录检测:"))
+print(t("Step 1 · Check images", "第 1 步 · 检查镜像"))
 print(f"    {img_info['path']}")
 if img_info["has_layout"]:
     esp_st = "OK" if img_info["has_esp"] else t("MISSING", "缺失")
     if img_info["shared_mode"] == "single":
         sh_st = "Shared.raw.zst (OK)"
     elif img_info["shared_mode"] == "split":
-        sh_st = f"Shared.raw.zst.part-* ({img_info['shared_count']} parts, OK)"
+        sh_st = t(f"Shared.raw.zst.part-* ({img_info['shared_count']} parts)",
+                  f"分片 {img_info['shared_count']} 个（待校验）")
     else:
         sh_st = t("not found (OK for --esp-only / --grow-macos)", "未找到（仅 --esp-only / --grow-macos 无需此文件）")
     id_st = "OK" if img_info["has_identity"] else t("missing", "缺失")
     gr_st = "OK" if img_info["has_grow"] else t("missing", "缺失")
     print(t(f"    layout.json : {gib(need_bytes)} container {img_info['container']}",
-            f"    layout.json : 基础镜像 {gib(need_bytes)}，容器 {img_info['container']}"))
+            f"    基础镜像 {gib(need_bytes)}"))
     print(f"    MAC27EFI    : {esp_st}  |  Shared.raw : {sh_st}")
     print(f"    identity.py : {id_st}  |  grow_apfs.py : {gr_st}")
 else:
@@ -674,7 +680,7 @@ else:
 
 # 2. Show detected disks & partitions & free gaps
 print()
-print(t("[2] Detected Disks, Partitions & Free Space:", "[2] 当前磁盘、分区与可用空闲区:"))
+print(t("Step 2 · Review disks and unallocated space", "第 2 步 · 查看磁盘与未分配空间"))
 all_parts: list[dict] = []
 qualifying_disks: list[dict] = []
 esp_candidates: list[dict] = []
@@ -684,9 +690,9 @@ if not disks:
     print(t("    (No Linux block disks auto-detected; you can still type device paths manually.)",
             "    （未自动探测到 Linux 块设备；仍可在下方手动输入设备路径。）"))
 else:
-    for idx, d in enumerate(disks, 1):
-        mod_s = f" [{d['model']}]" if d["model"] else ""
-        print(f"    [{idx}] {d['dev']} ({gib(d['bytes'])}){mod_s}")
+    for d in disks:
+        tag = "  USB" if d["usb"] else ""
+        print(f"    {d['dev']}  {gib(d['bytes'])}{tag}  {d['model']}".rstrip())
         if not d["gpt_ok"]:
             print(f"        ! {d['gpt_err']}")
             continue
@@ -721,49 +727,21 @@ else:
 
 # 3. Choose operation mode
 print()
-print(t("[3] Select Operation Mode:", "[3] 请选择操作模式:"))
-hint_auto = ""
-if qualifying_disks:
-    d0 = qualifying_disks[0]
-    g0 = d0["gaps"][0]
-    hint_auto = t(f"  [detected: {d0['dev']} {g0['pos']} {gib(g0['bytes'])}]",
-                  f"  [检测到: {d0['dev']} {g0['pos']} {gib(g0['bytes'])}]")
-hint_esp = ""
-if esp_candidates:
-    hint_esp = t(f"  [detected: {esp_candidates[0][1]['dev']}]",
-                 f"  [检测到: {esp_candidates[0][1]['dev']}]")
-hint_grow = ""
-if grow_candidates:
-    gd, gg = grow_candidates[0]
-    hint_grow = t(f"  [detected: {gg['part']['dev']} +{gib(gg['added_bytes'])}]",
-                  f"  [检测到: {gg['part']['dev']} 可增 +{gib(gg['added_bytes'])}]")
-
-print(t(f"    [1] Auto-partition & full install (--auto-partition) — safe for Windows/Linux{hint_auto}",
-        f"    [1] 全新自动分区并完整刷写 (--auto-partition) — 不动 Windows/Linux{hint_auto}"))
-print(t(f"    [2] Update MAC27EFI kernel/drivers only (--esp-only) — keeps macOS data & identity{hint_esp}",
-        f"    [2] 仅更新 MAC27EFI 内核/驱动 (--esp-only) — 保留现有 macOS 数据与设备三码{hint_esp}"))
-print(t(f"    [3] Losslessly expand existing macOS (--grow-macos) — no reflash, no data loss{hint_grow}",
-        f"    [3] 无损扩容现有 macOS 分区 (--grow-macos) — 原地扩满尾部空闲区，不重刷不丢数据{hint_grow}"))
-print(t("    [4] Flash to pre-created manual partitions (--esp-dev + --macos-dev)",
-        "    [4] 刷入已手动建好的指定分区 (--esp-dev + --macos-dev)"))
+print(t("Step 3 · Choose an operation", "第 3 步 · 选择操作"))
+print(t("    [1] Install in unallocated space",
+        "    [1] 全新安装到未分配空间"))
+print(t("    [2] Update MAC27EFI only, keep macOS data",
+        "    [2] 只更新 MAC27EFI，保留 macOS 数据"))
+print(t("    [3] Grow macOS into adjacent unallocated space after it",
+        "    [3] 扩容已有 macOS，使用紧邻其后的未分配空间"))
+print(t("    [4] Overwrite two existing partitions, erasing their contents",
+        "    [4] 覆盖指定的两个已有分区，会清空目标数据"))
 print(t("    [0] Quit", "    [0] 退出"))
 
-if esp_candidates and not qualifying_disks:
-    default_mode = "2"
-elif grow_candidates and not qualifying_disks:
-    default_mode = "3"
-elif qualifying_disks:
-    default_mode = "1"
-elif esp_candidates:
-    default_mode = "2"
-else:
-    default_mode = "1"
-
 mode_choice = ask_choice(
-    t(f"Choose mode [1-4, 0=quit] (default {default_mode}): ",
-      f"请选择操作编号 [1-4，0=退出]（默认 {default_mode}）: "),
+    t("Choose an operation (Enter to quit): ", "请选择操作编号（回车退出）："),
     ["0", "1", "2", "3", "4", "q"],
-    default_mode,
+    "0",
 )
 if mode_choice in ("0", "q"):
     print(t("Cancelled. No changes made.", "已退出，未对磁盘做任何修改。"))
@@ -794,23 +772,21 @@ def prompt_img_dir(require_shared: bool) -> str:
         return ans
 
 def prompt_disk(preferred: list[dict]) -> tuple[str, dict | None]:
-    pool = preferred if preferred else disks
+    # A USB live system can itself have the only large gap. Do not
+    # recommend it or preselect any drive, even if the list has one entry.
+    pool = [d for d in (preferred or disks) if not d["usb"]]
+    print()
+    print(t("Select target disk", "选择目标磁盘"))
+    print(t("    Do not select the USB boot disk.", "    USB 启动盘请勿选作目标。"))
     if pool:
-        print()
-        print(t("Available disks:", "可选整盘设备:"))
         for i, d in enumerate(pool, 1):
-            extra = ""
-            if d["gaps"]:
-                extra = t(f", {len(d['gaps'])} qualifying gap(s)", f"，{len(d['gaps'])} 段可用空闲区")
-            elif d["grow_plan"]:
-                extra = t(f", growable +{gib(d['grow_plan']['added_bytes'])}", f"，可扩容 +{gib(d['grow_plan']['added_bytes'])}")
-            print(f"    [{i}] {d['dev']} ({gib(d['bytes'])}{extra})")
+            print(f"    [{i}] {d['dev']}  {gib(d['bytes'])}  {d['model']}".rstrip())
         while True:
-            ans = ask(
-                t(f"Select disk [1-{len(pool)}] or type path (default 1 = {pool[0]['dev']}): ",
-                  f"选择磁盘编号 [1-{len(pool)}] 或直接输入设备路径（默认 1 = {pool[0]['dev']}）: "),
-                "1",
-            )
+            ans = ask(t("Select disk number or type a device path (Enter to cancel): ",
+                        "请选择磁盘编号或输入设备路径（回车取消）："))
+            if not ans:
+                print(t("Cancelled. No changes made.", "已退出，未对磁盘做任何修改。"))
+                sys.exit(10)
             if ans.isdigit() and 1 <= int(ans) <= len(pool):
                 d = pool[int(ans) - 1]
                 return d["dev"], d
@@ -821,6 +797,8 @@ def prompt_disk(preferred: list[dict]) -> tuple[str, dict | None]:
     while True:
         ans = ask(t("Enter target whole-disk path (e.g. /dev/nvme0n1): ",
                     "请输入目标整盘路径（例如 /dev/nvme0n1）: "))
+        if not ans:
+            sys.exit(10)
         if ans.startswith("/"):
             return ans, None
         print(t("  Please enter a valid device path starting with '/'.", "  请输入以 '/' 开头的有效设备路径。"))
@@ -855,6 +833,8 @@ def prompt_partition(label_en: str, label_zh: str, preferred_dev: str = "") -> t
     while True:
         ans = ask(t(f"Enter {label_en} path (e.g. /dev/nvme0n1p7): ",
                     f"请输入 {label_zh} 分区路径（例如 /dev/nvme0n1p7）: "), preferred_dev)
+        if not ans:
+            sys.exit(10)
         if ans.startswith("/"):
             return ans, None
         print(t("  Please enter a valid partition path starting with '/'.", "  请输入以 '/' 开头的有效分区路径。"))
@@ -894,11 +874,14 @@ if mode_choice == "1":
                 print(t(f"    [{g['index']}] {g['pos']} — {gib(g['bytes'])} (macOS up to {gib(g['max_macos_bytes'])})",
                         f"    [{g['index']}] {g['pos']} — 共 {gib(g['bytes'])}（macOS 最高可用 {gib(g['max_macos_bytes'])}）"))
             g_ans = ask_choice(
-                t(f"Select free gap [1-{len(disk_obj['gaps'])}] (default 1): ",
-                  f"请选择空闲区编号 [1-{len(disk_obj['gaps'])}]（默认 1）: "),
-                [str(g["index"]) for g in disk_obj["gaps"]],
-                "1",
+                t(f"Select free gap [1-{len(disk_obj['gaps'])}] (Enter to cancel): ",
+                  f"请选择空闲区编号 [1-{len(disk_obj['gaps'])}]（回车取消）："),
+                ["", *[str(g["index"]) for g in disk_obj["gaps"]]],
+                "",
             )
+            if not g_ans:
+                print(t("Cancelled. No changes made.", "已退出，未对磁盘做任何修改。"))
+                sys.exit(10)
             sel["gap_choice"] = g_ans
             chosen_gap = disk_obj["gaps"][int(g_ans) - 1]
     print(t("  macOS will use the selected gap after the 1 GiB EFI partition (up to 1354 GiB).",
@@ -907,7 +890,7 @@ if mode_choice == "1":
 elif mode_choice == "2":
     sel["mode"] = "esp-only"
     sel["img_dir"] = prompt_img_dir(require_shared=False)
-    pref_esp = esp_candidates[0][1]["dev"] if esp_candidates else ""
+    pref_esp = esp_candidates[0][1]["dev"] if len(esp_candidates) == 1 and not esp_candidates[0][0]["usb"] else ""
     esp_dev, _ = prompt_partition("MAC27EFI partition", "MAC27EFI 分区", pref_esp)
     sel["esp_dev"] = esp_dev
     if not init_no_backup:
@@ -944,10 +927,8 @@ elif mode_choice == "3":
 elif mode_choice == "4":
     sel["mode"] = "manual"
     sel["img_dir"] = prompt_img_dir(require_shared=True)
-    pref_esp = esp_candidates[0][1]["dev"] if esp_candidates else ""
-    pref_mac = disks[0]["macos_matches"][0]["dev"] if (disks and disks[0]["macos_matches"]) else ""
-    esp_dev, esp_obj = prompt_partition("MAC27EFI partition", "MAC27EFI 分区", pref_esp)
-    mac_dev, mac_obj = prompt_partition("macOS APFS partition", "macOS APFS 分区", pref_mac)
+    esp_dev, esp_obj = prompt_partition("MAC27EFI partition", "MAC27EFI 分区")
+    mac_dev, mac_obj = prompt_partition("macOS APFS partition", "macOS APFS 分区")
     sel["esp_dev"] = esp_dev
     sel["macos_dev"] = mac_dev
     need_relabel = False
@@ -1023,7 +1004,7 @@ interactive_confirm_write() {
     printf '\n'
     if [ "$FLASH_LANG" = "zh" ]; then
       printf '以上只读预检已全部通过。确认立即执行【%s】？\n' "$action_zh"
-      printf '输入 yes 确认执行，直接回车或输入其他内容取消 [N]: '
+      printf '输入 yes 才会写入，直接回车取消：'
     else
       printf 'All read-only preflight checks PASSED. Proceed with [%s] now?\n' "$action_en"
       printf "Type 'yes' to confirm, or press Enter to cancel [N]: "
@@ -2244,6 +2225,9 @@ try:
         if not has_pmbr:
             fail(f"missing or invalid protective MBR on {esp_disk}", f"{esp_disk} 缺少有效的保护性 MBR（非标准 GPT 磁盘）")
 
+        if auto_partition and sum(mbr[i + 4] != 0 for i in range(446, 510, 16)) != 1:
+            fail("refusing to edit a hybrid MBR", "检测到混合 MBR，拒绝自动改写分区表")
+
         def read_gpt_copy(cur_expected: int, alt_expected: int, label: str):
             head = bytearray(read_at(cur_expected))
             if head[:8] != b"EFI PART":
@@ -2477,8 +2461,16 @@ try:
                 }
                 for s, lo, hi, _, nm in parts_sorted
             ]
+            # Bind confirmation to this disk and its exact partition
+            # table. Retain a separate digest omitting just the two new slots.
+            preserved = bytearray(entries)
+            for slot in (new_esp_slot, new_macos_slot):
+                preserved[(slot - 1) * 128 : slot * 128] = bytes(128)
             auto_plan = {
                 "disk_bytes": disk_bytes,
+                "disk_guid": primary[3].hex(),
+                "gpt_sha256": hashlib.sha256(mbr + read_at(1) + read_at(disk_blocks - 1) + entries).hexdigest(),
+                "preserved_sha256": hashlib.sha256(preserved).hexdigest(),
                 "existing_parts": existing_summary,
                 "gap_index": chosen_idx,
                 "gap_total_qualifying": len(qualifying),
@@ -2985,12 +2977,12 @@ ap = info.get("auto_plan")
 def gib(b: int) -> str:
     return f"{b / (1 << 30):.2f} GiB"
 
-print("预检汇总（所有校验均已通过）:" if ZH else "Preflight summary (ALL CHECKS PASSED):")
+print("安装计划（只读预检通过）" if ZH else "Preflight summary (ALL CHECKS PASSED):")
 if auto_partition and ap is not None:
     if ZH:
         print(f"  目标整盘  : {esp_disk}（总容量 {gib(ap['disk_bytes'])}）")
         if ap["existing_parts"]:
-            print("  现有分区  : 以下分区将保持原样、不会被触碰:")
+            print("  保留分区  : 以下分区不在写入范围内")
             for ep in ap["existing_parts"]:
                 print(f"              - p{ep['slot']} '{ep['name']}' | LBA {ep['lo']}..{ep['hi']} ({gib(ep['bytes'])})")
         else:
@@ -3153,20 +3145,10 @@ wait_for_new_partition() {
   fi
 }
 
-if [ "$AUTO_PARTITION" -eq 1 ]; then
-  msg "[gpt] Creating MAC27EFI (p${ESP_NUM}, LBA ${ESP_LO}..${ESP_HI}) and macOS (p${MACOS_NUM}, LBA ${MACOS_LO}..${MACOS_HI}) on $ESP_DISK..." \
-      "[GPT] 正在 $ESP_DISK 的未分配空间中创建 MAC27EFI（p${ESP_NUM}, LBA ${ESP_LO}..${ESP_HI}）与 macOS（p${MACOS_NUM}, LBA ${MACOS_LO}..${MACOS_HI}）..."
-  sgdisk \
-    -n "${ESP_NUM}:${ESP_LO}:${ESP_HI}" -t "${ESP_NUM}:ef00" -c "${ESP_NUM}:MAC27EFI" \
-    -n "${MACOS_NUM}:${MACOS_LO}:${MACOS_HI}" -t "${MACOS_NUM}:af0a" -c "${MACOS_NUM}:macOS" \
-    "$ESP_DISK" >/dev/null
-  reload_partition_table "$ESP_DISK"
-  wait_for_new_partition "$ESP_DEV" 1073741824
-  wait_for_new_partition "$MACOS_DEV" "$MACOS_TARGET_BYTES"
-
-  # Re-verify primary & backup GPT CRCs and exact newly created slots before writing data
-  python3 - "$ESP_DISK" "$ESP_NUM" "$ESP_LO" "$ESP_HI" "$MACOS_NUM" "$MACOS_LO" "$MACOS_HI" <<'PY'
-import os, stat, struct, subprocess, sys, uuid, zlib
+# Re-read both GPT copies immediately before sgdisk and again before dd.
+verify_auto_partition_table() {
+  python3 - "$ESP_DISK" "$ESP_NUM" "$ESP_LO" "$ESP_HI" "$MACOS_NUM" "$MACOS_LO" "$MACOS_HI" "$1" "$PREFLIGHT_INFO" "$ESP_DEV" "$MACOS_DEV" <<'PY'
+import hashlib, json, os, stat, struct, subprocess, sys, uuid, zlib
 from pathlib import Path
 ZH = os.environ.get("FLASH_LANG") == "zh"
 def fail(en: str, zh: str) -> None:
@@ -3176,6 +3158,8 @@ def fail(en: str, zh: str) -> None:
 disk = Path(sys.argv[1])
 e_slot, e_lo, e_hi = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 m_slot, m_lo, m_hi = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+phase = sys.argv[8]
+plan = json.loads(sys.argv[9])["auto_plan"]
 ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 APFS_TYPE = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC").bytes_le
 
@@ -3183,30 +3167,59 @@ if stat.S_ISBLK(disk.stat().st_mode):
     dbytes = int(subprocess.check_output(["blockdev", "--getsize64", str(disk)], text=True).strip())
 else:
     dbytes = disk.stat().st_size
+if dbytes != plan["disk_bytes"]:
+    fail("target size changed after preflight", "预检后目标磁盘容量发生变化，已停止")
 dblocks = dbytes // 512
 
 with disk.open("rb") as f:
     def read_copy(cur_lba: int, alt_lba: int):
         f.seek(cur_lba * 512)
         h = bytearray(f.read(512))
-        if h[:8] != b"EFI PART":
-            fail("post-sgdisk GPT signature missing", "分区后 GPT 签名丢失")
+        if h[:8] != b"EFI PART" or len(h) != 512 or h[56:72].hex() != plan["disk_guid"]:
+            fail("target disk or GPT signature changed", "磁盘标识或 GPT 签名变化")
         hsz, hcrc = struct.unpack_from("<II", h, 12)
         h[16:20] = b"\0\0\0\0"
         if (zlib.crc32(h[:hsz]) & 0xFFFFFFFF) != hcrc:
-            fail("post-sgdisk GPT header CRC corrupt", "分区后 GPT 头 CRC 校验失败")
+            fail("GPT header CRC corrupt", "GPT 头 CRC 校验失败")
         cl, al, _, _, _, tbl, cnt, stride, acrc = struct.unpack_from("<QQQQ16sQIII", h, 24)
-        if (cl, al) != (cur_lba, alt_lba):
-            fail("post-sgdisk GPT LBA pointers mismatch", "分区后 GPT LBA 指针不匹配")
+        if (cl, al) != (cur_lba, alt_lba) or not (0 < cnt <= 1024 and stride == 128 and 2 <= tbl < dblocks):
+            fail("GPT LBA pointers mismatch", "GPT LBA 指针不匹配")
         f.seek(tbl * 512)
         ents = f.read(cnt * stride)
-        if (zlib.crc32(ents) & 0xFFFFFFFF) != acrc:
-            fail("post-sgdisk GPT array CRC corrupt", "分区后 GPT 分区数组 CRC 校验失败")
+        if len(ents) != cnt * stride or (zlib.crc32(ents) & 0xFFFFFFFF) != acrc:
+            fail("GPT array CRC corrupt", "GPT 分区数组 CRC 校验失败")
         return ents
     p_ents = read_copy(1, dblocks - 1)
     b_ents = read_copy(dblocks - 1, 1)
     if p_ents != b_ents:
-        fail("post-sgdisk primary and backup GPT copies disagree", "分区后主/备 GPT 不一致")
+        fail("primary and backup GPT copies disagree", "分区后主/备 GPT 不一致")
+
+    if phase == "before":
+        f.seek(0)
+        headers = f.read(1024)
+        f.seek((dblocks - 1) * 512)
+        if hashlib.sha256(headers + f.read(512) + p_ents).hexdigest() != plan["gpt_sha256"]:
+            fail("GPT changed after preflight", "预检后分区表发生变化，取消分区")
+        sys.exit(0)
+
+    preserved = bytearray(p_ents)
+    for slot in (e_slot, m_slot):
+        preserved[(slot - 1) * 128 : slot * 128] = bytes(128)
+    if hashlib.sha256(preserved).hexdigest() != plan["preserved_sha256"]:
+        fail("unexpected change to other GPT entries", "其他 GPT 表项发生变化，拒绝写入镜像")
+
+    # A stale kernel partition mapping can have the right length at the
+    # wrong offset. Verify the actual Linux device nodes, not just the GPT.
+    if stat.S_ISBLK(disk.stat().st_mode):
+        def sysdev(path):
+            dev = path.stat().st_rdev
+            return (Path("/sys/dev/block") / f"{os.major(dev)}:{os.minor(dev)}").resolve(strict=True)
+
+        for dev, slot, lo in ((sys.argv[10], e_slot, e_lo), (sys.argv[11], m_slot, m_lo)):
+            node = sysdev(Path(dev))
+            if (node.parent != sysdev(disk) or int((node / "partition").read_text()) != slot
+                    or int((node / "start").read_text()) != lo):
+                fail(f"stale partition mapping for {dev}", f"{dev} 设备映射不符，拒绝写入镜像")
 
     def check_slot(slot: int, want_lo: int, want_hi: int, want_type: bytes, want_name: str, case_insensitive: bool = False):
         ent = p_ents[(slot - 1) * 128 : slot * 128]
@@ -3216,12 +3229,26 @@ with disk.open("rb") as f:
         ok_name = (nm.upper() == want_name.upper()) if case_insensitive else (nm == want_name)
         if pt != want_type or lo != want_lo or hi != want_hi or not ok_name:
             fail(
-                f"post-sgdisk slot p{slot} mismatch (got {lo}..{hi} '{nm}')",
+                f"slot p{slot} mismatch (got {lo}..{hi} '{nm}')",
                 f"分区后槽位 p{slot} 校验不匹配（实际为 {lo}..{hi} '{nm}'）",
             )
     check_slot(e_slot, e_lo, e_hi, ESP_TYPE, "MAC27EFI", case_insensitive=True)
     check_slot(m_slot, m_lo, m_hi, APFS_TYPE, "macOS", case_insensitive=False)
 PY
+}
+
+if [ "$AUTO_PARTITION" -eq 1 ]; then
+  msg "[gpt] Creating MAC27EFI (p${ESP_NUM}, LBA ${ESP_LO}..${ESP_HI}) and macOS (p${MACOS_NUM}, LBA ${MACOS_LO}..${MACOS_HI}) on $ESP_DISK..." \
+      "[GPT] 正在 $ESP_DISK 的未分配空间中创建 MAC27EFI（p${ESP_NUM}, LBA ${ESP_LO}..${ESP_HI}）与 macOS（p${MACOS_NUM}, LBA ${MACOS_LO}..${MACOS_HI}）..."
+  verify_auto_partition_table before
+  sgdisk \
+    -n "${ESP_NUM}:${ESP_LO}:${ESP_HI}" -t "${ESP_NUM}:ef00" -c "${ESP_NUM}:MAC27EFI" \
+    -n "${MACOS_NUM}:${MACOS_LO}:${MACOS_HI}" -t "${MACOS_NUM}:af0a" -c "${MACOS_NUM}:macOS" \
+    "$ESP_DISK" >/dev/null
+  reload_partition_table "$ESP_DISK"
+  wait_for_new_partition "$ESP_DEV" 1073741824
+  wait_for_new_partition "$MACOS_DEV" "$MACOS_TARGET_BYTES"
+  verify_auto_partition_table after
 fi
 
 # Backup existing MAC27EFI before overwriting in --esp-only mode

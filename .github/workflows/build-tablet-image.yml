@@ -327,9 +327,9 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
-            .build/idroid-stage/m9-work/mesa-arm64e
+            .build/idroid-stage/m9-work/mesa-arm64e-pac
             .build/mesa-venv
-          key: mesa-arm64e-v1-${{ hashFiles('pins/sources.lock.toml', 'patches/mesa-*.patch', 'tools/_lib/build_plugin_cross.py') }}
+          key: mesa-arm64e-pac-v2-${{ hashFiles('pins/sources.lock.toml', 'patches/mesa-*.patch', 'tools/_lib/build_plugin_cross.py') }}
 
       - name: Install Linux cross-compile toolchain (LLVM 20, Mesa deps, Rust)
         run: |
@@ -471,7 +471,7 @@ jobs:
             echo "Cache hit: reusing verified 5 kernel rotation IR3 shaders."
           fi
 
-      - name: iDroid pass 2 (reused) — link, PAC-rewrite, audit, and sign M9 NativeAdrenoMetal.bundle
+      - name: iDroid pass 2 (reused) — link, PAC-rewrite, audit, sign and load-test M9 NativeAdrenoMetal.bundle
         run: |
           set -euo pipefail
           "${{ steps.idroid.outputs.runner }}" \
@@ -959,6 +959,12 @@ jobs:
                Match BUILD-INFO.txt to the intended commit and run. Verify with sha256sum -c SHA256SUMS.
                Keep the ESP and all APFS parts from the same run. No manual concatenation is needed.
 
+          2.  From a live USB Linux session, confirm the internal disk by model, size and partitions:
+               lsblk -o NAME,MODEL,TRAN,SIZE,PARTLABEL,FSTYPE,MOUNTPOINTS
+               sudo bash ./flash-gaokun3.sh --interactive
+               Never target the USB boot drive. Use a GPT disk with 512-byte logical sectors.
+               Back up important data before editing the GPT. The paths below are examples.
+
           2A. Recommended first-time install from unallocated free space anywhere on disk
               (start, middle, or tail; existing Windows/Linux partitions are untouched):
                # Read-only preview first (fills one chosen gap by default, up to 1354 GiB for macOS):
@@ -966,7 +972,7 @@ jobs:
                # Confirm and execute (add --gap N if multiple free gaps are reported):
                sudo ./flash-gaokun3.sh --auto-partition --disk /dev/nvme0n1 --dir . --yes
 
-          2B. Manual pre-created partitions (1 GiB MAC27EFI + exact layout.json macOS):
+          2B. Manual install ERASES BOTH selected partitions (1 GiB MAC27EFI + macOS at least the image size):
                sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY --dir .
                sudo ./flash-gaokun3.sh --esp-dev /dev/nvme0n1pX --macos-dev /dev/nvme0n1pY --relabel-gpt --dir . --yes
 

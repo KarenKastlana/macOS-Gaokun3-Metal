@@ -357,6 +357,8 @@ exec "{real_dd}" "${{args[@]}}"
         r = self._run("-i", "--no-identity", extra_env=env, input_text=answers)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("Interactive Flash Wizard", r.stdout)
+        self.assertIn("Step 3 · Choose an operation", r.stdout)
+        self.assertNotIn("[3] Select Operation", r.stdout)
         self.assertIn("Equivalent CLI command", r.stdout)
         self.assertIn("--esp-dev", r.stdout)
         self.assertIn("ALL CHECKS PASSED", r.stdout)
@@ -369,6 +371,8 @@ exec "{real_dd}" "${{args[@]}}"
         # Chinese UI and conflict with --yes.
         z = self._run("-i", "--lang", "zh", extra_env=env, input_text="0\n")
         self.assertIn("交互式刷写向导", z.stdout)
+        self.assertIn("第 3 步 · 选择操作", z.stdout)
+        self.assertIn("[4] 覆盖指定的两个已有分区，会清空目标数据", z.stdout)
         c = self._run("-i", "--yes", extra_env=env, input_text="0\n")
         self.assertEqual(c.returncode, 2)
         # Confirm with 'yes' performs the write.
@@ -904,6 +908,49 @@ with disk.open("r+b") as f:
 PY
 """,
         )
+
+    def test_auto_partition_requires_disk_and_gap_choice(self) -> None:
+        gap = (ESP_BYTES + APFS_BYTES) // 512
+        p_lo = 2048 + gap
+        other = self.root / "sda"
+        for disk in (self.disk, other):
+            self._build_custom_gpt_disk(disk, p_lo + 4096 + gap, [
+                (1, uuid.uuid4().bytes_le, p_lo, p_lo + 2047, "existing"),
+            ])
+        env = {"GK3_FLASH_SCAN_DISKS": f"{other},{self.disk}"}
+        for inputs in ("", "2\n"):
+            with self.subTest(inputs=inputs):
+                result = self._run("-i", "--no-identity", extra_env=env,
+                                   input_text=f"1\n{self.img_dir}\n{inputs}\nyes\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("No changes made", result.stdout)
+                self.assertNotIn("Starting READ-ONLY PREFLIGHT", result.stdout)
+                self.assertFalse(self.log_file.exists())
+
+    def test_auto_partition_rejects_hybrid_and_changed_existing_entry(self) -> None:
+        gap = (ESP_BYTES + APFS_BYTES) // 512
+        self._build_custom_gpt_disk(self.disk, gap + 6144, [
+            (1, uuid.uuid4().bytes_le, 2048 + gap, 4095 + gap, "Windows"),
+        ])
+        args = ("--auto-partition", "--disk", str(self.disk), "--dir", str(self.img_dir), "--no-identity", "--yes")
+        with self.disk.open("r+b") as f:
+            f.seek(466)
+            f.write(b"\x07")
+        hybrid = self._run(*args)
+        self.assertNotEqual(hybrid.returncode, 0)
+        self.assertIn("hybrid MBR", hybrid.stderr)
+        self.assertFalse(self.log_file.exists())
+        with self.disk.open("r+b") as f:
+            f.seek(466)
+            f.write(b"\0")
+        self._install_auto_partition_sgdisk()
+        # Change a pre-existing attribute, recomputing valid CRCs on both tables.
+        tool = self.mock_bin / "sgdisk"
+        tool.write_text(tool.read_text().replace("    arr_crc =", "    entries[48] ^= 1\n    arr_crc ="))
+        changed = self._run(*args)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn("unexpected change to other GPT entries", changed.stderr)
+        self.assertNotIn("dd_write", self.log_file.read_text())
 
     def test_auto_partition_start_middle_tail_and_write(self) -> None:
         win_type = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").bytes_le
