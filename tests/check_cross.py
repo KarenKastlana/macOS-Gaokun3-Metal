@@ -30,6 +30,7 @@ def sources(with_sdk):
               for section, names in (("upstream", ("UniXNU/NativeMetal", "UniXNU/metal2vulkan")),
                                      ("kernel_src", drivers))}
     fetch.fetch_all(subset, upstream_root(), BUILD / "src", dry_run=False)
+    subprocess.run([sys.executable, "-B", ROOT / "tools/fetch.py", "--video-planes"], check=True)
     lock = tomllib.loads((ROOT / "board/gaokun3/unixnu.lock").read_text())
     fetch.fetch_repo(XNU, "https://github.com/apple-oss-distributions/xnu.git", lock["source"]["xnu"]["commit"])
     kits = ["kits/AdrenoPM4"]
