@@ -131,6 +131,11 @@ def stage_full_a690_tree(work_root: Path, *, ws_compute_blur: bool = False) -> t
     # 1. Stage M1 pm4-a690 directly into staged `cpp/pm4-a740/` + install `a690_compat.hpp`.
     pm4_dst = src / "cpp/pm4-a740"
     pm4_a690.stage_and_patch(pm4_dst)
+    import importlib.util as _ilu
+    _df_spec = _ilu.spec_from_file_location("nm_drakenfruit_a690", ROOT / "gpu/native/nm_drakenfruit_a690.py")
+    _df_mod = _ilu.module_from_spec(_df_spec)
+    _df_spec.loader.exec_module(_df_mod)
+    _df_mod.apply_drakenfruit_nm_patches(src)
     shutil.copyfile(ROOT / "gpu/pm4_a690/a690_compat.hpp", pm4_dst / "include/a690_compat.hpp")
 
     # 2. Stage Gen6 `air-to-nir` into staged `cpp/air-to-nir/src/`.
