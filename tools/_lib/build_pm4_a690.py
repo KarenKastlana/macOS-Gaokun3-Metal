@@ -2058,6 +2058,7 @@ uint64_t nm_pm4_a690_get_event_scratch_va(void) {
     em = stage_vsc(em)
     em_path.write_text(em, encoding="utf-8")
 
+    apply_drakenfruit_pm4_patches(stage_dir)
     print(
         f"[stage] Staged pm4-a690 into {stage_dir} "
         f"(A7XX->A6XX: {total_subs} replaced, {total_kept} A7XX-only preserved for IbWriter filter)"
@@ -2070,6 +2071,187 @@ def compile_object(cmd: list[str]) -> None:
         raise RuntimeError(
             f"Compile failed ({' '.join(cmd)}):\n{res.stdout}\n{res.stderr}"
         )
+
+
+
+def apply_drakenfruit_pm4_patches(stage_dir: Path) -> None:
+    """Port wf1nder/drakenfruit A690 PM4 anti-hang patches (0007, 0008, 0030)."""
+    # 0007: Late-Z for discard with neither depth test nor depth/stencil writes
+    sys3d = stage_dir / "src/sysmem_3d.cpp"
+    s = sys3d.read_text()
+    s = must_replace(
+        s,
+        """            const bool z_always_or_never =
+                z_test && (ds.depth_compare_func == NM_COMPARE_ALWAYS ||
+                           ds.depth_compare_func == NM_COMPARE_NEVER);""",
+        """            const bool z_always_or_never =
+                !z_test || ds.depth_compare_func == NM_COMPARE_ALWAYS ||
+                ds.depth_compare_func == NM_COMPARE_NEVER;""",
+        "drakenfruit 0007 sysmem_3d.cpp Late-Z discard",
+    )
+    sys3d.write_text(s)
+
+    # 0008: Adreno 690 2D null texture descriptor (sam.o on buffer hangs A690)
+    desc_p = stage_dir / "src/descriptors_a740.cpp"
+    d = desc_p.read_text()
+    d = must_replace(
+        d,
+        "    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);",
+        "    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_2D); // A690: sam.o on buffer hangs GPU",
+        "drakenfruit 0008 descriptors_a740.cpp 2D null tex",
+    )
+    desc_p.write_text(d)
+
+    # 0030: compute groups up to 1024 in Z + CP_WAIT_FOR_ME for CP_MEMCPY/indirect
+    em_p = stage_dir / "src/emitter.cpp"
+    e = em_p.read_text()
+    e = must_replace(
+        e,
+        "                    lx > 1024 || ly > 1024 || lz > 64) {",
+        "                    lx > 1024 || ly > 1024 || lz > 1024) {",
+        "drakenfruit 0030 emitter.cpp lz<=1024 (direct)",
+    )
+    e = must_replace(
+        e,
+        "                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 64u) {",
+        "                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 1024u) {",
+        "drakenfruit 0030 emitter.cpp lz<=1024 (indirect)",
+    )
+    em_p.write_text(e)
+
+    ib_p = stage_dir / "src/ib_writer.cpp"
+    ib = ib_p.read_text()
+    # 0030 (narrowed): keep CP_WAIT_FOR_ME after CP_WAIT_MEM_WRITES (skip unconditional open_segment/fast-path stalls)
+    ib = must_replace(
+        ib,
+        "    return emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);\n}",
+        """    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st == NM_EMIT_OK) st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    return st;
+}""",
+        "drakenfruit 0030 ib_writer.cpp pre_sync CP_WAIT_FOR_ME",
+    )
+    # 0020 part A: coalesce contiguous PKT4 registers in emit_context_reg_bunch tail
+    ib = must_replace(
+        ib,
+        """    const std::pair<uint32_t, uint32_t> *p4 = heap_pkt4.empty() ? stack_pkt4 : heap_pkt4.data();
+    for (size_t i = 0; i < pkt4_n; ++i) {
+        const NmEmitStatus st = emit_pkt4_raw_a690(p4[i].first, &p4[i].second, 1u);
+        if (st != NM_EMIT_OK) return st;
+    }""",
+        """    const std::pair<uint32_t, uint32_t> *p4 = heap_pkt4.empty() ? stack_pkt4 : heap_pkt4.data();
+    for (size_t i = 0; i < pkt4_n; ) {
+        const uint32_t base_reg = p4[i].first;
+        uint32_t run_vals[32];
+        size_t run = 0u;
+        while (i + run < pkt4_n && run < 32u && p4[i + run].first == base_reg + run) {
+            run_vals[run] = p4[i + run].second;
+            ++run;
+        }
+        const NmEmitStatus st = emit_pkt4_raw_a690(base_reg, run_vals, static_cast<uint32_t>(run));
+        if (st != NM_EMIT_OK) return st;
+        i += run;
+    }""",
+        "drakenfruit 0020 ib_writer.cpp coalesce PKT4",
+    )
+    ib_p.write_text(ib)
+
+    # 0020 part B: scissor-only fast path in ib_writer.hpp, sysmem_3d.cpp, emitter.cpp
+    hdr_p = stage_dir / "include/pm4_a740/ib_writer.hpp"
+    hdr = hdr_p.read_text()
+    hdr = must_replace(
+        hdr,
+        """NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);""",
+        """NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0,
+                                           bool scissor_only = false);""",
+        "drakenfruit 0020 ib_writer.hpp scissor_only",
+    )
+    hdr_p.write_text(hdr)
+
+    s3 = sys3d.read_text()
+    s3 = must_replace(
+        s3,
+        """NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h) {""",
+        """NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h,
+                                           bool scissor_only) {""",
+        "drakenfruit 0020 sysmem_3d.cpp sig",
+    )
+    s3 = must_replace(
+        s3,
+        """    std::pair<uint32_t, uint32_t> bunch[164];
+    size_t bunch_n = 0;""",
+        """    if (!scissor_only) {
+    std::pair<uint32_t, uint32_t> bunch[164];
+    size_t bunch_n = 0;""",
+        "drakenfruit 0020 sysmem_3d.cpp skip vp open",
+    )
+    s3 = must_replace(
+        s3,
+        """    NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
+    if (st != NM_EMIT_OK) return st;
+
+    // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR}""",
+        """    NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
+    if (st != NM_EMIT_OK) return st;
+    }
+
+    // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR}""",
+        "drakenfruit 0020 sysmem_3d.cpp skip vp close",
+    )
+    s3 = must_replace(
+        s3,
+        """        st = writer.emit_pkt4(reg, pair, 2u);
+        if (st != NM_EMIT_OK) return st;""",
+        """        NmEmitStatus sc_st = writer.emit_pkt4(reg, pair, 2u);
+        if (sc_st != NM_EMIT_OK) return sc_st;""",
+        "drakenfruit 0020 sysmem_3d.cpp sc_st",
+    )
+    sys3d.write_text(s3)
+
+    em = em_p.read_text()
+    em = must_replace(
+        em,
+        """                NmViewportScissorPayload vps[16]{};
+                std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);""",
+        """                NmViewportScissorPayload vps[16]{};
+                std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
+                bool scissor_only = false;
+                if (pstate.last_vp_valid && pstate.last_vp_len == c.payload_bytes) {
+                    NmViewportScissorPayload prev[16]{};
+                    std::memcpy(prev, batch_bytes + hdr.payload_offset + pstate.last_vp_off, c.payload_bytes);
+                    scissor_only = true;
+                    for (uint32_t vi = 0; vi < count; ++vi) {
+                        if (prev[vi].viewport_index != vps[vi].viewport_index ||
+                            prev[vi].origin_x != vps[vi].origin_x ||
+                            prev[vi].origin_y != vps[vi].origin_y ||
+                            prev[vi].width != vps[vi].width ||
+                            prev[vi].height != vps[vi].height ||
+                            prev[vi].znear != vps[vi].znear ||
+                            prev[vi].zfar != vps[vi].zfar) {
+                            scissor_only = false;
+                            break;
+                        }
+                    }
+                }
+                if (!record_only) {
+                    const uint32_t need_dw = scissor_only ? (2u * count + 4u) : (28u * count + 16u);
+                    rs = dst_writer.ensure_budget(need_dw, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h, scissor_only);""",
+        "drakenfruit 0020 emitter.cpp scissor_only detect",
+    )
+    em_p.write_text(em)
+    print("[pm4_a690] Applied drakenfruit 0007/0008/0020/0030(narrow) patches", flush=True)
 
 
 def build_library(stage_dir: Path, out_dir: Path, arm64e: bool = False, *, sdk: Path | None = None) -> Path:
