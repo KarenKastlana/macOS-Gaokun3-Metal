@@ -124,25 +124,25 @@ void testBurstLeaseStateMachine() {
     assert(!lease.tryIdleRelease(t + 500000000ULL, true, true, [&]() { ++oobClearCalls; return true; }));
     assert(oobSetCalls == 0u && oobClearCalls == 0u);
 
-    // Arm at boot: starts with oobHeld=true from A690GmuPowerGx() and 80 ms default holdoff.
-    assert(kDefaultIdleHoldoffMs == 80u && kIdleHoldoffNs == 80000000ULL);
-    assert(kMinIdleHoldoffMs == 40u && kMaxIdleHoldoffMs == 100u);
+    // Arm at boot: starts with oobHeld=true from A690GmuPowerGx() and 160 ms default holdoff.
+    assert(kDefaultIdleHoldoffMs == 160u && kIdleHoldoffNs == 160000000ULL);
+    assert(kMinIdleHoldoffMs == 40u && kMaxIdleHoldoffMs == 250u);
     assert(lease.sleepCapMs(t, false) == 0u); // unarmed -> no DCVS sleep cap
     lease.arm(t);
     auto s = lease.snapshot();
-    assert(s.active == 1u && s.oobHeld == 1u && s.idleHoldoffMs == 80u &&
+    assert(s.active == 1u && s.oobHeld == 1u && s.idleHoldoffMs == 160u &&
            s.sets == 0u && s.clears == 0u && s.errs == 0u);
 
-    // Runtime holdoff validation: strictly [40, 100] ms.
+    // Runtime holdoff validation: strictly [40, 250] ms.
     assert(!lease.setIdleHoldoffMs(0u));
     assert(!lease.setIdleHoldoffMs(20u));
     assert(!lease.setIdleHoldoffMs(39u));
-    assert(!lease.setIdleHoldoffMs(101u));
-    assert(!lease.setIdleHoldoffMs(200u));
-    assert(lease.idleHoldoffMs() == 80u);
+    assert(!lease.setIdleHoldoffMs(251u));
+    assert(!lease.setIdleHoldoffMs(300u));
+    assert(lease.idleHoldoffMs() == 160u);
     assert(lease.setIdleHoldoffMs(40u) && lease.idleHoldoffMs() == 40u);
-    assert(lease.setIdleHoldoffMs(100u) && lease.idleHoldoffMs() == 100u);
-    assert(lease.setIdleHoldoffMs(80u) && lease.idleHoldoffMs() == 80u);
+    assert(lease.setIdleHoldoffMs(250u) && lease.idleHoldoffMs() == 250u);
+    assert(lease.setIdleHoldoffMs(160u) && lease.idleHoldoffMs() == 160u);
 
     // 1. 60 Hz / 120 Hz animation burst (60 frames at 16.6 ms cadence) -> ZERO OOB round-trips!
     for (unsigned frame = 0; frame < 60u; ++frame) {
@@ -153,33 +153,33 @@ void testBurstLeaseStateMachine() {
         assert(lease.sleepCapMs(t + 300000000ULL, false) == 36u);
         assert(lease.sleepCapMs(t + 300000000ULL, true) == kMinIdleSleepCapMs);
         lease.releaseRef(t + 200000ULL);
-        // Idle tick before 80 ms holdoff (50 ms) MUST NOT clear!
-        assert(!lease.tryIdleRelease(t + 50000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
+        // Idle tick before 160 ms holdoff (130 ms) MUST NOT clear!
+        assert(!lease.tryIdleRelease(t + 130000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
         // sleepCapMs bounds DCVS idle sleep to remaining holdoff + 2 ms (~32 ms).
-        const uint32_t cap = lease.sleepCapMs(t + 50000000ULL, false);
+        const uint32_t cap = lease.sleepCapMs(t + 130000000ULL, false);
         assert(cap >= 30u && cap <= 34u);
     }
     assert(oobSetCalls == 0u && oobClearCalls == 0u);
     s = lease.snapshot();
     assert(s.oobHeld == 1u && s.sets == 0u && s.clears == 0u && s.clearSkipsBusy == 60u);
 
-    // 2. Ring still busy even after >= 80 ms quiet -> MUST NOT clear, and sleepCapMs stays 36 ms!
-    assert(!lease.tryIdleRelease(t + 90000000ULL, false, false, [&]() { ++oobClearCalls; return true; }));
+    // 2. Ring still busy even after >= 160 ms quiet -> MUST NOT clear, and sleepCapMs stays 36 ms!
+    assert(!lease.tryIdleRelease(t + 170000000ULL, false, false, [&]() { ++oobClearCalls; return true; }));
     assert(oobClearCalls == 0u && lease.snapshot().oobHeld == 1u);
-    assert(lease.sleepCapMs(t + 90000000ULL, false) == 36u);
+    assert(lease.sleepCapMs(t + 170000000ULL, false) == 36u);
 
-    // 2b. Quiet at 79 ms (< 80 ms) with ringIdle=true MUST NOT clear; near-expiry sleepCapMs >= 14 ms.
-    assert(!lease.tryIdleRelease(t + 79000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
-    assert(lease.sleepCapMs(t + 79000000ULL, false) == kMinIdleSleepCapMs);
+    // 2b. Quiet at 159 ms (< 160 ms) with ringIdle=true MUST NOT clear; near-expiry sleepCapMs >= 14 ms.
+    assert(!lease.tryIdleRelease(t + 159000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
+    assert(lease.sleepCapMs(t + 159000000ULL, false) == kMinIdleSleepCapMs);
 
     // 3. OOB_GPU_CLEAR failure -> FAIL-SAFE: retain oobHeld == true, bump errs!
-    assert(!lease.tryIdleRelease(t + 85000000ULL, false, true, [&]() { ++oobClearCalls; return false; }));
+    assert(!lease.tryIdleRelease(t + 165000000ULL, false, true, [&]() { ++oobClearCalls; return false; }));
     assert(oobClearCalls == 1u);
     s = lease.snapshot();
     assert(s.oobHeld == 1u && s.clears == 0u && s.errs == 1u);
 
-    // 4. Successful idle release at >= 80 ms quiet with activeUsers==0 & ringIdle==true!
-    t += 85000000ULL;
+    // 4. Successful idle release at >= 160 ms quiet with activeUsers==0 & ringIdle==true!
+    t += 165000000ULL;
     assert(lease.tryIdleRelease(t, false, true, [&]() { ++oobClearCalls; return true; }));
     assert(oobClearCalls == 2u);
     s = lease.snapshot();

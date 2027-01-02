@@ -216,15 +216,10 @@ wait_result_t thread_block(thread_continue_t) {
             // Once Quiet AND OOB released, DCVS MUST sleep 200 ms (5 Hz)!
             assert(gLastTimeoutMs == 200u);
             const auto s = readDcvs();
-            assert(s.find("inlv=1 ") != std::string::npos);
+            assert(s.find("inlv=3 ") != std::string::npos);
             assert(s.find("poll=200") != std::string::npos);
             assert(gOobClears == 1u);
             assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
-
-            // Phase 3: pure HID input with ZERO submits MUST NOT wake DCVS at inlv=1!
-            const unsigned wakesBefore = gWakeupCalls;
-            gaokun_dcvs_notify_input();
-            assert(gWakeupCalls == wakesBefore);
 
             // Let one full 200 ms quiet poll complete cleanly, then test WakeSubmit +5 ms early!
             gStep = 20u;
@@ -269,7 +264,7 @@ wait_result_t thread_block(thread_continue_t) {
         // Test runtime input floor sysctl API (rejects 0/5, accepts 2 -> updates inlv=2).
         assert(!gaokun_dcvs_set_input_floor(0u));
         assert(!gaokun_dcvs_set_input_floor(5u));
-        assert(gaokun_dcvs_get_input_floor() == 1u);
+        assert(gaokun_dcvs_get_input_floor() == 3u);
         assert(gaokun_dcvs_set_input_floor(2u));
         assert(gaokun_dcvs_get_input_floor() == 2u);
         const auto s = readDcvs();
@@ -298,7 +293,7 @@ int main() {
     assert(gaokun::dcvs::get(gaokun::dcvs::st.error) == 0u);
     assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
     assert(gOobSets == 1u && gOobClears == 2u);
-    puts("PASS GaokunDcvs.inc + BurstLease P0-B (80/40 ms holdoff, 200 ms quiet, 0-bad WakeSubmit, L1 input trim)");
+    puts("PASS GaokunDcvs.inc + BurstLease P0-B (160/40 ms holdoff, 200 ms quiet, 0-bad WakeSubmit, L3 input floor)");
     return 0;
 }
 """
@@ -583,23 +578,19 @@ wait_result_t thread_block(thread_continue_t) {
         return THREAD_AWAKENED;
     }
     if (gStep == 8u) {
-        // After WakeInput with submitted=false: still at L1, WakeInput is now DISARMED
-        // (zero HID wake storm!) and WakeSubmit is ARMED for the gesture's first GPU frame!
-        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
-        assert(gVotes.empty());
+        // After WakeInput with kInteractiveFloorLv=3: DCVS immediately engages L3 (442 MHz)
+        // to eliminate cold-wake scroll stutter; WakeInput is disarmed above floorLevel (zero HID storm).
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 3u);
+        assert(!gVotes.empty() && gVotes.back().first == 3u);
         assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
-        // Fire 10 rapid HID packets while at L1 during videoActive=true, recentInput=true:
-        // MUST cause ZERO WakeInput wakeups!
         const unsigned wakesBefore = gWakeupCalls;
         for (unsigned i = 0u; i < 10u; ++i) gaokun_dcvs_notify_input();
         assert(gWakeupCalls == wakesBefore);
-        // 3 ms later, WindowServer submits the gesture's first GPU frame -> WakeSubmit wakes in 0 ms!
+        // 3 ms later, WindowServer submits the gesture's first heavy GPU frame -> boosts to L6/BW3!
         gNowUs += 3000ULL;
         ++gk_display_submit;
         gaokun_dcvs_observe_fence_complete(8500u);
-        gaokun_dcvs_notify_submit();
-        assert(gWakeupCalls == wakesBefore + 1u);
-        return THREAD_AWAKENED;
+        return THREAD_TIMED_OUT;
     }
     if (gStep == 9u) {
         assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 6u);
@@ -623,14 +614,13 @@ wait_result_t thread_block(thread_continue_t) {
             gNowUs += gLastTimeoutMs * 1000ULL;
             ++gk_display_submit;
             gaokun_dcvs_observe_fence_complete(1500u);
-            gaokun_dcvs_notify_input();
             return THREAD_TIMED_OUT;
         }
-        // Back at L1 (settledLow=true, videoActive=true, recentInput=true):
-        // 10 rapid 4-8 ms HID packets MUST trigger ZERO WakeInput storms!
+        // Back at L1 (settledLow=true): WakeInput is armed once (atomic disarm on first wake),
+        // so 10 rapid 4-8 ms HID packets trigger exactly 1 wakeup (zero WakeInput storm!).
         const unsigned wakesBefore = gWakeupCalls;
         for (unsigned i = 0u; i < 10u; ++i) gaokun_dcvs_notify_input();
-        assert(gWakeupCalls == wakesBefore);
+        assert(gWakeupCalls == wakesBefore + 1u);
         assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
         gSettledPhase = 1u;
         gQuietPolls = 0u;
@@ -640,15 +630,17 @@ wait_result_t thread_block(thread_continue_t) {
         return THREAD_TIMED_OUT;
     }
     if (gSettledPhase == 1u) {
-        // Stop input and wait > 1.0 s (kVideoInputGraceUs) at L1 so videoCalm re-engages.
+        // Stop input: L3 interactive floor decays to L1 after 160 ms, then wait > 1.0 s
+        // (kVideoInputGraceUs) so videoCalm re-engages cleanly at L1.
         ++gQuietPolls;
-        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
-        if (gQuietPolls <= 22u) {
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) <= gaokun::dcvs::kInteractiveFloorLv);
+        if (gQuietPolls <= 30u) {
             gNowUs += gLastTimeoutMs * 1000ULL;
             ++gk_display_submit;
             gaokun_dcvs_observe_fence_complete(1500u);
             return THREAD_TIMED_OUT;
         }
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
         // Grace expired: feed an 8.5 ms calm video frame and verify videoCalm re-engages.
         gCalmHitsBeforeRearm = gaokun::dcvs::get(gaokun::dcvs::st.videoCalmHits);
         gSettledPhase = 2u;

@@ -36,14 +36,14 @@ constexpr int warm = 600, warmMid = 625, hot = 650, cool = 550;
 // Bridges typical 200-300 ms interactive focus/click spacing without cold-dropping
 // to 270 MHz between consecutive clicks, while still returning promptly at idle.
 constexpr uint64_t idleUs = 350000;
-constexpr uint64_t kInputFloorHoldUs       = 80000ULL;   // Brief cold-wake hold when inputFloorLv in [2, 3]
+constexpr uint64_t kInputFloorHoldUs       = 160000ULL;   // Brief cold-wake hold when inputFloorLv in [2, 3]
 constexpr uint64_t kLegacyInputFloorHoldUs = 380000ULL;  // Legacy hold when inputFloorLv == 4 (A/B compare)
 constexpr uint64_t kOverBudgetHoldUs       = 320000ULL;  // Over-budget GPU frame floor hold window
 constexpr uint64_t kDeafBackoffUs          = 1000000ULL; // Non-GPU-bound stall backoff window (GiveUpNs = 1.0 s)
 constexpr unsigned kDeafPollThreshold      = 8u;         // Consecutive stalled polls at cap before backoff
 constexpr unsigned kDeafBusyMaxPct         = 15u;        // Only classify deaf when GPU busy < 15%
 constexpr uint32_t kDeafFenceMinUs         = 12000u;     // 60 Hz non-GPU-bound stall threshold (120 Hz uses kOver120Us)
-constexpr unsigned kInteractiveFloorLv     = floorLevel; // Default L1 (270 MHz): rely on FenceTracker + busyPct
+constexpr unsigned kInteractiveFloorLv     = 3u;         // Default L3 (442 MHz): avoid 270 MHz scroll/touch cold-wake stutter
 constexpr unsigned kMaxInputFloorLv        = 4u;         // Runtime tunable ceiling (L4 = 547 MHz legacy A/B)
 constexpr unsigned kHeavyFrameFloorLv      = 5u;         // L5 = 606 MHz over-target single-frame floor
 constexpr unsigned kOverBudgetBoostLv      = 6u;         // L6 = 640 MHz deadline-miss boost

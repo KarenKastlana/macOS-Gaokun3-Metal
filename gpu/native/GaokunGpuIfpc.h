@@ -56,11 +56,11 @@ constexpr uint32_t kGmuInterFrameHyst = 0x000a1680u;  // 300 us main + 0.5 us sh
 // Primary IRQ AHB fence poll budget (gaokun3-linux a6xx_gpu.c irq_poll_fence: 100 x 1 us).
 constexpr uint32_t kIrqFencePollLimit = 100u;
 
-// Burst-Lease idle holdoff windows (default 80 ms covers ~5x 60 Hz frames
-// without OOB thrashing; runtime tunable via kern.gaokun_ifpc_hold_ms in 40..100 ms).
+// Burst-Lease idle holdoff windows (default 160 ms bridges scroll/touch pauses
+// without OOB thrashing; runtime tunable via kern.gaokun_ifpc_hold_ms in 40..250 ms).
 constexpr uint32_t kMinIdleHoldoffMs = 40u;
-constexpr uint32_t kMaxIdleHoldoffMs = 100u;
-constexpr uint32_t kDefaultIdleHoldoffMs = 80u;
+constexpr uint32_t kMaxIdleHoldoffMs = 250u;
+constexpr uint32_t kDefaultIdleHoldoffMs = 160u;
 constexpr uint64_t kIdleHoldoffNs = uint64_t(kDefaultIdleHoldoffMs) * 1000000ULL;
 constexpr uint64_t kPanelOffHoldoffNs = 10000000ULL; // 10 ms debounce after last MMIO on panel-off
 constexpr uint32_t kMinIdleSleepCapMs = 14u;         // > 10 ms CX ReadingWindow minDt

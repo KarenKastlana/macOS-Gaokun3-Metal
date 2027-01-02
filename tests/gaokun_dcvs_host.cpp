@@ -515,24 +515,30 @@ int main() {
         }
     }
 
-    // 4f. P0-B3 input floor trim:
-    //   (i) Default L1 (270 MHz): light cursor glide (input=true, 10% busy, 1.5 ms frame)
-    //       MUST NOT pin L4 (547 MHz) for 380 ms; settles to L1 and stays L1 while input continues,
-    //       while a real heavy frame (7.4 ms) STILL boosts immediately to L6 via FenceTracker!
-    //   (ii) Tuned L2 (410 MHz): brief 80 ms cold-wake hold, then decays cleanly to L1.
+    // 4f. Interactive input floor policy:
+    //   (i) Default L3 (442 MHz): 160 ms cold-wake hold bridges scroll/touch pauses,
+    //       then decays cleanly to L1 once 160 ms expires; a real heavy frame (7.4 ms)
+    //       STILL boosts immediately to L6 via FenceTracker!
+    //   (ii) Tuned L1 (270 MHz): light cursor glide decays to L1 and stays L1 while input continues.
     //   (iii) Tuned L4 (547 MHz): legacy 380 ms hold preserved for live A/B comparison.
     {
-        static_assert(kInteractiveFloorLv == floorLevel, "P0-B3 default input floor must be L1 (270 MHz)");
+        static_assert(kInteractiveFloorLv == 3u, "default input floor must be L3 (442 MHz)");
+        static_assert(kInputFloorHoldUs == 160000ULL, "default input floor hold must be 160 ms");
         Policy p{};
         uint64_t t = 100000ULL;
-        auto d0 = p.step(floorLevel, t, true, 10u, 255u, 460, true, true, {1u, 1500u, 0u, 120u, true});
-        assert(d0.level == 2u && !p.frameBoosted && p.inputHoldUntilUs == 0ULL);
+        auto d0 = p.step(floorLevel, t, true, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true});
+        assert(d0.level == 3u && p.inputHoldUntilUs == t + kInputFloorHoldUs);
         unsigned lv = d0.level;
-        // 3 consecutive light cursor frames decay 2 -> 1 even with input=true, and stay at L1!
+        // Held at L3 within 160 ms (36, 72, 108, 144 ms), decays cleanly to L1 once 160 ms expires!
+        for (unsigned i = 1; i <= 4; ++i) {
+            t += 36000ULL;
+            auto d = p.step(lv, t, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
+            assert(d.level == 3u);
+            lv = d.level;
+        }
         for (unsigned i = 1; i <= 10; ++i) {
             t += 36000ULL;
-            auto d = p.step(lv, t, true, 10u, 255u, 460, true, true, {1u, 1500u, 0u, 120u, true});
-            lv = d.level;
+            lv = p.step(lv, t, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true}).level;
         }
         assert(lv == floorLevel && p.settledLow);
         // Real heavy drag/scroll frame immediately boosts L1 -> L6 via FenceTracker!
@@ -540,26 +546,18 @@ int main() {
         auto heavy = p.step(lv, t, true, 18u, 255u, 460, true, true, {1u, 7400u, 0u, 120u, true});
         assert(heavy.level == 6u && heavy.reason == Demand && p.frameBoosted);
 
-        // Tuned L2 brief 80 ms hold (live A/B option)
-        Policy p2{};
-        p2.setInputFloorLevel(2u);
-        uint64_t t2 = 100000ULL;
-        auto b0 = p2.step(floorLevel, t2, true, 10u, 255u, 460, true, true, {0u, 0u, 0u, 120u, true});
-        assert(b0.level == 2u && p2.inputHoldUntilUs == t2 + kInputFloorHoldUs);
-        assert(kInputFloorHoldUs == 80000ULL);
-        unsigned lv2 = b0.level;
-        // Held within 80 ms (36 ms, 72 ms), decays cleanly to L1 once 80 ms expires!
-        for (unsigned i = 1; i <= 2; ++i) {
-            t2 += 36000ULL;
-            auto d = p2.step(lv2, t2, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true});
-            assert(d.level == 2u);
-            lv2 = d.level;
+        // Tuned L1 (270 MHz) A/B option: no cold-wake hold, settles cleanly to L1
+        Policy p1{};
+        p1.setInputFloorLevel(floorLevel);
+        uint64_t t1 = 100000ULL;
+        auto b0 = p1.step(floorLevel, t1, true, 10u, 255u, 460, true, true, {1u, 1500u, 0u, 120u, true});
+        assert(b0.level == 2u && !p1.frameBoosted && p1.inputHoldUntilUs == 0ULL);
+        unsigned lv1 = b0.level;
+        for (unsigned i = 1; i <= 10; ++i) {
+            t1 += 36000ULL;
+            lv1 = p1.step(lv1, t1, true, 10u, 255u, 460, true, true, {1u, 1500u, 0u, 120u, true}).level;
         }
-        for (unsigned i = 1; i <= 5; ++i) {
-            t2 += 36000ULL;
-            lv2 = p2.step(lv2, t2, true, 10u, 255u, 460, true, false, {1u, 1500u, 0u, 120u, true}).level;
-        }
-        assert(lv2 == floorLevel);
+        assert(lv1 == floorLevel && p1.settledLow);
 
         // Tuned L4 legacy 380 ms hold (live A/B baseline)
         Policy p4{};
@@ -722,7 +720,7 @@ int main() {
         // Out-of-range level and UINT64_MAX timestamp saturation safety.
         Policy sat{};
         auto s0 = sat.step(0u, UINT64_MAX - 10ULL, true, 20u, 255u, 460, true, true, {1u, 9000u, 1u, 120u, true});
-        assert(s0.level == 6u && sat.overBudgetUntilUs == UINT64_MAX && sat.inputHoldUntilUs == 0ULL);
+        assert(s0.level == 6u && sat.overBudgetUntilUs == UINT64_MAX && sat.inputHoldUntilUs == UINT64_MAX);
         sat.setInputFloorLevel(4u);
         auto s1 = sat.step(0u, UINT64_MAX - 10ULL, true, 20u, 255u, 460, true, true, {1u, 9000u, 1u, 120u, true});
         assert(s1.level == 6u && sat.overBudgetUntilUs == UINT64_MAX && sat.inputHoldUntilUs == UINT64_MAX);
@@ -963,7 +961,7 @@ int main() {
         // because settledLow was cleared, it immediately wakes L1 -> L2!
         t += 3000ULL;
         auto firstLight = p.step(floorLevel, t, true, 10u, 255u, 460, true, false, light1ms, kMaxLevel, true);
-        assert(firstLight.level == 2u && firstLight.reason == Demand && !p.videoCalmActive);
+        assert(firstLight.level == kInteractiveFloorLv && firstLight.reason == Demand && !p.videoCalmActive);
 
         // Repeat with a heavy 8.5 ms first gesture frame -> immediate L1 -> L6 boost!
         Policy pHeavy{};

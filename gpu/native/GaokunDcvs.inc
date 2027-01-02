@@ -337,12 +337,9 @@ static void run(void *cookie,wait_result_t) {
                                   window.canEarlyWake(uint64_t(sleepMs)*1000u,checkCp);
         unsigned wakeMask=0u;
         if(canEarlyWindow) {
-            const bool wantInputWake=!frameBudgetOn || (curInputFloor>floorLevel) || policy.videoCalmActive;
+            // Always keep WakeInput armed at floorLevel so touch/scroll never stalls for 50 ms.
             if(decision.level==floorLevel) {
-                if(policy.settledLow)
-                    wakeMask=wantInputWake ? WakeInput : 0u;
-                else
-                    wakeMask=wantInputWake ? (WakeInput|WakeSubmit) : WakeSubmit;
+                wakeMask=policy.settledLow ? WakeInput : (WakeInput|WakeSubmit);
             }
             if(lpmEnabled) wakeMask|=WakeLpm;
             if(ifpcOn) wakeMask|=WakePanel;
