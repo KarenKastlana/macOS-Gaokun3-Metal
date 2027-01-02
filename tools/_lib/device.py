@@ -295,7 +295,7 @@ def modules(tree, out, cc):
 
 
 def xnu_base_patches(*, assertions=False):
-    patches = ["user-va47.patch", "fast-timebase-traps.patch"]
+    patches = ["user-va47.patch", "fast-timebase-traps.patch", "fast-fjcvtzs-trap.patch"]
     if not assertions:
         patches.append("dev-no-assertions.patch")
     patches.extend(

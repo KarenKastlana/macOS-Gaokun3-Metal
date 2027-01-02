@@ -78,6 +78,7 @@ uint64_t lastInput,pendingInput,frameCount,flushSum,copySum,lastFrame;
 uint64_t lastFlush,lastCopy,lastGap,inputGap,inputWindows,mediaBoostUntilMs;
 uint32_t mode,temperature,requested[2],observed[2],cacheKHz,perCpu;
 uint32_t perfPowerReady,clusterBusyPermille[2];
+uint64_t epssSampleMs;
 constexpr uint64_t kMaxThermalSampleAgeMs=10000ULL;
 int32_t tsensSkinDeciC;
 uint32_t tsensSkinValid;
@@ -426,6 +427,7 @@ void run(void *,wait_result_t) {
         }
         store(clusterBusyPermille[0],splitActive?cSample.eAvgPermille:curBusy);
         store(clusterBusyPermille[1],splitActive?cSample.pAvgPermille:curBusy);
+        store(epssSampleMs,tMs);
         store(perfPowerReady,1u);
         const bool panelOff=load(panelOffState)!=0u;
         const bool mediaBoost=(tMs<load(mediaBoostUntilMs));
@@ -631,6 +633,20 @@ extern "C" void gaokun_tsens_set_skin(int deciC,bool valid) {
         store(tsensSkinValid,0u);
     }
 }
+// Read only cached governor data. A missing observation must never be
+// presented as a measured frequency by substituting a requested frequency.
+extern "C" int gaokun_epss_read(char *text, size_t capacity);
+extern "C" int gaokun_epss_read(char *text, size_t capacity) {
+    const uint64_t sample = load(epssSampleMs);
+    const uint64_t now = nowMs();
+    if (!sample || now < sample || now - sample > 1000ULL) return 0;
+    const int n = snprintf(text, capacity,
+        "age_ms=%u e_req=%u p_req=%u e_obs=%u p_obs=%u l3_req=%u",
+        unsigned(now - sample), load(requested[0]), load(requested[1]),
+        load(observed[0]), load(observed[1]), load(cacheKHz));
+    return n > 0 && size_t(n) < capacity ? n + 1 : 0;
+}
+
 extern "C" bool gaokun_perf_power_telemetry(uint32_t *eKHz,uint32_t *pKHz,uint32_t *l3KHz,
                                             uint32_t *eBusyPermille,uint32_t *pBusyPermille) {
     if (!load(perfPowerReady)) return false;

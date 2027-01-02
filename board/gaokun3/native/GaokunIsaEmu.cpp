@@ -447,7 +447,34 @@ static inline uint64_t f64FrintTs(uint64_t a, int is64b, int useFpcr, uint32_t f
 static volatile uint64_t gSha3Count = 0;
 static volatile uint64_t gOtherCount = 0;
 
+// Shard by MPIDR affinity. Aliases are harmless: counters are atomic and
+// the public snapshot sums all shards. No allocations or logging in traps.
+enum IsaOp : unsigned { Fjcvtzs, Frint, Fcma, OpCount };
+struct alignas(128) IsaShard { uint64_t count[OpCount][2]; };
+static IsaShard gIsa[8] = {};
+
+static inline void countIsa(IsaOp op, int el1) {
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    const unsigned shard = unsigned((mpidr ^ (mpidr >> 8) ^ (mpidr >> 16)) & 7u);
+    __atomic_fetch_add(&gIsa[shard].count[op][el1 != 0], 1ULL, __ATOMIC_RELAXED);
+}
+
 } // namespace
+
+// Boot totals, independently sampled. Layout is (EL0, EL1) per family.
+extern "C" void gaokun_isa_snapshot(uint64_t out[6]);
+extern "C" void gaokun_isa_snapshot(uint64_t out[6]) {
+    static_assert(OpCount * 2 == 6, "sysctl layout");
+    for (unsigned op = 0; op < OpCount; ++op) {
+        for (unsigned el = 0; el < 2; ++el) {
+            uint64_t sum = 0;
+            for (auto &s : gIsa)
+                sum += __atomic_load_n(&s.count[op][el], __ATOMIC_RELAXED);
+            out[2 * op + el] = sum;
+        }
+    }
+}
 
 extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state64,
                                    uint64_t esr, int is_el1) {
@@ -590,7 +617,7 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
             writeGprXzr(ss, rd, static_cast<uint64_t>(resW));
             ss->cpsr = (ss->cpsr & ~0xF0000000U) | (resZ ? 0x40000000U : 0U);
             ss->pc = pc + 4ULL;
-            __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+            countIsa(Fjcvtzs, is_el1);
             return 1;
         }
         if ((insn & 0xFFBE7C00U) == 0x1E284000U) { // FRINT{32,64}{Z,X} Sd/Dd, Sn/Dn
@@ -602,7 +629,7 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
             ns->q[rd][0] = isF64 ? outD : static_cast<uint64_t>(f64ToF32(outD));
             ns->q[rd][1] = 0ULL;
             ss->pc = pc + 4ULL;
-            __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+            countIsa(Frint, is_el1);
             return 1;
         }
         return 0;
@@ -631,7 +658,7 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
         ns->q[rd][0] = out[0];
         ns->q[rd][1] = qbit ? out[1] : 0ULL;
         ss->pc = pc + 4ULL;
-        __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+        countIsa(Frint, is_el1);
         return 1;
     }
 
@@ -645,7 +672,7 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
                 uint8_t rot = ((insn >> 12) & 1U) ? 3U : 1U;
                 execFcadd(ns->q[rd], ns->q[rn], ns->q[rm], qbit, sz, rot);
                 ss->pc = pc + 4ULL;
-                __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+                countIsa(Fcma, is_el1);
                 return 1;
             }
         } else if ((insn & 0xBF20E400U) == 0x2E00C400U) { // FCMLA vector
@@ -655,7 +682,7 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
                 uint8_t rot = static_cast<uint8_t>((insn >> 11) & 3U);
                 execFcmla(ns->q[rd], ns->q[rn], ns->q[rm], qbit, sz, rot, 0, 0U);
                 ss->pc = pc + 4ULL;
-                __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+                countIsa(Fcma, is_el1);
                 return 1;
             }
         }
@@ -676,13 +703,13 @@ extern "C" int gaokun_isa_emu_sleh(void *arm_saved_state64, void *arm_neon_state
             if (sz == 1U && (qbit == 1U || h == 0U)) {
                 execFcmla(ns->q[rd], ns->q[rn], ns->q[vrm], qbit, 1U, rot, 1, static_cast<uint8_t>((h << 1) | l));
                 ss->pc = pc + 4ULL;
-                __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+                countIsa(Fcma, is_el1);
                 return 1;
             }
             if (sz == 2U && qbit == 1U && l == 0U) {
                 execFcmla(ns->q[rd], ns->q[rn], ns->q[vrm], 1U, 2U, rot, 1, h);
                 ss->pc = pc + 4ULL;
-                __atomic_add_fetch(&gOtherCount, 1ULL, __ATOMIC_RELAXED);
+                countIsa(Fcma, is_el1);
                 return 1;
             }
         }
